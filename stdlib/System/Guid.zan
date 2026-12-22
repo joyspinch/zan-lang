@@ -1,4 +1,6 @@
 using System;
+using System.Runtime.Intrinsics;
+using System.Threading;
 
 namespace System;
 
@@ -7,22 +9,67 @@ namespace System;
 // Guid g = new Guid("F47AC10B-...");         // 实例化（规范/花括号/N 三形态）
 // string s = g.ToString();                   // 实例方法（规范小写）
 public class Guid {
+    // 批量预取 OS CSPRNG 密码学随机字节池（4KB = 256 个 v4 UUID），保持 100% 操作系统真随机熵源，
+    // 摊薄系统调用并消除每次 New/NewV4 的临时 byte[16] 堆分配；消费后立即清零池槽位保证前向安全。
+    private static byte[] s_rngPool = new byte[4096];
+    private static int s_rngPos = 4096;
+    private static int s_rngLock = 0;
+
+    [AlwaysInline]
+    private static void EnterRngLock() {
+        if (Atomic.CompareExchangeBool(ref Guid.s_rngLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            return;
+        }
+        Guid.EnterRngLockContended();
+    }
+
+    [NoInline]
+    private static void EnterRngLockContended() {
+        int spins = 0;
+        while (true) {
+            while (Atomic.Load(ref Guid.s_rngLock, MemoryOrder.Relaxed) != 0) {
+                Atomic.Pause();
+                spins = spins + 1;
+                if (spins >= 64) {
+                    Thread.Sleep(0);
+                    spins = 0;
+                }
+            }
+            if (Atomic.CompareExchangeBool(ref Guid.s_rngLock, 0, 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+                return;
+            }
+        }
+    }
+
+    [AlwaysInline]
+    private static void ExitRngLock() {
+        Atomic.Store(ref Guid.s_rngLock, 0, MemoryOrder.Release);
+    }
+
     // 默认构造：供 NewV4 与 Parse 高速直通路径使用。
+    [AlwaysInline]
     public Guid() {
         this.text = "";
     }
 
-    // C# 形态实例化：接受规范 36 字符连字符形、{花括号} 包裹形与
+    // C# 形态实例化：接受规范 36 字符连字符形、{花括号}/(圆括号) 包裹形与
     // 32 位无连字符 N 形，不区分大小写，统一归一为规范小写。
     // 文本不合法时抛 FormatException（C# new Guid(bad) 同口径；
     // 容错的解析入口用 <see cref="TryParse"/>，失败回 false）。
+    [AlwaysInline]
     public Guid(string text) {
         string? normalized = Guid.Normalize(text);
-        if (normalized == null) { throw new FormatException("Guid: invalid input string format"); }
+        if (normalized == null) { Guid.ThrowInvalidFormat(); }
         this.text = normalized;
     }
 
+    [NoInline]
+    private static void ThrowInvalidFormat() {
+        throw new FormatException("Guid: invalid input string format");
+    }
+
     /// 接受与 Guid(string) 相同的格式。失败时返回 false 并将 result 置为 null。
+    [AlwaysInline]
     public static bool TryParse(string text, out Guid result) {
         string? normalized = Guid.Normalize(text);
         if (normalized == null) {
@@ -67,6 +114,78 @@ public class Guid {
         return lut;
     }
 
+    [AlwaysInline]
+    private static int HexMask16(Vector128 v) {
+        Vector128 zero = Vector128.Zero;
+        Vector128 isDig = Vector128.Equals(
+            Vector128.SubtractSaturate(Vector128.Subtract(v, Vector128.Create((byte)48)), Vector128.Create((byte)9)),
+            zero);
+        Vector128 vl = Vector128.Or(v, Vector128.Create((byte)32));
+        Vector128 isLet = Vector128.Equals(
+            Vector128.SubtractSaturate(Vector128.Subtract(vl, Vector128.Create((byte)97)), Vector128.Create((byte)5)),
+            zero);
+        return Vector128.ExtractMostSignificantBits(Vector128.Or(isDig, isLet));
+    }
+
+#if ZAN_SPAN_BYTE_PTR && !BIG_ENDIAN
+    [AlwaysInline]
+    private static string Format16Simd(ulong w0, ulong w1) {
+        Vector128 hexTbl = Vector128.Create(0x3736353433323130L, 0x6665646362613938L);
+        Vector128 vHi = Vector128.Create(
+            (long)((w0 >> 4) & 0x0F0F0F0F0F0F0F0FUL),
+            (long)((w1 >> 4) & 0x0F0F0F0F0F0F0F0FUL));
+        Vector128 vLo = Vector128.Create(
+            (long)(w0 & 0x0F0F0F0F0F0F0F0FUL),
+            (long)(w1 & 0x0F0F0F0F0F0F0F0FUL));
+        Vector128 hiChars = Vector128.Shuffle(hexTbl, vHi);
+        Vector128 loChars = Vector128.Shuffle(hexTbl, vLo);
+        Vector128 hex0 = Vector128.UnpackLow(hiChars, loChars);
+        Vector128 hex1 = Vector128.UnpackHigh(hiChars, loChars);
+
+        string outStr = ZanCoreRt.StrAlloc(36L);
+        nint dp = (nint)outStr;
+        ulong h0Hi = (ulong)hex0.High;
+        ulong h1Lo = (ulong)hex1.Low;
+        NativeMemory.WriteUnaligned<ulong>(dp, (ulong)hex0.Low);
+        NativeMemory.At<byte>(dp, 8L) = (byte)45;
+        NativeMemory.WriteUnaligned<uint>(dp + (nint)9, (uint)h0Hi);
+        NativeMemory.At<byte>(dp, 13L) = (byte)45;
+        NativeMemory.WriteUnaligned<uint>(dp + (nint)14, (uint)(h0Hi >> 32));
+        NativeMemory.At<byte>(dp, 18L) = (byte)45;
+        NativeMemory.WriteUnaligned<uint>(dp + (nint)19, (uint)h1Lo);
+        NativeMemory.At<byte>(dp, 23L) = (byte)45;
+        NativeMemory.WriteUnaligned<uint>(dp + (nint)24, (uint)(h1Lo >> 32));
+        NativeMemory.WriteUnaligned<ulong>(dp + (nint)28, (ulong)hex1.High);
+        return outStr;
+    }
+
+    private static bool TryNextV4Words(out ulong w0, out ulong w1) {
+        Guid.EnterRngLock();
+        int pos = Guid.s_rngPos;
+        if (pos + 16 > 4096) {
+            if (RandomNumberGenerator.Fill(Guid.s_rngPool, 4096) != 4096) {
+                Guid.ExitRngLock();
+                w0 = 0UL;
+                w1 = 0UL;
+                return false;
+            }
+            pos = 0;
+        }
+        nint p = (nint)Guid.s_rngPool + (nint)pos;
+        ulong r0 = NativeMemory.ReadUnaligned<ulong>(p);
+        ulong r1 = NativeMemory.ReadUnaligned<ulong>(p + (nint)8);
+        NativeMemory.WriteUnaligned<ulong>(p, 0UL);
+        NativeMemory.WriteUnaligned<ulong>(p + (nint)8, 0UL);
+        Guid.s_rngPos = pos + 16;
+        Guid.ExitRngLock();
+
+        // RFC 4122 version 4 (byte 6 = bits 48..55 of w0) & variant 10xx (byte 8 = bits 0..7 of w1)
+        w0 = (r0 & 0xFF0FFFFFFFFFFFFFUL) | 0x0040000000000000UL;
+        w1 = (r1 & 0xFFFFFFFFFFFFFF3FUL) | 0x80UL;
+        return true;
+    }
+#endif
+
     private static string? Normalize(string text) {
         if (text == null) { return null; }
         int rawLen = text.Length;
@@ -87,6 +206,60 @@ public class Guid {
             return null;
         }
 
+#if ZAN_SPAN_BYTE_PTR && !BIG_ENDIAN
+        Vector128 v20 = Vector128.Create((byte)32);
+        if (len == 36) {
+            int hy = ((int)NativeMemory.At<byte>(sp, 8L) ^ 45)
+                   | ((int)NativeMemory.At<byte>(sp, 13L) ^ 45)
+                   | ((int)NativeMemory.At<byte>(sp, 18L) ^ 45)
+                   | ((int)NativeMemory.At<byte>(sp, 23L) ^ 45);
+            if (hy != 0) { return null; }
+
+            Vector128 v0 = Vector128.Load(sp);
+            Vector128 v1 = Vector128.Load(sp + (nint)16);
+            Vector128 v2 = Vector128.Load(sp + (nint)20);
+            if ((Guid.HexMask16(v0) & 0xDEFF) != 0xDEFF ||
+                (Guid.HexMask16(v1) & 0xFF7B) != 0xFF7B ||
+                (Guid.HexMask16(v2) & 0xFFF7) != 0xFFF7) {
+                return null;
+            }
+            // '-' (0x2D), '0'..'9' (0x30..0x39), 'a'..'f' (0x61..0x66) 均含 bit 5 (0x20)，仅 'A'..'F' 缺失 bit 5
+            Vector128 allBit5 = Vector128.And(Vector128.And(v0, v1), Vector128.And(v2, v20));
+            if (Vector128.ExtractMostSignificantBits(Vector128.Equals(allBit5, v20)) == 65535) {
+                return off == 0 ? text : NativeMemory.GetString(sp, 0, 36);
+            }
+            string out36 = ZanCoreRt.StrAlloc(36L);
+            nint dp = (nint)out36;
+            Vector128.Store(dp, Vector128.Or(v0, v20));
+            Vector128.Store(dp + (nint)16, Vector128.Or(v1, v20));
+            NativeMemory.WriteUnaligned<uint>(dp + (nint)32, NativeMemory.ReadUnaligned<uint>(sp + (nint)32) | 0x20202020U);
+            return out36;
+        }
+
+        // len == 32 (N-format without hyphens)
+        Vector128 n0 = Vector128.Load(sp);
+        Vector128 n1 = Vector128.Load(sp + (nint)16);
+        if (Guid.HexMask16(n0) != 65535 || Guid.HexMask16(n1) != 65535) {
+            return null;
+        }
+        Vector128 nl0 = Vector128.Or(n0, v20);
+        Vector128 nl1 = Vector128.Or(n1, v20);
+        string outN = ZanCoreRt.StrAlloc(36L);
+        nint dn = (nint)outN;
+        ulong n0Hi = (ulong)nl0.High;
+        ulong n1Lo = (ulong)nl1.Low;
+        NativeMemory.WriteUnaligned<ulong>(dn, (ulong)nl0.Low);
+        NativeMemory.At<byte>(dn, 8L) = (byte)45;
+        NativeMemory.WriteUnaligned<uint>(dn + (nint)9, (uint)n0Hi);
+        NativeMemory.At<byte>(dn, 13L) = (byte)45;
+        NativeMemory.WriteUnaligned<uint>(dn + (nint)14, (uint)(n0Hi >> 32));
+        NativeMemory.At<byte>(dn, 18L) = (byte)45;
+        NativeMemory.WriteUnaligned<uint>(dn + (nint)19, (uint)n1Lo);
+        NativeMemory.At<byte>(dn, 23L) = (byte)45;
+        NativeMemory.WriteUnaligned<uint>(dn + (nint)24, (uint)(n1Lo >> 32));
+        NativeMemory.WriteUnaligned<ulong>(dn + (nint)28, (ulong)nl1.High);
+        return outN;
+#else
         sbyte[] cls = Guid.GetHexClassLut();
         nint clsPtr = (nint)cls;
 
@@ -108,47 +281,18 @@ public class Guid {
                 if (off == 0) { return text; }
                 return NativeMemory.GetString(sp, 0, 36);
             }
-#if ZAN_SPAN_BYTE_PTR
-            string out36 = ZanCoreRt.StrAlloc(36L);
-            nint dp = (nint)out36;
-            const ulong mask64 = 0x2020202020202020UL;
-            NativeMemory.WriteUnaligned<ulong>(dp, NativeMemory.ReadUnaligned<ulong>(sp) | mask64);
-            NativeMemory.WriteUnaligned<ulong>(dp + (nint)8, NativeMemory.ReadUnaligned<ulong>(sp + (nint)8) | mask64);
-            NativeMemory.WriteUnaligned<ulong>(dp + (nint)16, NativeMemory.ReadUnaligned<ulong>(sp + (nint)16) | mask64);
-            NativeMemory.WriteUnaligned<ulong>(dp + (nint)24, NativeMemory.ReadUnaligned<ulong>(sp + (nint)24) | mask64);
-            NativeMemory.WriteUnaligned<uint>(dp + (nint)32, NativeMemory.ReadUnaligned<uint>(sp + (nint)32) | 0x20202020U);
-            return out36;
-#else
             byte[] buf36 = new byte[36];
             for (int i = 0; i < 36; i = i + 1) {
                 NativeMemory.At<byte>((nint)buf36, (long)i) = (byte)(((int)NativeMemory.At<byte>(sp, (long)i) & 255) | 32);
             }
             return buf36.ToStr(0, 36);
-#endif
         }
 
-        // len == 32 (N-format without hyphens)
         int flags32 = 0;
         for (int si = 0; si < 32; si = si + 1) {
             flags32 = flags32 | (int)NativeMemory.At<sbyte>(clsPtr, (long)((int)NativeMemory.At<byte>(sp, (long)si) & 255));
         }
         if (flags32 < 0) { return null; }
-#if ZAN_SPAN_BYTE_PTR
-        string outN = ZanCoreRt.StrAlloc(36L);
-        nint dn = (nint)outN;
-        const ulong m64 = 0x2020202020202020UL;
-        NativeMemory.WriteUnaligned<ulong>(dn, NativeMemory.ReadUnaligned<ulong>(sp) | m64);
-        NativeMemory.At<byte>(dn, 8L) = (byte)45;
-        NativeMemory.WriteUnaligned<uint>(dn + (nint)9, NativeMemory.ReadUnaligned<uint>(sp + (nint)8) | 0x20202020U);
-        NativeMemory.At<byte>(dn, 13L) = (byte)45;
-        NativeMemory.WriteUnaligned<uint>(dn + (nint)14, NativeMemory.ReadUnaligned<uint>(sp + (nint)12) | 0x20202020U);
-        NativeMemory.At<byte>(dn, 18L) = (byte)45;
-        NativeMemory.WriteUnaligned<uint>(dn + (nint)19, NativeMemory.ReadUnaligned<uint>(sp + (nint)16) | 0x20202020U);
-        NativeMemory.At<byte>(dn, 23L) = (byte)45;
-        NativeMemory.WriteUnaligned<ulong>(dn + (nint)24, NativeMemory.ReadUnaligned<ulong>(sp + (nint)20) | m64);
-        NativeMemory.WriteUnaligned<uint>(dn + (nint)32, NativeMemory.ReadUnaligned<uint>(sp + (nint)28) | 0x20202020U);
-        return outN;
-#else
         byte[] buf = new byte[36];
         int di = 0;
         for (int si = 0; si < 32; si = si + 1) {
@@ -165,57 +309,78 @@ public class Guid {
 
     // `g` 的规范形式：36 字符小写（"xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"）。
     // 兼容历史调用；推荐直接使用实例方法 g.ToString()。
+    [AlwaysInline]
     public static string ToString(Guid g) {
         if (g == null) { return ""; }
-        return g.ToString();
+        return g.text;
     }
 
     // 实例形态的规范小写文本。
+    [AlwaysInline]
     public string ToString() {
         return this.text;
     }
 
     // 解析 36 字符的规范 GUID（允许连字符，不区分大小写）。
     // 文本不是合法的 GUID 时返回 null。
-    // 单趟扫描完成校验与大小写探测，无大写时零字符串分配直通。
+    [AlwaysInline]
     public static Guid? Parse(string text) {
         if (text == null || text.Length != 36) { return null; }
-        Guid result;
-        Guid.TryParse(text, out result);
-        return result;
+        string? normalized = Guid.Normalize(text);
+        if (normalized == null) { return null; }
+        Guid g = new Guid();
+        g.text = normalized;
+        return g;
     }
 
     // 使用操作系统 CSPRNG 生成 version-4（随机）UUID：
     // 122 个随机位，版本号 0100，变体位 10。
     // 仅当操作系统 RNG 失败时才返回 null。
     public static Guid? NewV4() {
+#if ZAN_SPAN_BYTE_PTR && !BIG_ENDIAN
+        ulong w0;
+        ulong w1;
+        if (!Guid.TryNextV4Words(out w0, out w1)) { return null; }
+        Guid g = new Guid();
+        g.text = Guid.Format16Simd(w0, w1);
+        return g;
+#else
         byte[]? b = RandomNumberGenerator.GetBytes(16);
         if (b == null) { return null; }
-        b[6] = (byte)((b[6] & 0x0F) | 0x40);  // 版本 4
-        b[8] = (byte)((b[8] & 0x3F) | 0x80);  // RFC 4122 变体
+        b[6] = (byte)((b[6] & 0x0F) | 0x40);
+        b[8] = (byte)((b[8] & 0x3F) | 0x80);
         Guid g = new Guid();
         g.text = Guid.Format(b);
         return g;
+#endif
     }
 
     // 快捷方法：返回新的随机 GUID 字符串，RNG 失败时返回 ""。
-    // 直通 Format 产物，消除冗余 Guid 实例包装与 ToLower 二次扫描。
     public static string New() {
+#if ZAN_SPAN_BYTE_PTR && !BIG_ENDIAN
+        ulong w0;
+        ulong w1;
+        if (!Guid.TryNextV4Words(out w0, out w1)) { return ""; }
+        return Guid.Format16Simd(w0, w1);
+#else
         byte[]? b = RandomNumberGenerator.GetBytes(16);
         if (b == null) { return ""; }
-        b[6] = (byte)((b[6] & 0x0F) | 0x40);  // 版本 4
-        b[8] = (byte)((b[8] & 0x3F) | 0x80);  // RFC 4122 变体
+        b[6] = (byte)((b[6] & 0x0F) | 0x40);
+        b[8] = (byte)((b[8] & 0x3F) | 0x80);
         return Guid.Format(b);
+#endif
     }
 
     // 两个 GUID 相等时返回 true（可安全处理 null）。
     // 兼容历史调用；推荐直接使用实例方法 a.Equals(b)。
+    [AlwaysInline]
     public static bool Equals(Guid a, Guid b) {
         if (a == null || b == null) { return false; }
-        return a.Equals(b);
+        return a.text == b.text;
     }
 
     // 实例形态的相等比较（与静态两参 Equals 同语义）。
+    [AlwaysInline]
     public bool Equals(Guid other) {
         if (other == null) { return false; }
         return this.text == other.text;
@@ -224,9 +389,14 @@ public class Guid {
     // 将 16 字节格式化为规范 GUID 字符串。
     public static string Format(byte[] b) {
         if (b == null || b.Length < 16) { return ""; }
+        nint bp = (nint)b;
+#if ZAN_SPAN_BYTE_PTR && !BIG_ENDIAN
+        return Guid.Format16Simd(
+            NativeMemory.ReadUnaligned<ulong>(bp),
+            NativeMemory.ReadUnaligned<ulong>(bp + (nint)8));
+#else
         ushort[] lut = Guid.GetHexEncLut();
         nint lp = (nint)lut;
-        nint bp = (nint)b;
 #if ZAN_SPAN_BYTE_PTR
         string outStr = ZanCoreRt.StrAlloc(36L);
         nint dp = (nint)outStr;
@@ -259,9 +429,11 @@ public class Guid {
 #else
         return buf.ToStr(0, 36);
 #endif
+#endif
     }
 
     // 首字符的字节值；空串返回 0。
+    [AlwaysInline]
     public static int CodeOf(string ch) {
         if (ch == null || ch.Length == 0) { return 0; }
         return ch[0] & 255;

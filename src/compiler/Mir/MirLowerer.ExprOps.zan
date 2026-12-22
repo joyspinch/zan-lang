@@ -397,6 +397,10 @@ public partial class MirLowerer {
 
     private int LowerNullCoalesce(int nodeId, int exprType) {
         AstNode n = this.Arena.GetNode(nodeId);
+        int fused = this.TryLowerFusedNullCondCoalesce(n.A, n.B, exprType, n.Span);
+        if (fused >= 0) {
+            return fused;
+        }
         int resLocal = this.AllocTemp(exprType, n.Span);
         bool needsArc = this.NeedsArcType(exprType);
 
@@ -418,31 +422,68 @@ public partial class MirLowerer {
 
         this.Terminate(MirTerm.MakeBranch(isNonNull, nonNullBB, fallbackBB, n.Span));
 
+        bool canDeferMergeRetain = needsArc && !this.IsDropStructType(exprType);
+        int lhsDeferBlk = -1;
+
         this.SwitchToBlock(nonNullBB);
         SemaType lti = this.Sema.Types.GetType(lhsType);
         if (lti.Kind == TypeKind.Nullable && this.Sema.Types.IsValueType(lti.ElemTypeId) && exprType != lhsType) {
             int valDst = this.AllocTemp(lti.ElemTypeId, n.Span);
             this.Emit(MirInst.MakeGetField(valDst, lti.ElemTypeId, lhs, 0, -1, MirInstFlags.NullableValue(), n.Span));
-            this.Emit(MirInst.MakeCopy(resLocal, exprType, valDst, n.Span));
+            int convLhs = this.BoxIfNeeded(valDst, exprType, n.Span);
+            this.Emit(MirInst.MakeCopy(resLocal, exprType, convLhs, n.Span));
+            if (needsArc && !this.TryMoveOwnedTemp(convLhs, exprType)) {
+                if (canDeferMergeRetain) {
+                    lhsDeferBlk = nonNullBB;
+                } else {
+                    this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, exprType, n.Span));
+                }
+            }
         } else {
             this.Emit(MirInst.MakeCopy(resLocal, exprType, lhs, n.Span));
-        }
-        if (needsArc) {
-            this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, exprType, n.Span));
+            if (needsArc && !this.TryMoveOwnedTemp(lhs, exprType)) {
+                if (canDeferMergeRetain) {
+                    lhsDeferBlk = nonNullBB;
+                } else {
+                    this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, exprType, n.Span));
+                }
+            }
         }
         this.Terminate(MirTerm.MakeGoto(mergeBB, n.Span));
 
+        bool emitMergeRetain = false;
         this.SwitchToBlock(fallbackBB);
         List<int> savedTemps = this.SaveStmtTemps();
-        int rhs = this.LowerExpr(n.B);
-        this.Emit(MirInst.MakeCopy(resLocal, exprType, rhs, n.Span));
-        if (needsArc) {
-            this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, exprType, n.Span));
+        int rhs = this.BoxIfNeeded(this.LowerExpr(n.B), exprType, n.Span);
+        if (!this.IsCurTerminated()) {
+            this.Emit(MirInst.MakeCopy(resLocal, exprType, rhs, n.Span));
+            if (needsArc) {
+                if (this.TryMoveOwnedTemp(rhs, exprType)) {
+                    if (lhsDeferBlk >= 0) {
+                        this.curFunc.Blocks[lhsDeferBlk].AddInst(MirInst.MakeArcOp(MirOp.Retain, resLocal, exprType, n.Span));
+                    }
+                } else if (lhsDeferBlk >= 0 && canDeferMergeRetain && this.stmtOwnedTemps.Count == 0) {
+                    emitMergeRetain = true;
+                } else {
+                    if (lhsDeferBlk >= 0) {
+                        this.curFunc.Blocks[lhsDeferBlk].AddInst(MirInst.MakeArcOp(MirOp.Retain, resLocal, exprType, n.Span));
+                    }
+                    this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, exprType, n.Span));
+                }
+            }
+            this.RestoreStmtTemps(savedTemps, n.Span);
+            this.Terminate(MirTerm.MakeGoto(mergeBB, n.Span));
+        } else {
+            if (lhsDeferBlk >= 0) {
+                emitMergeRetain = true;
+            }
+            this.PopSavedStmtTemps(savedTemps);
         }
-        this.RestoreStmtTemps(savedTemps, n.Span);
-        this.Terminate(MirTerm.MakeGoto(mergeBB, n.Span));
 
         this.SwitchToBlock(mergeBB);
+        if (emitMergeRetain) {
+            this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, exprType, n.Span));
+        }
         if (needsArc) {
             this.TrackOwnedTemp(resLocal);
         }

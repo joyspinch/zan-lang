@@ -50,6 +50,28 @@ public class DateTime {
     // 根据 Unix 时间戳（秒，UTC）构造时刻（毫秒置 0）。
     public DateTime(long unixSeconds) : this(unixSeconds * 1000, 0) {}
 
+    [AlwaysInline]
+    internal DateTime(long epochMs, long epochSec, int y, int mo, int d, int h, int mi, int s, int ms, int dow) {
+        this.epochMs = epochMs;
+        this.epoch = epochSec;
+        this.year = y;
+        this.month = mo;
+        this.day = d;
+        this.hour = h;
+        this.minute = mi;
+        this.second = s;
+        this.millisecond = ms;
+        this.dayOfWeek = dow;
+    }
+
+    [AlwaysInline]
+    private static int DayOfWeekFromDays(int days) {
+        int s = days + 4;
+        if (s >= 0) { return s % 7; }
+        int r = s % 7;
+        return r == 0 ? 0 : r + 7;
+    }
+
     // 根据 Unix 时间戳（毫秒，UTC）构造时刻。
     public DateTime(long unixMs, int dummy) {
         epochMs = unixMs;
@@ -149,8 +171,7 @@ public class DateTime {
     // 注意它的 <see cref="ToUnixSeconds"/> 已被偏移，不再是纪元秒；
     // 需要纪元秒请用原来的 UTC 时刻。
     public DateTime ToLocalTime() {
-        return DateTime.FromUnixMilliseconds(epochMs
-            + (long)DateTime.LocalOffsetMinutesAt(epoch) * 60000);
+        return this.AddOffsetSecondsFast(DateTime.LocalOffsetMinutesAt(this.epoch) * 60);
     }
 
     // 将本机墙钟时间（例如 <see cref="Now"/>）转回 UTC 时刻（保留毫秒精度）。
@@ -181,27 +202,39 @@ public class DateTime {
     }
 
     // 给定日历日期当天的 UTC 午夜零点。
+    [AlwaysInline]
     public static DateTime FromDate(int year, int month, int day) {
-        return new DateTime((long)DaysFromCivil(year, month, day) * 86400);
+        int days = DaysFromCivil(year, month, day);
+        if ((uint)(month - 1) < 12U && day >= 1 && day <= DaysInMonth(year, month)) {
+            long sec = (long)days * 86400L;
+            return new DateTime(sec * 1000L, sec, year, month, day, 0, 0, 0, 0, DayOfWeekFromDays(days));
+        }
+        return new DateTime((long)days * 86400L);
     }
 
     // 给定的日历日期和墙上时钟时间，按 UTC 处理。
+    [AlwaysInline]
     public static DateTime FromParts(int year, int month, int day,
                               int hour, int minute, int second) {
-        return new DateTime((long)DaysFromCivil(year, month, day) * 86400
-                            + (long)hour * 3600 + (long)minute * 60 + second);
+        int days = DaysFromCivil(year, month, day);
+        if ((uint)(month - 1) < 12U && day >= 1 && day <= DaysInMonth(year, month)
+            && (uint)hour < 24U && (uint)minute < 60U && (uint)second < 60U) {
+            long sec = (long)days * 86400L + (long)(hour * 3600 + minute * 60 + second);
+            return new DateTime(sec * 1000L, sec, year, month, day, hour, minute, second, 0, DayOfWeekFromDays(days));
+        }
+        return new DateTime((long)days * 86400L
+                            + (long)hour * 3600L + (long)minute * 60L + (long)second);
     }
 
     // 公历日期到 Unix 纪元的天数——与构造器所用的
     // civil-from-days 算法互为逆运算。
     // 1970 年之前的日期为负。
+    [AlwaysInline]
     public static int DaysFromCivil(int year, int month, int day) {
-        int y = year;
-        if (month <= 2) { y = y - 1; }
-        int era = FloorDiv(y, 400);
+        int y = month <= 2 ? year - 1 : year;
+        int era = (y >= 0 ? y : y - 399) / 400;
         int yoe = y - era * 400;  // 0..399
-        int mp = month - 3;  // 以 3 月为基准的月份
-        if (month <= 2) { mp = month + 9; }
+        int mp = month > 2 ? month - 3 : month + 9;  // 以 3 月为基准的月份
         int doy = (153 * mp + 2) / 5 + day - 1;  // 0..365
         int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;  // 0..146096
         return era * 146097 + doe - 719468;
@@ -274,16 +307,67 @@ public class DateTime {
 
     // ---- 算术 -------------------------------------------------------
 
+    [AlwaysInline]
+    internal DateTime AddOffsetSecondsFast(int deltaSec) {
+        if (deltaSec == 0) {
+            return new DateTime(this.epochMs, this.epoch, this.year, this.month, this.day,
+                                this.hour, this.minute, this.second, this.millisecond, this.dayOfWeek);
+        }
+        int newSod = this.hour * 3600 + this.minute * 60 + this.second + deltaSec;
+        long newEpoch = this.epoch + (long)deltaSec;
+        long newEpochMs = this.epochMs + (long)deltaSec * 1000L;
+        if ((uint)newSod < 86400U) {
+            int nh = newSod / 3600;
+            int rem = newSod - nh * 3600;
+            int nmi = rem / 60;
+            int ns = rem - nmi * 60;
+            return new DateTime(newEpochMs, newEpoch, this.year, this.month, this.day,
+                                nh, nmi, ns, this.millisecond, this.dayOfWeek);
+        }
+        if ((uint)(newSod - 86400) < 86400U && (this.day < 28 || this.day < DateTime.DaysInMonth(this.year, this.month))) {
+            int s1 = newSod - 86400;
+            int nh = s1 / 3600;
+            int rem = s1 - nh * 3600;
+            int nmi = rem / 60;
+            int ns = rem - nmi * 60;
+            int ndow = this.dayOfWeek + 1;
+            if (ndow == 7) { ndow = 0; }
+            return new DateTime(newEpochMs, newEpoch, this.year, this.month, this.day + 1,
+                                nh, nmi, ns, this.millisecond, ndow);
+        }
+        if (newSod < 0 && newSod >= -86400 && this.day > 1) {
+            int s0 = newSod + 86400;
+            int nh = s0 / 3600;
+            int rem = s0 - nh * 3600;
+            int nmi = rem / 60;
+            int ns = rem - nmi * 60;
+            int pdow = this.dayOfWeek - 1;
+            if (pdow < 0) { pdow = 6; }
+            return new DateTime(newEpochMs, newEpoch, this.year, this.month, this.day - 1,
+                                nh, nmi, ns, this.millisecond, pdow);
+        }
+        return DateTime.FromUnixMilliseconds(newEpochMs);
+    }
+
     // 加 n 毫秒。
     public DateTime AddMilliseconds(long ms) { return DateTime.FromUnixMilliseconds(epochMs + ms); }
     // 加 n 秒。
-    public DateTime AddSeconds(long n) { return DateTime.FromUnixMilliseconds(epochMs + n * 1000); }
+    public DateTime AddSeconds(long n) {
+        if (n >= -86400L && n <= 86400L) { return this.AddOffsetSecondsFast((int)n); }
+        return DateTime.FromUnixMilliseconds(epochMs + n * 1000L);
+    }
     // 加 n 分钟。
-    public DateTime AddMinutes(long n) { return DateTime.FromUnixMilliseconds(epochMs + n * 60000); }
+    public DateTime AddMinutes(long n) {
+        if (n >= -1440L && n <= 1440L) { return this.AddOffsetSecondsFast((int)n * 60); }
+        return DateTime.FromUnixMilliseconds(epochMs + n * 60000L);
+    }
     // 加 n 小时。
-    public DateTime AddHours(long n) { return DateTime.FromUnixMilliseconds(epochMs + n * 3600000); }
+    public DateTime AddHours(long n) {
+        if (n >= -24L && n <= 24L) { return this.AddOffsetSecondsFast((int)n * 3600); }
+        return DateTime.FromUnixMilliseconds(epochMs + n * 3600000L);
+    }
     // 加 n 天。
-    public DateTime AddDays(long n) { return DateTime.FromUnixMilliseconds(epochMs + n * 86400000); }
+    public DateTime AddDays(long n) { return DateTime.FromUnixMilliseconds(epochMs + n * 86400000L); }
 
     // 此时刻与 <paramref name="other"/> 之间的间隔（毫秒精度）。
     public TimeSpan Subtract(DateTime other) {
@@ -458,7 +542,9 @@ public class DateTime {
         int d = DateTime.Parse2Fast(sp, 8);
         if (y < 1 || m < 1 || m > 12 || d < 1 ||
             d > DateTime.DaysInMonth(y, m)) { return null; }
-        return DateTime.FromDate(y, m, d);
+        int days = DateTime.DaysFromCivil(y, m, d);
+        long sec = (long)days * 86400L;
+        return new DateTime(sec * 1000L, sec, y, m, d, 0, 0, 0, 0, DateTime.DayOfWeekFromDays(days));
     }
 
     // 解析 ISO-8601 日时刻为 UTC 时刻。
@@ -472,11 +558,13 @@ public class DateTime {
         int y = DateTime.Parse4Fast(sp, 0);
         int mo = DateTime.Parse2Fast(sp, 5);
         int d = DateTime.Parse2Fast(sp, 8);
-        if (y < 1 || mo < 1 || mo > 12 || d < 1 ||
-            d > DateTime.DaysInMonth(y, mo)) { return false; }
-        long secs = (long)DateTime.DaysFromCivil(y, mo, d) * 86400L;
+        if (y < 1 || mo < 1 || mo > 12 || d < 1) { return false; }
+        int dim = DateTime.DaysInMonth(y, mo);
+        if (d > dim) { return false; }
+        int days = DateTime.DaysFromCivil(y, mo, d);
         if (slen == 10) {
-            result = DateTime.FromUnixMilliseconds(secs * 1000L);
+            long sec10 = (long)days * 86400L;
+            result = new DateTime(sec10 * 1000L, sec10, y, mo, d, 0, 0, 0, 0, DateTime.DayOfWeekFromDays(days));
             return true;
         }
         int sep = (int)NativeMemory.At<byte>(sp, 10L) & 255;
@@ -510,7 +598,7 @@ public class DateTime {
                 else { ms = fval; }
             }
         }
-        secs = secs + (long)(h * 3600 + mi * 60 + sec);
+        int offSec = 0;
         if (i < slen) {  // 时区后缀
             int c = (int)NativeMemory.At<byte>(sp, (long)i) & 255;
             i = i + 1;
@@ -533,13 +621,52 @@ public class DateTime {
                     if (om < 0 || om > 59) { return false; }
                     i = i + 2;
                 }
-                secs = secs - (long)(sign * (oh * 3600 + om * 60));
+                offSec = sign * (oh * 3600 + om * 60);
             } else {
                 return false;
             }
         }
         if (i != slen) { return false; }
-        result = DateTime.FromUnixMilliseconds(secs * 1000L + (long)ms);
+        int sod = h * 3600 + mi * 60 + sec;
+        if (offSec == 0) {
+            long totalSec0 = (long)days * 86400L + (long)sod;
+            result = new DateTime(totalSec0 * 1000L + (long)ms, totalSec0, y, mo, d, h, mi, sec, ms, DateTime.DayOfWeekFromDays(days));
+            return true;
+        }
+        int adjSod = sod - offSec;
+        if ((uint)adjSod < 86400U) {
+            int uh = adjSod / 3600;
+            int urem = adjSod - uh * 3600;
+            int umi = urem / 60;
+            int usec = urem - umi * 60;
+            long totalSec = (long)days * 86400L + (long)adjSod;
+            result = new DateTime(totalSec * 1000L + (long)ms, totalSec, y, mo, d, uh, umi, usec, ms, DateTime.DayOfWeekFromDays(days));
+            return true;
+        }
+        if (adjSod >= 86400 && d < dim) {
+            int ns = adjSod - 86400;
+            int uh = ns / 3600;
+            int urem = ns - uh * 3600;
+            int umi = urem / 60;
+            int usec = urem - umi * 60;
+            int ndays = days + 1;
+            long totalSec = (long)ndays * 86400L + (long)ns;
+            result = new DateTime(totalSec * 1000L + (long)ms, totalSec, y, mo, d + 1, uh, umi, usec, ms, DateTime.DayOfWeekFromDays(ndays));
+            return true;
+        }
+        if (adjSod < 0 && d > 1) {
+            int ps = adjSod + 86400;
+            int uh = ps / 3600;
+            int urem = ps - uh * 3600;
+            int umi = urem / 60;
+            int usec = urem - umi * 60;
+            int pdays = days - 1;
+            long totalSec = (long)pdays * 86400L + (long)ps;
+            result = new DateTime(totalSec * 1000L + (long)ms, totalSec, y, mo, d - 1, uh, umi, usec, ms, DateTime.DayOfWeekFromDays(pdays));
+            return true;
+        }
+        long fallbackSec = (long)days * 86400L + (long)adjSod;
+        result = DateTime.FromUnixMilliseconds(fallbackSec * 1000L + (long)ms);
         return true;
     }
 
@@ -578,11 +705,17 @@ public class DateTime {
 
     // 将 0..99 的值补零到两位。
     public static string Pad2(long n) {
-        if (n >= 0 && n < 100) {
+        if ((ulong)n < 100UL) {
+#if ZAN_SPAN_BYTE_PTR
+            string outStr = ZanCoreRt.StrAlloc(2L);
+            NativeMemory.WriteUnaligned<ushort>((nint)outStr, NativeMemory.At<ushort>((nint)DateTime.GetDigitPairs(), n));
+            return outStr;
+#else
             byte[] buf = new byte[2];
             buf[0] = (byte)(48 + n / 10);
             buf[1] = (byte)(48 + n % 10);
             return buf.ToStr(0, 2);
+#endif
         }
         return Convert.ToString(n);
     }

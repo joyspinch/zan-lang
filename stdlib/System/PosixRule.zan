@@ -11,6 +11,11 @@ public class PosixRule {
     public bool hasDst;
     public PosixTransitionRule? dstStart;
     public PosixTransitionRule? dstEnd;
+    private int cacheSeq;
+    private long cachedYearStartSec;
+    private long cachedYearEndSec;
+    private long cachedStartUtc;
+    private long cachedEndUtc;
 
     public PosixRule() {
         this.stdName = "UTC";
@@ -20,6 +25,11 @@ public class PosixRule {
         this.hasDst = false;
         this.dstStart = null;
         this.dstEnd = null;
+        this.cacheSeq = 0;
+        this.cachedYearStartSec = 0L;
+        this.cachedYearEndSec = 0L;
+        this.cachedStartUtc = 0L;
+        this.cachedEndUtc = 0L;
     }
 
     public static PosixRule? Parse(string s) {
@@ -35,11 +45,11 @@ public class PosixRule {
         // POSIX 符号惯例：西为正、东为负；UTC 偏移与此相反
         rule.stdOffsetSec = -stdPosixOffset;
 
-        if (idx < len && s[idx] != ',') {
+        if (idx < len && (s[idx] & 255) != 44) {
             rule.dstName = ParseName(s, ref idx);
             if (rule.dstName.Length > 0) {
                 rule.hasDst = true;
-                if (idx < len && s[idx] != ',') {
+                if (idx < len && (s[idx] & 255) != 44) {
                     int dstPosixOffset = ParseOffset(s, ref idx);
                     rule.dstOffsetSec = -dstPosixOffset;
                 } else {
@@ -49,40 +59,99 @@ public class PosixRule {
             }
         }
 
-        if (rule.hasDst && idx < len && s[idx] == ',') {
+        if (rule.hasDst && idx < len && (s[idx] & 255) == 44) {
             idx++;
-            int comma2 = s.IndexOf(',', idx);
+            int comma2 = -1;
+            for (int k = idx; k < len; k = k + 1) {
+                if ((s[k] & 255) == 44) { comma2 = k; break; }
+            }
             if (comma2 > idx) {
-                string startStr = s.Substring(idx, comma2 - idx);
-                string endStr = s.Substring(comma2 + 1);
-                rule.dstStart = PosixTransitionRule.Parse(startStr);
-                rule.dstEnd = PosixTransitionRule.Parse(endStr);
+                rule.dstStart = PosixTransitionRule.ParseRange(s, idx, comma2);
+                rule.dstEnd = PosixTransitionRule.ParseRange(s, comma2 + 1, len);
             }
         }
         return rule;
     }
 
+    [AlwaysInline]
+    private static string MatchCommonTzAbbrev(string s, int st, int nlen) {
+        if (nlen == 3) {
+            int k = ((s[st] & 255) << 16) | ((s[st + 1] & 255) << 8) | (s[st + 2] & 255);
+            switch (k) {
+                case 0x555443: return "UTC";
+                case 0x474D54: return "GMT";
+                case 0x425354: return "BST";
+                case 0x455354: return "EST";
+                case 0x454454: return "EDT";
+                case 0x435354: return "CST";
+                case 0x434454: return "CDT";
+                case 0x4D5354: return "MST";
+                case 0x4D4454: return "MDT";
+                case 0x505354: return "PST";
+                case 0x504454: return "PDT";
+                case 0x434554: return "CET";
+                case 0x454554: return "EET";
+                case 0x4A5354: return "JST";
+                case 0x4B5354: return "KST";
+                case 0x495354: return "IST";
+                case 0x4D534B: return "MSK";
+                case 0x485354: return "HST";
+                default: return "";
+            }
+        }
+        if (nlen == 4) {
+            uint k4 = ((uint)(s[st] & 255) << 24) | ((uint)(s[st + 1] & 255) << 16)
+                    | ((uint)(s[st + 2] & 255) << 8) | (uint)(s[st + 3] & 255);
+            switch (k4) {
+                case 0x43455354U: return "CEST";
+                case 0x45455354U: return "EEST";
+                case 0x41455354U: return "AEST";
+                case 0x41454454U: return "AEDT";
+                case 0x41575354U: return "AWST";
+                case 0x4E5A5354U: return "NZST";
+                case 0x4E5A4454U: return "NZDT";
+                case 0x414B5354U: return "AKST";
+                case 0x414B4454U: return "AKDT";
+                default: return "";
+            }
+        }
+        return "";
+    }
+
     private static string ParseName(string s, ref int idx) {
         int len = s.Length;
         if (idx >= len) { return ""; }
-        if (s[idx] == '<') {
+        if ((s[idx] & 255) == 60) {
             idx++;
             int start = idx;
-            while (idx < len && s[idx] != '>') { idx++; }
-            string name = s.Substring(start, idx - start);
-            if (idx < len && s[idx] == '>') { idx++; }
-            return name;
+            while (idx < len && (s[idx] & 255) != 62) { idx++; }
+            int qlen = idx - start;
+            if (idx < len && (s[idx] & 255) == 62) { idx++; }
+            if (qlen <= 0) { return ""; }
+#if ZAN_SPAN_BYTE_PTR
+            return ZanCoreRt.StrSlice(s, (long)start, (long)qlen);
+#else
+            return s.Substring(start, qlen);
+#endif
         }
         int st = idx;
         while (idx < len) {
-            char c = s[idx];
-            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+            int c = s[idx] & 255;
+            if ((uint)((c | 32) - 97) <= 25U) {
                 idx++;
             } else {
                 break;
             }
         }
-        return s.Substring(st, idx - st);
+        int nlen = idx - st;
+        if (nlen <= 0) { return ""; }
+        string lit = PosixRule.MatchCommonTzAbbrev(s, st, nlen);
+        if (lit.Length > 0) { return lit; }
+#if ZAN_SPAN_BYTE_PTR
+        return ZanCoreRt.StrSlice(s, (long)st, (long)nlen);
+#else
+        return s.Substring(st, nlen);
+#endif
     }
 
     private static int ReadDigits(string s, ref int idx) {
@@ -194,11 +263,43 @@ public class PosixRule {
         if (!this.hasDst || st == null || en == null) {
             return false;
         }
+        int seq1 = Atomic.Load<int>(ref this.cacheSeq, MemoryOrder.Acquire);
+        if ((seq1 & 1) == 0 && seq1 != 0) {
+            long ys = this.cachedYearStartSec;
+            long ye = this.cachedYearEndSec;
+            long su = this.cachedStartUtc;
+            long eu = this.cachedEndUtc;
+            Atomic.Fence(MemoryOrder.Acquire);
+            int seq2 = Atomic.Load<int>(ref this.cacheSeq, MemoryOrder.Relaxed);
+            if (seq1 == seq2 && unixSeconds >= ys && unixSeconds < ye) {
+                return su < eu
+                    ? (unixSeconds >= su && unixSeconds < eu)
+                    : (unixSeconds >= su || unixSeconds < eu);
+            }
+        }
+        return this.EvaluateAndCacheDst(unixSeconds, st, en);
+    }
+
+    private bool EvaluateAndCacheDst(long unixSeconds, PosixTransitionRule st, PosixTransitionRule en) {
         int days = unixSeconds >= 0L ? (int)(unixSeconds / 86400L) : (int)((unixSeconds - 86399L) / 86400L);
         int year = YearFromDaysFast(days);
 
         long startUtc = ComputeTransitionUtc(year, st, this.stdOffsetSec);
         long endUtc = ComputeTransitionUtc(year, en, this.dstOffsetSec);
+
+        int curSeq = Atomic.Load<int>(ref this.cacheSeq, MemoryOrder.Relaxed);
+        if ((curSeq & 1) == 0 &&
+            Atomic.CompareExchangeBool<int>(ref this.cacheSeq, curSeq, curSeq + 1, MemoryOrder.Acquire, MemoryOrder.Relaxed)) {
+            long ysNew = (long)DaysFromCivilFast(year, 1, 1) * 86400L;
+            long yeNew = ysNew + (IsLeapYearFast(year) ? 31622400L : 31536000L);
+            this.cachedYearStartSec = ysNew;
+            this.cachedYearEndSec = yeNew;
+            this.cachedStartUtc = startUtc;
+            this.cachedEndUtc = endUtc;
+            int nextEven = (curSeq + 2) & 0x7FFFFFFE;
+            if (nextEven == 0) { nextEven = 2; }
+            Atomic.Store<int>(ref this.cacheSeq, nextEven, MemoryOrder.Release);
+        }
 
         if (startUtc < endUtc) {
             // 北半球夏季夏令时

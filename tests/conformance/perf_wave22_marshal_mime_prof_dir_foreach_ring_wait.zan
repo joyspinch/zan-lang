@@ -1,0 +1,294 @@
+using System;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.Diagnostics;
+using System.Interop;
+using System.IO;
+using System.Platform;
+using System.Text;
+using System.Threading;
+
+class W22Sub {
+    public int id;
+    public int sum;
+    public W22Sub(int id) {
+        this.id = id;
+        this.sum = 0;
+    }
+}
+
+class W22WeakMgrBox {
+    public weak WeakEventManager<W22Sub, int> mgr;
+    public W22WeakMgrBox(WeakEventManager<W22Sub, int> m) {
+        this.mgr = m;
+    }
+}
+
+class W22GateBox {
+    private object gate;
+    private string label;
+    private long total;
+
+    public W22GateBox() {
+        this.gate = new object();
+        this.label = "boot";
+        this.total = 0L;
+    }
+
+    public long Advance(string nextLabel, long delta) {
+        lock (this.gate) {
+            this.label = nextLabel;
+            this.total = this.total + delta;
+            return this.total + (long)(this.label == null ? 0 : this.label.Length);
+        }
+    }
+}
+
+class Program {
+    static void Check(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + msg);
+            Environment.Exit(1);
+        }
+    }
+
+    static void TestB1MarshalAndWide() {
+        string[] cases = new string[] {
+            "",
+            "a",
+            "01234567",
+            "012345678",
+            "ZanWave22_SWAR_Marshal_Boundary_Test_0123456789ABCDEF",
+            "混合UTF8_宽字符_🚀_Zan"
+        };
+        for (int i = 0; i < cases.Length; i = i + 1) {
+            string s = cases[i];
+            nint p = Marshal.StringToHGlobalAnsi(s);
+            Check(p != (nint)0, "StringToHGlobalAnsi non-null");
+            Check(Marshal.PtrToStringUtf8(p) == s, "PtrToStringUtf8 roundtrip " + Convert.ToString(i));
+            if (i < 5) {
+                Check(Marshal.PtrToStringAnsi(p) == s, "PtrToStringAnsi roundtrip " + Convert.ToString(i));
+            }
+            Marshal.FreeHGlobal(p);
+
+            nint wide = Pal.Text.StringToWide(s);
+            Check(wide != (nint)0, "StringToWide non-null");
+            Check(Pal.Text.WideToString(wide) == s, "WideToString roundtrip " + Convert.ToString(i));
+            if (i < 5) {
+                Check(Pal.Text.WideLength(wide) == s.Length, "WideLength " + Convert.ToString(i));
+            }
+            Pal.Text.Free(wide);
+        }
+
+        // Unaligned offsets 0..7 across 64-bit SWAR boundary
+        nint raw = NativeMemory.Alloc(128UL);
+        for (int off = 0; off < 8; off = off + 1) {
+            string pat = "unaligned_swar_str_" + Convert.ToString(off);
+            int n = pat.Length;
+            for (int k = 0; k < n; k = k + 1) {
+                Marshal.WriteByte(raw, off + k, (byte)(pat[k] & 255));
+            }
+            Marshal.WriteByte(raw, off + n, (byte)0);
+            Check(Marshal.PtrToStringUtf8(raw + (nint)off) == pat, "Unaligned PtrToStringUtf8 off=" + Convert.ToString(off));
+            Marshal.WriteInt32(raw, off, 0x12345678 + off);
+            Check(Marshal.ReadInt32(raw, off) == 0x12345678 + off, "Unaligned Int32 off=" + Convert.ToString(off));
+            Marshal.WriteInt64(raw, off, 0x1122334455667700L + (long)off);
+            Check(Marshal.ReadInt64(raw, off) == 0x1122334455667700L + (long)off, "Unaligned Int64 off=" + Convert.ToString(off));
+        }
+        NativeMemory.Free(raw);
+        Console.WriteLine("B1:OK");
+    }
+
+    static void TestB2MimeAndExtension() {
+        Check(File.GetMimeType("a.c") == "text/x-c", "mime .c");
+        Check(File.GetMimeType("dir/app.JS") == "text/javascript", "mime .JS");
+        Check(File.GetMimeType("/var/www/index.Html") == "text/html", "mime .Html");
+        Check(File.GetMimeType("archive.tar.gz") == "application/gzip", "mime .gz");
+        Check(File.GetMimeType("font.WOFF2") == "font/woff2", "mime .WOFF2");
+        Check(File.GetMimeType("lib/libcore.DYLIB") == "application/x-sharedlib", "mime .DYLIB");
+        Check(File.GetMimeType("docs/GUIDE.MARKDOWN") == "text/markdown", "mime .MARKDOWN");
+        Check(File.GetMimeType("manifest.webmanifest") == "application/octet-stream", "mime >8 ext");
+        Check(File.GetMimeType("data. unknown") == "application/octet-stream", "mime invalid");
+        Check(File.GetMimeType("dir.with.dot/noext") == "application/octet-stream", "mime dir dot noext");
+        Check(File.GetMimeType(".gitignore") == "application/octet-stream", "mime dotfile");
+        Check(FileInfoEx.Extension("dir.a/file.zan") == ".zan" && FileInfoEx.Extension("dir.a/noext") == "", "FileInfoEx.Extension");
+        Check(FileInfoEx.LastIndexOfAny("a/b\\c:d", "/\\:") == 5, "FileInfoEx.LastIndexOfAny bitmap");
+        Check(FileInfoEx.JoinVersion((1 << 16) | 23, (456 << 16) | 7890) == "1.23.456.7890", "FileInfoEx.JoinVersion");
+        Console.WriteLine("B2:OK");
+    }
+
+    static void TestB3SamplingProfiler() {
+        SamplingProfiler prof = new SamplingProfiler("wave22", 10);
+        prof.RecordSampleFrames(new List<string>() { "Parse", "Worker", "Main" }, 120L);
+        prof.RecordSample("Emit", 80L);
+        Check(prof.Samples.Count == 2, "SampleCount == 2");
+        string json = prof.ExportChromeTraceJson();
+        Check(json.IndexOf("\"name\":\"Parse\"") >= 0 && json.IndexOf("\"dur\":120") >= 0 && json.IndexOf("\"name\":\"Emit\"") >= 0, "ChromeTrace content");
+        byte[] pprof = prof.ExportPprofBytes();
+        Check(pprof != null && pprof.Length > 24 && pprof[0] == (byte)0x0A, "Pprof non-empty protobuf");
+        prof.Samples.Clear();
+        Check(prof.Samples.Count == 0, "SampleCount after Clear");
+        Console.WriteLine("B3:OK");
+    }
+
+    static void TestB4DirectoryGlob() {
+        string root = Path.Combine(Path.GetTempPath(), "zan_w22_conf_dir_" + Convert.ToString(Stopwatch.GetTimestamp()));
+        Directory.CreateDirectoryRecursive(Path.Combine(root, "sub"));
+        try {
+            File.WriteAllText(Path.Combine(root, "b_item.zan"), "1");
+            File.WriteAllText(Path.Combine(root, "a_item.zan"), "2");
+            File.WriteAllText(Path.Combine(root, "readme.md"), "3");
+            File.WriteAllText(Path.Combine(root, ".hidden.zan"), "4");
+
+            List<string> zans = Directory.GetFiles(root, "*.zan");
+            Check(zans.Count == 3, "GetFiles *.zan count=" + Convert.ToString(zans.Count));
+            Check(zans[0].EndsWith(".hidden.zan") && zans[1].EndsWith("a_item.zan") && zans[2].EndsWith("b_item.zan"), "GetFiles sorted ordinal");
+
+            List<string> mids = Directory.GetFiles(root, "?_item.*");
+            Check(mids.Count == 2 && mids[0].EndsWith("a_item.zan") && mids[1].EndsWith("b_item.zan"), "GetFiles ?_item.*");
+        } finally {
+            if (Directory.Exists(root)) {
+                Directory.DeleteRecursive(root);
+            }
+        }
+        Console.WriteLine("B4:OK");
+    }
+
+    static void TestB5LockAndForeach() {
+        Locked<string> ls = new Locked<string>("alpha");
+        Check(ls.Get() == "alpha", "Locked<string>.Get");
+        Check(ls.Swap("beta") == "alpha", "Locked<string>.Swap");
+        ls.Set("gamma");
+        Check(ls.Get() == "gamma", "Locked<string>.Set");
+
+        Locked<long> ln = new Locked<long>(10L);
+        Check(ln.Swap(25L) == 10L && ln.Get() == 25L, "Locked<long>");
+
+        W22GateBox gb = new W22GateBox();
+        Check(gb.Advance("hello", 7L) == 12L, "W22GateBox.Advance 1");
+        Check(gb.Advance(null, 3L) == 10L, "W22GateBox.Advance null");
+
+        List<string> backing = new List<string>() { "x", "yy", "zzz" };
+        ReadOnlyCollection<string> ro = new ReadOnlyCollection<string>(backing);
+        int roLen = 0;
+        foreach (string s in ro) {
+            roLen = roLen + s.Length;
+        }
+        Check(roLen == 6, "foreach ReadOnlyCollection<string>");
+
+        bool caughtRoMod = false;
+        try {
+            foreach (string s in ro) {
+                if (s == "x") { backing.Add("mut"); }
+            }
+        } catch (InvalidOperationException) {
+            caughtRoMod = true;
+        }
+        Check(caughtRoMod, "foreach ReadOnlyCollection detects backing mutation");
+
+        Queue<int> q = new Queue<int>(4);
+        q.Enqueue(1); q.Enqueue(2); q.Enqueue(3);
+        Check(q.Dequeue() == 1, "Queue wrap prep");
+        q.Enqueue(4); q.Enqueue(5);
+        int qAcc = 0;
+        foreach (int v in q) { qAcc = qAcc * 10 + v; }
+        Check(qAcc == 2345, "foreach wrapped Queue");
+
+        Stack<int> st = new Stack<int>();
+        st.Push(1); st.Push(2); st.Push(3);
+        int stAcc = 0;
+        foreach (int v in st) { stAcc = stAcc * 10 + v; }
+        Check(stAcc == 321, "foreach Stack");
+        Console.WriteLine("B5:OK");
+    }
+
+    static void AddEphemeralSub(WeakEventManager<W22Sub, int> mgr) {
+        W22Sub dead = new W22Sub(99);
+        mgr.AddHandler(dead, (W22Sub t, int d) => { t.sum = t.sum + d; });
+    }
+
+    static void RunWeakEventPhase(WeakEventManager<W22Sub, int> mgr) {
+        W22WeakMgrBox wbox = new W22WeakMgrBox(mgr);
+        W22Sub live1 = new W22Sub(1);
+        W22Sub live2 = new W22Sub(2);
+        AddEphemeralSub(mgr);
+        mgr.AddHandler(live1, (W22Sub t, int d) => {
+            t.sum = t.sum + d;
+            if (d == 10) {
+                WeakEventManager<W22Sub, int> m = wbox.mgr;
+                if (m != null) {
+                    m.AddHandler(live2, (W22Sub t2, int d2) => { t2.sum = t2.sum + d2 * 2; });
+                }
+            }
+        });
+        AddEphemeralSub(mgr);
+        mgr.Raise(10);
+        Check(live1.sum == 10 && live2.sum == 0 && mgr.Count == 2, "WeakEventManager single-pass compact + reentrant add");
+        mgr.Raise(5);
+        Check(live1.sum == 15 && live2.sum == 10 && mgr.Count == 2, "WeakEventManager second raise");
+    }
+
+    static void TestB6RingAndWeakEvent() {
+        RingBuffer<string> rb = new RingBuffer<string>(4);
+        Check(rb.TryWrite("s1") && rb.TryWrite("s2") && rb.TryWrite("s3") && !rb.TryWrite("s4"), "RingBuffer full");
+        string r0 = "";
+        Check(rb.TryPeek(out r0) && r0 == "s1", "RingBuffer peek");
+        Check(rb.TryRead(out r0) && r0 == "s1" && rb.TryRead(out r0) && r0 == "s2", "RingBuffer read2");
+        string[] batchIn = new string[] { "s4", "s5" };
+        Check(rb.WriteBatch(batchIn, 0, 2) == 2, "RingBuffer wrap WriteBatch");
+        string[] batchOut = new string[3];
+        Check(rb.ReadBatch(batchOut, 0, 3) == 3, "RingBuffer wrap ReadBatch");
+        Check(batchOut[0] == "s3" && batchOut[1] == "s4" && batchOut[2] == "s5", "RingBuffer order");
+        rb.TryWrite("tail");
+        rb.Clear();
+        Check(rb.IsEmpty, "RingBuffer Clear");
+
+        WeakEventManager<W22Sub, int> mgr = new WeakEventManager<W22Sub, int>();
+        RunWeakEventPhase(mgr);
+        mgr.Raise(1);
+        Check(mgr.Count == 0, "WeakEventManager auto-purges after subscribers leave scope");
+        Console.WriteLine("B6:OK");
+    }
+
+    static async Task TestB7WaitAndChannelAsync() {
+        using CancellationTokenSource cts = new CancellationTokenSource();
+        Task<int> ready = Task.FromResult(77);
+        int v1 = await ready.WaitAsync(cts.Token);
+        int v2 = await ready.WaitAsync(TimeSpan.FromMilliseconds(200), cts.Token);
+        Check(v1 == 77 && v2 == 77, "WaitAsync completed fast path");
+
+        bool timedOut = false;
+        Task slow = Task.Delay(250);
+        try {
+            await slow.WaitAsync(TimeSpan.FromMilliseconds(5), cts.Token);
+        } catch (TimeoutException) {
+            timedOut = true;
+        }
+        Check(timedOut, "WaitAsync timeout");
+        await slow;
+
+        using Channel<int> ch = new Channel<int>(8);
+        ch.TryWrite(11);
+        ch.TryWrite(22);
+        ch.Close();
+        int total = 0;
+        ChannelAsyncEnumerator<int> en = new ChannelAsyncEnumerator<int>(ch, cts.Token);
+        while (await en.MoveNextAsync()) {
+            total = total + en.Current();
+        }
+        en.Dispose();
+        Check(total == 33, "ChannelAsyncEnumerator");
+        Console.WriteLine("B7:OK");
+    }
+
+    public static async Task Main() {
+        TestB1MarshalAndWide();
+        TestB2MimeAndExtension();
+        TestB3SamplingProfiler();
+        TestB4DirectoryGlob();
+        TestB5LockAndForeach();
+        TestB6RingAndWeakEvent();
+        await TestB7WaitAndChannelAsync();
+        Console.WriteLine("WAVE22_ALL_OK");
+    }
+}

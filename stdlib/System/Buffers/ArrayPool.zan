@@ -47,14 +47,14 @@ public class ArrayPool : IDisposable {
 
     public void Dispose() {
         if (this.buckets != null) {
-            for (int i = 0; i < this.bucketCount; i = i + 1) {
+            int n = this.bucketCount;
+            this.bucketCount = 0;
+            for (int i = 0; i < n; i = i + 1) {
                 ByteArrayBucket b = this.buckets[i];
                 if (b != null) {
                     b.Dispose();
-                    this.buckets[i] = null;
                 }
             }
-            this.bucketCount = 0;
         }
     }
 
@@ -84,19 +84,32 @@ public class ArrayPool : IDisposable {
         return 28 - BitOperations.LeadingZeroCount(bytes - 1);
     }
 
-    // 租借长度不小于 minimumLength 字节的缓冲区。O(1) 单周期指令直通。
+    [NoInline]
+    private static void ThrowNegativeLength() {
+        throw new ArgumentOutOfRangeException("minimumLength", "minimumLength cannot be negative");
+    }
+
+    [NoInline]
+    private static byte[] AllocOversized(int minimumLength) {
+        return new byte[minimumLength];
+    }
+
+    // 租借长度不小于 minimumLength 字节的缓冲区。O(1) 单周期指令直通，零桶引用 ARC 记账。
+    [AlwaysInline]
     public byte[] Rent(int minimumLength) {
         if (minimumLength < 0) {
-            throw new ArgumentOutOfRangeException("minimumLength", "minimumLength cannot be negative");
+            ArrayPool.ThrowNegativeLength();
         }
-        if (minimumLength == 0) {
-            minimumLength = 16;
-        }
-        int idx = ArrayPool.SelectBucketIndex(minimumLength);
+        int idx = minimumLength <= 16 ? 0 : (28 - BitOperations.LeadingZeroCount(minimumLength - 1));
         if ((uint)idx < (uint)this.bucketCount) {
+#if ZAN_SPAN_BYTE_PTR
+            ref ByteArrayBucket b = ref ZanCoreRt.ArrRef<ByteArrayBucket>(this.buckets, idx);
+            return b.Rent();
+#else
             return this.buckets[idx].Rent();
+#endif
         }
-        return new byte[minimumLength];
+        return ArrayPool.AllocOversized(minimumLength == 0 ? 16 : minimumLength);
     }
 
     // 租借带有 RAII 作用域自动归还守护的缓冲区（退出 using 块或异常时自动 Return）。
@@ -110,18 +123,27 @@ public class ArrayPool : IDisposable {
         return new RentedArray(this, arr, clearOnDispose);
     }
 
-    // 归还缓冲区至池中。O(1) 单周期指令直通。
+    // 归还缓冲区至池中。O(1) 单周期指令直通，零桶引用 ARC 记账。
+    [AlwaysInline]
     public void Return(byte[] array, bool clearArray) {
         if (array == null) { return; }
         int len = array.Length;
         if (len >= 16 && (len & (len - 1)) == 0) {
             int idx = 28 - BitOperations.LeadingZeroCount(len - 1);
             if ((uint)idx < (uint)this.bucketCount) {
+#if ZAN_SPAN_BYTE_PTR
+                ref ByteArrayBucket b = ref ZanCoreRt.ArrRef<ByteArrayBucket>(this.buckets, idx);
+                if (b.bufferLength == len) {
+                    b.Return(array, clearArray);
+                    return;
+                }
+#else
                 ByteArrayBucket b = this.buckets[idx];
                 if (b.bufferLength == len) {
                     b.Return(array, clearArray);
                     return;
                 }
+#endif
             }
         }
         if (clearArray && len > 0) {
@@ -130,6 +152,7 @@ public class ArrayPool : IDisposable {
     }
 
     // 归还缓冲区（默认不清空内容）。
+    [AlwaysInline]
     public void Return(byte[] array) {
         this.Return(array, false);
     }

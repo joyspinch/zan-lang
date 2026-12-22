@@ -13,17 +13,23 @@ public class ProfileSession {
     public List<ProfileMetric> metrics;
     public List<string> metricNames;
     private Dictionary<string, ProfileMetric> metricIndex;
-    private string lastKey;
-    private ProfileMetric lastMetric;
+    private nint[] keyPtrs;
+    private ProfileMetric[] metricArr;
+    private int fastCount;
+    private nint lastKeyPtr;
+    private int lastIdx;
     private int spinLock;
 
     public ProfileSession(string sessionName) {
         this.sessionName = sessionName != null ? sessionName : "default";
         this.metrics = new List<ProfileMetric>();
         this.metricNames = new List<string>();
-        this.metricIndex = new Dictionary<string, ProfileMetric>();
-        this.lastKey = null;
-        this.lastMetric = null;
+        this.metricIndex = null;
+        this.keyPtrs = new nint[16];
+        this.metricArr = new ProfileMetric[16];
+        this.fastCount = 0;
+        this.lastKeyPtr = (nint)0;
+        this.lastIdx = -1;
         this.spinLock = 0;
     }
 
@@ -66,31 +72,57 @@ public class ProfileSession {
         return new ProfileScopeGuard(this, scopeName);
     }
 
+    // 零 ARC 原子增减热路径：注册后的 metric.name 由 metricNames 强引用锚定生命周期，
+    // 裸指针表匹配与 ArrRef 借用直达 Record()，彻底消除每次打点的字符串/指标 Retain+Release。
+    [AlwaysInline]
     public void RecordScope(string name, long elapsedUs) {
-        string key = name != null ? name : "";
+        nint kp = name != null ? (nint)name : (nint)"";
         if (elapsedUs < 0L) { elapsedUs = 0L; }
         this.EnterLock();
+#if ZAN_SPAN_BYTE_PTR
+        int li = this.lastIdx;
+        if (li >= 0 && this.lastKeyPtr == kp) {
+            ref ProfileMetric m = ref ZanCoreRt.ArrRef<ProfileMetric>(this.metricArr, li);
+            m.Record(elapsedUs);
+            this.ExitLock();
+            return;
+        }
+        int fc = this.fastCount;
+        nint ptrs = (nint)this.keyPtrs;
+        for (int i = 0; i < fc; i = i + 1) {
+            if (NativeMemory.At<nint>(ptrs, (long)i) == kp) {
+                this.lastKeyPtr = kp;
+                this.lastIdx = i;
+                ref ProfileMetric m = ref ZanCoreRt.ArrRef<ProfileMetric>(this.metricArr, i);
+                m.Record(elapsedUs);
+                this.ExitLock();
+                return;
+            }
+        }
+#endif
+        this.RecordScopeSlow(name, elapsedUs);
+    }
+
+    [NoInline]
+    private void RecordScopeSlow(string name, long elapsedUs) {
+        string key = name != null ? name : "";
+        if (this.metricIndex == null) {
+            this.metricIndex = new Dictionary<string, ProfileMetric>();
+        }
         ProfileMetric metric = null;
-        if (this.lastMetric != null && (nint)this.lastKey == (nint)key) {
-            metric = this.lastMetric;
-        } else {
-            int n = this.metricNames.Count;
-            if (n <= 8) {
-                for (int i = 0; i < n; i = i + 1) {
-                    if ((nint)this.metricNames[i] == (nint)key) {
-                        metric = this.metrics[i];
-                        break;
-                    }
-                }
+        if (!this.metricIndex.TryGetValue(key, out metric)) {
+            metric = new ProfileMetric(key);
+            this.metrics.Add(metric);
+            this.metricNames.Add(key);
+            this.metricIndex[key] = metric;
+            int fc = this.fastCount;
+            if (fc < 16) {
+                this.keyPtrs[fc] = (nint)key;
+                this.metricArr[fc] = metric;
+                this.fastCount = fc + 1;
+                this.lastKeyPtr = (nint)key;
+                this.lastIdx = fc;
             }
-            if (metric == null && !this.metricIndex.TryGetValue(key, out metric)) {
-                metric = new ProfileMetric(key);
-                this.metrics.Add(metric);
-                this.metricNames.Add(key);
-                this.metricIndex[key] = metric;
-            }
-            this.lastKey = key;
-            this.lastMetric = metric;
         }
         metric.Record(elapsedUs);
         this.ExitLock();
@@ -101,7 +133,19 @@ public class ProfileSession {
         if (name == null) { return null; }
         this.EnterLock();
         ProfileMetric metric = null;
-        bool ok = this.metricIndex.TryGetValue(name, out metric);
+        bool ok = false;
+        nint kp = (nint)name;
+        int fc = this.fastCount;
+        for (int i = 0; i < fc; i = i + 1) {
+            if (this.keyPtrs[i] == kp) {
+                metric = this.metricArr[i];
+                ok = true;
+                break;
+            }
+        }
+        if (!ok && this.metricIndex != null) {
+            ok = this.metricIndex.TryGetValue(name, out metric);
+        }
         this.ExitLock();
         return ok ? metric : null;
     }

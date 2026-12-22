@@ -50,31 +50,51 @@ public class ByteArrayBucket : IDisposable {
         Atomic.Store(ref this.spinLock, 0, MemoryOrder.Release);
     }
 
+    [NoInline]
+    private byte[] AllocFresh() {
+        return new byte[this.bufferLength];
+    }
+
     public void Dispose() {
         this.AcquireLock();
         this.disposed = true;
         int n = this.count;
+#if ZAN_SPAN_BYTE_PTR
+        if (n > 0) {
+            ZanCoreRt.ArrDrop<byte[]>(this.slots, 0, n);
+        }
+#else
         for (int i = 0; i < n; i = i + 1) {
             this.slots[i] = null;
         }
+#endif
         this.count = 0;
         this.ReleaseLock();
     }
 
+    [AlwaysInline]
     public byte[] Rent() {
         this.AcquireLock();
-        if (!this.disposed && this.count > 0) {
-            int lastIdx = this.count - 1;
+        int n = this.count;
+        if (!this.disposed && n > 0) {
+            int lastIdx = n - 1;
             this.count = lastIdx;
+#if ZAN_SPAN_BYTE_PTR
+            ref byte[] slot = ref ZanCoreRt.ArrRef<byte[]>(this.slots, lastIdx);
+            byte[] arr = slot;
+            slot = null;
+#else
             byte[] arr = this.slots[lastIdx];
             this.slots[lastIdx] = null;
+#endif
             this.ReleaseLock();
             return arr;
         }
         this.ReleaseLock();
-        return new byte[this.bufferLength];
+        return this.AllocFresh();
     }
 
+    [AlwaysInline]
     public void Return(byte[] array, bool clearArray) {
         if (array == null || array.Length != this.bufferLength) {
             return;
@@ -83,17 +103,38 @@ public class ByteArrayBucket : IDisposable {
             NativeMemory.Fill((nint)array, 0, array.Length);
         }
         this.AcquireLock();
-        if (!this.disposed && this.count < this.maxCount) {
-            int n = this.count;
+        int n = this.count;
+        if (!this.disposed && n < this.maxCount) {
+            nint sp = (nint)this.slots;
+            nint target = (nint)array;
+            int i = 0;
             bool dup = false;
-            for (int i = 0; i < n; i = i + 1) {
-                if (this.slots[i] == array) {
+            while (i + 4 <= n) {
+                if ((NativeMemory.At<nint>(sp, (long)i) == target) |
+                    (NativeMemory.At<nint>(sp, (long)(i + 1)) == target) |
+                    (NativeMemory.At<nint>(sp, (long)(i + 2)) == target) |
+                    (NativeMemory.At<nint>(sp, (long)(i + 3)) == target)) {
                     dup = true;
                     break;
                 }
+                i = i + 4;
             }
             if (!dup) {
+                while (i < n) {
+                    if (NativeMemory.At<nint>(sp, (long)i) == target) {
+                        dup = true;
+                        break;
+                    }
+                    i = i + 1;
+                }
+            }
+            if (!dup) {
+#if ZAN_SPAN_BYTE_PTR
+                ref byte[] slot = ref ZanCoreRt.ArrRef<byte[]>(this.slots, n);
+                slot = array;
+#else
                 this.slots[n] = array;
+#endif
                 this.count = n + 1;
             }
         }

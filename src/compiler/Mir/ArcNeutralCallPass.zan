@@ -136,6 +136,16 @@ public class ArcNeutralCallPass {
         return false;
     }
 
+    private static bool IsReflectDynamicOrMutating(IntrinsicKind ik) {
+        int k = (int)ik;
+        if (ik == IntrinsicKind.ReflectTiCreateInstance) { return true; }
+        if (k >= (int)IntrinsicKind.ReflectTiInvokeStatic && k <= (int)IntrinsicKind.ReflectTiInvokeStaticTask) { return true; }
+        if (k >= (int)IntrinsicKind.ReflectTiSetSFieldInt && k <= (int)IntrinsicKind.ReflectTiSetSFieldObject) { return true; }
+        if (k >= (int)IntrinsicKind.ReflectObjSetFieldInt && k <= (int)IntrinsicKind.ReflectObjSetFieldObjectAt) { return true; }
+        if (k >= (int)IntrinsicKind.ReflectObjInvoke && k <= (int)IntrinsicKind.ReflectObjInvokeTaskAt) { return true; }
+        return false;
+    }
+
     private static bool MayCarryForeignDelegate(MirModule mod, int typeId, int depth) {
         if (typeId <= 0 || mod == null || mod.Types == null) { return false; }
         if (depth > 6) { return true; }
@@ -152,7 +162,9 @@ public class ArcNeutralCallPass {
             }
         }
         if (mod.Types.NeedsArc(typeId) && ti.Kind != TypeKind.Class && ti.Kind != TypeKind.Interface &&
-            ti.Kind != TypeKind.Object && ti.Kind != TypeKind.String && ti.Kind != TypeKind.Task) {
+            ti.Kind != TypeKind.Object && ti.Kind != TypeKind.String && ti.Kind != TypeKind.Task &&
+            ti.Kind != TypeKind.GenericInst && ti.Kind != TypeKind.Array &&
+            ti.Kind != TypeKind.Nullable && ti.Kind != TypeKind.Ref) {
             return true;
         }
         return false;
@@ -166,9 +178,12 @@ public class ArcNeutralCallPass {
         for (int c = 0; c < mod.Closures.Count; c = c + 1) {
             MirClosureInfo ci = mod.Closures[c];
             if (ci == null || (ci.DirectFuncId < 0 && ci.WrapperFuncId < 0)) { continue; }
+            bool isRawFnPtr = ci.WrapperFuncId < 0 && !ArcNeutralCallPass.IsDelegateType(mod, ci.DelegateTypeId);
             if (ci.DirectFuncId >= 0) {
-                if (ci.DirectFuncId >= mod.Funcs.Count || mod.Funcs[ci.DirectFuncId] == null ||
-                    mod.Funcs[ci.DirectFuncId].IsExtern) {
+                if (ci.DirectFuncId >= mod.Funcs.Count || mod.Funcs[ci.DirectFuncId] == null) {
+                    return false;
+                }
+                if (!isRawFnPtr && mod.Funcs[ci.DirectFuncId].IsExtern) {
                     return false;
                 }
             }
@@ -200,7 +215,7 @@ public class ArcNeutralCallPass {
                     if (op == MirOp.Call && (inst.Flags & MirInstFlags.DirectFuncId()) == 0 &&
                         inst.SymId > 0 && mod.Symbols != null && mod.Interner != null) {
                         IntrinsicKind ik = IntrinsicCatalog.ResolveSymbol(mod.Symbols, mod.Interner, inst.SymId);
-                        if (IntrinsicCatalog.IsReflect(ik)) { return false; }
+                        if (ArcNeutralCallPass.IsReflectDynamicOrMutating(ik)) { return false; }
                     } else if (op == MirOp.Cast || op == MirOp.AsInst) {
                         int dstTid = (inst.DstLocal >= 0 && inst.DstLocal < fn.Locals.Count)
                             ? fn.Locals[inst.DstLocal].TypeId : inst.TypeId;
@@ -225,12 +240,49 @@ public class ArcNeutralCallPass {
         return true;
     }
 
-    private static int CountParams(MirFunc fn) {
-        int c = 0;
-        for (int l = 0; l < fn.Locals.Count; l = l + 1) {
-            if (fn.Locals[l].IsParam) { c = c + 1; }
+    private static bool TypesDisjointForDelegate(MirModule mod, int callTid, int paramTid) {
+        if (callTid <= 0 || paramTid <= 0 || callTid == paramTid || mod == null || mod.Types == null) { return false; }
+        SemaType ct = mod.Types.GetType(callTid);
+        SemaType pt = mod.Types.GetType(paramTid);
+        if (ct.Kind == TypeKind.TypeParam || pt.Kind == TypeKind.TypeParam ||
+            ct.Kind == TypeKind.Error || pt.Kind == TypeKind.Error) {
+            return false;
         }
-        return c;
+        bool cv = mod.Types.IsValueType(callTid);
+        bool pv = mod.Types.IsValueType(paramTid);
+        if (cv != pv) { return true; }
+        if (cv && pv && (ct.Kind != pt.Kind || ct.SymId != pt.SymId)) { return true; }
+        return false;
+    }
+
+    private static bool ClosureTargetMatchesCall(MirModule mod, MirFunc caller, MirInst inst, MirFunc target, int skipParams) {
+        int pIdx = 0;
+        for (int l = 0; l < target.Locals.Count; l = l + 1) {
+            MirLocal pl = target.Locals[l];
+            if (!pl.IsParam) { continue; }
+            if (pIdx >= skipParams) {
+                int argIdx = pIdx - skipParams;
+                if (argIdx >= inst.ArgLen) { return false; }
+                int argLoc = caller.ArgPool[inst.ArgStart + argIdx];
+                if (argLoc >= 0 && argLoc < caller.Locals.Count) {
+                    if (ArcNeutralCallPass.TypesDisjointForDelegate(mod, caller.Locals[argLoc].TypeId, pl.TypeId)) {
+                        return false;
+                    }
+                }
+            }
+            pIdx = pIdx + 1;
+        }
+        if (pIdx - skipParams != inst.ArgLen) { return false; }
+        int callRetTid = (inst.DstLocal >= 0 && inst.DstLocal < caller.Locals.Count)
+            ? caller.Locals[inst.DstLocal].TypeId : inst.TypeId;
+        int fnRetTid = target.ReturnTypeId;
+        bool callVoid = callRetTid <= 0 || callRetTid == mod.Types.TypeVoid;
+        bool fnVoid = fnRetTid <= 0 || fnRetTid == mod.Types.TypeVoid;
+        if (callVoid != fnVoid) { return false; }
+        if (!callVoid && !fnVoid && ArcNeutralCallPass.TypesDisjointForDelegate(mod, callRetTid, fnRetTid)) {
+            return false;
+        }
+        return true;
     }
 
     private static int GetSymIntrinsicTag(MirModule mod, int sym, int[] symTag) {
@@ -241,6 +293,7 @@ public class ArcNeutralCallPass {
         if (mod.Symbols != null && mod.Interner != null) {
             IntrinsicKind ik = IntrinsicCatalog.ResolveSymbol(mod.Symbols, mod.Interner, sym);
             if (ik == IntrinsicKind.CoreRtArrAt || ik == IntrinsicKind.CoreRtArrRef ||
+                ik == IntrinsicKind.CoreRtArrSwap || ik == IntrinsicKind.CoreRtArrRotateRight1 ||
                 ik == IntrinsicKind.CoreRtHashKey || ik == IntrinsicKind.CoreRtHashKeyFast ||
                 ik == IntrinsicKind.ValueHashCode ||
                 ik == IntrinsicKind.CoreRtReadByte || ik == IntrinsicKind.CoreRtReadI32 ||
@@ -804,11 +857,12 @@ public class ArcNeutralCallPass {
             for (int c = 0; c < mod.Closures.Count; c = c + 1) {
                 MirClosureInfo ci = mod.Closures[c];
                 if (ci == null || (ci.DirectFuncId < 0 && ci.WrapperFuncId < 0)) { continue; }
+                if (ci.WrapperFuncId < 0 && !ArcNeutralCallPass.IsDelegateType(mod, ci.DelegateTypeId)) { continue; }
                 if (ci.DirectFuncId >= 0) {
                     if (ci.DirectFuncId >= mod.Funcs.Count) { return false; }
                     MirFunc dfn = mod.Funcs[ci.DirectFuncId];
                     if (dfn == null || dfn.IsExtern) { return false; }
-                    if (ArcNeutralCallPass.CountParams(dfn) == inst.ArgLen &&
+                    if (ArcNeutralCallPass.ClosureTargetMatchesCall(mod, fn, inst, dfn, 0) &&
                         (ci.DirectFuncId >= ok.Length || !ok[ci.DirectFuncId])) {
                         return false;
                     }
@@ -817,7 +871,7 @@ public class ArcNeutralCallPass {
                     if (ci.WrapperFuncId >= mod.Funcs.Count) { return false; }
                     MirFunc wfn = mod.Funcs[ci.WrapperFuncId];
                     if (wfn == null || wfn.IsExtern) { return false; }
-                    if (ArcNeutralCallPass.CountParams(wfn) == 1 + inst.ArgLen &&
+                    if (ArcNeutralCallPass.ClosureTargetMatchesCall(mod, fn, inst, wfn, 1) &&
                         (ci.WrapperFuncId >= ok.Length || !ok[ci.WrapperFuncId])) {
                         return false;
                     }
@@ -1392,9 +1446,6 @@ public class ArcNeutralCallPass {
                 // carry an owned reference; reference phis and stores remain barriers.
                 case MirOp.Phi: {
                     if (!ArcNeutralCallPass.IsNonArcValueType(mod, inst.TypeId)) {
-                        if (inst.DstLocal < 0 || inst.DstLocal >= pureAlias.Length || !pureAlias[inst.DstLocal]) {
-                            return -1;
-                        }
                         for (int a = 1; a < inst.ArgLen; a = a + 2) {
                             if (fn.ArgPool[inst.ArgStart + a] == x) { return -1; }
                         }

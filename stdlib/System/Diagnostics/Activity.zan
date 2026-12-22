@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.Intrinsics;
 using System.Threading;
 
 namespace System.Diagnostics;
@@ -16,12 +17,22 @@ public class Activity {
     public Dictionary<string, string> tags;
     public Activity parent;
 
+    internal int inlineTagCount;
+    internal string tk0;
+    internal string tv0;
+    internal string tk1;
+    internal string tv1;
+    internal string tk2;
+    internal string tv2;
+    internal string tk3;
+    internal string tv3;
+
     private static ThreadLocal<Activity> currentLocal = new ThreadLocal<Activity>();
     private static long s_freq = 0L;
 
     // 批量预取 OS CSPRNG 密码学随机字节池，保持 100% 操作系统真随机熵源并摊薄内核系统调用与临时 byte[] 分配
-    private static byte[] s_rngPool = new byte[512];
-    private static int s_rngPos = 512;
+    private static byte[] s_rngPool = new byte[4096];
+    private static int s_rngPos = 4096;
     private static int s_rngLock = 0;
 
     [AlwaysInline]
@@ -90,13 +101,43 @@ public class Activity {
         this.durationMs = 0L;
         this.tags = null;
         this.parent = null;
+        this.inlineTagCount = 0;
+        this.tk0 = null;
+        this.tv0 = null;
+        this.tk1 = null;
+        this.tv1 = null;
+        this.tk2 = null;
+        this.tv2 = null;
+        this.tk3 = null;
+        this.tv3 = null;
     }
 
+    [AlwaysInline]
     private static bool IsValidLowerHex(string s, int start, int len, bool allowAllZero) {
-        bool nonZero = false;
+        bool nonZero = allowAllZero;
 #if ZAN_SPAN_BYTE_PTR
         nint sp = (nint)s + (nint)start;
-        for (int i = 0; i < len; i = i + 1) {
+        int i = 0;
+        if (len >= 16) {
+            Vector128 vZero = Vector128.Zero;
+            Vector128 v48 = Vector128.Create((byte)48);
+            Vector128 v9 = Vector128.Create((byte)9);
+            Vector128 v97 = Vector128.Create((byte)97);
+            Vector128 v5 = Vector128.Create((byte)5);
+            while (i + 16 <= len) {
+                Vector128 v = Vector128.Load(sp + (nint)i);
+                Vector128 isDig = Vector128.Equals(Vector128.SubtractSaturate(Vector128.Subtract(v, v48), v9), vZero);
+                Vector128 isLow = Vector128.Equals(Vector128.SubtractSaturate(Vector128.Subtract(v, v97), v5), vZero);
+                if (Vector128.ExtractMostSignificantBits(Vector128.Or(isDig, isLow)) != 65535) {
+                    return false;
+                }
+                if (!nonZero && (((ulong)v.Low ^ 0x3030303030303030UL) != 0UL || ((ulong)v.High ^ 0x3030303030303030UL) != 0UL)) {
+                    nonZero = true;
+                }
+                i = i + 16;
+            }
+        }
+        while (i < len) {
             int c = (int)NativeMemory.At<byte>(sp, (long)i);
             if ((uint)(c - 48) > 9U && (uint)(c - 97) > 5U) {
                 return false;
@@ -104,6 +145,7 @@ public class Activity {
             if (c != 48) {
                 nonZero = true;
             }
+            i = i + 1;
         }
 #else
         for (int i = 0; i < len; i = i + 1) {
@@ -116,7 +158,7 @@ public class Activity {
             }
         }
 #endif
-        return allowAllZero || nonZero;
+        return nonZero;
     }
 
     // 启动新的链路追踪活动，自动继承当前上下文或创建新根链路。
@@ -144,6 +186,20 @@ public class Activity {
         string tId = "";
         string pSpanId = "";
         if (traceparent != null && traceparent.Length == 55) {
+#if ZAN_SPAN_BYTE_PTR
+            nint tp = (nint)traceparent;
+            if (NativeMemory.At<byte>(tp, 0L) == (byte)48 &&
+                NativeMemory.At<byte>(tp, 1L) == (byte)48 &&
+                NativeMemory.At<byte>(tp, 2L) == (byte)45 &&
+                NativeMemory.At<byte>(tp, 35L) == (byte)45 &&
+                NativeMemory.At<byte>(tp, 52L) == (byte)45 &&
+                Activity.IsValidLowerHex(traceparent, 3, 32, false) &&
+                Activity.IsValidLowerHex(traceparent, 36, 16, false) &&
+                Activity.IsValidLowerHex(traceparent, 53, 2, true)) {
+                tId = ZanCoreRt.StrSlice(traceparent, 3L, 32L);
+                pSpanId = ZanCoreRt.StrSlice(traceparent, 36L, 16L);
+            }
+#else
             if (traceparent[0] == 48 && traceparent[1] == 48 &&
                 traceparent[2] == 45 && traceparent[35] == 45 && traceparent[52] == 45 &&
                 Activity.IsValidLowerHex(traceparent, 3, 32, false) &&
@@ -152,6 +208,7 @@ public class Activity {
                 tId = traceparent.Substring(3, 32);
                 pSpanId = traceparent.Substring(36, 16);
             }
+#endif
         }
         if (tId.Length == 0) {
             tId = Activity.GenerateHexId16();
@@ -226,19 +283,73 @@ public class Activity {
 #endif
     }
 
+    [AlwaysInline]
+    private static bool KeyEq(string a, string b) {
+        return (nint)a == (nint)b || a == b;
+    }
+
     public Activity SetTag(string key, string value) {
-        if (key != null) {
-            if (this.tags == null) { this.tags = new Dictionary<string, string>(); }
-            this.tags[key] = value != null ? value : "";
+        if (key == null) { return this; }
+        string v = value != null ? value : "";
+        Dictionary<string, string> dict = this.tags;
+        if (dict != null) {
+            dict[key] = v;
+            return this;
         }
+        int n = this.inlineTagCount;
+        if (n > 0) {
+            if (Activity.KeyEq(this.tk0, key)) { this.tv0 = v; return this; }
+            if (n > 1) {
+                if (Activity.KeyEq(this.tk1, key)) { this.tv1 = v; return this; }
+                if (n > 2) {
+                    if (Activity.KeyEq(this.tk2, key)) { this.tv2 = v; return this; }
+                    if (n > 3 && Activity.KeyEq(this.tk3, key)) { this.tv3 = v; return this; }
+                }
+            }
+        }
+        if (n == 0) { this.tk0 = key; this.tv0 = v; this.inlineTagCount = 1; return this; }
+        if (n == 1) { this.tk1 = key; this.tv1 = v; this.inlineTagCount = 2; return this; }
+        if (n == 2) { this.tk2 = key; this.tv2 = v; this.inlineTagCount = 3; return this; }
+        if (n == 3) { this.tk3 = key; this.tv3 = v; this.inlineTagCount = 4; return this; }
+
+        Dictionary<string, string> spilled = new Dictionary<string, string>(8);
+        spilled[this.tk0] = this.tv0;
+        spilled[this.tk1] = this.tv1;
+        spilled[this.tk2] = this.tv2;
+        spilled[this.tk3] = this.tv3;
+        spilled[key] = v;
+        this.tk0 = null;
+        this.tv0 = null;
+        this.tk1 = null;
+        this.tv1 = null;
+        this.tk2 = null;
+        this.tv2 = null;
+        this.tk3 = null;
+        this.tv3 = null;
+        this.inlineTagCount = 0;
+        this.tags = spilled;
         return this;
     }
 
     public string GetTag(string key) {
-        if (key != null && this.tags != null) {
+        if (key == null) { return ""; }
+        Dictionary<string, string> dict = this.tags;
+        if (dict != null) {
             string val = null;
-            if (this.tags.TryGetValue(key, out val)) {
+            if (dict.TryGetValue(key, out val)) {
                 return val;
+            }
+            return "";
+        }
+        int n = this.inlineTagCount;
+        if (n > 0) {
+            if (Activity.KeyEq(this.tk0, key)) { return this.tv0; }
+            if (n > 1) {
+                if (Activity.KeyEq(this.tk1, key)) { return this.tv1; }
+                if (n > 2) {
+                    if (Activity.KeyEq(this.tk2, key)) { return this.tv2; }
+                    if (n > 3 && Activity.KeyEq(this.tk3, key)) { return this.tv3; }
+                }
             }
         }
         return "";
@@ -246,17 +357,28 @@ public class Activity {
 
 #if ZAN_SPAN_BYTE_PTR
     [AlwaysInline]
-    private static void WriteHexU64(nint dst, ulong w) {
-        for (int i = 0; i < 8; i = i + 1) {
-            uint b = (uint)(w & 255UL);
-            w = w >> 8;
-            uint hi = b >> 4;
-            uint lo = b & 15U;
-            byte c0 = (byte)(hi + (hi < 10U ? 48U : 87U));
-            byte c1 = (byte)(lo + (lo < 10U ? 48U : 87U));
-            NativeMemory.At<byte>(dst, (long)(i * 2)) = c0;
-            NativeMemory.At<byte>(dst, (long)(i * 2 + 1)) = c1;
-        }
+    private static void WriteHex8Simd(nint dst, ulong w0) {
+        Vector128 hexTbl = Vector128.Create(0x3736353433323130L, 0x6665646362613938L);
+        Vector128 vHi = Vector128.Create((long)((w0 >> 4) & 0x0F0F0F0F0F0F0F0FUL), 0L);
+        Vector128 vLo = Vector128.Create((long)(w0 & 0x0F0F0F0F0F0F0F0FUL), 0L);
+        Vector128 hiChars = Vector128.Shuffle(hexTbl, vHi);
+        Vector128 loChars = Vector128.Shuffle(hexTbl, vLo);
+        Vector128.Store(dst, Vector128.UnpackLow(hiChars, loChars));
+    }
+
+    [AlwaysInline]
+    private static void WriteHex16Simd(nint dst, ulong w0, ulong w1) {
+        Vector128 hexTbl = Vector128.Create(0x3736353433323130L, 0x6665646362613938L);
+        Vector128 vHi = Vector128.Create(
+            (long)((w0 >> 4) & 0x0F0F0F0F0F0F0F0FUL),
+            (long)((w1 >> 4) & 0x0F0F0F0F0F0F0F0FUL));
+        Vector128 vLo = Vector128.Create(
+            (long)(w0 & 0x0F0F0F0F0F0F0F0FUL),
+            (long)(w1 & 0x0F0F0F0F0F0F0F0FUL));
+        Vector128 hiChars = Vector128.Shuffle(hexTbl, vHi);
+        Vector128 loChars = Vector128.Shuffle(hexTbl, vLo);
+        Vector128.Store(dst, Vector128.UnpackLow(hiChars, loChars));
+        Vector128.Store(dst + (nint)16, Vector128.UnpackHigh(hiChars, loChars));
     }
 #endif
 
@@ -266,12 +388,12 @@ public class Activity {
         bool ok = false;
         Activity.EnterRngLock();
         int pos = Activity.s_rngPos;
-        if (pos + 8 > 512) {
-            if (RandomNumberGenerator.Fill(Activity.s_rngPool, 512) == 512) {
+        if (pos + 8 > 4096) {
+            if (RandomNumberGenerator.Fill(Activity.s_rngPool, 4096) == 4096) {
                 pos = 0;
             }
         }
-        if (pos + 8 <= 512) {
+        if (pos + 8 <= 4096) {
             w0 = NativeMemory.ReadUnaligned<ulong>((nint)Activity.s_rngPool + (nint)pos);
             Activity.s_rngPos = pos + 8;
             ok = true;
@@ -279,7 +401,7 @@ public class Activity {
         Activity.ExitRngLock();
         if (!ok) { return Activity.GenerateHexIdSlow(8); }
         string s = ZanCoreRt.StrAlloc(16L);
-        Activity.WriteHexU64((nint)s, w0);
+        Activity.WriteHex8Simd((nint)s, w0);
         return s;
 #else
         return Activity.GenerateHexIdSlow(8);
@@ -293,12 +415,12 @@ public class Activity {
         bool ok = false;
         Activity.EnterRngLock();
         int pos = Activity.s_rngPos;
-        if (pos + 16 > 512) {
-            if (RandomNumberGenerator.Fill(Activity.s_rngPool, 512) == 512) {
+        if (pos + 16 > 4096) {
+            if (RandomNumberGenerator.Fill(Activity.s_rngPool, 4096) == 4096) {
                 pos = 0;
             }
         }
-        if (pos + 16 <= 512) {
+        if (pos + 16 <= 4096) {
             nint p = (nint)Activity.s_rngPool + (nint)pos;
             w0 = NativeMemory.ReadUnaligned<ulong>(p);
             w1 = NativeMemory.ReadUnaligned<ulong>(p + (nint)8);
@@ -308,9 +430,7 @@ public class Activity {
         Activity.ExitRngLock();
         if (!ok) { return Activity.GenerateHexIdSlow(16); }
         string s = ZanCoreRt.StrAlloc(32L);
-        nint dp = (nint)s;
-        Activity.WriteHexU64(dp, w0);
-        Activity.WriteHexU64(dp + (nint)16, w1);
+        Activity.WriteHex16Simd((nint)s, w0, w1);
         return s;
 #else
         return Activity.GenerateHexIdSlow(16);

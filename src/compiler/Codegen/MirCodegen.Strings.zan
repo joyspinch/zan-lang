@@ -8,6 +8,373 @@ namespace Zan.Compiler.Codegen;
 
 // Partial extension of MirCodegen: inline string-length probe.
 public partial class MirCodegen {
+    private nint strEqFastFn;
+    private nint strEqFastTy;
+
+    private nint EmitStrEqCall(nint lhs, nint rhs, string name) {
+        nint fnTy = 0;
+        nint fn = this.GetStrEqFastFn(out fnTy);
+        nint[] args = new nint[2];
+        args[0] = lhs;
+        args[1] = rhs;
+        return this.builder.BuildCall2(fnTy, fn, args, name);
+    }
+
+    private nint GetStrEqFastFn(out nint fnTy) {
+        if (this.strEqFastFn != 0) {
+            fnTy = this.strEqFastTy;
+            return this.strEqFastFn;
+        }
+        nint slowTy = 0;
+        nint slowFn = this.rt.GetStrEq(out slowTy);
+        this.TagStrLenAttrs(slowFn);
+        string tr = (this.opts != null && this.opts.TargetTriple != null) ? this.opts.TargetTriple : "";
+        if (tr.StartsWith("s390") || tr.StartsWith("powerpc") || tr.StartsWith("mips-") || tr.StartsWith("sparc")) {
+            this.strEqFastFn = slowFn;
+            this.strEqFastTy = slowTy;
+            fnTy = slowTy;
+            return slowFn;
+        }
+
+        nint ptrTy = this.ctx.PtrType();
+        nint i8Ty = this.ctx.Int8Type();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+
+        nint[] parms = new nint[2];
+        parms[0] = ptrTy;
+        parms[1] = ptrTy;
+        nint ty = this.ctx.FunctionType(i32Ty, parms, false);
+        nint fn = this.mod.AddFunction("zan_str_eq_fast", ty);
+        this.mod.SetLinkage(fn, LlvmLinkage.Internal);
+        this.TagStrLenAttrs(fn);
+        this.mod.AddFunctionAttr(fn, "noinline");
+
+        nint savedBb = this.builder.GetInsertBlock();
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        nint retZeroBb = this.mod.AppendBasicBlock(fn, "ret0");
+        nint retOneBb = this.mod.AppendBasicBlock(fn, "ret1");
+        nint chkPageBb = this.mod.AppendBasicBlock(fn, "chkpg");
+        nint probeBb = this.mod.AppendBasicBlock(fn, "probe");
+        nint sameLenBb = this.mod.AppendBasicBlock(fn, "samelen");
+        nint le32Bb = this.mod.AppendBasicBlock(fn, "le32");
+        nint ge8Bb = this.mod.AppendBasicBlock(fn, "ge8");
+        nint b8to16Bb = this.mod.AppendBasicBlock(fn, "b8_16");
+        nint b17to32Bb = this.mod.AppendBasicBlock(fn, "b17_32");
+        nint lt8Bb = this.mod.AppendBasicBlock(fn, "lt8");
+        nint b4to7Bb = this.mod.AppendBasicBlock(fn, "b4_7");
+        nint b1to3Bb = this.mod.AppendBasicBlock(fn, "b1_3");
+        nint slowBb = this.mod.AppendBasicBlock(fn, "slow");
+
+        this.builder.PositionAtEnd(entryBb);
+        nint a = this.mod.GetParam(fn, 0U);
+        nint b = this.mod.GetParam(fn, 1U);
+        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
+        nint eitherNull = this.builder.BuildOr(
+            this.builder.BuildICmp(LlvmIntPredicate.Eq, a, nullPtr, "an"),
+            this.builder.BuildICmp(LlvmIntPredicate.Eq, b, nullPtr, "bn"), "anyn");
+        this.builder.BuildCondBr(eitherNull, retZeroBb, chkPageBb);
+
+        this.builder.PositionAtEnd(retZeroBb);
+        this.builder.BuildRet(this.ctx.ConstInt(i32Ty, 0UL, false));
+
+        this.builder.PositionAtEnd(retOneBb);
+        this.builder.BuildRet(this.ctx.ConstInt(i32Ty, 1UL, false));
+
+        this.builder.PositionAtEnd(chkPageBb);
+        nint addrA = this.builder.BuildPtrToInt(a, i64Ty, "aa");
+        nint addrB = this.builder.BuildPtrToInt(b, i64Ty, "ab");
+        nint bothAligned = this.builder.BuildICmp(
+            LlvmIntPredicate.Eq,
+            this.builder.BuildAnd(this.builder.BuildOr(addrA, addrB, "aor"), this.ctx.ConstInt(i64Ty, 7UL, false), "aln"),
+            this.ctx.ConstInt(i64Ty, 0UL, false), "alok");
+        nint pgA = this.builder.BuildICmp(LlvmIntPredicate.Uge,
+            this.builder.BuildAnd(addrA, this.ctx.ConstInt(i64Ty, 4095UL, false), "pga"),
+            this.ctx.ConstInt(i64Ty, 16UL, false), "pgoka");
+        nint pgB = this.builder.BuildICmp(LlvmIntPredicate.Uge,
+            this.builder.BuildAnd(addrB, this.ctx.ConstInt(i64Ty, 4095UL, false), "pgb"),
+            this.ctx.ConstInt(i64Ty, 16UL, false), "pgokb");
+        this.builder.BuildCondBr(
+            this.builder.BuildAnd(bothAligned, this.builder.BuildAnd(pgA, pgB, "pgab"), "canp"),
+            probeBb, slowBb);
+
+        this.builder.PositionAtEnd(probeBb);
+        nint[] hIdx = new nint[1]; hIdx[0] = this.ctx.ConstInt(i64Ty, unchecked((ulong)(-8L)), true);
+        nint[] lIdx = new nint[1]; lIdx[0] = this.ctx.ConstInt(i64Ty, unchecked((ulong)(-12L)), true);
+        nint hdrA = this.builder.BuildLoad2(i64Ty, this.builder.BuildInBoundsGep2(i8Ty, a, hIdx, "hdra.p"), "hdra");
+        nint hdrB = this.builder.BuildLoad2(i64Ty, this.builder.BuildInBoundsGep2(i8Ty, b, hIdx, "hdrb.p"), "hdrb");
+        nint tagA = this.builder.BuildLShr(hdrA, this.ctx.ConstInt(i64Ty, 32UL, false), "taga");
+        nint tagB = this.builder.BuildLShr(hdrB, this.ctx.ConstInt(i64Ty, 32UL, false), "tagb");
+        nint mask31 = this.ctx.ConstInt(i64Ty, 0x7FFFFFFFUL, false);
+        nint zansTag = this.ctx.ConstInt(i64Ty, 0x5A414E53UL, false);
+        nint litTag = this.ctx.ConstInt(i64Ty, 0xDA414E53UL, false);
+        nint isZanA = this.builder.BuildICmp(LlvmIntPredicate.Eq, this.builder.BuildAnd(tagA, mask31, "mta"), zansTag, "za");
+        nint isZanB = this.builder.BuildICmp(LlvmIntPredicate.Eq, this.builder.BuildAnd(tagB, mask31, "mtb"), zansTag, "zb");
+        nint lenA = this.builder.BuildSelect(
+            this.builder.BuildICmp(LlvmIntPredicate.Eq, tagA, litTag, "lita"),
+            this.builder.BuildTrunc(hdrA, i32Ty, "lla"),
+            this.builder.BuildLoad2(i32Ty, this.builder.BuildInBoundsGep2(i8Ty, a, lIdx, "lena.p"), "hla"), "lena");
+        nint lenB = this.builder.BuildSelect(
+            this.builder.BuildICmp(LlvmIntPredicate.Eq, tagB, litTag, "litb"),
+            this.builder.BuildTrunc(hdrB, i32Ty, "llb"),
+            this.builder.BuildLoad2(i32Ty, this.builder.BuildInBoundsGep2(i8Ty, b, lIdx, "lenb.p"), "hlb"), "lenb");
+        nint unk32 = this.ctx.ConstInt(i32Ty, 0x54524D47UL, false);
+        nint knownAB = this.builder.BuildAnd(
+            this.builder.BuildAnd(isZanA, isZanB, "zab"),
+            this.builder.BuildAnd(
+                this.builder.BuildICmp(LlvmIntPredicate.Ne, lenA, unk32, "ma"),
+                this.builder.BuildICmp(LlvmIntPredicate.Ne, lenB, unk32, "mb"), "mab"), "kab");
+        this.builder.BuildCondBr(knownAB, sameLenBb, slowBb);
+
+        this.builder.PositionAtEnd(sameLenBb);
+        this.builder.BuildCondBr(this.builder.BuildICmp(LlvmIntPredicate.Eq, lenA, lenB, "leneq"), le32Bb, retZeroBb);
+
+        this.builder.PositionAtEnd(le32Bb);
+        nint isZero = this.builder.BuildICmp(LlvmIntPredicate.Eq, lenA, this.ctx.ConstInt(i32Ty, 0UL, false), "len0");
+        nint nonZeroBb = this.mod.AppendBasicBlock(fn, "nzlen");
+        this.builder.BuildCondBr(isZero, retOneBb, nonZeroBb);
+
+        this.builder.PositionAtEnd(nonZeroBb);
+        this.builder.BuildCondBr(this.builder.BuildICmp(LlvmIntPredicate.Ugt, lenA, this.ctx.ConstInt(i32Ty, 32UL, false), "gt32"), slowBb, ge8Bb);
+
+        this.builder.PositionAtEnd(ge8Bb);
+        nint len64 = this.builder.BuildZExt(lenA, i64Ty, "len64");
+        nint ge8 = this.builder.BuildICmp(LlvmIntPredicate.Uge, lenA, this.ctx.ConstInt(i32Ty, 8UL, false), "isge8");
+        nint ge8SplitBb = this.mod.AppendBasicBlock(fn, "ge8sp");
+        this.builder.BuildCondBr(ge8, ge8SplitBb, lt8Bb);
+
+        this.builder.PositionAtEnd(ge8SplitBb);
+        this.builder.BuildCondBr(this.builder.BuildICmp(LlvmIntPredicate.Ule, lenA, this.ctx.ConstInt(i32Ty, 16UL, false), "le16"), b8to16Bb, b17to32Bb);
+
+        this.builder.PositionAtEnd(b8to16Bb);
+        nint a8_0 = this.builder.BuildLoad2(i64Ty, a, "a80"); this.builder.SetAlignment(a8_0, 1U);
+        nint b8_0 = this.builder.BuildLoad2(i64Ty, b, "b80"); this.builder.SetAlignment(b8_0, 1U);
+        nint[] o8 = new nint[1]; o8[0] = this.builder.BuildSub(len64, this.ctx.ConstInt(i64Ty, 8UL, false), "o8");
+        nint a8_1 = this.builder.BuildLoad2(i64Ty, this.builder.BuildInBoundsGep2(i8Ty, a, o8, "pa8"), "a81"); this.builder.SetAlignment(a8_1, 1U);
+        nint b8_1 = this.builder.BuildLoad2(i64Ty, this.builder.BuildInBoundsGep2(i8Ty, b, o8, "pb8"), "b81"); this.builder.SetAlignment(b8_1, 1U);
+        nint d8 = this.builder.BuildOr(this.builder.BuildXor(a8_0, b8_0, "x80"), this.builder.BuildXor(a8_1, b8_1, "x81"), "d8");
+        this.builder.BuildRet(this.builder.BuildZExt(this.builder.BuildICmp(LlvmIntPredicate.Eq, d8, this.ctx.ConstInt(i64Ty, 0UL, false), "eq8"), i32Ty, "r8"));
+
+        this.builder.PositionAtEnd(b17to32Bb);
+        nint a16_0 = this.builder.BuildLoad2(i64Ty, a, "a160"); this.builder.SetAlignment(a16_0, 1U);
+        nint b16_0 = this.builder.BuildLoad2(i64Ty, b, "b160"); this.builder.SetAlignment(b16_0, 1U);
+        nint[] c8 = new nint[1]; c8[0] = this.ctx.ConstInt(i64Ty, 8UL, false);
+        nint a16_1 = this.builder.BuildLoad2(i64Ty, this.builder.BuildInBoundsGep2(i8Ty, a, c8, "pa161"), "a161"); this.builder.SetAlignment(a16_1, 1U);
+        nint b16_1 = this.builder.BuildLoad2(i64Ty, this.builder.BuildInBoundsGep2(i8Ty, b, c8, "pb161"), "b161"); this.builder.SetAlignment(b16_1, 1U);
+        nint[] om16 = new nint[1]; om16[0] = this.builder.BuildSub(len64, this.ctx.ConstInt(i64Ty, 16UL, false), "om16");
+        nint a16_2 = this.builder.BuildLoad2(i64Ty, this.builder.BuildInBoundsGep2(i8Ty, a, om16, "pa162"), "a162"); this.builder.SetAlignment(a16_2, 1U);
+        nint b16_2 = this.builder.BuildLoad2(i64Ty, this.builder.BuildInBoundsGep2(i8Ty, b, om16, "pb162"), "b162"); this.builder.SetAlignment(b16_2, 1U);
+        nint[] om8 = new nint[1]; om8[0] = this.builder.BuildSub(len64, this.ctx.ConstInt(i64Ty, 8UL, false), "om8");
+        nint a16_3 = this.builder.BuildLoad2(i64Ty, this.builder.BuildInBoundsGep2(i8Ty, a, om8, "pa163"), "a163"); this.builder.SetAlignment(a16_3, 1U);
+        nint b16_3 = this.builder.BuildLoad2(i64Ty, this.builder.BuildInBoundsGep2(i8Ty, b, om8, "pb163"), "b163"); this.builder.SetAlignment(b16_3, 1U);
+        nint d16a = this.builder.BuildOr(this.builder.BuildXor(a16_0, b16_0, "x160"), this.builder.BuildXor(a16_1, b16_1, "x161"), "d16a");
+        nint d16b = this.builder.BuildOr(this.builder.BuildXor(a16_2, b16_2, "x162"), this.builder.BuildXor(a16_3, b16_3, "x163"), "d16b");
+        this.builder.BuildRet(this.builder.BuildZExt(
+            this.builder.BuildICmp(LlvmIntPredicate.Eq, this.builder.BuildOr(d16a, d16b, "d16"), this.ctx.ConstInt(i64Ty, 0UL, false), "eq16"),
+            i32Ty, "r16"));
+
+        this.builder.PositionAtEnd(lt8Bb);
+        this.builder.BuildCondBr(this.builder.BuildICmp(LlvmIntPredicate.Uge, lenA, this.ctx.ConstInt(i32Ty, 4UL, false), "ge4"), b4to7Bb, b1to3Bb);
+
+        this.builder.PositionAtEnd(b4to7Bb);
+        nint a4_0 = this.builder.BuildLoad2(i32Ty, a, "a40"); this.builder.SetAlignment(a4_0, 1U);
+        nint b4_0 = this.builder.BuildLoad2(i32Ty, b, "b40"); this.builder.SetAlignment(b4_0, 1U);
+        nint[] om4 = new nint[1]; om4[0] = this.builder.BuildSub(len64, this.ctx.ConstInt(i64Ty, 4UL, false), "om4");
+        nint a4_1 = this.builder.BuildLoad2(i32Ty, this.builder.BuildInBoundsGep2(i8Ty, a, om4, "pa4"), "a41"); this.builder.SetAlignment(a4_1, 1U);
+        nint b4_1 = this.builder.BuildLoad2(i32Ty, this.builder.BuildInBoundsGep2(i8Ty, b, om4, "pb4"), "b41"); this.builder.SetAlignment(b4_1, 1U);
+        nint d4 = this.builder.BuildOr(this.builder.BuildXor(a4_0, b4_0, "x40"), this.builder.BuildXor(a4_1, b4_1, "x41"), "d4");
+        this.builder.BuildRet(this.builder.BuildZExt(this.builder.BuildICmp(LlvmIntPredicate.Eq, d4, this.ctx.ConstInt(i32Ty, 0UL, false), "eq4"), i32Ty, "r4"));
+
+        this.builder.PositionAtEnd(b1to3Bb);
+        nint ab0 = this.builder.BuildLoad2(i8Ty, a, "ab0");
+        nint bb0 = this.builder.BuildLoad2(i8Ty, b, "bb0");
+        nint[] midI = new nint[1]; midI[0] = this.builder.BuildLShr(len64, this.ctx.ConstInt(i64Ty, 1UL, false), "mid");
+        nint ab1 = this.builder.BuildLoad2(i8Ty, this.builder.BuildInBoundsGep2(i8Ty, a, midI, "pam"), "ab1");
+        nint bb1 = this.builder.BuildLoad2(i8Ty, this.builder.BuildInBoundsGep2(i8Ty, b, midI, "pbm"), "bb1");
+        nint[] lstI = new nint[1]; lstI[0] = this.builder.BuildSub(len64, this.ctx.ConstInt(i64Ty, 1UL, false), "lst");
+        nint ab2 = this.builder.BuildLoad2(i8Ty, this.builder.BuildInBoundsGep2(i8Ty, a, lstI, "pal"), "ab2");
+        nint bb2 = this.builder.BuildLoad2(i8Ty, this.builder.BuildInBoundsGep2(i8Ty, b, lstI, "pbl"), "bb2");
+        nint d1 = this.builder.BuildOr(
+            this.builder.BuildOr(this.builder.BuildXor(ab0, bb0, "x10"), this.builder.BuildXor(ab1, bb1, "x11"), "d101"),
+            this.builder.BuildXor(ab2, bb2, "x12"), "d1");
+        this.builder.BuildRet(this.builder.BuildZExt(this.builder.BuildICmp(LlvmIntPredicate.Eq, d1, this.ctx.ConstInt(i8Ty, 0UL, false), "eq1"), i32Ty, "r1"));
+
+        this.builder.PositionAtEnd(slowBb);
+        nint[] sArgs = new nint[2]; sArgs[0] = a; sArgs[1] = b;
+        this.builder.BuildRet(this.builder.BuildCall2(slowTy, slowFn, sArgs, "seq"));
+
+        if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
+        this.strEqFastFn = fn;
+        this.strEqFastTy = ty;
+        fnTy = ty;
+        return fn;
+    }
+
+    private nint strHashFastFn;
+    private nint strHashFastTy;
+
+    private nint EmitStrHashCall(nint strPtr, string name) {
+        nint fnTy = 0;
+        nint fn = this.GetStrHashFastFn(out fnTy);
+        nint[] args = new nint[1];
+        args[0] = strPtr;
+        return this.builder.BuildCall2(fnTy, fn, args, name);
+    }
+
+    private nint GetStrHashFastFn(out nint fnTy) {
+        if (this.strHashFastFn != 0) {
+            fnTy = this.strHashFastTy;
+            return this.strHashFastFn;
+        }
+        nint slowTy = 0;
+        nint slowFn = this.rt.GetStrHash(out slowTy);
+        this.TagStrLenAttrs(slowFn);
+        string tr = (this.opts != null && this.opts.TargetTriple != null) ? this.opts.TargetTriple : "";
+        if (tr.StartsWith("s390") || tr.StartsWith("powerpc") || tr.StartsWith("mips-") || tr.StartsWith("sparc")) {
+            this.strHashFastFn = slowFn;
+            this.strHashFastTy = slowTy;
+            fnTy = slowTy;
+            return slowFn;
+        }
+
+        nint ptrTy = this.ctx.PtrType();
+        nint i8Ty = this.ctx.Int8Type();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+
+        nint[] parms = new nint[1];
+        parms[0] = ptrTy;
+        nint ty = this.ctx.FunctionType(i64Ty, parms, false);
+        nint fn = this.mod.AddFunction("zan_str_hash_fast", ty);
+        this.mod.SetLinkage(fn, LlvmLinkage.Internal);
+        this.TagStrLenAttrs(fn);
+        this.mod.AddFunctionAttr(fn, "noinline");
+
+        nint savedBb = this.builder.GetInsertBlock();
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        nint probeBb = this.mod.AppendBasicBlock(fn, "probe");
+        nint rangeBb = this.mod.AppendBasicBlock(fn, "range");
+        nint b8to16Bb = this.mod.AppendBasicBlock(fn, "b8_16");
+        nint b17to32Bb = this.mod.AppendBasicBlock(fn, "b17_32");
+        nint b4to7Bb = this.mod.AppendBasicBlock(fn, "b4_7");
+        nint mixBb = this.mod.AppendBasicBlock(fn, "mix");
+        nint slowBb = this.mod.AppendBasicBlock(fn, "slow");
+
+        this.builder.PositionAtEnd(entryBb);
+        nint s = this.mod.GetParam(fn, 0U);
+        nint nn = this.builder.BuildICmp(LlvmIntPredicate.Ne, s, this.ctx.ConstPointerNull(ptrTy), "nn");
+        nint addr = this.builder.BuildPtrToInt(s, i64Ty, "addr");
+        nint aligned = this.builder.BuildICmp(
+            LlvmIntPredicate.Eq,
+            this.builder.BuildAnd(addr, this.ctx.ConstInt(i64Ty, 7UL, false), "aln"),
+            this.ctx.ConstInt(i64Ty, 0UL, false), "alok");
+        nint pgOff = this.builder.BuildAnd(addr, this.ctx.ConstInt(i64Ty, 4095UL, false), "pgoff");
+        nint hdrSafe = this.builder.BuildICmp(LlvmIntPredicate.Uge, pgOff, this.ctx.ConstInt(i64Ty, 16UL, false), "hdrsafe");
+        nint canProbe = this.builder.BuildAnd(this.builder.BuildAnd(nn, aligned, "nnal"), hdrSafe, "canprobe");
+        this.builder.BuildCondBr(canProbe, probeBb, slowBb);
+
+        this.builder.PositionAtEnd(probeBb);
+        nint[] hIdx = new nint[1]; hIdx[0] = this.ctx.ConstInt(i64Ty, unchecked((ulong)(-8L)), true);
+        nint hdr = this.builder.BuildLoad2(i64Ty, this.builder.BuildInBoundsGep2(i8Ty, s, hIdx, "hdrp"), "hdr");
+        nint tag = this.builder.BuildLShr(hdr, this.ctx.ConstInt(i64Ty, 32UL, false), "tag");
+        nint isLit = this.builder.BuildICmp(LlvmIntPredicate.Eq, tag, this.ctx.ConstInt(i64Ty, 0xDA414E53UL, false), "islit");
+        nint isZan = this.builder.BuildICmp(
+            LlvmIntPredicate.Eq,
+            this.builder.BuildAnd(tag, this.ctx.ConstInt(i64Ty, 0x7FFFFFFFUL, false), "mtag"),
+            this.ctx.ConstInt(i64Ty, 0x5A414E53UL, false), "iszan");
+        nint litLen = this.builder.BuildTrunc(hdr, i32Ty, "litlen");
+        nint[] lIdx = new nint[1]; lIdx[0] = this.ctx.ConstInt(i64Ty, unchecked((ulong)(-12L)), true);
+        nint heapLen = this.builder.BuildLoad2(i32Ty, this.builder.BuildInBoundsGep2(i8Ty, s, lIdx, "lenp"), "heaplen");
+        nint len32 = this.builder.BuildSelect(isLit, litLen, heapLen, "len32");
+        nint lenMinus4 = this.builder.BuildSub(len32, this.ctx.ConstInt(i32Ty, 4UL, false), "lm4");
+        nint in4to32 = this.builder.BuildICmp(LlvmIntPredicate.Ule, lenMinus4, this.ctx.ConstInt(i32Ty, 28UL, false), "in4_32");
+        this.builder.BuildCondBr(this.builder.BuildAnd(isZan, in4to32, "fastok"), rangeBb, slowBb);
+
+        this.builder.PositionAtEnd(rangeBb);
+        nint len64 = this.builder.BuildZExt(len32, i64Ty, "len64");
+        nint h0 = this.builder.BuildXor(
+            this.ctx.ConstInt(i64Ty, 0xCBF29CE484222325UL, false),
+            this.builder.BuildMul(len64, this.ctx.ConstInt(i64Ty, 0x9E3779B97F4A7C15UL, false), "lmul"),
+            "h0");
+        nint ge8 = this.builder.BuildICmp(LlvmIntPredicate.Uge, len32, this.ctx.ConstInt(i32Ty, 8UL, false), "ge8");
+        nint le16 = this.builder.BuildICmp(LlvmIntPredicate.Ule, len32, this.ctx.ConstInt(i32Ty, 16UL, false), "le16");
+        // Branch: <8 -> b4to7Bb, 8..16 -> b8to16Bb, 17..32 -> b17to32Bb
+        nint ge8SplitBb = this.mod.AppendBasicBlock(fn, "ge8_split");
+        this.builder.BuildCondBr(ge8, ge8SplitBb, b4to7Bb);
+
+        this.builder.PositionAtEnd(ge8SplitBb);
+        this.builder.BuildCondBr(le16, b8to16Bb, b17to32Bb);
+
+        this.builder.PositionAtEnd(b8to16Bb);
+        nint a8 = this.builder.BuildLoad2(i64Ty, s, "a8");
+        this.builder.SetAlignment(a8, 1U);
+        nint[] g8 = new nint[1]; g8[0] = this.builder.BuildSub(len64, this.ctx.ConstInt(i64Ty, 8UL, false), "o8");
+        nint b8 = this.builder.BuildLoad2(i64Ty, this.builder.BuildInBoundsGep2(i8Ty, s, g8, "p8"), "b8");
+        this.builder.SetAlignment(b8, 1U);
+        this.builder.BuildBr(mixBb);
+
+        this.builder.PositionAtEnd(b17to32Bb);
+        nint w0 = this.builder.BuildLoad2(i64Ty, s, "w0");
+        this.builder.SetAlignment(w0, 1U);
+        nint[] gp8 = new nint[1]; gp8[0] = this.ctx.ConstInt(i64Ty, 8UL, false);
+        nint w1 = this.builder.BuildLoad2(i64Ty, this.builder.BuildInBoundsGep2(i8Ty, s, gp8, "p_8"), "w1");
+        this.builder.SetAlignment(w1, 1U);
+        nint[] gm16 = new nint[1]; gm16[0] = this.builder.BuildSub(len64, this.ctx.ConstInt(i64Ty, 16UL, false), "om16");
+        nint w2 = this.builder.BuildLoad2(i64Ty, this.builder.BuildInBoundsGep2(i8Ty, s, gm16, "pm16"), "w2");
+        this.builder.SetAlignment(w2, 1U);
+        nint[] gm8 = new nint[1]; gm8[0] = this.builder.BuildSub(len64, this.ctx.ConstInt(i64Ty, 8UL, false), "om8");
+        nint w3 = this.builder.BuildLoad2(i64Ty, this.builder.BuildInBoundsGep2(i8Ty, s, gm8, "pm8"), "w3");
+        this.builder.SetAlignment(w3, 1U);
+        nint a17 = this.builder.BuildMul(
+            this.builder.BuildXor(w0, this.ctx.ConstInt(i64Ty, 0xBF58476D1CE4E5B9UL, false), "x0"),
+            this.builder.BuildXor(w2, this.ctx.ConstInt(i64Ty, 0x94D049BB133111EBUL, false), "x2"), "a17");
+        nint b17 = this.builder.BuildMul(
+            this.builder.BuildXor(w1, this.ctx.ConstInt(i64Ty, 0x9E3779B97F4A7C15UL, false), "x1"),
+            this.builder.BuildXor(w3, h0, "x3"), "b17");
+        this.builder.BuildBr(mixBb);
+
+        this.builder.PositionAtEnd(b4to7Bb);
+        nint u0 = this.builder.BuildLoad2(i32Ty, s, "u0");
+        this.builder.SetAlignment(u0, 1U);
+        nint[] gm4 = new nint[1]; gm4[0] = this.builder.BuildSub(len64, this.ctx.ConstInt(i64Ty, 4UL, false), "om4");
+        nint u1 = this.builder.BuildLoad2(i32Ty, this.builder.BuildInBoundsGep2(i8Ty, s, gm4, "pm4"), "u1");
+        this.builder.SetAlignment(u1, 1U);
+        nint a4 = this.builder.BuildZExt(u0, i64Ty, "a4");
+        nint b4 = this.builder.BuildZExt(u1, i64Ty, "b4");
+        this.builder.BuildBr(mixBb);
+
+        this.builder.PositionAtEnd(mixBb);
+        nint aPhi = this.builder.BuildPhi(i64Ty, "ha");
+        nint bPhi = this.builder.BuildPhi(i64Ty, "hb");
+        nint[] aVs = new nint[3]; aVs[0] = a8; aVs[1] = a17; aVs[2] = a4;
+        nint[] bVs = new nint[3]; bVs[0] = b8; bVs[1] = b17; bVs[2] = b4;
+        nint[] pBs = new nint[3]; pBs[0] = b8to16Bb; pBs[1] = b17to32Bb; pBs[2] = b4to7Bb;
+        this.builder.AddIncoming(aPhi, aVs, pBs);
+        this.builder.AddIncoming(bPhi, bVs, pBs);
+        nint rotB = this.builder.BuildAdd(
+            this.builder.BuildShl(bPhi, this.ctx.ConstInt(i64Ty, 17UL, false), "bshl"),
+            this.builder.BuildLShr(bPhi, this.ctx.ConstInt(i64Ty, 47UL, false), "bshr"), "brot");
+        nint h1 = this.builder.BuildXor(h0, this.builder.BuildAdd(aPhi, rotB, "arotb"), "h1");
+        nint h2 = this.builder.BuildMul(
+            this.builder.BuildXor(h1, this.builder.BuildLShr(h1, this.ctx.ConstInt(i64Ty, 30UL, false), "s30"), "x30"),
+            this.ctx.ConstInt(i64Ty, 0xBF58476D1CE4E5B9UL, false), "h2");
+        nint h3 = this.builder.BuildMul(
+            this.builder.BuildXor(h2, this.builder.BuildXor(bPhi, this.builder.BuildLShr(h2, this.ctx.ConstInt(i64Ty, 27UL, false), "s27"), "bx27"), "x27"),
+            this.ctx.ConstInt(i64Ty, 0x94D049BB133111EBUL, false), "h3");
+        nint hOut = this.builder.BuildXor(h3, this.builder.BuildLShr(h3, this.ctx.ConstInt(i64Ty, 31UL, false), "s31"), "hout");
+        this.builder.BuildRet(hOut);
+
+        this.builder.PositionAtEnd(slowBb);
+        nint[] sArgs = new nint[1]; sArgs[0] = s;
+        this.builder.BuildRet(this.builder.BuildCall2(slowTy, slowFn, sArgs, "shash"));
+
+        if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
+        this.strHashFastFn = fn;
+        this.strHashFastTy = ty;
+        fnTy = ty;
+        return fn;
+    }
+
     private nint strLenFastFn;
     private nint strLenFastTy;
 
@@ -98,6 +465,183 @@ public partial class MirCodegen {
         if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
         this.strLenFastFn = fn;
         this.strLenFastTy = ty;
+        fnTy = ty;
+        return fn;
+    }
+
+    private nint strCLenFastFn;
+    private nint strCLenFastTy;
+
+    private nint EmitStrCLenCallWithRawLen(nint strPtr, nint rawLen, string name) {
+        nint fnTy = 0;
+        nint fn = this.GetStrCLenFastFn(out fnTy);
+        nint[] args = new nint[2];
+        args[0] = strPtr;
+        args[1] = rawLen;
+        return this.builder.BuildCall2(fnTy, fn, args, name);
+    }
+
+    private nint GetStrCLenFastFn(out nint fnTy) {
+        if (this.strCLenFastFn != 0) {
+            fnTy = this.strCLenFastTy;
+            return this.strCLenFastFn;
+        }
+        nint ptrTy = this.ctx.PtrType();
+        nint i8Ty = this.ctx.Int8Type();
+        nint i16Ty = this.ctx.Int16Type();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint v16Ty = this.ctx.VectorType(i8Ty, 16U);
+        nint vZero = this.ctx.ConstNull(v16Ty);
+        nint maskAll16 = this.ctx.ConstInt(i16Ty, 65535UL, false);
+
+        nint slowTy = 0;
+        nint slowFn = this.rt.GetStrCLen(out slowTy);
+        this.TagStrLenAttrs(slowFn);
+
+        nint[] parms = new nint[2];
+        parms[0] = ptrTy;
+        parms[1] = i64Ty;
+        nint ty = this.ctx.FunctionType(i64Ty, parms, false);
+        nint fn = this.mod.AddFunction("zan_str_clen_fast", ty);
+        this.mod.SetLinkage(fn, LlvmLinkage.Internal);
+        this.TagStrLenAttrs(fn);
+        this.mod.AddFunctionAttr(fn, "noinline");
+
+        nint savedBb = this.builder.GetInsertBlock();
+        nint entryBb = this.mod.AppendBasicBlock(fn, "entry");
+        nint zeroBb = this.mod.AppendBasicBlock(fn, "zero");
+        nint chk64Bb = this.mod.AppendBasicBlock(fn, "chk64");
+        nint le64Bb = this.mod.AppendBasicBlock(fn, "le64");
+        nint ge16Bb = this.mod.AppendBasicBlock(fn, "ge16");
+        nint w16Bb = this.mod.AppendBasicBlock(fn, "w16");
+        nint w32Bb = this.mod.AppendBasicBlock(fn, "w32");
+        nint lt16Bb = this.mod.AppendBasicBlock(fn, "lt16");
+        nint w8Bb = this.mod.AppendBasicBlock(fn, "w8");
+        nint lt8Bb = this.mod.AppendBasicBlock(fn, "lt8");
+        nint w4Bb = this.mod.AppendBasicBlock(fn, "w4");
+        nint w1Bb = this.mod.AppendBasicBlock(fn, "w1");
+        nint fullBb = this.mod.AppendBasicBlock(fn, "full");
+        nint slowBb = this.mod.AppendBasicBlock(fn, "slow");
+
+        this.builder.PositionAtEnd(entryBb);
+        nint s = this.mod.GetParam(fn, 0U);
+        nint rawLen = this.mod.GetParam(fn, 1U);
+        nint isNull = this.builder.BuildICmp(LlvmIntPredicate.Eq, s, this.ctx.ConstPointerNull(ptrTy), "isnull");
+        nint isZero = this.builder.BuildICmp(LlvmIntPredicate.Eq, rawLen, this.ctx.ConstInt(i64Ty, 0UL, false), "isz");
+        this.builder.BuildCondBr(this.builder.BuildOr(isNull, isZero, "noz"), zeroBb, chk64Bb);
+
+        this.builder.PositionAtEnd(zeroBb);
+        this.builder.BuildRet(this.ctx.ConstInt(i64Ty, 0UL, false));
+
+        this.builder.PositionAtEnd(chk64Bb);
+        nint gt64 = this.builder.BuildICmp(LlvmIntPredicate.Ugt, rawLen, this.ctx.ConstInt(i64Ty, 64UL, false), "gt64");
+        this.builder.BuildCondBr(gt64, slowBb, le64Bb);
+
+        this.builder.PositionAtEnd(le64Bb);
+        nint ge16 = this.builder.BuildICmp(LlvmIntPredicate.Uge, rawLen, this.ctx.ConstInt(i64Ty, 16UL, false), "ge16");
+        this.builder.BuildCondBr(ge16, ge16Bb, lt16Bb);
+
+        this.builder.PositionAtEnd(ge16Bb);
+        nint gt32 = this.builder.BuildICmp(LlvmIntPredicate.Ugt, rawLen, this.ctx.ConstInt(i64Ty, 32UL, false), "gt32");
+        this.builder.BuildCondBr(gt32, w32Bb, w16Bb);
+
+        // [16..32]: 2 overlapping 16-byte vector loads verify absence of embedded NUL in O(1).
+        this.builder.PositionAtEnd(w16Bb);
+        nint v16a = this.builder.BuildLoad2(v16Ty, s, "v16a");
+        this.builder.SetAlignment(v16a, 1U);
+        nint[] off16b = new nint[1]; off16b[0] = this.builder.BuildSub(rawLen, this.ctx.ConstInt(i64Ty, 16UL, false), "o16b");
+        nint v16b = this.builder.BuildLoad2(v16Ty, this.builder.BuildInBoundsGep2(i8Ty, s, off16b, "p16b"), "v16b");
+        this.builder.SetAlignment(v16b, 1U);
+        nint nz16a = this.builder.BuildICmp(LlvmIntPredicate.Ne, v16a, vZero, "nz16a");
+        nint nz16b = this.builder.BuildICmp(LlvmIntPredicate.Ne, v16b, vZero, "nz16b");
+        nint m16 = this.builder.BuildBitCast(this.builder.BuildAnd(nz16a, nz16b, "nz16"), i16Ty, "m16");
+        this.builder.BuildCondBr(this.builder.BuildICmp(LlvmIntPredicate.Eq, m16, maskAll16, "ok16"), fullBb, slowBb);
+
+        // [33..64]: 4 overlapping 16-byte vector loads ([0..16), [16..32), [len-32..len-16), [len-16..len)).
+        this.builder.PositionAtEnd(w32Bb);
+        nint v32_0 = this.builder.BuildLoad2(v16Ty, s, "v32_0");
+        this.builder.SetAlignment(v32_0, 1U);
+        nint[] off32_1 = new nint[1]; off32_1[0] = this.ctx.ConstInt(i64Ty, 16UL, false);
+        nint v32_1 = this.builder.BuildLoad2(v16Ty, this.builder.BuildInBoundsGep2(i8Ty, s, off32_1, "p32_1"), "v32_1");
+        this.builder.SetAlignment(v32_1, 1U);
+        nint[] off32_2 = new nint[1]; off32_2[0] = this.builder.BuildSub(rawLen, this.ctx.ConstInt(i64Ty, 32UL, false), "o32_2");
+        nint v32_2 = this.builder.BuildLoad2(v16Ty, this.builder.BuildInBoundsGep2(i8Ty, s, off32_2, "p32_2"), "v32_2");
+        this.builder.SetAlignment(v32_2, 1U);
+        nint[] off32_3 = new nint[1]; off32_3[0] = this.builder.BuildSub(rawLen, this.ctx.ConstInt(i64Ty, 16UL, false), "o32_3");
+        nint v32_3 = this.builder.BuildLoad2(v16Ty, this.builder.BuildInBoundsGep2(i8Ty, s, off32_3, "p32_3"), "v32_3");
+        this.builder.SetAlignment(v32_3, 1U);
+        nint nz32_01 = this.builder.BuildAnd(
+            this.builder.BuildICmp(LlvmIntPredicate.Ne, v32_0, vZero, "nz32_0"),
+            this.builder.BuildICmp(LlvmIntPredicate.Ne, v32_1, vZero, "nz32_1"), "nz32_01");
+        nint nz32_23 = this.builder.BuildAnd(
+            this.builder.BuildICmp(LlvmIntPredicate.Ne, v32_2, vZero, "nz32_2"),
+            this.builder.BuildICmp(LlvmIntPredicate.Ne, v32_3, vZero, "nz32_3"), "nz32_23");
+        nint m32 = this.builder.BuildBitCast(this.builder.BuildAnd(nz32_01, nz32_23, "nz32"), i16Ty, "m32");
+        this.builder.BuildCondBr(this.builder.BuildICmp(LlvmIntPredicate.Eq, m32, maskAll16, "ok32"), fullBb, slowBb);
+
+        this.builder.PositionAtEnd(lt16Bb);
+        nint ge8 = this.builder.BuildICmp(LlvmIntPredicate.Uge, rawLen, this.ctx.ConstInt(i64Ty, 8UL, false), "ge8");
+        this.builder.BuildCondBr(ge8, w8Bb, lt8Bb);
+
+        // [8..15]: 2 overlapping i64 SWAR NUL checks.
+        this.builder.PositionAtEnd(w8Bb);
+        nint m01_64 = this.ctx.ConstInt(i64Ty, 0x0101010101010101UL, false);
+        nint m80_64 = this.ctx.ConstInt(i64Ty, 0x8080808080808080UL, false);
+        nint w8a = this.builder.BuildLoad2(i64Ty, s, "w8a");
+        this.builder.SetAlignment(w8a, 1U);
+        nint[] off8b = new nint[1]; off8b[0] = this.builder.BuildSub(rawLen, this.ctx.ConstInt(i64Ty, 8UL, false), "o8b");
+        nint w8b = this.builder.BuildLoad2(i64Ty, this.builder.BuildInBoundsGep2(i8Ty, s, off8b, "p8b"), "w8b");
+        this.builder.SetAlignment(w8b, 1U);
+        nint z8a = this.builder.BuildAnd(this.builder.BuildSub(w8a, m01_64, "w8as"), this.builder.BuildNot(w8a, "w8an"), "z8a");
+        nint z8b = this.builder.BuildAnd(this.builder.BuildSub(w8b, m01_64, "w8bs"), this.builder.BuildNot(w8b, "w8bn"), "z8b");
+        nint any8 = this.builder.BuildAnd(this.builder.BuildOr(z8a, z8b, "z8or"), m80_64, "z8m");
+        this.builder.BuildCondBr(this.builder.BuildICmp(LlvmIntPredicate.Eq, any8, this.ctx.ConstInt(i64Ty, 0UL, false), "ok8"), fullBb, slowBb);
+
+        this.builder.PositionAtEnd(lt8Bb);
+        nint ge4 = this.builder.BuildICmp(LlvmIntPredicate.Uge, rawLen, this.ctx.ConstInt(i64Ty, 4UL, false), "ge4");
+        this.builder.BuildCondBr(ge4, w4Bb, w1Bb);
+
+        // [4..7]: 2 overlapping i32 SWAR NUL checks.
+        this.builder.PositionAtEnd(w4Bb);
+        nint m01_32 = this.ctx.ConstInt(i32Ty, 0x01010101UL, false);
+        nint m80_32 = this.ctx.ConstInt(i32Ty, 0x80808080UL, false);
+        nint u0 = this.builder.BuildLoad2(i32Ty, s, "u0");
+        this.builder.SetAlignment(u0, 1U);
+        nint[] t4Idx = new nint[1]; t4Idx[0] = this.builder.BuildSub(rawLen, this.ctx.ConstInt(i64Ty, 4UL, false), "t4");
+        nint u1 = this.builder.BuildLoad2(i32Ty, this.builder.BuildInBoundsGep2(i8Ty, s, t4Idx, "u1p"), "u1");
+        this.builder.SetAlignment(u1, 1U);
+        nint z4a = this.builder.BuildAnd(this.builder.BuildSub(u0, m01_32, "u0s"), this.builder.BuildNot(u0, "u0n"), "z4aa");
+        nint z4b = this.builder.BuildAnd(this.builder.BuildSub(u1, m01_32, "u1s"), this.builder.BuildNot(u1, "u1n"), "z4ba");
+        nint any4 = this.builder.BuildAnd(this.builder.BuildOr(z4a, z4b, "z4or"), m80_32, "z4m");
+        this.builder.BuildCondBr(this.builder.BuildICmp(LlvmIntPredicate.Eq, any4, this.ctx.ConstInt(i32Ty, 0UL, false), "ok4"), fullBb, slowBb);
+
+        // [1..3]: 3 overlapping byte loads at 0, rawLen >> 1, rawLen - 1.
+        this.builder.PositionAtEnd(w1Bb);
+        nint b0 = this.builder.BuildLoad2(i8Ty, s, "b0");
+        nint[] midIdx = new nint[1]; midIdx[0] = this.builder.BuildLShr(rawLen, this.ctx.ConstInt(i64Ty, 1UL, false), "m1");
+        nint bm = this.builder.BuildLoad2(i8Ty, this.builder.BuildInBoundsGep2(i8Ty, s, midIdx, "pm"), "bm");
+        nint[] lastIdx = new nint[1]; lastIdx[0] = this.builder.BuildSub(rawLen, this.ctx.ConstInt(i64Ty, 1UL, false), "l1");
+        nint bl = this.builder.BuildLoad2(i8Ty, this.builder.BuildInBoundsGep2(i8Ty, s, lastIdx, "pl"), "bl");
+        nint zero8 = this.ctx.ConstInt(i8Ty, 0UL, false);
+        nint ok1 = this.builder.BuildAnd(
+            this.builder.BuildAnd(
+                this.builder.BuildICmp(LlvmIntPredicate.Ne, b0, zero8, "b0nz"),
+                this.builder.BuildICmp(LlvmIntPredicate.Ne, bm, zero8, "bmnz"), "b0mnz"),
+            this.builder.BuildICmp(LlvmIntPredicate.Ne, bl, zero8, "blnz"), "ok1");
+        this.builder.BuildCondBr(ok1, fullBb, slowBb);
+
+        this.builder.PositionAtEnd(fullBb);
+        this.builder.BuildRet(rawLen);
+
+        this.builder.PositionAtEnd(slowBb);
+        nint[] sArgs = new nint[1];
+        sArgs[0] = s;
+        this.builder.BuildRet(this.builder.BuildCall2(slowTy, slowFn, sArgs, "sclen"));
+
+        if (savedBb != 0) { this.builder.PositionAtEnd(savedBb); }
+        this.strCLenFastFn = fn;
+        this.strCLenFastTy = ty;
         fnTy = ty;
         return fn;
     }
@@ -594,9 +1138,9 @@ public partial class MirCodegen {
             nint[] off2 = new nint[1];
             off2[0] = this.ctx.ConstInt(i64Ty, 2UL, false);
             nint v2 = this.builder.BuildLoad2(i8Ty, this.builder.BuildInBoundsGep2(i8Ty, sPtr, off2, "sw.p2"), "sw.b2");
-            nint eq0 = this.builder.BuildICmp(LlvmIntPredicate.Eq, v0, this.ctx.ConstInt(i16Ty, MirCodegen.PackLittleEndianBytes(lit, 0, 2), false), "sw.eq2a");
-            nint eq2 = this.builder.BuildICmp(LlvmIntPredicate.Eq, v2, this.ctx.ConstInt(i8Ty, (ulong)(lit[2] & 255), false), "sw.eq2b");
-            return this.builder.BuildAnd(eq0, eq2, "sw.eq3");
+            nint d0 = this.builder.BuildXor(v0, this.ctx.ConstInt(i16Ty, MirCodegen.PackLittleEndianBytes(lit, 0, 2), false), "sw.x2a");
+            nint d2 = this.builder.BuildZExt(this.builder.BuildXor(v2, this.ctx.ConstInt(i8Ty, (ulong)(lit[2] & 255), false), "sw.x2b"), i16Ty, "sw.z2b");
+            return this.builder.BuildICmp(LlvmIntPredicate.Eq, this.builder.BuildOr(d0, d2, "sw.or3"), this.ctx.ConstInt(i16Ty, 0UL, false), "sw.eq3");
         }
         if (byteLen == 4) {
             nint v = this.builder.BuildLoad2(i32Ty, sPtr, "sw.w4");
@@ -612,13 +1156,30 @@ public partial class MirCodegen {
             int tailIdx8 = byteLen - 8;
             nint h8 = this.builder.BuildLoad2(i64Ty, sPtr, "sw.h8");
             this.builder.SetAlignment(h8, 1U);
+            nint diff = this.builder.BuildXor(h8, this.ctx.ConstInt(i64Ty, MirCodegen.PackLittleEndianBytes(lit, 0, 8), false), "sw.xh8");
+            if (byteLen > 16) {
+                nint[] mOff1 = new nint[1];
+                mOff1[0] = this.ctx.ConstInt(i64Ty, 8UL, false);
+                nint m1 = this.builder.BuildLoad2(i64Ty, this.builder.BuildInBoundsGep2(i8Ty, sPtr, mOff1, "sw.mp1"), "sw.m1");
+                this.builder.SetAlignment(m1, 1U);
+                nint dm1 = this.builder.BuildXor(m1, this.ctx.ConstInt(i64Ty, MirCodegen.PackLittleEndianBytes(lit, 8, 8), false), "sw.xm1");
+                diff = this.builder.BuildOr(diff, dm1, "sw.orm1");
+                if (byteLen > 24) {
+                    nint[] mOff2 = new nint[1];
+                    mOff2[0] = this.ctx.ConstInt(i64Ty, 16UL, false);
+                    nint m2 = this.builder.BuildLoad2(i64Ty, this.builder.BuildInBoundsGep2(i8Ty, sPtr, mOff2, "sw.mp2"), "sw.m2");
+                    this.builder.SetAlignment(m2, 1U);
+                    nint dm2 = this.builder.BuildXor(m2, this.ctx.ConstInt(i64Ty, MirCodegen.PackLittleEndianBytes(lit, 16, 8), false), "sw.xm2");
+                    diff = this.builder.BuildOr(diff, dm2, "sw.orm2");
+                }
+            }
             nint[] tOff8 = new nint[1];
             tOff8[0] = this.ctx.ConstInt(i64Ty, (ulong)tailIdx8, false);
             nint t8 = this.builder.BuildLoad2(i64Ty, this.builder.BuildInBoundsGep2(i8Ty, sPtr, tOff8, "sw.tp8"), "sw.t8");
             this.builder.SetAlignment(t8, 1U);
-            nint eqH8 = this.builder.BuildICmp(LlvmIntPredicate.Eq, h8, this.ctx.ConstInt(i64Ty, MirCodegen.PackLittleEndianBytes(lit, 0, 8), false), "sw.eqh8");
-            nint eqT8 = this.builder.BuildICmp(LlvmIntPredicate.Eq, t8, this.ctx.ConstInt(i64Ty, MirCodegen.PackLittleEndianBytes(lit, tailIdx8, 8), false), "sw.eqt8");
-            return this.builder.BuildAnd(eqH8, eqT8, "sw.eqht8");
+            nint dt8 = this.builder.BuildXor(t8, this.ctx.ConstInt(i64Ty, MirCodegen.PackLittleEndianBytes(lit, tailIdx8, 8), false), "sw.xt8");
+            diff = this.builder.BuildOr(diff, dt8, "sw.ort8");
+            return this.builder.BuildICmp(LlvmIntPredicate.Eq, diff, this.ctx.ConstInt(i64Ty, 0UL, false), "sw.eqht8");
         }
         int tailIdx = byteLen - 4;
         nint h = this.builder.BuildLoad2(i32Ty, sPtr, "sw.h4");
@@ -627,9 +1188,9 @@ public partial class MirCodegen {
         tOff[0] = this.ctx.ConstInt(i64Ty, (ulong)tailIdx, false);
         nint t = this.builder.BuildLoad2(i32Ty, this.builder.BuildInBoundsGep2(i8Ty, sPtr, tOff, "sw.tp"), "sw.t4");
         this.builder.SetAlignment(t, 1U);
-        nint eqH = this.builder.BuildICmp(LlvmIntPredicate.Eq, h, this.ctx.ConstInt(i32Ty, MirCodegen.PackLittleEndianBytes(lit, 0, 4), false), "sw.eqh");
-        nint eqT = this.builder.BuildICmp(LlvmIntPredicate.Eq, t, this.ctx.ConstInt(i32Ty, MirCodegen.PackLittleEndianBytes(lit, tailIdx, 4), false), "sw.eqt");
-        return this.builder.BuildAnd(eqH, eqT, "sw.eqht");
+        nint dh = this.builder.BuildXor(h, this.ctx.ConstInt(i32Ty, MirCodegen.PackLittleEndianBytes(lit, 0, 4), false), "sw.xh4");
+        nint dt = this.builder.BuildXor(t, this.ctx.ConstInt(i32Ty, MirCodegen.PackLittleEndianBytes(lit, tailIdx, 4), false), "sw.xt4");
+        return this.builder.BuildICmp(LlvmIntPredicate.Eq, this.builder.BuildOr(dh, dt, "sw.or4"), this.ctx.ConstInt(i32Ty, 0UL, false), "sw.eqht");
     }
 
     private bool IsStrStartsWithStringTarget(FuncDeclInfo decl) {
@@ -646,6 +1207,75 @@ public partial class MirCodegen {
         return sym.IsValid() && sym.FullNameId > 0 && this.mir.Interner.Get(sym.FullNameId) == "System.String.StartsWith";
     }
 
+    private bool IsStrEndsWithStringTarget(FuncDeclInfo decl) {
+        if (decl.IsExtern || decl.SymId <= 0 || this.mir.Symbols == null || this.mir.Interner == null || decl.ParamTypeIds.Count != 2) {
+            return false;
+        }
+        if (decl.ParamTypeIds[0] != this.mir.Types.TypeString || decl.ParamTypeIds[1] != this.mir.Types.TypeString) {
+            return false;
+        }
+        Symbol sym = this.mir.Symbols.GetSymbol(decl.SymId);
+        return sym.IsValid() && sym.FullNameId > 0 && this.mir.Interner.Get(sym.FullNameId) == "System.String.EndsWith";
+    }
+
+    private bool TryEmitFastStrEndsWith(int dstLocal, FuncDeclInfo decl, int argStart, int argLen) {
+        if (dstLocal < 0 || argLen != 2 || this.mapper.ObfuscateStrings || !this.IsStrEndsWithStringTarget(decl)) {
+            return false;
+        }
+        int sLoc = this.curFunc.ArgPool[argStart];
+        int pLoc = this.curFunc.ArgPool[argStart + 1];
+        string lit = null;
+        if (!this.TryFindSingleConstStringLit(pLoc, out lit)) { return false; }
+        int byteLen = lit.Length;
+        if (byteLen > 32) { return false; }
+        for (int k = 0; k < byteLen; k = k + 1) {
+            if ((lit[k] & 255) == 0) { return false; }
+        }
+        nint i64Ty = this.ctx.Int64Type();
+        int dstTid = this.curFunc.Locals[dstLocal].TypeId;
+        bool isBoolDst = dstTid == this.mir.Types.TypeBool;
+        nint resTy = isBoolDst ? this.ctx.Int8Type() : i64Ty;
+        nint sPtr = this.LoadLocal(sLoc);
+        if (byteLen == 0) {
+            nint nn0 = this.builder.BuildICmp(LlvmIntPredicate.Ne, sPtr, this.ctx.ConstPointerNull(this.ctx.PtrType()), "ew.nn0");
+            nint r0 = this.builder.BuildZExt(nn0, resTy, "ew.r0");
+            this.StoreLocalRaw(dstLocal, isBoolDst ? r0 : this.CoerceValue(r0, this.mir.Types.TypeI64, dstTid), dstTid);
+            return true;
+        }
+        nint fromBb = this.builder.GetInsertBlock();
+        nint cmpBb = this.mod.AppendBasicBlock(this.curLlvmFn, "ew.cmp");
+        nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "ew.done");
+
+        nint rawLen = this.EmitStrLenCall(sPtr, "ew.rlen");
+        nint clen = this.EmitStrCLenCallWithRawLen(sPtr, rawLen, "ew.clen");
+        nint lenFromBb = this.builder.GetInsertBlock();
+        nint enough = this.builder.BuildICmp(LlvmIntPredicate.Uge, clen, this.ctx.ConstInt(i64Ty, (ulong)byteLen, false), "ew.uge");
+        this.builder.BuildCondBr(enough, cmpBb, doneBb);
+
+        this.builder.PositionAtEnd(cmpBb);
+        nint off = this.builder.BuildSub(clen, this.ctx.ConstInt(i64Ty, (ulong)byteLen, false), "ew.off");
+        nint[] offIdx = new nint[1];
+        offIdx[0] = off;
+        nint tailPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), sPtr, offIdx, "ew.tp");
+        nint match1 = this.EmitInlineBytesEq(tailPtr, lit, byteLen);
+        nint matchRes = this.builder.BuildZExt(match1, resTy, "ew.res");
+        nint cmpFromBb = this.builder.GetInsertBlock();
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(doneBb);
+        nint phi = this.builder.BuildPhi(resTy, "ew.phi");
+        nint[] vals = new nint[2];
+        nint[] bbs = new nint[2];
+        vals[0] = this.ctx.ConstInt(resTy, 0UL, false);
+        bbs[0] = lenFromBb;
+        vals[1] = matchRes;
+        bbs[1] = cmpFromBb;
+        this.builder.AddIncoming(phi, vals, bbs);
+        nint outVal = isBoolDst ? phi : this.CoerceValue(phi, this.mir.Types.TypeI64, dstTid);
+        this.StoreLocalRaw(dstLocal, outVal, dstTid);
+        return true;
+    }
+
     private bool TryEmitFastStrStartsWith(int dstLocal, FuncDeclInfo decl, int argStart, int argLen) {
         if (dstLocal < 0 || argLen != 2 || this.mapper.ObfuscateStrings || !this.IsStrStartsWithStringTarget(decl)) {
             return false;
@@ -655,7 +1285,7 @@ public partial class MirCodegen {
         string lit = null;
         if (!this.TryFindSingleConstStringLit(pLoc, out lit)) { return false; }
         int byteLen = lit.Length;
-        if (byteLen > 8) { return false; }
+        if (byteLen > 32) { return false; }
         for (int k = 0; k < byteLen; k = k + 1) {
             if ((lit[k] & 255) == 0) { return false; }
         }
@@ -670,17 +1300,11 @@ public partial class MirCodegen {
             return true;
         }
         nint sPtr = this.LoadLocal(sLoc);
-        nint fromBb = this.builder.GetInsertBlock();
-        nint lenBb = this.mod.AppendBasicBlock(this.curLlvmFn, "sw.len");
+        nint slen = this.EmitStrLenCall(sPtr, "sw.slen");
+        nint lenFromBb = this.builder.GetInsertBlock();
         nint cmpBb = this.mod.AppendBasicBlock(this.curLlvmFn, "sw.cmp");
         nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "sw.done");
 
-        nint nn = this.builder.BuildICmp(LlvmIntPredicate.Ne, sPtr, this.ctx.ConstPointerNull(this.ctx.PtrType()), "sw.nn");
-        this.builder.BuildCondBr(nn, lenBb, doneBb);
-
-        this.builder.PositionAtEnd(lenBb);
-        nint slen = this.EmitStrLenCall(sPtr, "sw.slen");
-        nint lenFromBb = this.builder.GetInsertBlock();
         nint enough = this.builder.BuildICmp(LlvmIntPredicate.Uge, slen, this.ctx.ConstInt(i64Ty, (ulong)byteLen, false), "sw.uge");
         this.builder.BuildCondBr(enough, cmpBb, doneBb);
 
@@ -692,14 +1316,12 @@ public partial class MirCodegen {
 
         this.builder.PositionAtEnd(doneBb);
         nint phi = this.builder.BuildPhi(resTy, "sw.phi");
-        nint[] vals = new nint[3];
-        nint[] bbs = new nint[3];
+        nint[] vals = new nint[2];
+        nint[] bbs = new nint[2];
         vals[0] = this.ctx.ConstInt(resTy, 0UL, false);
-        bbs[0] = fromBb;
-        vals[1] = this.ctx.ConstInt(resTy, 0UL, false);
-        bbs[1] = lenFromBb;
-        vals[2] = matchRes;
-        bbs[2] = cmpFromBb;
+        bbs[0] = lenFromBb;
+        vals[1] = matchRes;
+        bbs[1] = cmpFromBb;
         this.builder.AddIncoming(phi, vals, bbs);
         nint outVal = isBoolDst ? phi : this.CoerceValue(phi, this.mir.Types.TypeI64, dstTid);
         this.StoreLocalRaw(dstLocal, outVal, dstTid);

@@ -6,7 +6,7 @@ namespace System.Collections.Concurrent;
 
 // 工业级分段锁并发字典（Striped-Lock ConcurrentDictionary）。
 // 通过多分片锁（Lock Striping）隔离并发热点，读写操作按键哈希仅锁对应条带，
-// 配合内联 TTAS 原子自旋锁、缓存行填充与单次哈希探测消除 FFI 锁及重复查表开销。
+// 配合内联 TTAS 原子自旋锁、ArrRef 零 ARC 条带借用、缓存行填充与单次哈希探测消除 FFI 锁及重复查表开销。
 [ThreadSafe]
 public class ConcurrentDictionary<TKey, TValue> : IDisposable {
     public ConcurrentStripe<TKey, TValue>[] stripes;
@@ -46,17 +46,15 @@ public class ConcurrentDictionary<TKey, TValue> : IDisposable {
     }
 
     public void Dispose() {
-        ConcurrentStripe<TKey, TValue>[] s = null;
         lock (this) {
             if (this.disposed || this.stripes == null) { return; }
             this.disposed = true;
-            s = this.stripes;
-            this.stripes = null;
         }
-        for (int i = 0; i < s.Length; i = i + 1) {
-            if (s[i] != null) {
-                s[i].Dispose();
-                s[i] = null;
+        int n = this.stripeCount;
+        for (int i = 0; i < n; i = i + 1) {
+            ConcurrentStripe<TKey, TValue> st = this.stripes[i];
+            if (st != null) {
+                st.Dispose();
             }
         }
     }
@@ -75,21 +73,6 @@ public class ConcurrentDictionary<TKey, TValue> : IDisposable {
             ConcurrentDictionary<TKey, TValue>.ThrowDisposed();
         }
         return s;
-    }
-
-    [AlwaysInline]
-    private ConcurrentStripe<TKey, TValue> AcquireStripe(TKey key) {
-        ConcurrentStripe<TKey, TValue>[] s = this.SnapshotStripes();
-        ConcurrentStripe<TKey, TValue> stripe = s[this.GetStripeIndex(key)];
-        if (stripe == null || stripe.disposed) {
-            ConcurrentDictionary<TKey, TValue>.ThrowDisposed();
-        }
-        stripe.RawLock();
-        if (this.disposed || stripe.disposed || stripe.map == null) {
-            stripe.Unlock();
-            ConcurrentDictionary<TKey, TValue>.ThrowDisposed();
-        }
-        return stripe;
     }
 
     private void LockStripes(ConcurrentStripe<TKey, TValue>[] s) {
@@ -122,69 +105,66 @@ public class ConcurrentDictionary<TKey, TValue> : IDisposable {
     // 尝试添加键值对（单次哈希探测）。若键已存在则返回 false，不覆盖旧值。
     [AlwaysInline]
     public bool TryAdd(TKey key, TValue value) {
-        ConcurrentStripe<TKey, TValue> stripe = this.AcquireStripe(key);
-        try {
-            return stripe.map.TryAdd(key, value);
-        } finally {
-            stripe.Unlock();
-        }
+        if (this.disposed) { ConcurrentDictionary<TKey, TValue>.ThrowDisposed(); }
+        int idx = this.GetStripeIndex(key);
+#if ZAN_SPAN_BYTE_PTR
+        ref ConcurrentStripe<TKey, TValue> st = ref ZanCoreRt.ArrRef<ConcurrentStripe<TKey, TValue>>(this.stripes, idx);
+        return st.TryAddItem(key, value);
+#else
+        return this.stripes[idx].TryAddItem(key, value);
+#endif
     }
 
     // 尝试获取指定键对应的值。
     [AlwaysInline]
     public bool TryGetValue(TKey key, out TValue value) {
-        ConcurrentStripe<TKey, TValue> stripe = this.AcquireStripe(key);
-        try {
-            return stripe.map.TryGetValue(key, out value);
-        } finally {
-            stripe.Unlock();
-        }
+        if (this.disposed) { ConcurrentDictionary<TKey, TValue>.ThrowDisposed(); }
+        int idx = this.GetStripeIndex(key);
+#if ZAN_SPAN_BYTE_PTR
+        ref ConcurrentStripe<TKey, TValue> st = ref ZanCoreRt.ArrRef<ConcurrentStripe<TKey, TValue>>(this.stripes, idx);
+        return st.TryGet(key, out value);
+#else
+        return this.stripes[idx].TryGet(key, out value);
+#endif
     }
 
     // 尝试移除指定键并输出旧值（单次哈希探测）。
     [AlwaysInline]
     public bool TryRemove(TKey key, out TValue value) {
-        ConcurrentStripe<TKey, TValue> stripe = this.AcquireStripe(key);
-        try {
+        if (this.disposed) { ConcurrentDictionary<TKey, TValue>.ThrowDisposed(); }
+        int idx = this.GetStripeIndex(key);
 #if ZAN_SPAN_BYTE_PTR
-            return stripe.map.Remove(key, out value);
+        ref ConcurrentStripe<TKey, TValue> st = ref ZanCoreRt.ArrRef<ConcurrentStripe<TKey, TValue>>(this.stripes, idx);
+        return st.TryRemoveItem(key, out value);
 #else
-            bool ok = stripe.map.TryGetValue(key, out value);
-            if (ok) {
-                stripe.map.Remove(key);
-            }
-            return ok;
+        return this.stripes[idx].TryRemoveItem(key, out value);
 #endif
-        } finally {
-            stripe.Unlock();
-        }
     }
 
     // 判断是否包含指定键。
     [AlwaysInline]
     public bool ContainsKey(TKey key) {
-        ConcurrentStripe<TKey, TValue> stripe = this.AcquireStripe(key);
-        try {
-            return stripe.map.ContainsKey(key);
-        } finally {
-            stripe.Unlock();
-        }
+        if (this.disposed) { ConcurrentDictionary<TKey, TValue>.ThrowDisposed(); }
+        int idx = this.GetStripeIndex(key);
+#if ZAN_SPAN_BYTE_PTR
+        ref ConcurrentStripe<TKey, TValue> st = ref ZanCoreRt.ArrRef<ConcurrentStripe<TKey, TValue>>(this.stripes, idx);
+        return st.Contains(key);
+#else
+        return this.stripes[idx].Contains(key);
+#endif
     }
 
-    // 若键不存在则插入，最终返回现有或新插入的值。
+    // 若键不存在则插入，最终返回现有或新插入的值（命中时仅单次查表）。
     [AlwaysInline]
     public TValue GetOrAdd(TKey key, TValue value) {
-        ConcurrentStripe<TKey, TValue> stripe = this.AcquireStripe(key);
-        try {
-            if (stripe.map.TryAdd(key, value)) {
-                return value;
-            }
-            TValue existing;
-            stripe.map.TryGetValue(key, out existing);
-            return existing;
-        } finally {
-            stripe.Unlock();
-        }
+        if (this.disposed) { ConcurrentDictionary<TKey, TValue>.ThrowDisposed(); }
+        int idx = this.GetStripeIndex(key);
+#if ZAN_SPAN_BYTE_PTR
+        ref ConcurrentStripe<TKey, TValue> st = ref ZanCoreRt.ArrRef<ConcurrentStripe<TKey, TValue>>(this.stripes, idx);
+        return st.GetOrAddItem(key, value);
+#else
+        return this.stripes[idx].GetOrAddItem(key, value);
+#endif
     }
 
     // 索引用法支持：读取或更新键值
@@ -200,12 +180,14 @@ public class ConcurrentDictionary<TKey, TValue> : IDisposable {
         }
         [AlwaysInline]
         set {
-            ConcurrentStripe<TKey, TValue> stripe = this.AcquireStripe(key);
-            try {
-                stripe.map[key] = value;
-            } finally {
-                stripe.Unlock();
-            }
+            if (this.disposed) { ConcurrentDictionary<TKey, TValue>.ThrowDisposed(); }
+            int idx = this.GetStripeIndex(key);
+#if ZAN_SPAN_BYTE_PTR
+            ref ConcurrentStripe<TKey, TValue> st = ref ZanCoreRt.ArrRef<ConcurrentStripe<TKey, TValue>>(this.stripes, idx);
+            st.SetItem(key, value);
+#else
+            this.stripes[idx].SetItem(key, value);
+#endif
         }
     }
 

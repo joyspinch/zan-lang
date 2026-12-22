@@ -13,6 +13,7 @@ public class RingBuffer<T> {
     public int mask;
     private T defaultVal;
     private int head;
+    private int tailCache;
     private long pad0;
     private long pad1;
     private long pad2;
@@ -21,6 +22,7 @@ public class RingBuffer<T> {
     private long pad5;
     private long pad6;
     private int tail;
+    private int headCache;
 
     public RingBuffer(int capacity) {
         int cap = 2;
@@ -33,6 +35,8 @@ public class RingBuffer<T> {
         this.mask = cap - 1;
         this.buffer = new T[cap];
         this.defaultVal = ZanCoreRt.ArrAt<T>(this.buffer, 0);
+        this.tailCache = 0;
+        this.headCache = 0;
         this.pad0 = 0L; this.pad1 = 0L; this.pad2 = 0L; this.pad3 = 0L;
         this.pad4 = 0L; this.pad5 = 0L; this.pad6 = 0L;
         Atomic.Store(ref this.head, 0, MemoryOrder.Release);
@@ -77,28 +81,36 @@ public class RingBuffer<T> {
         get { return this.Count == this.mask; }
     }
 
-    // 尝试写入一项。若缓冲区已满返回 false，不产生阻塞。
+    // 尝试写入一项。采用 SPSC 影子读游标缓存，仅在疑似满容时跨缓存行 Acquire 刷新 head。
     [AlwaysInline]
     public bool TryWrite(T item) {
         int m = this.mask;
         int t = Atomic.Load(ref this.tail, MemoryOrder.Relaxed) & m;
         int nextTail = (t + 1) & m;
-        if (nextTail == Atomic.Load(ref this.head, MemoryOrder.Acquire)) {
-            return false;
+        if (nextTail == this.headCache) {
+            int h = Atomic.Load(ref this.head, MemoryOrder.Acquire) & m;
+            this.headCache = h;
+            if (nextTail == h) {
+                return false;
+            }
         }
         ZanCoreRt.ArrSet<T>(this.buffer, t, item);
         Atomic.Store(ref this.tail, nextTail, MemoryOrder.Release);
         return true;
     }
 
-    // 尝试读取一项。若缓冲区为空返回 false。
+    // 尝试读取一项。采用 SPSC 影子写游标缓存，仅在疑似空容时跨缓存行 Acquire 刷新 tail。
     [AlwaysInline]
     public bool TryRead(out T item) {
         int m = this.mask;
         int h = Atomic.Load(ref this.head, MemoryOrder.Relaxed) & m;
-        if (h == Atomic.Load(ref this.tail, MemoryOrder.Acquire)) {
-            item = this.defaultVal;
-            return false;
+        if (h == this.tailCache) {
+            int t = Atomic.Load(ref this.tail, MemoryOrder.Acquire) & m;
+            this.tailCache = t;
+            if (h == t) {
+                item = this.defaultVal;
+                return false;
+            }
         }
         T[] buf = this.buffer;
         T val = ZanCoreRt.ArrAt<T>(buf, h);
@@ -111,10 +123,15 @@ public class RingBuffer<T> {
     // 查看队首元素但不弹出
     [AlwaysInline]
     public bool TryPeek(out T item) {
-        int h = Atomic.Load(ref this.head, MemoryOrder.Relaxed) & this.mask;
-        if (h == Atomic.Load(ref this.tail, MemoryOrder.Acquire)) {
-            item = this.defaultVal;
-            return false;
+        int m = this.mask;
+        int h = Atomic.Load(ref this.head, MemoryOrder.Relaxed) & m;
+        if (h == this.tailCache) {
+            int t = Atomic.Load(ref this.tail, MemoryOrder.Acquire) & m;
+            this.tailCache = t;
+            if (h == t) {
+                item = this.defaultVal;
+                return false;
+            }
         }
         item = ZanCoreRt.ArrAt<T>(this.buffer, h);
         return true;
@@ -127,10 +144,14 @@ public class RingBuffer<T> {
             return 0;
         }
         int m = this.mask;
-        int h = Atomic.Load(ref this.head, MemoryOrder.Acquire);
         int t = Atomic.Load(ref this.tail, MemoryOrder.Relaxed) & m;
-        int used = (t - h) & m;
-        int available = m - used;
+        int h = this.headCache;
+        int available = m - ((t - h) & m);
+        if (available < count) {
+            h = Atomic.Load(ref this.head, MemoryOrder.Acquire) & m;
+            this.headCache = h;
+            available = m - ((t - h) & m);
+        }
         int toWrite = count < available ? count : available;
         if (toWrite <= 0) { return 0; }
 
@@ -154,8 +175,13 @@ public class RingBuffer<T> {
         }
         int m = this.mask;
         int h = Atomic.Load(ref this.head, MemoryOrder.Relaxed) & m;
-        int t = Atomic.Load(ref this.tail, MemoryOrder.Acquire);
+        int t = this.tailCache;
         int available = (t - h) & m;
+        if (available < count) {
+            t = Atomic.Load(ref this.tail, MemoryOrder.Acquire) & m;
+            this.tailCache = t;
+            available = (t - h) & m;
+        }
         int toRead = count < available ? count : available;
         if (toRead <= 0) { return 0; }
 
@@ -180,6 +206,7 @@ public class RingBuffer<T> {
         int m = this.mask;
         int h = Atomic.Load(ref this.head, MemoryOrder.Relaxed) & m;
         int t = Atomic.Load(ref this.tail, MemoryOrder.Acquire) & m;
+        this.tailCache = t;
         if (h == t) { return; }
         T[] buf = this.buffer;
         if (h < t) {

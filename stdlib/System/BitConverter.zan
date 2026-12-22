@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Interop;
+using System.Runtime.Intrinsics;
 using System.Text;
 
 namespace System;
@@ -8,10 +9,10 @@ namespace System;
 // 基础数据类型与字节数组/Span 相互转换的标准实用工具类。
 public class BitConverter {
     private static ushort[] s_hexPairsUpper = null;
+    private static nint s_hexPairsUpperPtr = (nint)0;
 
-    private static ushort[] GetHexPairsUpper() {
-        ushort[] t = BitConverter.s_hexPairsUpper;
-        if (t != null) { return t; }
+    [NoInline]
+    private static nint InitHexPairsUpperSlow() {
         ushort[] arr = new ushort[256];
         for (int b = 0; b < 256; b = b + 1) {
             int hi = (b >> 4) & 15;
@@ -21,7 +22,15 @@ public class BitConverter {
             arr[b] = (ushort)(c0 | (c1 << 8));
         }
         BitConverter.s_hexPairsUpper = arr;
-        return arr;
+        nint p = (nint)arr;
+        BitConverter.s_hexPairsUpperPtr = p;
+        return p;
+    }
+
+    [AlwaysInline]
+    private static nint GetHexPairsUpperPtr() {
+        nint p = BitConverter.s_hexPairsUpperPtr;
+        return p != (nint)0 ? p : BitConverter.InitHexPairsUpperSlow();
     }
 
     [NoInline]
@@ -272,11 +281,13 @@ public class BitConverter {
 
     // ---- 字节数组格式化为十六进制文本 (ToString，256 项双字节 LUT + 单次分配) ----
 
+    [AlwaysInline]
     public static string ToString(byte[] value) {
         if (value == null) { BitConverter.ThrowNullValue(); }
         return BitConverter.ToString(value, 0, value.Length);
     }
 
+    [AlwaysInline]
     public static string ToString(byte[] value, int startIndex) {
         if (value == null) { BitConverter.ThrowNullValue(); }
         if (startIndex < 0 || startIndex > value.Length) { BitConverter.ThrowStartIndex(); }
@@ -293,7 +304,7 @@ public class BitConverter {
         long outLenL = (long)length * 3L - 1L;
         if (outLenL > 2147483591L) { BitConverter.ThrowLength(); }
         int outLen = (int)outLenL;
-        nint lut = (nint)BitConverter.GetHexPairsUpper();
+        nint lut = BitConverter.GetHexPairsUpperPtr();
         nint src = (nint)value + (nint)startIndex;
 #if ZAN_SPAN_BYTE_PTR
         string res = ZanCoreRt.StrAlloc(outLen);
@@ -302,13 +313,53 @@ public class BitConverter {
         byte[] buf = new byte[outLen];
         nint dst = (nint)buf;
 #endif
-        NativeMemory.WriteUnaligned<ushort>(dst, NativeMemory.At<ushort>(lut, (long)NativeMemory.At<byte>(src, 0L)));
-        int di = 2;
-        for (int i = 1; i < length; i = i + 1) {
-            NativeMemory.At<byte>(dst, (long)di) = (byte)45; // '-'
+        int i = 0;
+        int di = 0;
+#if !BIG_ENDIAN && !ZAN_NO_SIMD_INTRINSICS
+        if (length >= 9) {
+            Vector128 hexTbl = Vector128.Create(0x3736353433323130L, 0x4645444342413938L);
+            Vector128 shuf0 = Vector128.Create(0x0A02000901000800L, 0x05000C04000B0300L);
+            Vector128 keep0 = Vector128.Create(unchecked((long)0xFFFF00FFFF00FFFFUL), unchecked((long)0xFF00FFFF00FFFF00UL));
+            Vector128 dash0 = Vector128.Create(0x00002D00002D0000L, 0x002D00002D00002DL);
+            Vector128 shuf1 = Vector128.Create(0x000F07000E06000DL, 0L);
+            while (i + 8 < length) {
+                ulong v8 = NativeMemory.ReadUnaligned<ulong>(src + (nint)i);
+                ulong hiNib = (v8 >> 4) & 0x0F0F0F0F0F0F0F0FUL;
+                ulong loNib = v8 & 0x0F0F0F0F0F0F0F0FUL;
+                Vector128 chars = Vector128.Shuffle(hexTbl, Vector128.Create((long)hiNib, (long)loNib));
+                Vector128 out0 = Vector128.Or(Vector128.And(Vector128.Shuffle(chars, shuf0), keep0), dash0);
+                Vector128.Store(dst + (nint)di, out0);
+                ulong out1 = ((ulong)Vector128.Shuffle(chars, shuf1).Low & 0x00FFFF00FFFF00FFUL) | 0x2D00002D00002D00UL;
+                NativeMemory.WriteUnaligned<ulong>(dst + (nint)(di + 16), out1);
+                i = i + 8;
+                di = di + 24;
+            }
+        }
+#endif
+#if !BIG_ENDIAN
+        while (i + 4 < length) {
+            uint w = NativeMemory.ReadUnaligned<uint>(src + (nint)i);
+            ushort p0 = NativeMemory.At<ushort>(lut, (long)(w & 255U));
+            ushort p1 = NativeMemory.At<ushort>(lut, (long)((w >> 8) & 255U));
+            ushort p2 = NativeMemory.At<ushort>(lut, (long)((w >> 16) & 255U));
+            ushort p3 = NativeMemory.At<ushort>(lut, (long)(w >> 24));
+            ulong lo8 = (ulong)p0 | (0x2DUL << 16) | ((ulong)p1 << 24) | (0x2DUL << 40) | ((ulong)p2 << 48);
+            uint hi4 = 0x2DU | ((uint)p3 << 8) | (0x2DU << 24);
+            NativeMemory.WriteUnaligned<ulong>(dst + (nint)di, lo8);
+            NativeMemory.WriteUnaligned<uint>(dst + (nint)(di + 8), hi4);
+            i = i + 4;
+            di = di + 12;
+        }
+#endif
+        NativeMemory.WriteUnaligned<ushort>(dst + (nint)di, NativeMemory.At<ushort>(lut, (long)NativeMemory.At<byte>(src, (long)i)));
+        di = di + 2;
+        i = i + 1;
+        while (i < length) {
+            NativeMemory.At<byte>(dst, (long)di) = (byte)45;
             ushort pair = NativeMemory.At<ushort>(lut, (long)NativeMemory.At<byte>(src, (long)i));
             NativeMemory.WriteUnaligned<ushort>(dst + (nint)(di + 1), pair);
             di = di + 3;
+            i = i + 1;
         }
 #if ZAN_SPAN_BYTE_PTR
         return res;

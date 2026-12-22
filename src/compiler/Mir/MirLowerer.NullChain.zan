@@ -23,6 +23,8 @@ public partial class MirLowerer {
     // Statement-temp lists saved at each key, restored (flushed) by the root
     // on the non-null path, where those temps were defined.
     private List<List<int>> nullChainSaved;
+    // Saved-depth watermark stack for nested chains.
+    private List<int> nullChainBaseDepths;
 
     private static bool IsNullChainKind(AstKind k) {
         return k == AstKind.MemberAccess || k == AstKind.Call || k == AstKind.IndexAccess;
@@ -59,9 +61,24 @@ public partial class MirLowerer {
         return !(ti.Kind == TypeKind.Nullable && this.Sema.Types.IsValueType(ti.ElemTypeId));
     }
 
+    // Zero-allocation pre-check: returns true iff CollectNullChainSpine(rootId) will find at least one key.
+    private bool HasQualifyingNullChainKey(int rootId) {
+        int cur = this.NullChainRecv(rootId);
+        while (cur >= 0) {
+            AstNode c = this.Arena.GetNode(cur);
+            if (!MirLowerer.IsNullChainKind(c.Kind)) { return false; }
+            if (this.IsNullChainKeyNode(cur)) {
+                return this.NullChainKeyQualifies(cur);
+            }
+            cur = this.NullChainRecv(cur);
+        }
+        return false;
+    }
+
     // Spine nodes strictly below <paramref name="rootId"/> down to (and
     // including) the deepest qualifying key; empty when the spine has no key.
     private List<int> CollectNullChainSpine(int rootId) {
+        if (!this.HasQualifyingNullChainKey(rootId)) { return null; }
         List<int> spine = new List<int>();
         int lastKey = -1;
         int cur = this.NullChainRecv(rootId);
@@ -85,16 +102,56 @@ public partial class MirLowerer {
     private bool IsNullChainRoot(int nodeId, out List<int> spine) {
         spine = null;
         if (this.nullChainInner != null && this.nullChainInner.Contains(nodeId)) { return false; }
+        if (!this.HasQualifyingNullChainKey(nodeId)) { return false; }
         spine = this.CollectNullChainSpine(nodeId);
         return spine != null;
     }
 
-    private int LowerNullChainRoot(int nodeId, int exprType, List<int> spine, SourceSpan span) {
+    private void EnsureNullChainState() {
         if (this.nullChainKeyExit == null) {
             this.nullChainKeyExit = new Dictionary<int, int>();
             this.nullChainInner = new HashSet<int>();
             this.nullChainSaved = new List<List<int>>();
+            this.nullChainBaseDepths = new List<int>();
         }
+    }
+
+    private bool HasActiveNullChainTemps(int savedBase) {
+        if (this.nullChainSaved == null || this.nullChainSaved.Count <= savedBase) {
+            return false;
+        }
+        if (this.stmtOwnedTemps.Count > 0) { return true; }
+        for (int i = this.nullChainSaved.Count - 1; i > savedBase; i = i - 1) {
+            if (this.nullChainSaved[i].Count > 0) { return true; }
+        }
+        return false;
+    }
+
+    private void EmitActiveNullChainTempReleases(int savedBase, SourceSpan span) {
+        if (this.nullChainSaved == null || this.nullChainSaved.Count <= savedBase) {
+            return;
+        }
+        for (int i = this.stmtOwnedTemps.Count - 1; i >= 0; i = i - 1) {
+            int lid = this.stmtOwnedTemps[i];
+            MirLocal loc = this.curFunc.Locals[lid];
+            if (loc.NeedsArc) {
+                this.Emit(MirInst.MakeArcOp(MirOp.Release, lid, loc.TypeId, span));
+            }
+        }
+        for (int s = this.nullChainSaved.Count - 1; s > savedBase; s = s - 1) {
+            List<int> list = this.nullChainSaved[s];
+            for (int i = list.Count - 1; i >= 0; i = i - 1) {
+                int lid = list[i];
+                MirLocal loc = this.curFunc.Locals[lid];
+                if (loc.NeedsArc) {
+                    this.Emit(MirInst.MakeArcOp(MirOp.Release, lid, loc.TypeId, span));
+                }
+            }
+        }
+    }
+
+    private int LowerNullChainRoot(int nodeId, int exprType, List<int> spine, SourceSpan span) {
+        this.EnsureNullChainState();
         bool isVoid = exprType == this.Sema.Types.TypeVoid;
         bool needsArc = !isVoid && this.NeedsArcType(exprType);
         int resLocal = -1;
@@ -109,6 +166,7 @@ public partial class MirLowerer {
             if (this.IsNullChainKeyNode(spine[i])) { this.nullChainKeyExit[spine[i]] = exitBB; }
         }
         int savedDepth = this.nullChainSaved.Count;
+        this.nullChainBaseDepths.Add(savedDepth);
 
         int v = this.LowerExpr(nodeId);
 
@@ -131,12 +189,272 @@ public partial class MirLowerer {
             }
         }
 
+        this.nullChainBaseDepths.RemoveAt(this.nullChainBaseDepths.Count - 1);
         this.nullChainInner.Remove(nodeId);
         for (int i = 0; i < spine.Count; i = i + 1) {
             this.nullChainInner.Remove(spine[i]);
             this.nullChainKeyExit.Remove(spine[i]);
         }
         this.SwitchToBlock(exitBB);
+        if (needsArc) {
+            this.TrackOwnedTemp(resLocal);
+        }
+        return resLocal;
+    }
+
+    private bool CanFuseNullCoalesceTail(int lhsNodeId) {
+        AstNode ln = this.Arena.GetNode(lhsNodeId);
+        if (ln.Kind == AstKind.MemberAccess) {
+            if (ln.A < 0) { return false; }
+            int memSymId = this.Sema.GetNodeSymbol(lhsNodeId);
+            if (memSymId > 0) {
+                Symbol ms = this.Sema.Symbols.GetSymbol(memSymId);
+                if ((ms.Kind != SymbolKind.Field && ms.Kind != SymbolKind.Property) ||
+                    ms.IsStatic() || (ms.Flags & AstFlags.Weak()) != 0) {
+                    return false;
+                }
+                int rType = this.Sema.Types.UnwrapNullable(this.RecvTypeSubst(ln.A));
+                int rawTy = ms.TypeId;
+                if (rType > 0 && ms.ParentSymId > 0) {
+                    int ownerGen = MirGenericBuilder.ResolveAncestorTypeForOwner(this.Arena, this.Sema, this.Interner, rType, ms.ParentSymId);
+                    if (ownerGen > 0 && this.Sema.Types.GetType(ownerGen).Kind == TypeKind.GenericInst) {
+                        SemaType ogTi = this.Sema.Types.GetType(ownerGen);
+                        if (ogTi.SymId > 0) {
+                            rawTy = this.Sema.Types.SubstituteType(rawTy, this.Sema.Symbols.GetTypeParamList(ogTi.SymId), this.Sema.Types.GetTypeArgs(ownerGen));
+                        }
+                    }
+                }
+                rawTy = this.SubstType(rawTy);
+                if (rawTy <= 0) { return false; }
+                SemaType rti = this.Sema.Types.GetType(rawTy);
+                if (rti.Kind == TypeKind.TypeParam || rti.Kind == TypeKind.Ref) { return false; }
+                return !(rti.Kind == TypeKind.Nullable && this.Sema.Types.IsValueType(rti.ElemTypeId));
+            }
+            if (ln.NameId > 0 && this.Interner != null && this.Interner.Get(ln.NameId) == "Length") {
+                int rType = this.Sema.Types.UnwrapNullable(this.RecvTypeSubst(ln.A));
+                if (rType > 0) {
+                    TypeKind rk = this.Sema.Types.GetType(rType).Kind;
+                    return rk == TypeKind.String || rk == TypeKind.Array;
+                }
+            }
+            return false;
+        }
+        if (ln.Kind == AstKind.Call) {
+            if (ln.A < 0 || this.Arena.GetNode(ln.A).Kind != AstKind.MemberAccess) { return false; }
+            int callSymId = this.Sema.GetNodeSymbol(lhsNodeId);
+            if (callSymId <= 0 || this.Sema.Symbols.GetTypeParamCount(callSymId) > 0) { return false; }
+            Symbol cs = this.Sema.Symbols.GetSymbol(callSymId);
+            if (cs.Kind != SymbolKind.Method || cs.IsStatic() || (cs.Flags & AstFlags.Async()) != 0) { return false; }
+            AstNode mem = this.Arena.GetNode(ln.A);
+            int rType = this.Sema.Types.UnwrapNullable(this.RecvTypeSubst(mem.A));
+            int rawRet = this.ExtractFuncRetType(cs.TypeId);
+            if (rType > 0 && cs.ParentSymId > 0) {
+                int ownerGen = MirGenericBuilder.ResolveAncestorTypeForOwner(this.Arena, this.Sema, this.Interner, rType, cs.ParentSymId);
+                if (ownerGen > 0 && this.Sema.Types.GetType(ownerGen).Kind == TypeKind.GenericInst) {
+                    SemaType ogTi = this.Sema.Types.GetType(ownerGen);
+                    if (ogTi.SymId > 0) {
+                        rawRet = this.Sema.Types.SubstituteType(rawRet, this.Sema.Symbols.GetTypeParamList(ogTi.SymId), this.Sema.Types.GetTypeArgs(ownerGen));
+                    }
+                }
+            }
+            rawRet = this.SubstType(rawRet);
+            if (rawRet <= 0 || rawRet == this.Sema.Types.TypeVoid) { return false; }
+            SemaType rti = this.Sema.Types.GetType(rawRet);
+            if (rti.Kind == TypeKind.Ref || rti.Kind == TypeKind.TypeParam) { return false; }
+            return !(rti.Kind == TypeKind.Nullable && this.Sema.Types.IsValueType(rti.ElemTypeId));
+        }
+        if (ln.Kind == AstKind.IndexAccess) {
+            if (this.Sema.GetNodeSymbol(lhsNodeId) > 0 || ln.ListLen != 1 || ln.A < 0) { return false; }
+            int arrTy = this.Sema.Types.UnwrapNullable(this.RecvTypeSubst(ln.A));
+            if (arrTy <= 0) { return false; }
+            SemaType ati = this.Sema.Types.GetType(arrTy);
+            if (ati.Kind != TypeKind.Array || ati.Rank > 1 || ati.ElemTypeId <= 0) { return false; }
+            SemaType eti = this.Sema.Types.GetType(ati.ElemTypeId);
+            return !(eti.Kind == TypeKind.Nullable && this.Sema.Types.IsValueType(eti.ElemTypeId));
+        }
+        return false;
+    }
+
+    // Fuses `(a?.M) ?? rhs`, `(a?.B?.M) ?? rhs`, `(a?.Call(...)) ?? rhs`, `(a?[i]) ?? rhs`
+    // directly into a single fallback/merge diamond without materializing an intermediate
+    // Nullable<T> struct or executing a redundant HasValue unpack branch.
+    private int TryLowerFusedNullCondCoalesce(int lhsNodeId, int rhsNodeId, int exprType, SourceSpan span) {
+        if (lhsNodeId < 0 || rhsNodeId < 0 || exprType <= 0 || exprType == this.Sema.Types.TypeVoid || this.InGctxContext()) {
+            return -1;
+        }
+        AstNode ln = this.Arena.GetNode(lhsNodeId);
+        if (!MirLowerer.IsNullChainKind(ln.Kind)) { return -1; }
+        if (this.nullChainInner != null && this.nullChainInner.Contains(lhsNodeId)) { return -1; }
+        bool rootIsKey = this.IsNullChainKeyNode(lhsNodeId);
+        bool hasSpineKey = this.HasQualifyingNullChainKey(lhsNodeId);
+        if (!rootIsKey && !hasSpineKey) { return -1; }
+        if (!this.CanFuseNullCoalesceTail(lhsNodeId)) { return -1; }
+
+        List<int> spine = hasSpineKey ? this.CollectNullChainSpine(lhsNodeId) : null;
+        if (hasSpineKey && spine == null) { return -1; }
+
+        this.EnsureNullChainState();
+        int resLocal = this.AllocTemp(exprType, span);
+        bool needsArc = this.NeedsArcType(exprType);
+        int fallbackBB = this.curFunc.AddBlock();
+        int mergeBB = this.curFunc.AddBlock();
+
+        this.nullChainInner.Add(lhsNodeId);
+        if (rootIsKey) {
+            this.nullChainKeyExit[lhsNodeId] = fallbackBB;
+        }
+        if (spine != null) {
+            for (int i = 0; i < spine.Count; i = i + 1) {
+                this.nullChainInner.Add(spine[i]);
+                if (this.IsNullChainKeyNode(spine[i])) {
+                    this.nullChainKeyExit[spine[i]] = fallbackBB;
+                }
+            }
+        }
+        int savedDepth = this.nullChainSaved.Count;
+        this.nullChainBaseDepths.Add(savedDepth);
+
+        int v = this.LowerExpr(lhsNodeId);
+
+        int lhsDeferBlk = -1;
+        bool lhsReachedMerge = false;
+        bool canDeferMergeRetain = needsArc && !this.IsDropStructType(exprType);
+
+        if (!this.IsCurTerminated() && v >= 0) {
+            int vType = this.curFunc.Locals[v].TypeId;
+            SemaType vTi = this.Sema.Types.GetType(vType);
+            bool vIsNonNullValue = this.Sema.Types.IsValueType(vType) && vTi.Kind != TypeKind.Ptr && vTi.Kind != TypeKind.Nullable;
+            if (vIsNonNullValue) {
+                if (vType == exprType) {
+                    this.Emit(MirInst.MakeCopy(resLocal, exprType, v, span));
+                    if (needsArc && !this.TryMoveOwnedTemp(v, exprType)) {
+                        if (canDeferMergeRetain && !this.HasActiveNullChainTemps(savedDepth)) {
+                            lhsDeferBlk = this.curBlockId;
+                        } else {
+                            this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, exprType, span));
+                        }
+                    }
+                } else {
+                    int convV = this.BoxIfNeeded(v, exprType, span);
+                    int convTy = this.curFunc.Locals[convV].TypeId;
+                    SemaType dstTi = this.Sema.Types.GetType(exprType);
+                    if (dstTi.Kind == TypeKind.Nullable && this.Sema.Types.IsValueType(dstTi.ElemTypeId) && convTy != exprType) {
+                        this.Emit(MirInst.MakeCast(resLocal, exprType, convV, span));
+                    } else {
+                        this.Emit(MirInst.MakeCopy(resLocal, exprType, convV, span));
+                        if (needsArc && !this.TryMoveOwnedTemp(convV, exprType)) {
+                            if (canDeferMergeRetain && !this.HasActiveNullChainTemps(savedDepth)) {
+                                lhsDeferBlk = this.curBlockId;
+                            } else {
+                                this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, exprType, span));
+                            }
+                        }
+                    }
+                }
+                while (this.nullChainSaved.Count > savedDepth) {
+                    List<int> saved = this.nullChainSaved[this.nullChainSaved.Count - 1];
+                    this.nullChainSaved.RemoveAt(this.nullChainSaved.Count - 1);
+                    this.RestoreStmtTemps(saved, span);
+                }
+                lhsReachedMerge = true;
+                this.Terminate(MirTerm.MakeGoto(mergeBB, span));
+            } else {
+                int vNonNull = this.EmitIsNonNullCheck(v, vType, span);
+                int keepBB = this.curFunc.AddBlock();
+                if (!this.HasActiveNullChainTemps(savedDepth)) {
+                    while (this.nullChainSaved.Count > savedDepth) {
+                        List<int> emptySaved = this.nullChainSaved[this.nullChainSaved.Count - 1];
+                        this.nullChainSaved.RemoveAt(this.nullChainSaved.Count - 1);
+                        this.PopSavedStmtTemps(emptySaved);
+                    }
+                    this.Terminate(MirTerm.MakeBranch(vNonNull, keepBB, fallbackBB, span));
+                    this.SwitchToBlock(keepBB);
+                    int convV = this.BoxIfNeeded(v, exprType, span);
+                    this.Emit(MirInst.MakeCopy(resLocal, exprType, convV, span));
+                    if (needsArc && !this.TryMoveOwnedTemp(convV, exprType)) {
+                        if (canDeferMergeRetain && this.stmtOwnedTemps.Count == 0) {
+                            lhsDeferBlk = keepBB;
+                        } else {
+                            this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, exprType, span));
+                        }
+                    }
+                    lhsReachedMerge = true;
+                    this.Terminate(MirTerm.MakeGoto(mergeBB, span));
+                } else {
+                    int nullCleanupBB = this.curFunc.AddBlock();
+                    this.Terminate(MirTerm.MakeBranch(vNonNull, keepBB, nullCleanupBB, span));
+                    this.SwitchToBlock(nullCleanupBB);
+                    this.EmitActiveNullChainTempReleases(savedDepth, span);
+                    this.Terminate(MirTerm.MakeGoto(fallbackBB, span));
+
+                    this.SwitchToBlock(keepBB);
+                    int convV = this.BoxIfNeeded(v, exprType, span);
+                    this.Emit(MirInst.MakeCopy(resLocal, exprType, convV, span));
+                    if (needsArc && !this.TryMoveOwnedTemp(convV, exprType)) {
+                        this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, exprType, span));
+                    }
+                    while (this.nullChainSaved.Count > savedDepth) {
+                        List<int> saved = this.nullChainSaved[this.nullChainSaved.Count - 1];
+                        this.nullChainSaved.RemoveAt(this.nullChainSaved.Count - 1);
+                        this.RestoreStmtTemps(saved, span);
+                    }
+                    lhsReachedMerge = true;
+                    this.Terminate(MirTerm.MakeGoto(mergeBB, span));
+                }
+            }
+        } else {
+            while (this.nullChainSaved.Count > savedDepth) {
+                List<int> dropped = this.nullChainSaved[this.nullChainSaved.Count - 1];
+                this.nullChainSaved.RemoveAt(this.nullChainSaved.Count - 1);
+                this.PopSavedStmtTemps(dropped);
+            }
+        }
+
+        this.nullChainBaseDepths.RemoveAt(this.nullChainBaseDepths.Count - 1);
+        this.nullChainInner.Remove(lhsNodeId);
+        if (rootIsKey) {
+            this.nullChainKeyExit.Remove(lhsNodeId);
+        }
+        if (spine != null) {
+            for (int i = 0; i < spine.Count; i = i + 1) {
+                this.nullChainInner.Remove(spine[i]);
+                this.nullChainKeyExit.Remove(spine[i]);
+            }
+        }
+
+        bool emitMergeRetain = false;
+        this.SwitchToBlock(fallbackBB);
+        List<int> savedRhs = this.SaveStmtTemps();
+        int rhs = this.BoxIfNeeded(this.LowerExpr(rhsNodeId), exprType, span);
+        if (!this.IsCurTerminated()) {
+            this.Emit(MirInst.MakeCopy(resLocal, exprType, rhs, span));
+            if (needsArc) {
+                if (this.TryMoveOwnedTemp(rhs, exprType)) {
+                    if (lhsDeferBlk >= 0) {
+                        this.curFunc.Blocks[lhsDeferBlk].AddInst(MirInst.MakeArcOp(MirOp.Retain, resLocal, exprType, span));
+                    }
+                } else if (lhsReachedMerge && lhsDeferBlk >= 0 && canDeferMergeRetain && this.stmtOwnedTemps.Count == 0) {
+                    emitMergeRetain = true;
+                } else {
+                    if (lhsDeferBlk >= 0) {
+                        this.curFunc.Blocks[lhsDeferBlk].AddInst(MirInst.MakeArcOp(MirOp.Retain, resLocal, exprType, span));
+                    }
+                    this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, exprType, span));
+                }
+            }
+            this.RestoreStmtTemps(savedRhs, span);
+            this.Terminate(MirTerm.MakeGoto(mergeBB, span));
+        } else {
+            if (lhsDeferBlk >= 0) {
+                emitMergeRetain = true;
+            }
+            this.PopSavedStmtTemps(savedRhs);
+        }
+
+        this.SwitchToBlock(mergeBB);
+        if (emitMergeRetain) {
+            this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, exprType, span));
+        }
         if (needsArc) {
             this.TrackOwnedTemp(resLocal);
         }
@@ -151,7 +469,18 @@ public partial class MirLowerer {
         if (this.nullChainKeyExit == null || !this.nullChainKeyExit.TryGetValue(nodeId, out exitBB)) { return false; }
         int isNonNull = this.EmitIsNonNullCheck(recvLocal, recvType, span);
         int nonNullBB = this.curFunc.AddBlock();
-        this.Terminate(MirTerm.MakeBranch(isNonNull, nonNullBB, exitBB, span));
+        int savedBase = (this.nullChainBaseDepths != null && this.nullChainBaseDepths.Count > 0)
+            ? this.nullChainBaseDepths[this.nullChainBaseDepths.Count - 1]
+            : 0;
+        if (this.HasActiveNullChainTemps(savedBase)) {
+            int cleanupBB = this.curFunc.AddBlock();
+            this.Terminate(MirTerm.MakeBranch(isNonNull, nonNullBB, cleanupBB, span));
+            this.SwitchToBlock(cleanupBB);
+            this.EmitActiveNullChainTempReleases(savedBase, span);
+            this.Terminate(MirTerm.MakeGoto(exitBB, span));
+        } else {
+            this.Terminate(MirTerm.MakeBranch(isNonNull, nonNullBB, exitBB, span));
+        }
         this.SwitchToBlock(nonNullBB);
         this.nullChainSaved.Add(this.SaveStmtTemps());
         return true;

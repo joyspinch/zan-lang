@@ -12,20 +12,55 @@ public class StreamWriter : IDisposable {
     int limit;
     string newline;
 
+    [AlwaysInline]
     public StreamWriter() {
         this.stream = null;
         this.owns = false;
-        this.rawBuf = new byte[16384];
+        this.rawBuf = new byte[2048];
         this.buffered = 0;
         this.limit = 8192;
         this.newline = "\n";
     }
 
     // 写入现有流（不由本 writer 关闭）。
+    [AlwaysInline]
     public static StreamWriter Wrap(Stream s) {
         StreamWriter w = new StreamWriter();
         w.stream = s;
         return w;
+    }
+
+    [AlwaysInline]
+    private static void CopyShortOrBulk(nint dst, nint src, int len) {
+        if (len <= 32) {
+            if (len >= 8) {
+                NativeMemory.WriteUnaligned<ulong>(dst, NativeMemory.ReadUnaligned<ulong>(src));
+                if (len > 16) {
+                    NativeMemory.WriteUnaligned<ulong>(dst + (nint)8, NativeMemory.ReadUnaligned<ulong>(src + (nint)8));
+                    if (len > 24) {
+                        NativeMemory.WriteUnaligned<ulong>(dst + (nint)16, NativeMemory.ReadUnaligned<ulong>(src + (nint)16));
+                    }
+                }
+                int tail = len - 8;
+                NativeMemory.WriteUnaligned<ulong>(dst + (nint)tail, NativeMemory.ReadUnaligned<ulong>(src + (nint)tail));
+                return;
+            }
+            if (len >= 4) {
+                int tail4 = len - 4;
+                NativeMemory.WriteUnaligned<uint>(dst, NativeMemory.ReadUnaligned<uint>(src));
+                NativeMemory.WriteUnaligned<uint>(dst + (nint)tail4, NativeMemory.ReadUnaligned<uint>(src + (nint)tail4));
+                return;
+            }
+            if (len > 0) {
+                NativeMemory.At<byte>(dst, 0L) = NativeMemory.At<byte>(src, 0L);
+                if (len > 1) {
+                    NativeMemory.At<byte>(dst, (long)(len - 1)) = NativeMemory.At<byte>(src, (long)(len - 1));
+                    if (len == 3) { NativeMemory.At<byte>(dst, 1L) = NativeMemory.At<byte>(src, 1L); }
+                }
+            }
+            return;
+        }
+        NativeMemory.Copy(dst, src, len);
     }
 
     // 创建或截断文件用于写入。
@@ -73,10 +108,13 @@ public class StreamWriter : IDisposable {
         }
     }
 
+    [NoInline]
     private void EnsureRawCapacity(int need) {
-        if (need <= this.rawBuf.Length) { return; }
-        int cap = this.rawBuf.Length * 2;
+        int oldLen = this.rawBuf.Length;
+        if (need <= oldLen) { return; }
+        int cap = oldLen > 0 ? oldLen * 2 : 2048;
         while (cap < need) { cap = cap * 2; }
+        if (oldLen > 0 && ZanCoreRt.ArrGrowUnique<byte>(ref this.rawBuf, cap)) { return; }
         byte[] bigger = new byte[cap];
         if (this.buffered > 0) {
             NativeMemory.Copy((nint)bigger, (nint)this.rawBuf, this.buffered);
@@ -84,19 +122,13 @@ public class StreamWriter : IDisposable {
         this.rawBuf = bigger;
     }
 
-    // 追加文本。
-    public StreamWriter Write(string text) {
-        if (this.stream == null || text == null) { return this; }
-        int tLen = text.Length;
-        if (tLen <= 0) { return this; }
+    [NoInline]
+    private StreamWriter WriteSlow(string text, int tLen) {
         int cur = this.buffered;
-        if (cur + tLen <= this.rawBuf.Length) {
-            NativeMemory.Copy((nint)this.rawBuf + (nint)cur, (nint)text, tLen);
-            int next = cur + tLen;
-            this.buffered = next;
-            if (next >= this.limit) {
-                this.DrainBuffer();
-            }
+        if (cur + tLen < this.limit) {
+            this.EnsureRawCapacity(cur + tLen);
+            StreamWriter.CopyShortOrBulk((nint)this.rawBuf + (nint)cur, (nint)text, tLen);
+            this.buffered = cur + tLen;
             return this;
         }
         this.DrainBuffer();
@@ -104,10 +136,29 @@ public class StreamWriter : IDisposable {
             this.stream.WriteFromAll((nint)text, tLen);
         } else {
             this.EnsureRawCapacity(tLen);
-            NativeMemory.Copy((nint)this.rawBuf, (nint)text, tLen);
+            StreamWriter.CopyShortOrBulk((nint)this.rawBuf, (nint)text, tLen);
             this.buffered = tLen;
         }
         return this;
+    }
+
+    // 追加文本。
+    [AlwaysInline]
+    public StreamWriter Write(string text) {
+        if (this.stream == null || text == null) { return this; }
+        int tLen = text.Length;
+        if (tLen <= 0) { return this; }
+        int cur = this.buffered;
+        int next = cur + tLen;
+        if (next <= this.rawBuf.Length) {
+            StreamWriter.CopyShortOrBulk((nint)this.rawBuf + (nint)cur, (nint)text, tLen);
+            this.buffered = next;
+            if (next >= this.limit) {
+                this.DrainBuffer();
+            }
+            return this;
+        }
+        return this.WriteSlow(text, tLen);
     }
 
     // 追加文本，并附带行终止符（单次容量判定 + 换行符单指令直写，零临时字符串或双次 Append）。
@@ -120,19 +171,19 @@ public class StreamWriter : IDisposable {
         int need = tLen + nlLen;
         if (need <= 0) { return this; }
         int cur = this.buffered;
-        if (cur + need <= this.rawBuf.Length) {
+        int next = cur + need;
+        if (next <= this.rawBuf.Length) {
             nint dst = (nint)this.rawBuf + (nint)cur;
             if (tLen > 0) {
-                NativeMemory.Copy(dst, (nint)text, tLen);
+                StreamWriter.CopyShortOrBulk(dst, (nint)text, tLen);
             }
             if (nlLen == 1) {
                 NativeMemory.At<byte>(dst, (long)tLen) = NativeMemory.At<byte>((nint)nl, 0L);
             } else if (nlLen == 2) {
                 NativeMemory.WriteUnaligned<ushort>(dst + (nint)tLen, NativeMemory.ReadUnaligned<ushort>((nint)nl));
             } else if (nlLen > 2) {
-                NativeMemory.Copy(dst + (nint)tLen, (nint)nl, nlLen);
+                StreamWriter.CopyShortOrBulk(dst + (nint)tLen, (nint)nl, nlLen);
             }
-            int next = cur + need;
             this.buffered = next;
             if (next >= this.limit) {
                 this.DrainBuffer();
@@ -144,13 +195,19 @@ public class StreamWriter : IDisposable {
 
     [NoInline]
     private StreamWriter WriteLineSlow(string text, int tLen, string nl, int nlLen) {
+        int cur = this.buffered;
+        int need = tLen + nlLen;
+        if (cur + need < this.limit) {
+            this.EnsureRawCapacity(cur + need);
+            nint dst = (nint)this.rawBuf + (nint)cur;
+            if (tLen > 0) { StreamWriter.CopyShortOrBulk(dst, (nint)text, tLen); }
+            if (nlLen > 0) { StreamWriter.CopyShortOrBulk(dst + (nint)tLen, (nint)nl, nlLen); }
+            this.buffered = cur + need;
+            return this;
+        }
         this.DrainBuffer();
-        if (tLen > 0) {
-            this.Write(text);
-        }
-        if (nlLen > 0) {
-            this.Write(nl);
-        }
+        if (tLen > 0) { this.Write(text); }
+        if (nlLen > 0) { this.Write(nl); }
         return this;
     }
 

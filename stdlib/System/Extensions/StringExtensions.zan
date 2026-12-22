@@ -1,4 +1,6 @@
 using System;
+using System.Numerics;
+using System.Runtime.Intrinsics;
 using System.Text;
 
 namespace System;
@@ -394,44 +396,105 @@ public class StringExtensions {
         return outp;
     }
 
-    public static int CountOf(this string s, string needle) {
-        if (s == null || needle == null) { return 0; }
-        int nlen = needle.Length;
-        if (nlen == 0) { return 0; }
-        if (nlen == 1) {
-            int target = (int)NativeMemory.At<byte>((nint)needle, 0L);
-            if (target == 0) { return 0; }
-            int slen = s.Length;
-            nint sp = (nint)s;
-            int cnt = 0;
-            int idx = 0;
-            ulong mask = (ulong)target * 0x0101010101010101UL;
-            while (idx + 8 <= slen) {
-                ulong chunk = NativeMemory.ReadUnaligned<ulong>(sp + (nint)idx);
-                ulong hasZero = (chunk - 0x0101010101010101UL) & (~chunk) & 0x8080808080808080UL;
-                if (hasZero != 0UL) {
+    private static int CountSingleByte(nint sp, int slen, byte target) {
+        if (target == (byte)0) { return 0; }
+        int cnt = 0;
+        int idx = 0;
+        if (slen >= 32) {
+            Vector256 t256 = Vector256.Create(target);
+            Vector256 z256 = Vector256.Zero;
+            while (slen - idx >= 32) {
+                Vector256 v = Vector256.Load(sp + (nint)idx);
+                if (Vector256.ExtractMostSignificantBits(Vector256.Equals(v, z256)) != 0) {
                     break;
                 }
-                ulong eq = chunk ^ mask;
-                ulong hasMatch = ((eq - 0x0101010101010101UL) & (~eq) & 0x8080808080808080UL) >> 7;
-                cnt = cnt + (int)((hasMatch * 0x0101010101010101UL) >> 56);
-                idx = idx + 8;
+                int m = Vector256.ExtractMostSignificantBits(Vector256.Equals(v, t256));
+                cnt = cnt + BitOperations.PopCount((uint)m);
+                idx = idx + 32;
             }
-            while (idx < slen) {
-                int b = (int)NativeMemory.At<byte>(sp, (long)idx);
-                if (b == 0) { return cnt; }
-                if (b == target) { cnt = cnt + 1; }
-                idx = idx + 1;
+        }
+        if (slen - idx >= 16) {
+            Vector128 v16 = Vector128.Load(sp + (nint)idx);
+            if (Vector128.ExtractMostSignificantBits(Vector128.Equals(v16, Vector128.Zero)) == 0) {
+                int m16 = Vector128.ExtractMostSignificantBits(Vector128.Equals(v16, Vector128.Create(target)));
+                cnt = cnt + BitOperations.PopCount((uint)m16);
+                idx = idx + 16;
             }
-            return cnt;
         }
-        int n = 0;
-        int i = s.IndexOf(needle, 0);
-        while (i >= 0) {
-            n = n + 1;
-            i = s.IndexOf(needle, i + nlen);
+        while (idx < slen) {
+            byte b = NativeMemory.At<byte>(sp, (long)idx);
+            if (b == (byte)0) { return cnt; }
+            if (b == target) { cnt = cnt + 1; }
+            idx = idx + 1;
         }
-        return n;
+        return cnt;
+    }
+
+    public static int CountOf(this string s, string needle) {
+        if (s == null || needle == null) { return 0; }
+        int rawNLen = needle.Length;
+        if (rawNLen == 0) { return 0; }
+        nint np = (nint)needle;
+        if (rawNLen == 1) {
+            return StringExtensions.CountSingleByte((nint)s, s.Length, NativeMemory.At<byte>(np, 0L));
+        }
+        int nZero = NativeMemory.Find(np, 0, 0, rawNLen);
+        int nlen = nZero >= 0 ? nZero : rawNLen;
+        if (nlen == 0) { return 0; }
+        nint sp = (nint)s;
+        int rawSLen = s.Length;
+        if (nlen == 1) {
+            return StringExtensions.CountSingleByte(sp, rawSLen, NativeMemory.At<byte>(np, 0L));
+        }
+        int sZero = NativeMemory.Find(sp, 0, 0, rawSLen);
+        int slen = sZero >= 0 ? sZero : rawSLen;
+        if (slen < nlen) { return 0; }
+
+        byte c0 = NativeMemory.At<byte>(np, 0L);
+        if (nlen == 2) {
+            byte c1 = NativeMemory.At<byte>(np, 1L);
+            ushort targetU16 = NativeMemory.ReadUnaligned<ushort>(np);
+            int cnt2 = 0;
+            int idx2 = 0;
+            if (c0 != c1 && slen >= 33) {
+                Vector256 v0 = Vector256.Create(c0);
+                Vector256 v1 = Vector256.Create(c1);
+                while (slen - 1 - idx2 >= 32) {
+                    Vector256 a = Vector256.Load(sp + (nint)idx2);
+                    Vector256 b = Vector256.Load(sp + (nint)(idx2 + 1));
+                    int m = Vector256.ExtractMostSignificantBits(Vector256.And(Vector256.Equals(a, v0), Vector256.Equals(b, v1)));
+                    cnt2 = cnt2 + BitOperations.PopCount((uint)m);
+                    idx2 = idx2 + 32;
+                }
+            }
+            int limit2 = slen - 2;
+            while (idx2 <= limit2) {
+                if (NativeMemory.ReadUnaligned<ushort>(sp + (nint)idx2) == targetU16) {
+                    cnt2 = cnt2 + 1;
+                    idx2 = idx2 + 2;
+                } else {
+                    idx2 = idx2 + 1;
+                }
+            }
+            return cnt2;
+        }
+
+        byte cLast = NativeMemory.At<byte>(np, (long)(nlen - 1));
+        int limit = slen - nlen;
+        int pos = 0;
+        int cnt = 0;
+        while (pos <= limit) {
+            int hit = NativeMemory.Find(sp, pos, (int)c0, limit - pos + 1);
+            if (hit < 0) { break; }
+            if (NativeMemory.At<byte>(sp, (long)(hit + nlen - 1)) == cLast &&
+                NativeMemory.SequenceEqual(sp + (nint)(hit + 1), np + (nint)1, nlen - 2)) {
+                cnt = cnt + 1;
+                pos = hit + nlen;
+            } else {
+                pos = hit + 1;
+            }
+        }
+        return cnt;
     }
 
     [AlwaysInline]
@@ -476,16 +539,41 @@ public class StringExtensions {
     [AlwaysInline]
     public static int ByteLength(this string s) { return s == null ? 0 : s.Length; }
 
-    // 与 .NET string.Length 一致，补充平面码点占两个 UTF-16 码元。
+    // 与 .NET string.Length 一致，补充平面码点占两个 UTF-16 码元（32B/8B ASCII 字块直跳加速）。
     public static int Utf16Length(this string s) {
         if (s == null) { return 0; }
+        int len = s.Length;
+        if (len == 0) { return 0; }
+        nint sp = (nint)s;
         int units = 0;
         int offset = 0;
-        while (offset < s.Length) {
-            long rune = Encoding.DecodeCodePointFast(s, offset);
-            int step = (int)(rune >> 32);
-            units += (rune & 0xFFFFFFFFL) > 65535L ? 2 : 1;
-            offset += step > 0 ? step : 1;
+        const ulong AsciiMask = 0x8080808080808080UL;
+        while (offset < len) {
+            while (len - offset >= 32) {
+                ulong w0 = NativeMemory.ReadUnaligned<ulong>(sp + (nint)offset);
+                ulong w1 = NativeMemory.ReadUnaligned<ulong>(sp + (nint)(offset + 8));
+                ulong w2 = NativeMemory.ReadUnaligned<ulong>(sp + (nint)(offset + 16));
+                ulong w3 = NativeMemory.ReadUnaligned<ulong>(sp + (nint)(offset + 24));
+                if (((w0 | w1 | w2 | w3) & AsciiMask) != 0UL) { break; }
+                units = units + 32;
+                offset = offset + 32;
+            }
+            while (len - offset >= 8) {
+                if ((NativeMemory.ReadUnaligned<ulong>(sp + (nint)offset) & AsciiMask) != 0UL) { break; }
+                units = units + 8;
+                offset = offset + 8;
+            }
+            if (offset >= len) { break; }
+            int b = (int)NativeMemory.At<byte>(sp, (long)offset);
+            if (b < 128) {
+                units = units + 1;
+                offset = offset + 1;
+            } else {
+                long rune = Encoding.DecodeCodePointFast(s, offset);
+                int step = (int)(rune >> 32);
+                units = units + ((rune & 0xFFFFFFFFL) > 65535L ? 2 : 1);
+                offset = offset + (step > 0 ? step : 1);
+            }
         }
         return units;
     }
@@ -507,23 +595,63 @@ public class StringExtensions {
         int len = s.Length;
         if (len == 0) { return ""; }
         nint sp = (nint)s;
-        bool needChange = false;
-        for (int i = 0; i < len; i = i + 1) {
-            int c = (int)NativeMemory.At<byte>(sp, (long)i);
-            if ((uint)(c - 97) <= 25U) { needChange = true; break; }
+        int i = 0;
+        if (len >= 32) {
+            Vector256 baseA = Vector256.Create((byte)97);
+            Vector256 range25 = Vector256.Create((byte)25);
+            Vector256 zero = Vector256.Zero;
+            while (len - i >= 32) {
+                Vector256 v = Vector256.Load(sp + (nint)i);
+                Vector256 sat = Vector256.SubtractSaturate(Vector256.Subtract(v, baseA), range25);
+                int mask = Vector256.ExtractMostSignificantBits(Vector256.Equals(sat, zero));
+                if (mask != 0) {
+                    i = i + BitOperations.TrailingZeroCount(mask);
+                    break;
+                }
+                i = i + 32;
+            }
         }
-        if (!needChange) { return s; }
+        int firstMod = -1;
+        while (i < len) {
+            int c = (int)NativeMemory.At<byte>(sp, (long)i);
+            if ((uint)(c - 97) <= 25U) { firstMod = i; break; }
+            i = i + 1;
+        }
+        if (firstMod < 0) { return s; }
 #if ZAN_SPAN_BYTE_PTR
         string outStr = ZanCoreRt.StrAlloc((long)len);
         nint dst = (nint)outStr;
-        for (int i = 0; i < len; i = i + 1) {
-            int c = (int)NativeMemory.At<byte>(sp, (long)i);
-            NativeMemory.At<byte>(dst, (long)i) = (byte)((uint)(c - 97) <= 25U ? (c - 32) : c);
+        if (firstMod > 0) {
+            NativeMemory.Copy(dst, sp, firstMod);
+        }
+        int k = firstMod;
+        if (len - k >= 32) {
+            Vector256 baseA = Vector256.Create((byte)97);
+            Vector256 range25 = Vector256.Create((byte)25);
+            Vector256 bit32 = Vector256.Create((byte)32);
+            Vector256 zero = Vector256.Zero;
+            while (len - k >= 32) {
+                Vector256 v = Vector256.Load(sp + (nint)k);
+                Vector256 isLower = Vector256.Equals(Vector256.SubtractSaturate(Vector256.Subtract(v, baseA), range25), zero);
+                Vector256.Store(dst + (nint)k, Vector256.Xor(v, Vector256.And(isLower, bit32)));
+                k = k + 32;
+            }
+        }
+        if (len - k >= 16) {
+            Vector128 v16 = Vector128.Load(sp + (nint)k);
+            Vector128 isLower16 = Vector128.Equals(Vector128.SubtractSaturate(Vector128.Subtract(v16, Vector128.Create((byte)97)), Vector128.Create((byte)25)), Vector128.Zero);
+            Vector128.Store(dst + (nint)k, Vector128.Xor(v16, Vector128.And(isLower16, Vector128.Create((byte)32))));
+            k = k + 16;
+        }
+        while (k < len) {
+            int c = (int)NativeMemory.At<byte>(sp, (long)k);
+            NativeMemory.At<byte>(dst, (long)k) = (byte)((uint)(c - 97) <= 25U ? (c - 32) : c);
+            k = k + 1;
         }
         return outStr;
 #else
         byte[] b = s.ToBytes();
-        MemoryExtensions.ToUpperAscii(b, 0, len);
+        MemoryExtensions.ToUpperAscii(b, firstMod, len - firstMod);
         return b.ToStr(0, len);
 #endif
     }
@@ -533,23 +661,63 @@ public class StringExtensions {
         int len = s.Length;
         if (len == 0) { return ""; }
         nint sp = (nint)s;
-        bool needChange = false;
-        for (int i = 0; i < len; i = i + 1) {
-            int c = (int)NativeMemory.At<byte>(sp, (long)i);
-            if ((uint)(c - 65) <= 25U) { needChange = true; break; }
+        int i = 0;
+        if (len >= 32) {
+            Vector256 baseA = Vector256.Create((byte)65);
+            Vector256 range25 = Vector256.Create((byte)25);
+            Vector256 zero = Vector256.Zero;
+            while (len - i >= 32) {
+                Vector256 v = Vector256.Load(sp + (nint)i);
+                Vector256 sat = Vector256.SubtractSaturate(Vector256.Subtract(v, baseA), range25);
+                int mask = Vector256.ExtractMostSignificantBits(Vector256.Equals(sat, zero));
+                if (mask != 0) {
+                    i = i + BitOperations.TrailingZeroCount(mask);
+                    break;
+                }
+                i = i + 32;
+            }
         }
-        if (!needChange) { return s; }
+        int firstMod = -1;
+        while (i < len) {
+            int c = (int)NativeMemory.At<byte>(sp, (long)i);
+            if ((uint)(c - 65) <= 25U) { firstMod = i; break; }
+            i = i + 1;
+        }
+        if (firstMod < 0) { return s; }
 #if ZAN_SPAN_BYTE_PTR
         string outStr = ZanCoreRt.StrAlloc((long)len);
         nint dst = (nint)outStr;
-        for (int i = 0; i < len; i = i + 1) {
-            int c = (int)NativeMemory.At<byte>(sp, (long)i);
-            NativeMemory.At<byte>(dst, (long)i) = (byte)((uint)(c - 65) <= 25U ? (c + 32) : c);
+        if (firstMod > 0) {
+            NativeMemory.Copy(dst, sp, firstMod);
+        }
+        int k = firstMod;
+        if (len - k >= 32) {
+            Vector256 baseA = Vector256.Create((byte)65);
+            Vector256 range25 = Vector256.Create((byte)25);
+            Vector256 bit32 = Vector256.Create((byte)32);
+            Vector256 zero = Vector256.Zero;
+            while (len - k >= 32) {
+                Vector256 v = Vector256.Load(sp + (nint)k);
+                Vector256 isUpper = Vector256.Equals(Vector256.SubtractSaturate(Vector256.Subtract(v, baseA), range25), zero);
+                Vector256.Store(dst + (nint)k, Vector256.Or(v, Vector256.And(isUpper, bit32)));
+                k = k + 32;
+            }
+        }
+        if (len - k >= 16) {
+            Vector128 v16 = Vector128.Load(sp + (nint)k);
+            Vector128 isUpper16 = Vector128.Equals(Vector128.SubtractSaturate(Vector128.Subtract(v16, Vector128.Create((byte)65)), Vector128.Create((byte)25)), Vector128.Zero);
+            Vector128.Store(dst + (nint)k, Vector128.Or(v16, Vector128.And(isUpper16, Vector128.Create((byte)32))));
+            k = k + 16;
+        }
+        while (k < len) {
+            int c = (int)NativeMemory.At<byte>(sp, (long)k);
+            NativeMemory.At<byte>(dst, (long)k) = (byte)((uint)(c - 65) <= 25U ? (c + 32) : c);
+            k = k + 1;
         }
         return outStr;
 #else
         byte[] b = s.ToBytes();
-        MemoryExtensions.ToLowerAscii(b, 0, len);
+        MemoryExtensions.ToLowerAscii(b, firstMod, len - firstMod);
         return b.ToStr(0, len);
 #endif
     }

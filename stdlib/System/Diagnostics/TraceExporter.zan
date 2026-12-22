@@ -67,29 +67,55 @@ public class TraceExporter {
         return ticks;
     }
 
-    // 从当前执行的 Activity 节点追加一条完整的跨度事件
+    // 从当前执行的 Activity 节点追加一条完整的跨度事件（<=4 标签零 Dictionary 堆分配）
     public void AddActivity(Activity act) {
         if (act == null) { return; }
         long tsMicro = TraceExporter.TicksToMicro(act.startTimeTicks);
         long durMicro = act.durationMs * 1000L;
         if (durMicro < 0L) { durMicro = 0L; }
 
-        int argCap = (act.tags != null ? act.tags.Count : 0) + 3;
-        Dictionary<string, string> args = new Dictionary<string, string>(argCap);
-        if (act.tags != null) {
+        TraceEvent evt;
+        if (act.tags == null) {
+            evt = new TraceEvent(act.operationName, "trace", "X", tsMicro, durMicro, 1, null);
+            evt.hasInlineTrace = true;
+            evt.traceId = act.traceId != null ? act.traceId : "";
+            evt.spanId = act.spanId != null ? act.spanId : "";
+            evt.parentSpanId = act.parentSpanId != null ? act.parentSpanId : "";
+            int tc = act.inlineTagCount;
+            evt.inlineTagCount = tc;
+            if (tc > 0) {
+                evt.tk0 = act.tk0;
+                evt.tv0 = act.tv0;
+                if (tc > 1) {
+                    evt.tk1 = act.tk1;
+                    evt.tv1 = act.tv1;
+                    if (tc > 2) {
+                        evt.tk2 = act.tk2;
+                        evt.tv2 = act.tv2;
+                        if (tc > 3) {
+                            evt.tk3 = act.tk3;
+                            evt.tv3 = act.tv3;
+                        }
+                    }
+                }
+            }
+        } else {
+            int argCap = act.tags.Count + 3;
+            Dictionary<string, string> args = new Dictionary<string, string>(argCap);
             foreach (string k in act.tags) {
                 string tv = "";
                 if (act.tags.TryGetValue(k, out tv)) {
                     args.Add(k, tv);
                 }
             }
+            args.Add("traceId", act.traceId != null ? act.traceId : "");
+            args.Add("spanId", act.spanId != null ? act.spanId : "");
+            if (act.parentSpanId != null && act.parentSpanId.Length > 0) {
+                args.Add("parentSpanId", act.parentSpanId);
+            }
+            evt = new TraceEvent(act.operationName, "trace", "X", tsMicro, durMicro, 1, args);
         }
-        args.Add("traceId", act.traceId != null ? act.traceId : "");
-        args.Add("spanId", act.spanId != null ? act.spanId : "");
-        if (act.parentSpanId != null && act.parentSpanId.Length > 0) {
-            args.Add("parentSpanId", act.parentSpanId);
-        }
-        TraceEvent evt = new TraceEvent(act.operationName, "trace", "X", tsMicro, durMicro, 1, args);
+
         this.EnterLock();
         try {
             this.events.Add(evt);
@@ -113,26 +139,265 @@ public class TraceExporter {
         }
     }
 
+#if ZAN_SPAN_BYTE_PTR
+    [NoInline]
+    private static void GrowRawJsonBuf(ref nint bp, ref int cap, int minNeed) {
+        long next = cap > 0 ? (long)cap * 2L : 256L;
+        while (next < (long)minNeed) {
+            next = next * 2L;
+            if (next > 2147483591L) {
+                next = 2147483591L;
+                break;
+            }
+        }
+        if (next < (long)minNeed) {
+            throw new ArgumentException("TraceExporter: JSON output exceeds buffer limit");
+        }
+        nint grown = bp == (nint)0 ? NativeMemory.Alloc((int)next) : NativeMemory.Realloc(bp, (int)next);
+        if (grown == (nint)0) {
+            throw new Exception("TraceExporter: out of memory");
+        }
+        bp = grown;
+        cap = (int)next;
+    }
+
+    [AlwaysInline]
+    private static void EnsureJsonCap(ref nint bp, ref int cap, int pos, int extra) {
+        if (pos + extra > cap) {
+            TraceExporter.GrowRawJsonBuf(ref bp, ref cap, pos + extra);
+        }
+    }
+
+    [AlwaysInline]
+    private static void PutLit(nint bp, ref int pos, string lit) {
+        int l = lit.Length;
+        NativeMemory.Copy(bp + (nint)pos, (nint)lit, (long)l);
+        pos = pos + l;
+    }
+
+    [AlwaysInline]
+    private static void WriteI64(nint bp, ref int pos, long val) {
+        if ((ulong)val < 10UL) {
+            NativeMemory.At<byte>(bp, (long)pos) = (byte)(48L + val);
+            pos = pos + 1;
+            return;
+        }
+        if ((ulong)val < 100UL) {
+            uint q = (uint)val / 10U;
+            uint r = (uint)val - q * 10U;
+            NativeMemory.At<byte>(bp, (long)pos) = (byte)(48U + q);
+            NativeMemory.At<byte>(bp, (long)(pos + 1)) = (byte)(48U + r);
+            pos = pos + 2;
+            return;
+        }
+        long n = ZanCoreRt.StrFmtI64Buf(val, bp + (nint)pos);
+        pos = pos + (int)n;
+    }
+
+    [AlwaysInline]
+    private static void WriteJsonStr(ref nint bp, ref int cap, ref int pos, string s) {
+        if (s == null) { return; }
+        int slen = s.Length;
+        if (slen == 0) { return; }
+        if (pos + slen + 64 > cap) {
+            TraceExporter.GrowRawJsonBuf(ref bp, ref cap, pos + slen + 64);
+        }
+        nint sp = (nint)s;
+        for (int k = 0; k < slen; k = k + 1) {
+            int c = (int)NativeMemory.At<byte>(sp, (long)k);
+            if (c < 32 || c == 34 || c == 92) {
+                TraceExporter.WriteJsonStrEscapedSlow(ref bp, ref cap, ref pos, sp, slen, k);
+                return;
+            }
+        }
+        NativeMemory.Copy(bp + (nint)pos, sp, (long)slen);
+        pos = pos + slen;
+    }
+
+    [NoInline]
+    private static void WriteJsonStrEscapedSlow(ref nint bp, ref int cap, ref int pos, nint sp, int slen, int firstEsc) {
+        int worst = slen * 6 + 64;
+        if (pos + worst > cap) {
+            TraceExporter.GrowRawJsonBuf(ref bp, ref cap, pos + worst);
+        }
+        nint dp = bp + (nint)pos;
+        long w = 0L;
+        if (firstEsc > 0) {
+            NativeMemory.Copy(dp, sp, (long)firstEsc);
+            w = (long)firstEsc;
+        }
+        for (int i = firstEsc; i < slen; i = i + 1) {
+            int c = (int)NativeMemory.At<byte>(sp, (long)i);
+            if (c >= 32 && c != 34 && c != 92) {
+                NativeMemory.At<byte>(dp, w) = (byte)c;
+                w = w + 1L;
+                continue;
+            }
+            NativeMemory.At<byte>(dp, w) = (byte)92;
+            byte sec = c == 34 ? (byte)34 : (c == 92 ? (byte)92 : (c == 10 ? (byte)110 :
+                (c == 13 ? (byte)114 : (c == 9 ? (byte)116 : (c == 8 ? (byte)98 : (c == 12 ? (byte)102 : (byte)0))))));
+            if (sec != (byte)0) {
+                NativeMemory.At<byte>(dp, w + 1L) = sec;
+                w = w + 2L;
+            } else {
+                int nib = c & 15;
+                NativeMemory.At<byte>(dp, w + 1L) = (byte)117;
+                NativeMemory.At<byte>(dp, w + 2L) = (byte)48;
+                NativeMemory.At<byte>(dp, w + 3L) = (byte)48;
+                NativeMemory.At<byte>(dp, w + 4L) = (byte)(c < 16 ? 48 : 49);
+                NativeMemory.At<byte>(dp, w + 5L) = (byte)(nib < 10 ? (48 + nib) : (87 + nib));
+                w = w + 6L;
+            }
+        }
+        pos = pos + (int)w;
+    }
+
+    [AlwaysInline]
+    private static void WriteJsonKv(ref nint bp, ref int cap, ref int pos, string k, string v, bool leadingComma) {
+        TraceExporter.EnsureJsonCap(ref bp, ref cap, pos, 8);
+        if (leadingComma) {
+            NativeMemory.At<byte>(bp, (long)pos) = (byte)44;
+            pos = pos + 1;
+        }
+        NativeMemory.At<byte>(bp, (long)pos) = (byte)34;
+        pos = pos + 1;
+        TraceExporter.WriteJsonStr(ref bp, ref cap, ref pos, k);
+        TraceExporter.EnsureJsonCap(ref bp, ref cap, pos, 4);
+        NativeMemory.At<byte>(bp, (long)pos) = (byte)34;
+        NativeMemory.At<byte>(bp, (long)(pos + 1)) = (byte)58;
+        NativeMemory.At<byte>(bp, (long)(pos + 2)) = (byte)34;
+        pos = pos + 3;
+        TraceExporter.WriteJsonStr(ref bp, ref cap, ref pos, v);
+        TraceExporter.EnsureJsonCap(ref bp, ref cap, pos, 2);
+        NativeMemory.At<byte>(bp, (long)pos) = (byte)34;
+        pos = pos + 1;
+    }
+#endif
+
     // 导出为 Perfetto / Speedscope / Chrome://tracing 兼容的标准 JSON 格式
     public string ToPerfettoJson() {
+#if ZAN_SPAN_BYTE_PTR
+        nint bp = (nint)0;
+        int cap = 0;
+        int pos = 0;
+        this.EnterLock();
+        try {
+            ReadOnlySpan<TraceEvent> evs = this.events.AsReadOnlySpan();
+            int n = evs.Length;
+            long initCap = (long)n * 240L + 64L;
+            if (initCap > 67108864L) { initCap = 67108864L; }
+            cap = (int)initCap;
+            bp = NativeMemory.Alloc(cap);
+            if (bp == (nint)0) {
+                throw new Exception("TraceExporter: out of memory");
+            }
+            TraceExporter.PutLit(bp, ref pos, "{\"traceEvents\":[");
+            for (int i = 0; i < n; i = i + 1) {
+                TraceExporter.EnsureJsonCap(ref bp, ref cap, pos, 256);
+                if (i > 0) {
+                    NativeMemory.At<byte>(bp, (long)pos) = (byte)44;
+                    pos = pos + 1;
+                }
+                TraceEvent e = evs[i];
+                TraceExporter.PutLit(bp, ref pos, "{\"name\":\"");
+                TraceExporter.WriteJsonStr(ref bp, ref cap, ref pos, e.name);
+                TraceExporter.EnsureJsonCap(ref bp, ref cap, pos, 64);
+                TraceExporter.PutLit(bp, ref pos, "\",\"cat\":\"");
+                TraceExporter.WriteJsonStr(ref bp, ref cap, ref pos, e.category);
+                TraceExporter.EnsureJsonCap(ref bp, ref cap, pos, 128);
+                TraceExporter.PutLit(bp, ref pos, "\",\"ph\":\"");
+                string ph = e.phase;
+                bool isPhaseX = false;
+                if (ph != null && ph.Length == 1) {
+                    byte phb = NativeMemory.At<byte>((nint)ph, 0L);
+                    if (phb == (byte)88) {
+                        NativeMemory.At<byte>(bp, (long)pos) = (byte)88;
+                        pos = pos + 1;
+                        isPhaseX = true;
+                    } else if (phb >= (byte)32 && phb <= (byte)126 && phb != (byte)34 && phb != (byte)92) {
+                        NativeMemory.At<byte>(bp, (long)pos) = phb;
+                        pos = pos + 1;
+                    } else {
+                        TraceExporter.WriteJsonStr(ref bp, ref cap, ref pos, ph);
+                    }
+                } else {
+                    TraceExporter.WriteJsonStr(ref bp, ref cap, ref pos, ph);
+                }
+                TraceExporter.EnsureJsonCap(ref bp, ref cap, pos, 128);
+                TraceExporter.PutLit(bp, ref pos, "\",\"ts\":");
+                TraceExporter.WriteI64(bp, ref pos, e.ts);
+                if (isPhaseX) {
+                    TraceExporter.PutLit(bp, ref pos, ",\"dur\":");
+                    TraceExporter.WriteI64(bp, ref pos, e.dur);
+                }
+                TraceExporter.PutLit(bp, ref pos, ",\"pid\":");
+                TraceExporter.WriteI64(bp, ref pos, (long)e.pid);
+                TraceExporter.PutLit(bp, ref pos, ",\"tid\":");
+                TraceExporter.WriteI64(bp, ref pos, (long)e.tid);
+
+                Dictionary<string, string>? args = e.args;
+                if (args != null && args.Count > 0) {
+                    TraceExporter.EnsureJsonCap(ref bp, ref cap, pos, 16);
+                    TraceExporter.PutLit(bp, ref pos, ",\"args\":{");
+                    int aIdx = 0;
+                    foreach (string k in args) {
+                        string av = "";
+                        if (args.TryGetValue(k, out av)) {
+                            TraceExporter.WriteJsonKv(ref bp, ref cap, ref pos, k, av, aIdx > 0);
+                            aIdx = aIdx + 1;
+                        }
+                    }
+                    TraceExporter.EnsureJsonCap(ref bp, ref cap, pos, 4);
+                    NativeMemory.At<byte>(bp, (long)pos) = (byte)125;
+                    pos = pos + 1;
+                } else if (e.hasInlineTrace) {
+                    TraceExporter.EnsureJsonCap(ref bp, ref cap, pos, 160);
+                    TraceExporter.PutLit(bp, ref pos, ",\"args\":{");
+                    int tc = e.inlineTagCount;
+                    if (tc > 0) {
+                        TraceExporter.WriteJsonKv(ref bp, ref cap, ref pos, e.tk0, e.tv0, false);
+                        if (tc > 1) {
+                            TraceExporter.WriteJsonKv(ref bp, ref cap, ref pos, e.tk1, e.tv1, true);
+                            if (tc > 2) {
+                                TraceExporter.WriteJsonKv(ref bp, ref cap, ref pos, e.tk2, e.tv2, true);
+                                if (tc > 3) {
+                                    TraceExporter.WriteJsonKv(ref bp, ref cap, ref pos, e.tk3, e.tv3, true);
+                                }
+                            }
+                        }
+                    }
+                    TraceExporter.WriteJsonKv(ref bp, ref cap, ref pos, "traceId", e.traceId, tc > 0);
+                    TraceExporter.WriteJsonKv(ref bp, ref cap, ref pos, "spanId", e.spanId, true);
+                    if (e.parentSpanId != null && e.parentSpanId.Length > 0) {
+                        TraceExporter.WriteJsonKv(ref bp, ref cap, ref pos, "parentSpanId", e.parentSpanId, true);
+                    }
+                    TraceExporter.EnsureJsonCap(ref bp, ref cap, pos, 4);
+                    NativeMemory.At<byte>(bp, (long)pos) = (byte)125;
+                    pos = pos + 1;
+                }
+                TraceExporter.EnsureJsonCap(ref bp, ref cap, pos, 32);
+                NativeMemory.At<byte>(bp, (long)pos) = (byte)125;
+                pos = pos + 1;
+            }
+            TraceExporter.EnsureJsonCap(ref bp, ref cap, pos, 32);
+            TraceExporter.PutLit(bp, ref pos, "],\"displayTimeUnit\":\"ms\"}");
+            return ZanCoreRt.StrNew(bp, (long)pos);
+        } finally {
+            this.ExitLock();
+            if (bp != (nint)0) {
+                NativeMemory.Free(bp);
+            }
+        }
+#else
         this.EnterLock();
         StringBuilder sb = null;
         try {
-#if ZAN_SPAN_BYTE_PTR
-            ReadOnlySpan<TraceEvent> evs = this.events.AsReadOnlySpan();
-            int n = evs.Length;
-#else
             int n = this.events.Count;
-#endif
             sb = new StringBuilder(n * 96 + 64);
             sb.Append("{\"traceEvents\":[");
             for (int i = 0; i < n; i = i + 1) {
                 if (i > 0) { sb.Append(','); }
-#if ZAN_SPAN_BYTE_PTR
-                TraceEvent e = evs[i];
-#else
                 TraceEvent e = this.events[i];
-#endif
                 sb.Append("{\"name\":\"");
                 Encoding.JsonEscapeTo(sb, e.name);
                 sb.Append("\",\"cat\":\"");
@@ -141,11 +406,7 @@ public class TraceExporter {
                 string ph = e.phase;
                 bool isPhaseX = false;
                 if (ph != null && ph.Length == 1) {
-#if ZAN_SPAN_BYTE_PTR
-                    byte phb = NativeMemory.At<byte>((nint)ph, 0L);
-#else
                     byte phb = (byte)(ph[0] & 255);
-#endif
                     if (phb == (byte)88) {
                         sb.Append('X');
                         isPhaseX = true;
@@ -185,6 +446,28 @@ public class TraceExporter {
                         }
                     }
                     sb.Append('}');
+                } else if (e.hasInlineTrace) {
+                    sb.Append(",\"args\":{");
+                    int tc = e.inlineTagCount;
+                    if (tc > 0) {
+                        sb.Append('"'); Encoding.JsonEscapeTo(sb, e.tk0); sb.Append("\":\""); Encoding.JsonEscapeTo(sb, e.tv0); sb.Append('"');
+                        if (tc > 1) {
+                            sb.Append(",\""); Encoding.JsonEscapeTo(sb, e.tk1); sb.Append("\":\""); Encoding.JsonEscapeTo(sb, e.tv1); sb.Append('"');
+                            if (tc > 2) {
+                                sb.Append(",\""); Encoding.JsonEscapeTo(sb, e.tk2); sb.Append("\":\""); Encoding.JsonEscapeTo(sb, e.tv2); sb.Append('"');
+                                if (tc > 3) {
+                                    sb.Append(",\""); Encoding.JsonEscapeTo(sb, e.tk3); sb.Append("\":\""); Encoding.JsonEscapeTo(sb, e.tv3); sb.Append('"');
+                                }
+                            }
+                        }
+                        sb.Append(',');
+                    }
+                    sb.Append("\"traceId\":\""); Encoding.JsonEscapeTo(sb, e.traceId);
+                    sb.Append("\",\"spanId\":\""); Encoding.JsonEscapeTo(sb, e.spanId); sb.Append('"');
+                    if (e.parentSpanId != null && e.parentSpanId.Length > 0) {
+                        sb.Append(",\"parentSpanId\":\""); Encoding.JsonEscapeTo(sb, e.parentSpanId); sb.Append('"');
+                    }
+                    sb.Append('}');
                 }
                 sb.Append('}');
             }
@@ -193,5 +476,6 @@ public class TraceExporter {
         }
         sb.Append("],\"displayTimeUnit\":\"ms\"}");
         return sb.ToString();
+#endif
     }
 }

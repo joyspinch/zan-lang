@@ -669,13 +669,52 @@ public class AsyncCodegen {
     }
 
     public nint EmitIsTaskCompletedInFunc(LlvmBuilder builder, nint parentFn, nint taskPtr) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i8Ty = this.ctx.Int8Type();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
         nint curBb = builder.GetInsertBlock();
-        nint nullPtr = this.ctx.ConstPointerNull(this.ctx.PtrType());
+        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
         nint nonNull = builder.BuildICmp(LlvmIntPredicate.Ne, taskPtr, nullPtr, "t.nn");
+        nint probeBb = this.mod.AppendBasicBlock(parentFn, "tdone.prb");
+        nint hdrBb = this.mod.AppendBasicBlock(parentFn, "tdone.hdr");
+        nint notZcofBb = this.mod.AppendBasicBlock(parentFn, "tdone.nzc");
         nint liveBb = this.mod.AppendBasicBlock(parentFn, "tdone.live");
         nint loadBb = this.mod.AppendBasicBlock(parentFn, "tdone.ld");
         nint mergeBb = this.mod.AppendBasicBlock(parentFn, "tdone.m");
-        builder.BuildCondBr(nonNull, liveBb, mergeBb);
+        builder.BuildCondBr(nonNull, probeBb, mergeBb);
+
+        builder.PositionAtEnd(probeBb);
+        nint addr = builder.BuildPtrToInt(taskPtr, i64Ty, "t.addr");
+        nint aligned = builder.BuildICmp(
+            LlvmIntPredicate.Eq,
+            builder.BuildAnd(addr, this.ctx.ConstInt(i64Ty, 7UL, false), "t.aln"),
+            this.ctx.ConstInt(i64Ty, 0UL, false),
+            "t.alok"
+        );
+        nint pgOff = builder.BuildAnd(addr, this.ctx.ConstInt(i64Ty, 4095UL, false), "t.pgoff");
+        nint hdrSafe = builder.BuildICmp(LlvmIntPredicate.Uge, pgOff, this.ctx.ConstInt(i64Ty, 16UL, false), "t.hsafe");
+        nint canHdr = builder.BuildAnd(aligned, hdrSafe, "t.canhdr");
+        builder.BuildCondBr(canHdr, hdrBb, liveBb);
+
+        builder.PositionAtEnd(hdrBb);
+        nint twPtr = this.GepSignedByte(builder, taskPtr, -4L, "t.tw.p");
+        nint tw = builder.BuildLoad2(i32Ty, twPtr, "t.tw");
+        nint mgPtr = this.GepSignedByte(builder, taskPtr, -16L, "t.mg.p");
+        nint mg = builder.BuildLoad2(i32Ty, mgPtr, "t.mg");
+        nint twZcofMask = builder.BuildAnd(tw, this.ctx.ConstInt(i32Ty, 0x62FFFFFFUL, false), "t.twm");
+        nint twIsZcof = builder.BuildICmp(LlvmIntPredicate.Eq, twZcofMask, this.ctx.ConstInt(i32Ty, 0x60000000UL, false), "t.twok");
+        nint mgIsZcof = builder.BuildICmp(LlvmIntPredicate.Eq, mg, this.ctx.ConstInt(i32Ty, 0x5A434F46UL, false), "t.mgok");
+        nint isZcof = builder.BuildAnd(twIsZcof, mgIsZcof, "t.iszcof");
+        builder.BuildCondBr(isZcof, loadBb, notZcofBb);
+
+        builder.PositionAtEnd(notZcofBb);
+        nint padBit = builder.BuildAnd(tw, this.ctx.ConstInt(i32Ty, 0x20000000UL, false), "t.pad");
+        nint noPad16 = builder.BuildICmp(LlvmIntPredicate.Eq, padBit, this.ctx.ConstInt(i32Ty, 0UL, false), "t.nopad");
+        nint immMask = builder.BuildAnd(tw, this.ctx.ConstInt(i32Ty, 0x66FFFFFFUL, false), "t.imm");
+        nint isImmSing = builder.BuildICmp(LlvmIntPredicate.Eq, immMask, this.ctx.ConstInt(i32Ty, 0x64000000UL, false), "t.isimm");
+        nint fastDone = builder.BuildOr(noPad16, isImmSing, "t.fdone");
+        builder.BuildCondBr(fastDone, mergeBb, liveBb);
 
         builder.PositionAtEnd(liveBb);
         nint liveTy = 0;
@@ -683,28 +722,31 @@ public class AsyncCodegen {
         nint[] lhArgs = new nint[1];
         lhArgs[0] = taskPtr;
         nint isLiveI32 = builder.BuildCall2(liveTy, liveFn, lhArgs, "t.live");
-        nint isLive = builder.BuildICmp(LlvmIntPredicate.Ne, isLiveI32, this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false), "t.islive");
+        nint isLive = builder.BuildICmp(LlvmIntPredicate.Ne, isLiveI32, this.ctx.ConstInt(i32Ty, 0UL, false), "t.islive");
         builder.BuildCondBr(isLive, loadBb, mergeBb);
 
         builder.PositionAtEnd(loadBb);
         nint donePtr = this.GepByte(builder, taskPtr, OffStatus, "tdone.p");
-        nint st = builder.BuildLoad2(this.ctx.Int32Type(), donePtr, "tdone.st");
+        nint st = builder.BuildLoad2(i32Ty, donePtr, "tdone.st");
         builder.SetAlignment(st, 4U);
         builder.SetOrdering(st, LlvmAtomicOrdering.Acquire);
-        nint doneI1 = builder.BuildICmp(LlvmIntPredicate.Ne, st, this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false), "tdone.cmp");
-        nint doneI8 = builder.BuildZExt(doneI1, this.ctx.Int8Type(), "tdone.b");
+        nint doneI1 = builder.BuildICmp(LlvmIntPredicate.Ne, st, this.ctx.ConstInt(i32Ty, 0UL, false), "tdone.cmp");
+        nint doneI8 = builder.BuildZExt(doneI1, i8Ty, "tdone.b");
         builder.BuildBr(mergeBb);
 
         builder.PositionAtEnd(mergeBb);
-        nint phi = builder.BuildPhi(this.ctx.Int8Type(), "tdone.res");
-        nint[] vals = new nint[3];
-        nint[] bbs = new nint[3];
-        vals[0] = this.ctx.ConstInt(this.ctx.Int8Type(), 1UL, false);
+        nint phi = builder.BuildPhi(i8Ty, "tdone.res");
+        nint one8 = this.ctx.ConstInt(i8Ty, 1UL, false);
+        nint[] vals = new nint[4];
+        nint[] bbs = new nint[4];
+        vals[0] = one8;
         bbs[0] = curBb;
-        vals[1] = this.ctx.ConstInt(this.ctx.Int8Type(), 1UL, false);
-        bbs[1] = liveBb;
-        vals[2] = doneI8;
-        bbs[2] = loadBb;
+        vals[1] = one8;
+        bbs[1] = notZcofBb;
+        vals[2] = one8;
+        bbs[2] = liveBb;
+        vals[3] = doneI8;
+        bbs[3] = loadBb;
         builder.AddIncoming(phi, vals, bbs);
         return phi;
     }

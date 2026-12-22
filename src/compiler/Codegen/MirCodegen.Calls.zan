@@ -56,7 +56,17 @@ public partial class MirCodegen {
             this.StoreLocalRaw(dstLocal, this.CoerceValue(tlsV, decl.RetTypeId, tlsTid), tlsTid);
             return;
         }
-        if (this.TryEmitFastStrStartsWith(dstLocal, decl, argStart, argLen)) {
+        if (decl.IsExtern && argLen == 1 && dstLocal >= 0 && decl.MangledName == "zan_str_clen" &&
+            this.mir.RuntimeSourceFlagsOf(this.curFunc) == 0) {
+            nint sPtr = this.LoadLocal(this.curFunc.ArgPool[argStart]);
+            nint rawLen = this.EmitStrLenCall(sPtr, "cl.rlen");
+            nint clen = this.EmitStrCLenCallWithRawLen(sPtr, rawLen, "cl.len");
+            int clDstTid = this.curFunc.Locals[dstLocal].TypeId;
+            this.StoreLocalRaw(dstLocal, this.CoerceValue(clen, this.mir.Types.TypeI64, clDstTid), clDstTid);
+            return;
+        }
+        if (this.TryEmitFastStrStartsWith(dstLocal, decl, argStart, argLen) ||
+            this.TryEmitFastStrEndsWith(dstLocal, decl, argStart, argLen)) {
             return;
         }
 
@@ -505,6 +515,16 @@ public partial class MirCodegen {
 
         if ((kind == IntrinsicKind.CoreRtArrClear || kind == IntrinsicKind.CoreRtArrDrop) && argLen >= 3) {
             this.EmitCoreRtArrClearOrDrop(kind == IntrinsicKind.CoreRtArrDrop, argStart);
+            return;
+        }
+
+        if (kind == IntrinsicKind.CoreRtArrSwap && argLen >= 3) {
+            this.EmitCoreRtArrSwap(argStart);
+            return;
+        }
+
+        if (kind == IntrinsicKind.CoreRtArrRotateRight1 && argLen >= 3) {
+            this.EmitCoreRtArrRotateRight1(argStart);
             return;
         }
 
@@ -1083,6 +1103,133 @@ public partial class MirCodegen {
         this.builder.BuildMemSet(basePtr, this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false), bytes, 1U);
         this.builder.BuildBr(doneBb);
 
+        this.builder.PositionAtEnd(doneBb);
+    }
+
+    private void EmitCoreRtArrSwap(int argStart) {
+        int arrLocal = this.curFunc.ArgPool[argStart];
+        int aLocal = this.curFunc.ArgPool[argStart + 1];
+        int bLocal = this.curFunc.ArgPool[argStart + 2];
+        SemaType arrTi = this.mir.Types.GetType(this.curFunc.Locals[arrLocal].TypeId);
+        if (arrTi.Kind != TypeKind.Array || arrTi.ElemTypeId <= 0) { return; }
+        int elemTid = arrTi.ElemTypeId;
+        nint elemTy = this.mapper.MapType(elemTid);
+        nint arrPtr = this.LoadLocal(arrLocal);
+        nint a64 = this.CoerceValue(this.LoadLocal(aLocal), this.curFunc.Locals[aLocal].TypeId, this.mir.Types.TypeI64);
+        nint b64 = this.CoerceValue(this.LoadLocal(bLocal), this.curFunc.Locals[bLocal].TypeId, this.mir.Types.TypeI64);
+        nint[] aGep = new nint[1]; aGep[0] = a64;
+        nint[] bGep = new nint[1]; bGep[0] = b64;
+        nint aPtr = this.builder.BuildInBoundsGep2(elemTy, arrPtr, aGep, "aswp.ap");
+        nint bPtr = this.builder.BuildInBoundsGep2(elemTy, arrPtr, bGep, "aswp.bp");
+        if (!this.mapper.IsStructValueType(elemTid)) {
+            nint va = this.builder.BuildLoad2(elemTy, aPtr, "aswp.va");
+            nint vb = this.builder.BuildLoad2(elemTy, bPtr, "aswp.vb");
+            if (this.tbaa != null) {
+                this.tbaa.AttachArrayElem(this.builder, va, elemTid);
+                this.tbaa.AttachArrayElem(this.builder, vb, elemTid);
+            }
+            nint sa = this.builder.BuildStore(vb, aPtr);
+            nint sb = this.builder.BuildStore(va, bPtr);
+            if (this.tbaa != null) {
+                this.tbaa.AttachArrayElem(this.builder, sa, elemTid);
+                this.tbaa.AttachArrayElem(this.builder, sb, elemTid);
+            }
+            return;
+        }
+        int elemSize = this.mapper.GetTypeSizeBytes(elemTid);
+        if (elemSize <= 0) { elemSize = 1; }
+        nint tmpSlot = this.BuildEntryAllocaForBulk(elemTy, "aswp.tmp");
+        nint doBb = this.mod.AppendBasicBlock(this.curLlvmFn, "aswp.do");
+        nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "aswp.done");
+        nint diff = this.builder.BuildICmp(LlvmIntPredicate.Ne, a64, b64, "aswp.ne");
+        this.builder.BuildCondBr(diff, doBb, doneBb);
+        this.builder.PositionAtEnd(doBb);
+        nint szVal = this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)elemSize, false);
+        this.builder.BuildMemCpy(tmpSlot, 1U, aPtr, 1U, szVal);
+        this.builder.BuildMemCpy(aPtr, 1U, bPtr, 1U, szVal);
+        this.builder.BuildMemCpy(bPtr, 1U, tmpSlot, 1U, szVal);
+        this.builder.BuildBr(doneBb);
+        this.builder.PositionAtEnd(doneBb);
+    }
+
+    private void EmitCoreRtArrRotateRight1(int argStart) {
+        int arrLocal = this.curFunc.ArgPool[argStart];
+        int loLocal = this.curFunc.ArgPool[argStart + 1];
+        int hiLocal = this.curFunc.ArgPool[argStart + 2];
+        SemaType arrTi = this.mir.Types.GetType(this.curFunc.Locals[arrLocal].TypeId);
+        if (arrTi.Kind != TypeKind.Array || arrTi.ElemTypeId <= 0) { return; }
+        int elemTid = arrTi.ElemTypeId;
+        int elemSize = this.mapper.GetTypeSizeBytes(elemTid);
+        if (elemSize <= 0) { elemSize = 1; }
+        nint elemTy = this.mapper.MapType(elemTid);
+        nint i64Ty = this.ctx.Int64Type();
+        nint arrPtr = this.LoadLocal(arrLocal);
+        nint lo64 = this.CoerceValue(this.LoadLocal(loLocal), this.curFunc.Locals[loLocal].TypeId, this.mir.Types.TypeI64);
+        nint hi64 = this.CoerceValue(this.LoadLocal(hiLocal), this.curFunc.Locals[hiLocal].TypeId, this.mir.Types.TypeI64);
+        bool isStruct = this.mapper.IsStructValueType(elemTid);
+        nint tmpSlot = isStruct ? this.BuildEntryAllocaForBulk(elemTy, "arot.tmp") : 0;
+        nint doBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arot.do");
+        nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arot.done");
+        nint hasSpan = this.builder.BuildICmp(LlvmIntPredicate.Slt, lo64, hi64, "arot.lt");
+        this.builder.BuildCondBr(hasSpan, doBb, doneBb);
+        this.builder.PositionAtEnd(doBb);
+        nint[] loGep = new nint[1]; loGep[0] = lo64;
+        nint[] lo1Gep = new nint[1]; lo1Gep[0] = this.builder.BuildAdd(lo64, this.ctx.ConstInt(i64Ty, 1UL, false), "arot.lo1");
+        nint[] hiGep = new nint[1]; hiGep[0] = hi64;
+        nint loPtr = this.builder.BuildInBoundsGep2(elemTy, arrPtr, loGep, "arot.lp");
+        nint lo1Ptr = this.builder.BuildInBoundsGep2(elemTy, arrPtr, lo1Gep, "arot.l1p");
+        nint hiPtr = this.builder.BuildInBoundsGep2(elemTy, arrPtr, hiGep, "arot.hp");
+        nint elemSzVal = this.ctx.ConstInt(i64Ty, (ulong)elemSize, false);
+        nint savedVal = 0;
+        if (isStruct) {
+            this.builder.BuildMemCpy(tmpSlot, 1U, hiPtr, 1U, elemSzVal);
+        } else {
+            savedVal = this.builder.BuildLoad2(elemTy, hiPtr, "arot.hv");
+            if (this.tbaa != null) { this.tbaa.AttachArrayElem(this.builder, savedVal, elemTid); }
+        }
+        nint cnt64 = this.builder.BuildSub(hi64, lo64, "arot.cnt");
+        if (!isStruct && elemSize <= 8) {
+            nint smallBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arot.small");
+            nint bulkBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arot.bulk");
+            nint finBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arot.fin");
+            nint isSmall = this.builder.BuildICmp(LlvmIntPredicate.Sle, cnt64, this.ctx.ConstInt(i64Ty, 24UL, false), "arot.sm");
+            this.builder.BuildCondBr(isSmall, smallBb, bulkBb);
+            nint preBb = smallBb;
+            this.builder.PositionAtEnd(smallBb);
+            nint loopBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arot.lp");
+            this.builder.BuildBr(loopBb);
+            this.builder.PositionAtEnd(loopBb);
+            nint curPhi = this.builder.BuildPhi(i64Ty, "arot.idx");
+            nint prevIdx = this.builder.BuildSub(curPhi, this.ctx.ConstInt(i64Ty, 1UL, false), "arot.prv");
+            nint[] pGep = new nint[1]; pGep[0] = prevIdx;
+            nint[] cGep = new nint[1]; cGep[0] = curPhi;
+            nint pPtr = this.builder.BuildInBoundsGep2(elemTy, arrPtr, pGep, "arot.pp");
+            nint cPtr = this.builder.BuildInBoundsGep2(elemTy, arrPtr, cGep, "arot.cp");
+            nint ev = this.builder.BuildLoad2(elemTy, pPtr, "arot.ev");
+            if (this.tbaa != null) { this.tbaa.AttachArrayElem(this.builder, ev, elemTid); }
+            nint est = this.builder.BuildStore(ev, cPtr);
+            if (this.tbaa != null) { this.tbaa.AttachArrayElem(this.builder, est, elemTid); }
+            nint more = this.builder.BuildICmp(LlvmIntPredicate.Sgt, prevIdx, lo64, "arot.more");
+            nint[] phiVals = new nint[2]; phiVals[0] = hi64; phiVals[1] = prevIdx;
+            nint[] phiBbs = new nint[2]; phiBbs[0] = preBb; phiBbs[1] = loopBb;
+            this.builder.AddIncoming(curPhi, phiVals, phiBbs);
+            this.builder.BuildCondBr(more, loopBb, finBb);
+            this.builder.PositionAtEnd(bulkBb);
+            nint bytes = this.builder.BuildMul(cnt64, elemSzVal, "arot.sz");
+            this.builder.BuildMemMove(lo1Ptr, 1U, loPtr, 1U, bytes);
+            this.builder.BuildBr(finBb);
+            this.builder.PositionAtEnd(finBb);
+        } else {
+            nint bytes = this.builder.BuildMul(cnt64, elemSzVal, "arot.sz");
+            this.builder.BuildMemMove(lo1Ptr, 1U, loPtr, 1U, bytes);
+        }
+        if (isStruct) {
+            this.builder.BuildMemCpy(loPtr, 1U, tmpSlot, 1U, elemSzVal);
+        } else {
+            nint st = this.builder.BuildStore(savedVal, loPtr);
+            if (this.tbaa != null) { this.tbaa.AttachArrayElem(this.builder, st, elemTid); }
+        }
+        this.builder.BuildBr(doneBb);
         this.builder.PositionAtEnd(doneBb);
     }
 

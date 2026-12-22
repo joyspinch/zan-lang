@@ -5,20 +5,31 @@ using System.Threading;
 namespace System.Collections.Concurrent;
 
 // 线程安全的先进先出（FIFO）并发队列。
-// 适用于多线程、协程与工作池之间的高吞吐数据安全流转。
+// 内联扁平 2 的幂环形缓冲区（消除内层 Queue<T> 包装对象分配、间接寻址与每次入出队 ARC 增减）。
 // 可直接 foreach：枚举的是 GetEnumerator 时刻的快照（与 .NET 一致），
 // 迭代期间其他线程的入队/出队不影响本次迭代，也不会抛异常。
 [ThreadSafe]
 public class ConcurrentQueue<T> : IDisposable, IEnumerable<T> {
     public Queue<T> inner;
+    private T[] elements;
+    private int head;
+    private int tail;
+    private int count;
+    private int capacity;
     private T defaultVal;
     private int gate;
     private bool disposed;
 
     public ConcurrentQueue() {
-        this.inner = new Queue<T>();
+        this.inner = null;
+        this.capacity = 16;
+        this.elements = new T[16];
+        this.head = 0;
+        this.tail = 0;
+        this.count = 0;
         this.gate = 0;
         this.disposed = false;
+        this.defaultVal = default(T);
     }
 
     [NoInline]
@@ -51,6 +62,52 @@ public class ConcurrentQueue<T> : IDisposable, IEnumerable<T> {
         Atomic.Store(ref this.gate, 0, MemoryOrder.Release);
     }
 
+    [NoInline]
+    private void Grow() {
+        if (this.capacity >= 1073741824) {
+            this.ExitLock();
+            throw new InvalidOperationException("ConcurrentQueue: capacity limit reached");
+        }
+        int newCap = this.capacity * 2;
+        if (this.head == 0 && this.elements.Length > 0 && ZanCoreRt.ArrGrowUnique<T>(ref this.elements, newCap)) {
+            this.tail = this.count;
+            this.capacity = newCap;
+            return;
+        }
+        T[] newArr = new T[newCap];
+        if (this.count > 0) {
+            if (this.head < this.tail) {
+                ZanCoreRt.ArrCopy<T>(this.elements, this.head, newArr, 0, this.count);
+            } else {
+                int firstLen = this.capacity - this.head;
+                ZanCoreRt.ArrCopy<T>(this.elements, this.head, newArr, 0, firstLen);
+                if (this.tail > 0) {
+                    ZanCoreRt.ArrCopy<T>(this.elements, 0, newArr, firstLen, this.tail);
+                }
+            }
+        }
+        this.elements = newArr;
+        this.head = 0;
+        this.tail = this.count;
+        this.capacity = newCap;
+    }
+
+    private void ClearLocked() {
+        if (this.count > 0 && this.elements != null) {
+            if (this.head < this.tail) {
+                ZanCoreRt.ArrDrop<T>(this.elements, this.head, this.count);
+            } else {
+                int firstLen = this.capacity - this.head;
+                ZanCoreRt.ArrDrop<T>(this.elements, this.head, firstLen);
+                int rem = this.count - firstLen;
+                if (rem > 0) { ZanCoreRt.ArrDrop<T>(this.elements, 0, rem); }
+            }
+        }
+        this.head = 0;
+        this.tail = 0;
+        this.count = 0;
+    }
+
     public void Dispose() {
         this.EnterLock();
         if (this.disposed) {
@@ -58,11 +115,9 @@ public class ConcurrentQueue<T> : IDisposable, IEnumerable<T> {
             return;
         }
         this.disposed = true;
-        Queue<T> q = this.inner;
-        this.inner = null;
-        if (q != null) {
-            q.Clear();
-        }
+        this.ClearLocked();
+        this.elements = null;
+        this.capacity = 0;
         this.ExitLock();
     }
 
@@ -70,9 +125,17 @@ public class ConcurrentQueue<T> : IDisposable, IEnumerable<T> {
     [AlwaysInline]
     public void Enqueue(T item) {
         this.EnterLock();
-        Queue<T> q = this.inner;
-        if (!this.disposed && q != null) {
-            q.Enqueue(item);
+        if (!this.disposed) {
+            int cnt = this.count;
+            int cap = this.capacity;
+            if (cnt == cap) {
+                this.Grow();
+                cap = this.capacity;
+            }
+            int tl = this.tail;
+            ZanCoreRt.ArrSet<T>(this.elements, tl, item);
+            this.tail = (tl + 1) & (cap - 1);
+            this.count = cnt + 1;
         }
         this.ExitLock();
     }
@@ -81,38 +144,41 @@ public class ConcurrentQueue<T> : IDisposable, IEnumerable<T> {
     [AlwaysInline]
     public bool TryDequeue(out T result) {
         this.EnterLock();
-        Queue<T> q = this.inner;
-        if (this.disposed || q == null) {
+        int cnt = this.count;
+        if (this.disposed || cnt == 0) {
             this.ExitLock();
             result = this.defaultVal;
             return false;
         }
-        bool ok = q.TryDequeue(out result);
+        int hd = this.head;
+        T[] arr = this.elements;
+        result = ZanCoreRt.ArrAt<T>(arr, hd);
+        ZanCoreRt.ArrDrop<T>(arr, hd, 1);
+        this.head = (hd + 1) & (this.capacity - 1);
+        this.count = cnt - 1;
         this.ExitLock();
-        return ok;
+        return true;
     }
 
     // 尝试查看队首项但不移除。若队列为空则返回 false。
     [AlwaysInline]
     public bool TryPeek(out T result) {
         this.EnterLock();
-        Queue<T> q = this.inner;
-        if (this.disposed || q == null) {
+        if (this.disposed || this.count == 0) {
             this.ExitLock();
             result = this.defaultVal;
             return false;
         }
-        bool ok = q.TryPeek(out result);
+        result = ZanCoreRt.ArrAt<T>(this.elements, this.head);
         this.ExitLock();
-        return ok;
+        return true;
     }
 
     // 队列中的当前元素数量。
     [AlwaysInline]
     public int Count() {
         this.EnterLock();
-        Queue<T> q = this.inner;
-        int n = (this.disposed || q == null) ? 0 : q.Count();
+        int n = this.disposed ? 0 : this.count;
         this.ExitLock();
         return n;
     }
@@ -121,8 +187,7 @@ public class ConcurrentQueue<T> : IDisposable, IEnumerable<T> {
     [AlwaysInline]
     public bool IsEmpty() {
         this.EnterLock();
-        Queue<T> q = this.inner;
-        bool empty = (this.disposed || q == null) ? true : q.IsEmpty();
+        bool empty = this.disposed || this.count == 0;
         this.ExitLock();
         return empty;
     }
@@ -130,9 +195,8 @@ public class ConcurrentQueue<T> : IDisposable, IEnumerable<T> {
     // 清空队列中所有元素。
     public void Clear() {
         this.EnterLock();
-        Queue<T> q = this.inner;
-        if (!this.disposed && q != null) {
-            q.Clear();
+        if (!this.disposed) {
+            this.ClearLocked();
         }
         this.ExitLock();
     }
@@ -140,14 +204,23 @@ public class ConcurrentQueue<T> : IDisposable, IEnumerable<T> {
     // 将队列当前快照复制为数组。
     public T[] ToArray() {
         this.EnterLock();
-        Queue<T> q = this.inner;
-        if (this.disposed || q == null) {
+        if (this.disposed || this.count == 0) {
             this.ExitLock();
             return new T[0];
         }
-        T[] snap = q.ToArray();
+        int cnt = this.count;
+        T[] arr = new T[cnt];
+        if (this.head < this.tail) {
+            ZanCoreRt.ArrCopy<T>(this.elements, this.head, arr, 0, cnt);
+        } else {
+            int firstLen = this.capacity - this.head;
+            ZanCoreRt.ArrCopy<T>(this.elements, this.head, arr, 0, firstLen);
+            if (this.tail > 0) {
+                ZanCoreRt.ArrCopy<T>(this.elements, 0, arr, firstLen, this.tail);
+            }
+        }
         this.ExitLock();
-        return snap;
+        return arr;
     }
 
     // 创建一个遍历当前快照的枚举器（锁内复制一次，foreach 降级入口）。

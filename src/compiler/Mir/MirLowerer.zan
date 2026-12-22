@@ -84,6 +84,7 @@ public partial class MirLowerer {
     private int curSharedThrowExLocal;
     private MirFunc curThrowCleanupFunc;
     private List<List<int>> savedStmtTemps;
+    private List<List<int>> stmtTempListPool;
     // S12: the lambda node of `publisher.Event += lambda` whose publisher is rooted at `this`.
     private int weakThisLambdaNode = -1;
     // Set right before LowerPropertyRead/Write when the receiver is `base`: the accessor is
@@ -223,6 +224,7 @@ public partial class MirLowerer {
         this.curSharedThrowExLocal = -1;
         this.curThrowCleanupFunc = null;
         this.savedStmtTemps = new List<List<int>>();
+        this.stmtTempListPool = new List<List<int>>();
         this.savedStmtTempOwners = new List<MirFunc>();
         if (interner != null) {
             this.symDispose = interner.Intern("Dispose");
@@ -1142,27 +1144,62 @@ public partial class MirLowerer {
 
         this.Terminate(MirTerm.MakeBranch(condLocal, thenBB, elseBB, n.Span));
 
+        bool canDeferMergeRetain = needsArc && !this.IsDropStructType(exprType);
+        int thenDeferBlk = -1;
+        bool thenReachedMerge = false;
+
         this.SwitchToBlock(thenBB);
         List<int> savedThen = this.SaveStmtTemps();
         int tVal = this.BoxIfNeeded(this.LowerExpr(n.B), exprType, n.Span);
-        this.Emit(MirInst.MakeCopy(resLocal, exprType, tVal, n.Span));
-        if (needsArc) {
-            this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, exprType, n.Span));
+        if (!this.IsCurTerminated()) {
+            this.Emit(MirInst.MakeCopy(resLocal, exprType, tVal, n.Span));
+            if (needsArc && !this.TryMoveOwnedTemp(tVal, exprType)) {
+                if (canDeferMergeRetain && this.stmtOwnedTemps.Count == 0) {
+                    thenDeferBlk = this.curBlockId;
+                } else {
+                    this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, exprType, n.Span));
+                }
+            }
+            this.RestoreStmtTemps(savedThen, n.Span);
+            thenReachedMerge = true;
+            this.Terminate(MirTerm.MakeGoto(mergeBB, n.Span));
+        } else {
+            this.PopSavedStmtTemps(savedThen);
         }
-        this.RestoreStmtTemps(savedThen, n.Span);
-        this.Terminate(MirTerm.MakeGoto(mergeBB, n.Span));
 
+        bool emitMergeRetain = false;
         this.SwitchToBlock(elseBB);
         List<int> savedElse = this.SaveStmtTemps();
         int eVal = this.BoxIfNeeded(this.LowerExpr(n.C), exprType, n.Span);
-        this.Emit(MirInst.MakeCopy(resLocal, exprType, eVal, n.Span));
-        if (needsArc) {
-            this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, exprType, n.Span));
+        if (!this.IsCurTerminated()) {
+            this.Emit(MirInst.MakeCopy(resLocal, exprType, eVal, n.Span));
+            if (needsArc) {
+                if (this.TryMoveOwnedTemp(eVal, exprType)) {
+                    if (thenDeferBlk >= 0) {
+                        this.curFunc.Blocks[thenDeferBlk].AddInst(MirInst.MakeArcOp(MirOp.Retain, resLocal, exprType, n.Span));
+                    }
+                } else if (thenReachedMerge && thenDeferBlk >= 0 && canDeferMergeRetain && this.stmtOwnedTemps.Count == 0) {
+                    emitMergeRetain = true;
+                } else {
+                    if (thenDeferBlk >= 0) {
+                        this.curFunc.Blocks[thenDeferBlk].AddInst(MirInst.MakeArcOp(MirOp.Retain, resLocal, exprType, n.Span));
+                    }
+                    this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, exprType, n.Span));
+                }
+            }
+            this.RestoreStmtTemps(savedElse, n.Span);
+            this.Terminate(MirTerm.MakeGoto(mergeBB, n.Span));
+        } else {
+            if (thenDeferBlk >= 0) {
+                emitMergeRetain = true;
+            }
+            this.PopSavedStmtTemps(savedElse);
         }
-        this.RestoreStmtTemps(savedElse, n.Span);
-        this.Terminate(MirTerm.MakeGoto(mergeBB, n.Span));
 
         this.SwitchToBlock(mergeBB);
+        if (emitMergeRetain) {
+            this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, exprType, n.Span));
+        }
         if (needsArc) {
             this.TrackOwnedTemp(resLocal);
         }

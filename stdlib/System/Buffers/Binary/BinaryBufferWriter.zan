@@ -33,8 +33,13 @@ public class BinaryBufferWriter {
         this.lsbBitMask = 0;
     }
 
+    [AlwaysInline]
     public int Position() { return this.position; }
+
+    [AlwaysInline]
     public int Length() { return this.position; }
+
+    [AlwaysInline]
     public int Capacity() { return this.capacity; }
 
     [NoInline]
@@ -54,6 +59,10 @@ public class BinaryBufferWriter {
             nextCapL = 2147483591L;
         }
         int nextCap = (int)nextCapL;
+        if (this.capacity > 0 && ZanCoreRt.ArrGrowUnique<byte>(ref this.buffer, nextCap)) {
+            this.capacity = nextCap;
+            return;
+        }
         byte[] newBuf = new byte[nextCap];
         if (this.position > 0) {
             NativeMemory.Copy((nint)newBuf, (nint)this.buffer, this.position);
@@ -140,6 +149,7 @@ public class BinaryBufferWriter {
         }
     }
 
+    [AlwaysInline]
     public void WriteInt8(int v) {
         int p = this.position;
         if ((this.bitUsed | this.lsbBitPos | ((this.capacity - p - 1) >> 31)) != 0) {
@@ -149,6 +159,7 @@ public class BinaryBufferWriter {
         this.position = p + 1;
     }
 
+    [AlwaysInline]
     public void WriteUInt8(int v) {
         this.WriteInt8(v);
     }
@@ -249,49 +260,121 @@ public class BinaryBufferWriter {
 
     // ---- 变长整数编码 (Varint / LEB128 / Zigzag) ----
 
+    [AlwaysInline]
     public void WriteVarint32(int v, bool zigzag) {
         int p = this.position;
         if ((this.bitUsed | this.lsbBitPos | ((this.capacity - p - 5) >> 31)) != 0) {
             p = this.PrepareWriteSlow(5);
         }
-        nint basePtr = (nint)this.buffer;
-        int u = zigzag ? ((v << 1) ^ (v >> 31)) : v;
-        while ((u & ~127) != 0) {
-            NativeMemory.WriteUnaligned<byte>(basePtr + (nint)p, (byte)((u & 127) | 128));
-            p = p + 1;
-            u = (int)((uint)u >> 7);
+        nint dst = (nint)this.buffer + (nint)p;
+        uint u = unchecked((uint)(zigzag ? ((v << 1) ^ (v >> 31)) : v));
+        if (u < 128U) {
+            NativeMemory.WriteUnaligned<byte>(dst, (byte)u);
+            this.position = p + 1;
+            return;
         }
-        NativeMemory.WriteUnaligned<byte>(basePtr + (nint)p, (byte)(u & 127));
-        this.position = p + 1;
+#if !BIG_ENDIAN
+        if (u < 16384U) {
+            NativeMemory.WriteUnaligned<ushort>(dst, (ushort)((u & 127U) | 128U | ((u >> 7) << 8)));
+            this.position = p + 2;
+            return;
+        }
+#endif
+        this.WriteVarint32Multi(dst, p, u);
     }
 
+    [NoInline]
+    private void WriteVarint32Multi(nint dst, int p, uint u) {
+        int off = 0;
+        while ((u & ~127U) != 0U) {
+            NativeMemory.WriteUnaligned<byte>(dst + (nint)off, (byte)((u & 127U) | 128U));
+            off = off + 1;
+            u = u >> 7;
+        }
+        NativeMemory.WriteUnaligned<byte>(dst + (nint)off, (byte)u);
+        this.position = p + off + 1;
+    }
+
+    [AlwaysInline]
     public void WriteVarint64(long v, bool zigzag) {
         int p = this.position;
         if ((this.bitUsed | this.lsbBitPos | ((this.capacity - p - 10) >> 31)) != 0) {
             p = this.PrepareWriteSlow(10);
         }
-        nint basePtr = (nint)this.buffer;
-        long u = zigzag ? ((v << 1) ^ (v >> 63)) : v;
-        while ((u & ~127L) != 0L) {
-            NativeMemory.WriteUnaligned<byte>(basePtr + (nint)p, (byte)((int)(u & 127L) | 128));
-            p = p + 1;
-            u = (long)((ulong)u >> 7);
+        nint dst = (nint)this.buffer + (nint)p;
+        ulong u = unchecked((ulong)(zigzag ? ((v << 1) ^ (v >> 63)) : v));
+        if (u < 128UL) {
+            NativeMemory.WriteUnaligned<byte>(dst, (byte)u);
+            this.position = p + 1;
+            return;
         }
-        NativeMemory.WriteUnaligned<byte>(basePtr + (nint)p, (byte)(int)(u & 127L));
-        this.position = p + 1;
+#if !BIG_ENDIAN
+        if (u < 16384UL) {
+            NativeMemory.WriteUnaligned<ushort>(dst, (ushort)((u & 127UL) | 128UL | ((u >> 7) << 8)));
+            this.position = p + 2;
+            return;
+        }
+#endif
+        this.WriteVarint64Multi(dst, p, u);
+    }
+
+    [NoInline]
+    private void WriteVarint64Multi(nint dst, int p, ulong u) {
+        int off = 0;
+        while ((u & ~127UL) != 0UL) {
+            NativeMemory.WriteUnaligned<byte>(dst + (nint)off, (byte)((u & 127UL) | 128UL));
+            off = off + 1;
+            u = u >> 7;
+        }
+        NativeMemory.WriteUnaligned<byte>(dst + (nint)off, (byte)u);
+        this.position = p + off + 1;
     }
 
     // ---- 字节与字符串写入 ----
+
+    [AlwaysInline]
+    private static void CopyBytesInline(nint dst, nint src, int len) {
+        if (len <= 32) {
+            if (len >= 8) {
+                NativeMemory.WriteUnaligned<ulong>(dst, NativeMemory.ReadUnaligned<ulong>(src));
+                if (len > 16) {
+                    NativeMemory.WriteUnaligned<ulong>(dst + (nint)8, NativeMemory.ReadUnaligned<ulong>(src + (nint)8));
+                    if (len > 24) {
+                        NativeMemory.WriteUnaligned<ulong>(dst + (nint)16, NativeMemory.ReadUnaligned<ulong>(src + (nint)16));
+                    }
+                }
+                nint tail = (nint)(len - 8);
+                NativeMemory.WriteUnaligned<ulong>(dst + tail, NativeMemory.ReadUnaligned<ulong>(src + tail));
+                return;
+            }
+            if (len >= 4) {
+                nint tail4 = (nint)(len - 4);
+                NativeMemory.WriteUnaligned<uint>(dst, NativeMemory.ReadUnaligned<uint>(src));
+                NativeMemory.WriteUnaligned<uint>(dst + tail4, NativeMemory.ReadUnaligned<uint>(src + tail4));
+                return;
+            }
+            NativeMemory.At<byte>(dst, 0L) = NativeMemory.At<byte>(src, 0L);
+            if (len > 1) {
+                NativeMemory.At<byte>(dst, (long)(len - 1)) = NativeMemory.At<byte>(src, (long)(len - 1));
+                if (len == 3) {
+                    NativeMemory.At<byte>(dst, 1L) = NativeMemory.At<byte>(src, 1L);
+                }
+            }
+            return;
+        }
+        NativeMemory.Copy(dst, src, len);
+    }
 
     public void WriteBytes(byte[] data, int offset, int length) {
         if (data == null || length <= 0) { return; }
         if (offset < 0 || offset > data.Length || length > data.Length - offset) {
             throw new ArgumentOutOfRangeException("WriteBytes slice out of bounds.");
         }
-        if ((this.bitUsed | this.lsbBitPos) != 0) { this.FlushBits(); }
         int p = this.position;
-        if ((long)p + (long)length > (long)this.capacity) { this.GrowSlow((long)p + (long)length); }
-        NativeMemory.Copy((nint)this.buffer + (nint)p, (nint)data + (nint)offset, length);
+        if ((this.bitUsed | this.lsbBitPos) != 0 || (long)p + (long)length > (long)this.capacity) {
+            p = this.PrepareWriteSlow(length);
+        }
+        BinaryBufferWriter.CopyBytesInline((nint)this.buffer + (nint)p, (nint)data + (nint)offset, length);
         this.position = p + length;
     }
 
@@ -301,27 +384,29 @@ public class BinaryBufferWriter {
         }
     }
 
+    [AlwaysInline]
     public void WriteStringUtf8(string s) {
-        if (s == null || s.Length == 0) { return; }
-        if ((this.bitUsed | this.lsbBitPos) != 0) { this.FlushBits(); }
+        if (s == null) { return; }
         int len = s.Length;
+        if (len == 0) { return; }
         int p = this.position;
-        if ((long)p + (long)len > (long)this.capacity) { this.GrowSlow((long)p + (long)len); }
-        NativeMemory.PutString((nint)this.buffer, p, s, len);
+        if ((this.bitUsed | this.lsbBitPos) != 0 || (long)p + (long)len > (long)this.capacity) {
+            p = this.PrepareWriteSlow(len);
+        }
+        BinaryBufferWriter.CopyBytesInline((nint)this.buffer + (nint)p, (nint)s, len);
         this.position = p + len;
     }
 
     // ---- 回填 (Patch) ----
 
+    [AlwaysInline]
     public void PatchInt32BE(int offset, int v) {
-        if (offset >= 0 && offset <= this.position && this.position - offset >= 4) {
-            this.buffer[offset] = (byte)((v >> 24) & 255);
-            this.buffer[offset + 1] = (byte)((v >> 16) & 255);
-            this.buffer[offset + 2] = (byte)((v >> 8) & 255);
-            this.buffer[offset + 3] = (byte)(v & 255);
+        if ((uint)offset <= (uint)this.position && this.position - offset >= 4) {
+            NativeMemory.WriteUnaligned<int>((nint)this.buffer + (nint)offset, BitOperations.ReverseEndianness(v));
         }
     }
 
+    [AlwaysInline]
     public void Reset() {
         this.position = 0;
         this.bitUsed = 0;
@@ -330,6 +415,7 @@ public class BinaryBufferWriter {
         this.lsbBitMask = 0;
     }
 
+    [AlwaysInline]
     public byte[] Buffer() {
         return this.buffer;
     }

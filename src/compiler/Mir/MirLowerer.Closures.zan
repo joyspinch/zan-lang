@@ -36,6 +36,236 @@ public partial class MirLowerer {
         return 0;
     }
 
+    private int LookupExactMethod1(int ownerSym, string name, int argTypeId) {
+        if (ownerSym <= 0 || this.Interner == null) { return 0; }
+        int nameId = this.Interner.Intern(name);
+        List<int> cands = this.Sema.Symbols.LookupMembers(ownerSym, nameId);
+        int unrefArg = this.Sema.Types.UnwrapRef(argTypeId);
+        for (int i = 0; i < cands.Count; i = i + 1) {
+            int mid = cands[i];
+            Symbol ms = this.Sema.Symbols.GetSymbol(mid);
+            if (ms.Kind != SymbolKind.Method || ms.IsStatic() || this.Sema.Symbols.GetParamCount(mid) != 1) { continue; }
+            int pTid = this.Sema.Types.UnwrapRef(this.Sema.Symbols.GetSymbol(this.Sema.Symbols.GetParam(mid, 0)).TypeId);
+            if (pTid == unrefArg) { return mid; }
+        }
+        return 0;
+    }
+
+    private void EmitArgvStrCall(int hLocal, int methSym, string text, SourceSpan span) {
+        int nameId = this.Interner.Intern(text);
+        this.module.RegisterString(nameId);
+        int litLocal = this.AllocTemp(this.Sema.Types.TypeString, span);
+        this.Emit(MirInst.MakeConstString(litLocal, this.Sema.Types.TypeString, nameId, span));
+        List<int> args = new List<int>();
+        args.Add(hLocal);
+        args.Add(litLocal);
+        this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, methSym, args, false, false, -1, span);
+    }
+
+    private void LexArgvConstSegment(
+        string text,
+        bool isFinalPart,
+        int hLocal,
+        int addLitTokSym,
+        int pushPrefSym,
+        int flushTokSym,
+        int markEmptySym,
+        ref int quoteChar,
+        ref bool mayBeInToken,
+        SourceSpan span
+    ) {
+        int len = text.Length;
+        byte[] buf = new byte[len];
+        int bLen = 0;
+        bool tokStarted = false;
+        for (int i = 0; i < len; i = i + 1) {
+            int ch = text[i] & 255;
+            if (quoteChar != 0) {
+                if (ch == quoteChar) {
+                    quoteChar = 0;
+                } else if (quoteChar == 34 && ch == 92 && i + 1 < len) {
+                    int nx = text[i + 1] & 255;
+                    if (nx == 34 || nx == 92) {
+                        buf[bLen] = (byte)nx;
+                        bLen = bLen + 1;
+                        i = i + 1;
+                    } else {
+                        buf[bLen] = (byte)92;
+                        bLen = bLen + 1;
+                    }
+                    tokStarted = true;
+                } else {
+                    buf[bLen] = (byte)ch;
+                    bLen = bLen + 1;
+                    tokStarted = true;
+                }
+            } else {
+                if (ch == 32 || ch == 9 || ch == 10 || ch == 13) {
+                    if (!mayBeInToken) {
+                        if (bLen > 0 || tokStarted) {
+                            this.EmitArgvStrCall(hLocal, addLitTokSym, bLen > 0 ? ZanCoreRt.BytesToStr(buf, 0, bLen) : "", span);
+                            bLen = 0;
+                            tokStarted = false;
+                        }
+                    } else {
+                        if (bLen > 0) {
+                            this.EmitArgvStrCall(hLocal, pushPrefSym, ZanCoreRt.BytesToStr(buf, 0, bLen), span);
+                            bLen = 0;
+                        }
+                        List<int> fArgs = new List<int>();
+                        fArgs.Add(hLocal);
+                        this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, flushTokSym, fArgs, false, false, -1, span);
+                        mayBeInToken = false;
+                        tokStarted = false;
+                    }
+                } else if (ch == 34 || ch == 39) {
+                    quoteChar = ch;
+                    tokStarted = true;
+                } else {
+                    buf[bLen] = (byte)ch;
+                    bLen = bLen + 1;
+                    tokStarted = true;
+                }
+            }
+        }
+        if (isFinalPart) {
+            if (!mayBeInToken) {
+                if (bLen > 0 || tokStarted) {
+                    this.EmitArgvStrCall(hLocal, addLitTokSym, bLen > 0 ? ZanCoreRt.BytesToStr(buf, 0, bLen) : "", span);
+                }
+            } else {
+                if (bLen > 0) {
+                    this.EmitArgvStrCall(hLocal, pushPrefSym, ZanCoreRt.BytesToStr(buf, 0, bLen), span);
+                }
+                List<int> fArgs = new List<int>();
+                fArgs.Add(hLocal);
+                this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, flushTokSym, fArgs, false, false, -1, span);
+                mayBeInToken = false;
+            }
+        } else {
+            if (bLen > 0) {
+                this.EmitArgvStrCall(hLocal, pushPrefSym, ZanCoreRt.BytesToStr(buf, 0, bLen), span);
+                mayBeInToken = true;
+            } else if (tokStarted && !mayBeInToken) {
+                List<int> mArgs = new List<int>();
+                mArgs.Add(hLocal);
+                this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, markEmptySym, mArgs, false, false, -1, span);
+                mayBeInToken = true;
+            }
+        }
+    }
+
+    private bool TryLowerArgvInterpHandler(AstNode n, int nodeId, int handlerSym, int hLocal, bool isSingleLit, int strFmtSym) {
+        if (handlerSym <= 0 || this.Interner == null) { return false; }
+        int fnId = this.Sema.Symbols.GetSymbol(handlerSym).FullNameId;
+        if (fnId <= 0 || this.Interner.Get(fnId) != "System.ArgvInterpolation") { return false; }
+        int addLitTokSym = this.LookupExactMethod1(handlerSym, "AddLiteralToken", this.Sema.Types.TypeString);
+        int pushPrefSym = this.LookupExactMethod1(handlerSym, "PushLiteralPrefix", this.Sema.Types.TypeString);
+        int flushTokSym = this.Sema.Symbols.LookupMember(handlerSym, this.Interner.Intern("FlushOpenToken"));
+        int markEmptySym = this.Sema.Symbols.LookupMember(handlerSym, this.Interner.Intern("MarkEmptyToken"));
+        int addFmtStrSym = this.LookupExactMethod1(handlerSym, "AddFormattedToken", this.Sema.Types.TypeString);
+        if (addLitTokSym <= 0 || pushPrefSym <= 0 || flushTokSym <= 0 || markEmptySym <= 0 || addFmtStrSym <= 0) {
+            return false;
+        }
+        int quoteChar = 0;
+        bool mayBeInToken = false;
+        if (isSingleLit) {
+            string singleTxt = n.NameId > 0 ? this.Interner.Get(n.NameId) : "";
+            if (singleTxt.Length > 0) {
+                this.LexArgvConstSegment(singleTxt, true, hLocal, addLitTokSym, pushPrefSym, flushTokSym, markEmptySym, ref quoteChar, ref mayBeInToken, n.Span);
+            }
+            return true;
+        }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int childId = this.Arena.GetChild(nodeId, i);
+            AstNode cn = this.Arena.GetNode(childId);
+            if (cn.Kind == AstKind.LitString && cn.Flags == AstFlags.Const()) {
+                string mergedText = cn.NameId > 0 ? this.Interner.Get(cn.NameId) : "";
+                while (i + 1 < n.ListLen) {
+                    int nextId = this.Arena.GetChild(nodeId, i + 1);
+                    AstNode nextNode = this.Arena.GetNode(nextId);
+                    if (nextNode.Kind != AstKind.LitString || nextNode.Flags != AstFlags.Const()) { break; }
+                    string nextTxt = nextNode.NameId > 0 ? this.Interner.Get(nextNode.NameId) : "";
+                    if (nextTxt.Length > 0) {
+                        mergedText = mergedText.Length == 0 ? nextTxt : (mergedText + nextTxt);
+                    }
+                    i = i + 1;
+                }
+                if (mergedText.Length > 0) {
+                    this.LexArgvConstSegment(mergedText, i == n.ListLen - 1, hLocal, addLitTokSym, pushPrefSym, flushTokSym, markEmptySym, ref quoteChar, ref mayBeInToken, cn.Span);
+                } else if (i == n.ListLen - 1 && mayBeInToken) {
+                    List<int> fArgs = new List<int>();
+                    fArgs.Add(hLocal);
+                    this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, flushTokSym, fArgs, false, false, -1, cn.Span);
+                    mayBeInToken = false;
+                }
+                continue;
+            }
+
+            int partVal = this.LowerExpr(childId);
+            int partType = partVal >= 0 ? this.curFunc.Locals[partVal].TypeId : this.GetNodeTypeSubst(childId);
+            bool hasFmt = false;
+            if (i + 1 < n.ListLen) {
+                int nextId = this.Arena.GetChild(nodeId, i + 1);
+                AstNode nextNode = this.Arena.GetNode(nextId);
+                if (nextNode.Kind == AstKind.LitString && nextNode.Flags == TokenFlags.HasEscapes()) {
+                    i = i + 1;
+                    partVal = this.FormatInterpPart(partVal, partType, nextNode.NameId, n.Span);
+                    partType = this.Sema.Types.TypeString;
+                    hasFmt = true;
+                }
+            }
+
+            bool standaloneAfter = false;
+            if (!mayBeInToken && quoteChar == 0) {
+                if (i == n.ListLen - 1) {
+                    standaloneAfter = true;
+                } else {
+                    int peekId = this.Arena.GetChild(nodeId, i + 1);
+                    AstNode peekNode = this.Arena.GetNode(peekId);
+                    if (peekNode.Kind == AstKind.LitString && peekNode.Flags == AstFlags.Const() && peekNode.NameId > 0) {
+                        string peekTxt = this.Interner.Get(peekNode.NameId);
+                        if (peekTxt.Length > 0) {
+                            int fc = peekTxt[0] & 255;
+                            if (fc == 32 || fc == 9 || fc == 10 || fc == 13) {
+                                standaloneAfter = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (standaloneAfter) {
+                int standaloneMeth = hasFmt ? addFmtStrSym : this.LookupExactMethod1(handlerSym, "AddFormattedToken", partType);
+                int sArg = partVal;
+                if (standaloneMeth <= 0) {
+                    sArg = this.EnsureStringLocal(partVal, partType, cn.Span);
+                    standaloneMeth = addFmtStrSym;
+                }
+                List<int> sArgs = new List<int>();
+                sArgs.Add(hLocal);
+                sArgs.Add(sArg);
+                this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, standaloneMeth, sArgs, false, false, -1, cn.Span);
+                continue;
+            }
+
+            int targetMeth = hasFmt ? strFmtSym : this.LookupExactAppendFormatted(handlerSym, partType);
+            int argVal = partVal;
+            if (targetMeth <= 0) {
+                argVal = this.EnsureStringLocal(partVal, partType, cn.Span);
+                targetMeth = strFmtSym;
+            }
+            if (targetMeth > 0) {
+                List<int> args = new List<int>();
+                args.Add(hLocal);
+                args.Add(argVal);
+                this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, targetMeth, args, false, false, -1, cn.Span);
+                mayBeInToken = true;
+            }
+        }
+        return true;
+    }
+
     private int LowerSafeInterpHandler(int nodeId, int handlerTypeId, bool isSingleLit) {
         AstNode n = this.Arena.GetNode(nodeId);
         int unwrappedTid = this.Sema.Types.UnwrapRef(handlerTypeId);
@@ -54,10 +284,14 @@ public partial class MirLowerer {
 
         int appendLitSym = this.Sema.Symbols.LookupMember(handlerSym, this.Interner.Intern("AppendLiteral"));
         int strFmtSym = this.LookupExactAppendFormatted(handlerSym, this.Sema.Types.TypeString);
+        if (this.TryLowerArgvInterpHandler(n, nodeId, handlerSym, hLocal, isSingleLit, strFmtSym)) {
+            return hLocal;
+        }
 
         if (isSingleLit) {
-            this.module.RegisterString(n.NameId);
-            if (appendLitSym > 0) {
+            string singleTxt = (this.Interner != null && n.NameId > 0) ? this.Interner.Get(n.NameId) : "";
+            if (singleTxt.Length > 0 && appendLitSym > 0) {
+                this.module.RegisterString(n.NameId);
                 int litLocal = this.AllocTemp(this.Sema.Types.TypeString, n.Span);
                 this.Emit(MirInst.MakeConstString(litLocal, this.Sema.Types.TypeString, n.NameId, n.Span));
                 List<int> args = new List<int>();
@@ -72,10 +306,25 @@ public partial class MirLowerer {
             int childId = this.Arena.GetChild(nodeId, i);
             AstNode cn = this.Arena.GetNode(childId);
             if (cn.Kind == AstKind.LitString && cn.Flags == AstFlags.Const()) {
-                this.module.RegisterString(cn.NameId);
-                if (appendLitSym > 0) {
+                int mergedNameId = cn.NameId;
+                string mergedText = (this.Interner != null && mergedNameId > 0) ? this.Interner.Get(mergedNameId) : "";
+                while (i + 1 < n.ListLen) {
+                    int nextId = this.Arena.GetChild(nodeId, i + 1);
+                    AstNode nextNode = this.Arena.GetNode(nextId);
+                    if (nextNode.Kind != AstKind.LitString || nextNode.Flags != AstFlags.Const()) {
+                        break;
+                    }
+                    string nextTxt = (this.Interner != null && nextNode.NameId > 0) ? this.Interner.Get(nextNode.NameId) : "";
+                    if (nextTxt.Length > 0) {
+                        mergedText = mergedText.Length == 0 ? nextTxt : (mergedText + nextTxt);
+                        mergedNameId = this.Interner != null ? this.Interner.Intern(mergedText) : mergedNameId;
+                    }
+                    i = i + 1;
+                }
+                if (mergedText.Length > 0 && appendLitSym > 0 && mergedNameId > 0) {
+                    this.module.RegisterString(mergedNameId);
                     int litLocal = this.AllocTemp(this.Sema.Types.TypeString, cn.Span);
-                    this.Emit(MirInst.MakeConstString(litLocal, this.Sema.Types.TypeString, cn.NameId, cn.Span));
+                    this.Emit(MirInst.MakeConstString(litLocal, this.Sema.Types.TypeString, mergedNameId, cn.Span));
                     List<int> args = new List<int>();
                     args.Add(hLocal);
                     args.Add(litLocal);
@@ -2304,8 +2553,21 @@ public partial class MirLowerer {
         for (int b = 0; b < bucketLens.Count; b = b + 1) {
             if (bucketBBs[b] < 0) { continue; }
             this.SwitchToBlock(bucketBBs[b]);
+            int bLen = bucketLens[b];
             List<int> names = bucketNameIds[b];
             List<int> targets = bucketArmIndices[b];
+            if (bLen >= 1 && bLen <= 8 && names.Count >= 2) {
+                int keyLocal = this.AllocTemp(this.Sema.Types.TypeI64, n.Span);
+                this.Emit(MirInst.MakeGetField(keyLocal, this.Sema.Types.TypeI64, scrutLocal, 0, bLen, MirInstFlags.StrSwitchSameLen(), n.Span));
+                List<MirSwitchCase> keyCases = new List<MirSwitchCase>(names.Count);
+                for (int k = 0; k < names.Count; k = k + 1) {
+                    string txt = names[k] > 0 ? this.Interner.Get(names[k]) : "";
+                    keyCases.Add(new MirSwitchCase(MirLowerer.PackStringSwitchKey(txt, bLen), armBBs[targets[k]]));
+                }
+                int ks = this.curFunc.AppendSwitchCases(keyCases);
+                this.Terminate(MirTerm.MakeSwitch(keyLocal, defaultBB, ks, keyCases.Count, n.Span));
+                continue;
+            }
             for (int k = 0; k < names.Count; k = k + 1) {
                 int nameId = names[k];
                 if (nameId > 0) { this.module.RegisterString(nameId); }

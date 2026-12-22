@@ -3,8 +3,10 @@ using System;
 namespace System.Collections.Generic;
 
 // 优先队列（最小堆实现）。
-// 内部使用基于双扁平连续数组 TElement[] + TPriority[] 的二叉最小堆维护元素与优先级，
-// 消除双 List 包装间接寻址与逐层索引器重检，Enqueue 与 Dequeue 均为 O(log N)，Peek 为 O(1)。
+// 内部使用基于双扁平连续数组 TElement[] + TPriority[] 的二叉最小堆维护元素与优先级：
+// - Enqueue 使用 ArrSet 一次落位 + ArrSwap 所有权守恒上浮（全程零中间 ARC Retain/Release）；
+// - Dequeue / TryDequeue 采用 Floyd 底向上空穴下沉（每层仅 1 次子节点优先级比较，触叶后平均 0~1 步回弹），
+//   配合 ArrSwap 原地字节交换实现 O(log N) 路径零元素 ARC 计数。
 public class PriorityQueue<TElement, TPriority> {
     private TElement[] elems;
     private TPriority[] prios;
@@ -21,6 +23,11 @@ public class PriorityQueue<TElement, TPriority> {
         this.elems = new TElement[cap];
         this.prios = new TPriority[cap];
         this.count = 0;
+    }
+
+    [NoInline]
+    private static void ThrowEmpty() {
+        throw new InvalidOperationException("PriorityQueue is empty");
     }
 
     [NoInline]
@@ -49,11 +56,13 @@ public class PriorityQueue<TElement, TPriority> {
     [AlwaysInline]
     public void Enqueue(TElement element, TPriority priority) {
         int i = this.count;
-        if (i >= this.elems.Length) {
+        TElement[] es = this.elems;
+        if (i >= es.Length) {
             this.Grow(i + 1);
+            es = this.elems;
         }
         this.count = i + 1;
-        this.SiftUpInsert(i, element, priority);
+        PriorityQueue<TElement, TPriority>.SiftUpStatic(es, this.prios, i, element, priority);
     }
 
     // 移除并返回具有最低优先级值（最高优先权）的元素。O(log N)。
@@ -61,23 +70,24 @@ public class PriorityQueue<TElement, TPriority> {
     public TElement Dequeue() {
         int cnt = this.count;
         if (cnt == 0) {
-            throw new InvalidOperationException("PriorityQueue is empty");
+            PriorityQueue<TElement, TPriority>.ThrowEmpty();
         }
         TElement[] es = this.elems;
-        TElement res = ZanCoreRt.ArrAt<TElement>(es, 0);
+        TPriority[] ps = this.prios;
         int last = cnt - 1;
         this.count = last;
         if (last == 0) {
+            TElement only = ZanCoreRt.ArrAt<TElement>(es, 0);
             ZanCoreRt.ArrDrop<TElement>(es, 0, 1);
-            ZanCoreRt.ArrDrop<TPriority>(this.prios, 0, 1);
-            return res;
+            ZanCoreRt.ArrDrop<TPriority>(ps, 0, 1);
+            return only;
         }
-        TPriority[] ps = this.prios;
-        TElement lastElem = ZanCoreRt.ArrAt<TElement>(es, last);
+        ZanCoreRt.ArrSwap<TElement>(es, 0, last);
+        TElement res = ZanCoreRt.ArrAt<TElement>(es, last);
         TPriority lastPrio = ZanCoreRt.ArrAt<TPriority>(ps, last);
         ZanCoreRt.ArrDrop<TElement>(es, last, 1);
         ZanCoreRt.ArrDrop<TPriority>(ps, last, 1);
-        this.SiftDownHole(0, last, lastElem, lastPrio);
+        PriorityQueue<TElement, TPriority>.SiftDownFloyd(es, ps, last, lastPrio);
         return res;
     }
 
@@ -92,20 +102,22 @@ public class PriorityQueue<TElement, TPriority> {
         }
         TElement[] es = this.elems;
         TPriority[] ps = this.prios;
-        element = ZanCoreRt.ArrAt<TElement>(es, 0);
-        priority = ZanCoreRt.ArrAt<TPriority>(ps, 0);
         int last = cnt - 1;
         this.count = last;
         if (last == 0) {
+            element = ZanCoreRt.ArrAt<TElement>(es, 0);
+            priority = ZanCoreRt.ArrAt<TPriority>(ps, 0);
             ZanCoreRt.ArrDrop<TElement>(es, 0, 1);
             ZanCoreRt.ArrDrop<TPriority>(ps, 0, 1);
             return true;
         }
-        TElement lastElem = ZanCoreRt.ArrAt<TElement>(es, last);
+        priority = ZanCoreRt.ArrAt<TPriority>(ps, 0);
+        ZanCoreRt.ArrSwap<TElement>(es, 0, last);
+        element = ZanCoreRt.ArrAt<TElement>(es, last);
         TPriority lastPrio = ZanCoreRt.ArrAt<TPriority>(ps, last);
         ZanCoreRt.ArrDrop<TElement>(es, last, 1);
         ZanCoreRt.ArrDrop<TPriority>(ps, last, 1);
-        this.SiftDownHole(0, last, lastElem, lastPrio);
+        PriorityQueue<TElement, TPriority>.SiftDownFloyd(es, ps, last, lastPrio);
         return true;
     }
 
@@ -113,7 +125,7 @@ public class PriorityQueue<TElement, TPriority> {
     [AlwaysInline]
     public TElement Peek() {
         if (this.count == 0) {
-            throw new InvalidOperationException("PriorityQueue is empty");
+            PriorityQueue<TElement, TPriority>.ThrowEmpty();
         }
         return ZanCoreRt.ArrAt<TElement>(this.elems, 0);
     }
@@ -152,31 +164,28 @@ public class PriorityQueue<TElement, TPriority> {
         }
     }
 
-    // 寄存器直插空穴上浮：待插入元素保持在局部变量寄存器中，仅在最终落点写入一次
     [AlwaysInline]
-    private void SiftUpInsert(int i, TElement elem, TPriority prio) {
-        TElement[] es = this.elems;
-        TPriority[] ps = this.prios;
+    private static void SiftUpStatic(TElement[] es, TPriority[] ps, int i, TElement elem, TPriority prio) {
+        ZanCoreRt.ArrSet<TElement>(es, i, elem);
         while (i > 0) {
             int p = (i - 1) >> 1;
             TPriority pPrio = ZanCoreRt.ArrAt<TPriority>(ps, p);
             if (prio < pPrio) {
-                ZanCoreRt.ArrSet<TElement>(es, i, ZanCoreRt.ArrAt<TElement>(es, p));
+                ZanCoreRt.ArrSwap<TElement>(es, i, p);
                 ZanCoreRt.ArrSet<TPriority>(ps, i, pPrio);
                 i = p;
             } else {
                 break;
             }
         }
-        ZanCoreRt.ArrSet<TElement>(es, i, elem);
         ZanCoreRt.ArrSet<TPriority>(ps, i, prio);
     }
 
-    // 扁平数组空穴下沉：i < (n >> 1) 静态定界左子索引不溢出且在有效元素范围内
+    // Floyd 底向上下沉：es[0] 已持有原末尾元素；每层仅比较左右子节点 1 次并沿较小子节点交换至叶层，
+    // 随后从叶位置执行平均 O(1) 步回弹上浮，较传统双比较下沉减少约一半比较次数且全程零元素 ARC 计数。
     [AlwaysInline]
-    private void SiftDownHole(int i, int n, TElement elem, TPriority prio) {
-        TElement[] es = this.elems;
-        TPriority[] ps = this.prios;
+    private static void SiftDownFloyd(TElement[] es, TPriority[] ps, int n, TPriority prio) {
+        int i = 0;
         int half = n >> 1;
         while (i < half) {
             int left = (i << 1) + 1;
@@ -190,15 +199,21 @@ public class PriorityQueue<TElement, TPriority> {
                     smallPrio = rightPrio;
                 }
             }
-            if (smallPrio < prio) {
-                ZanCoreRt.ArrSet<TElement>(es, i, ZanCoreRt.ArrAt<TElement>(es, smallest));
-                ZanCoreRt.ArrSet<TPriority>(ps, i, smallPrio);
-                i = smallest;
+            ZanCoreRt.ArrSwap<TElement>(es, i, smallest);
+            ZanCoreRt.ArrSet<TPriority>(ps, i, smallPrio);
+            i = smallest;
+        }
+        while (i > 0) {
+            int p = (i - 1) >> 1;
+            TPriority pPrio = ZanCoreRt.ArrAt<TPriority>(ps, p);
+            if (prio < pPrio) {
+                ZanCoreRt.ArrSwap<TElement>(es, i, p);
+                ZanCoreRt.ArrSet<TPriority>(ps, i, pPrio);
+                i = p;
             } else {
                 break;
             }
         }
-        ZanCoreRt.ArrSet<TElement>(es, i, elem);
         ZanCoreRt.ArrSet<TPriority>(ps, i, prio);
     }
 }

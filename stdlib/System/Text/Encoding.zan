@@ -391,6 +391,56 @@ public class Encoding {
         return "";
     }
 
+    private static ushort[] s_urlHexEncLut = null;
+    private static nint s_urlHexEncPtr = (nint)0;
+    private static sbyte[] s_urlHexDecLut = null;
+    private static nint s_urlHexDecPtr = (nint)0;
+
+    [AlwaysInline]
+    private static nint GetUrlHexEncPtr() {
+        nint p = Encoding.s_urlHexEncPtr;
+        if (p != (nint)0) { return p; }
+        return Encoding.InitUrlHexEncPtr();
+    }
+
+    [NoInline]
+    private static nint InitUrlHexEncPtr() {
+        ushort[] lut = new ushort[256];
+        for (int v = 0; v < 256; v = v + 1) {
+            int hi = (v >> 4) & 15;
+            int lo = v & 15;
+            int hc = hi < 10 ? hi + 48 : hi + 87;
+            int lc = lo < 10 ? lo + 48 : lo + 87;
+            lut[v] = (ushort)(hc | (lc << 8));
+        }
+        Encoding.s_urlHexEncLut = lut;
+        nint p = (nint)lut;
+        Encoding.s_urlHexEncPtr = p;
+        return p;
+    }
+
+    [AlwaysInline]
+    private static nint GetUrlHexDecPtr() {
+        nint p = Encoding.s_urlHexDecPtr;
+        if (p != (nint)0) { return p; }
+        return Encoding.InitUrlHexDecPtr();
+    }
+
+    [NoInline]
+    private static nint InitUrlHexDecPtr() {
+        sbyte[] lut = new sbyte[256];
+        for (int i = 0; i < 256; i = i + 1) { lut[i] = (sbyte)(-1); }
+        for (int i = 0; i < 10; i = i + 1) { lut[48 + i] = (sbyte)i; }
+        for (int i = 0; i < 6; i = i + 1) {
+            lut[65 + i] = (sbyte)(10 + i);
+            lut[97 + i] = (sbyte)(10 + i);
+        }
+        Encoding.s_urlHexDecLut = lut;
+        nint p = (nint)lut;
+        Encoding.s_urlHexDecPtr = p;
+        return p;
+    }
+
     // RFC 3986 unreserved ASCII bitmask: A-Z, a-z, 0-9, '-', '.', '_', '~'.
     [AlwaysInline]
     private static bool IsUrlUnreserved(int c) {
@@ -402,27 +452,62 @@ public class Encoding {
     }
 
     [AlwaysInline]
-    private static bool HasPlusOrPercent64(ulong w) {
-        ulong xp = w ^ 0x2B2B2B2B2B2B2B2BUL; // '+'
-        ulong xm = w ^ 0x2525252525252525UL; // '%'
-        ulong hit = ((xp - 0x0101010101010101UL) & ~xp) | ((xm - 0x0101010101010101UL) & ~xm);
-        return (hit & 0x8080808080808080UL) != 0UL;
+    private static int UrlUnreservedMask16(Vector128 v) {
+        Vector128 zero = Vector128.Zero;
+        Vector128 vl = Vector128.Or(v, Vector128.Create((byte)32));
+        Vector128 isAlpha = Vector128.Equals(
+            Vector128.SubtractSaturate(Vector128.Subtract(vl, Vector128.Create((byte)97)), Vector128.Create((byte)25)),
+            zero);
+        Vector128 isDig = Vector128.Equals(
+            Vector128.SubtractSaturate(Vector128.Subtract(v, Vector128.Create((byte)48)), Vector128.Create((byte)9)),
+            zero);
+        Vector128 isDashDot = Vector128.Equals(
+            Vector128.SubtractSaturate(Vector128.Subtract(v, Vector128.Create((byte)45)), Vector128.Create((byte)1)),
+            zero);
+        Vector128 isSpec = Vector128.Or(
+            Vector128.Equals(v, Vector128.Create((byte)95)),
+            Vector128.Equals(v, Vector128.Create((byte)126)));
+        return Vector128.ExtractMostSignificantBits(Vector128.Or(Vector128.Or(isAlpha, isDig), Vector128.Or(isDashDot, isSpec)));
     }
 
-    // 对字符串进行 URL 编码。精确计算长度后单次 StrAlloc 直写，零中间 byte[] 分配。
+    // 对字符串进行 URL 编码。Vector128 饱和减法 16B 批量分类 + 256 项双字符查表单次 StrAlloc 直写。
     public static string UrlEncode(string text) {
         if (text == null) { return ""; }
         int len = text.Length;
         if (len == 0) { return ""; }
         nint src = (nint)text;
         int i = 0;
-        for (; i < len; i = i + 1) {
-            if (!Encoding.IsUrlUnreserved((int)NativeMemory.At<byte>(src, (long)i))) { break; }
+#if !BIG_ENDIAN
+        while (len - i >= 16) {
+            int um = Encoding.UrlUnreservedMask16(Vector128.Load(src + (nint)i));
+            if (um != 65535) {
+                i = i + BitOperations.TrailingZeroCount((uint)((~um) & 65535));
+                break;
+            }
+            i = i + 16;
+        }
+#endif
+        while (i < len && Encoding.IsUrlUnreserved((int)NativeMemory.At<byte>(src, (long)i))) {
+            i = i + 1;
         }
         if (i == len) { return text; }
 
         long extra = 0L;
-        for (int j = i; j < len; j = j + 1) {
+        int j = i;
+#if !BIG_ENDIAN
+        Vector128 vSpace = Vector128.Create((byte)32);
+        while (len - j >= 16) {
+            Vector128 v = Vector128.Load(src + (nint)j);
+            int um = Encoding.UrlUnreservedMask16(v);
+            int sm = Vector128.ExtractMostSignificantBits(Vector128.Equals(v, vSpace));
+            int escMask = (~(um | sm)) & 65535;
+            if (escMask != 0) {
+                extra = extra + (long)(BitOperations.PopCount((uint)escMask) << 1);
+            }
+            j = j + 16;
+        }
+#endif
+        for (; j < len; j = j + 1) {
             int c = (int)NativeMemory.At<byte>(src, (long)j);
             if (!Encoding.IsUrlUnreserved(c) && c != 32) {
                 extra = extra + 2L;
@@ -438,8 +523,29 @@ public class Encoding {
         if (i > 0) {
             NativeMemory.Copy(dst, src, (ulong)i);
         }
+        nint lp = Encoding.GetUrlHexEncPtr();
         int di = i;
         while (i < len) {
+#if !BIG_ENDIAN
+            while (len - i >= 16) {
+                Vector128 v = Vector128.Load(src + (nint)i);
+                int um = Encoding.UrlUnreservedMask16(v);
+                if (um == 65535) {
+                    Vector128.Store(dst + (nint)di, v);
+                    i = i + 16;
+                    di = di + 16;
+                    continue;
+                }
+                int run = BitOperations.TrailingZeroCount((uint)((~um) & 65535));
+                if (run > 0) {
+                    Vector128.Store(dst + (nint)di, v);
+                    i = i + run;
+                    di = di + run;
+                }
+                break;
+            }
+            if (i >= len) { break; }
+#endif
             int c = (int)NativeMemory.At<byte>(src, (long)i);
             if (Encoding.IsUrlUnreserved(c)) {
                 NativeMemory.At<byte>(dst, (long)di) = (byte)c;
@@ -448,11 +554,15 @@ public class Encoding {
                 NativeMemory.At<byte>(dst, (long)di) = (byte)43; // '+'
                 di = di + 1;
             } else {
+                NativeMemory.At<byte>(dst, (long)di) = (byte)37; // '%'
+#if !BIG_ENDIAN
+                NativeMemory.WriteUnaligned<ushort>(dst + (nint)(di + 1), NativeMemory.At<ushort>(lp, (long)c));
+#else
                 int hi = (c >> 4) & 15;
                 int lo = c & 15;
-                NativeMemory.At<byte>(dst, (long)di) = (byte)37; // '%'
                 NativeMemory.At<byte>(dst, (long)(di + 1)) = (byte)(hi < 10 ? hi + 48 : hi + 87);
                 NativeMemory.At<byte>(dst, (long)(di + 2)) = (byte)(lo < 10 ? lo + 48 : lo + 87);
+#endif
                 di = di + 3;
             }
             i = i + 1;
@@ -485,19 +595,28 @@ public class Encoding {
     }
 
     // 对 application/x-www-form-urlencoded 字符串进行 URL 解码：
-    // '+' 变为空格，每个 %XX 转义解码为其对应字节。
-    // 格式错误的转义原样保留。64 位 SWAR 跳跃扫描 + 精确单次 StrAlloc 直写。
+    // '+' 变为空格，每个 %XX 转义解码为其对应字节，格式错误的转义原样保留。
+    // Vector128 16B 双通道扫描（长度预扫仅追踪 '%' 跳过 '+'，写出通道对纯 '+' 块单指令 ConditionalSelect 向量直写）。
     public static string UrlDecode(string text) {
         if (text == null) { return ""; }
         int len = text.Length;
         if (len == 0) { return ""; }
         nint src = (nint)text;
         int i = 0;
-        while (len - i >= 8) {
-            ulong w = NativeMemory.ReadUnaligned<ulong>(src + (nint)i);
-            if (Encoding.HasPlusOrPercent64(w)) { break; }
-            i = i + 8;
+#if !BIG_ENDIAN
+        Vector128 vPlus = Vector128.Create((byte)43);
+        Vector128 vPct = Vector128.Create((byte)37);
+        while (len - i >= 16) {
+            Vector128 v = Vector128.Load(src + (nint)i);
+            int hitMask = Vector128.ExtractMostSignificantBits(
+                Vector128.Or(Vector128.Equals(v, vPlus), Vector128.Equals(v, vPct)));
+            if (hitMask != 0) {
+                i = i + BitOperations.TrailingZeroCount((uint)hitMask);
+                break;
+            }
+            i = i + 16;
         }
+#endif
         for (; i < len; i = i + 1) {
             int c = (int)NativeMemory.At<byte>(src, (long)i);
             if (c == 43 || c == 37) { break; }
@@ -505,17 +624,25 @@ public class Encoding {
         if (i == len) { return text; }
 
 #if ZAN_SPAN_BYTE_PTR
+        nint dpLut = Encoding.GetUrlHexDecPtr();
         int validPct = 0;
         int scan = i;
         while (scan < len) {
-            while (len - scan >= 8 && !Encoding.HasPlusOrPercent64(NativeMemory.ReadUnaligned<ulong>(src + (nint)scan))) {
-                scan = scan + 8;
+#if !BIG_ENDIAN
+            while (len - scan >= 16) {
+                int pm = Vector128.ExtractMostSignificantBits(Vector128.Equals(Vector128.Load(src + (nint)scan), vPct));
+                if (pm != 0) {
+                    scan = scan + BitOperations.TrailingZeroCount((uint)pm);
+                    break;
+                }
+                scan = scan + 16;
             }
             if (scan >= len) { break; }
+#endif
             int c = (int)NativeMemory.At<byte>(src, (long)scan);
             if (c == 37 && scan + 2 < len &&
-                Encoding.HexDigit((int)NativeMemory.At<byte>(src, (long)(scan + 1))) >= 0 &&
-                Encoding.HexDigit((int)NativeMemory.At<byte>(src, (long)(scan + 2))) >= 0) {
+                ((int)NativeMemory.At<sbyte>(dpLut, (long)((int)NativeMemory.At<byte>(src, (long)(scan + 1)) & 255)) |
+                 (int)NativeMemory.At<sbyte>(dpLut, (long)((int)NativeMemory.At<byte>(src, (long)(scan + 2)) & 255))) >= 0) {
                 validPct = validPct + 1;
                 scan = scan + 3;
             } else {
@@ -529,24 +656,41 @@ public class Encoding {
             NativeMemory.Copy(dst, src, (ulong)i);
         }
         int di = i;
+#if !BIG_ENDIAN
+        Vector128 vSpace = Vector128.Create((byte)32);
+#endif
         while (i < len) {
-            while (len - i >= 8) {
-                ulong w = NativeMemory.ReadUnaligned<ulong>(src + (nint)i);
-                if (Encoding.HasPlusOrPercent64(w)) { break; }
-                NativeMemory.WriteUnaligned<ulong>(dst + (nint)di, w);
-                i = i + 8;
-                di = di + 8;
+#if !BIG_ENDIAN
+            while (len - i >= 16 && outLen - di >= 16) {
+                Vector128 v = Vector128.Load(src + (nint)i);
+                int pm = Vector128.ExtractMostSignificantBits(Vector128.Equals(v, vPct));
+                if (pm == 0) {
+                    Vector128 eqPlus = Vector128.Equals(v, vPlus);
+                    Vector128.Store(dst + (nint)di, Vector128.ConditionalSelect(eqPlus, vSpace, v));
+                    i = i + 16;
+                    di = di + 16;
+                    continue;
+                }
+                int run = BitOperations.TrailingZeroCount((uint)pm);
+                if (run > 0) {
+                    Vector128 eqPlus = Vector128.Equals(v, vPlus);
+                    Vector128.Store(dst + (nint)di, Vector128.ConditionalSelect(eqPlus, vSpace, v));
+                    i = i + run;
+                    di = di + run;
+                }
+                break;
             }
             if (i >= len) { break; }
+#endif
             int c = (int)NativeMemory.At<byte>(src, (long)i);
             if (c == 43) {
                 NativeMemory.At<byte>(dst, (long)di) = (byte)32; // ' '
                 di = di + 1;
                 i = i + 1;
             } else if (c == 37 && i + 2 < len) {
-                int h = Encoding.HexDigit((int)NativeMemory.At<byte>(src, (long)(i + 1)));
-                int l = Encoding.HexDigit((int)NativeMemory.At<byte>(src, (long)(i + 2)));
-                if (h >= 0 && l >= 0) {
+                int h = (int)NativeMemory.At<sbyte>(dpLut, (long)((int)NativeMemory.At<byte>(src, (long)(i + 1)) & 255));
+                int l = (int)NativeMemory.At<sbyte>(dpLut, (long)((int)NativeMemory.At<byte>(src, (long)(i + 2)) & 255));
+                if ((h | l) >= 0) {
                     NativeMemory.At<byte>(dst, (long)di) = (byte)((h << 4) | l);
                     di = di + 1;
                     i = i + 3;

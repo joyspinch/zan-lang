@@ -86,7 +86,7 @@ public partial class MirLowerer {
             case MirOp.SetField:
             case MirOp.FieldAddr:
                 return (inst.Flags & (MirInstFlags.StaticField() | MirInstFlags.RawByteOffset() |
-                    MirInstFlags.ArrayLength() | MirInstFlags.StringLength() |
+                    MirInstFlags.ArrayLength() | MirInstFlags.StringLength() | MirInstFlags.StrSwitchSameLen() |
                     MirInstFlags.NullableHasValue() | MirInstFlags.NullableValue())) == 0 &&
                     inst.SrcA >= 0 && inst.SrcA < this.curFunc.Locals.Count &&
                     !(inst.SrcA == 0 && !this.curFunc.IsStatic && this.curFunc.OwnerTypeSymId > 0) &&
@@ -390,6 +390,28 @@ public partial class MirLowerer {
         return false;
     }
 
+    private bool TryMoveOwnedTemp(int srcLocal, int dstType) {
+        if (srcLocal < 0 || srcLocal >= this.curFunc.Locals.Count || dstType <= 0) {
+            return false;
+        }
+        MirLocal sl = this.curFunc.Locals[srcLocal];
+        if (!sl.IsTemp || !sl.NeedsArc || this.IsDropStructType(dstType) || this.IsDropStructType(sl.TypeId)) {
+            return false;
+        }
+        if (this.InGctxContext() && MirGenericBuilder.HasOpenTypeParam(this.Sema.Types, dstType)) {
+            return false;
+        }
+        int srcType = sl.TypeId;
+        if (srcType != dstType) {
+            int uSrc = this.Sema.Types.UnwrapNullable(srcType);
+            int uDst = this.Sema.Types.UnwrapNullable(dstType);
+            if (uSrc != uDst || this.Sema.Types.IsValueType(uDst)) {
+                return false;
+            }
+        }
+        return this.TryTakeOwnedTemp(srcLocal);
+    }
+
     private void FlushStmtTemps(SourceSpan span) {
         if (this.stmtOwnedTemps.Count == 0) { return; }
         if (!this.IsCurTerminated()) {
@@ -407,11 +429,23 @@ public partial class MirLowerer {
     // A branch-local temp list hides the enclosing statement's temps from FlushStmtTemps, but
     // they stay live there: a call that throws inside the branch must still release them, so
     // ComputeCallEhCleanup also walks the saved lists of the current function.
+    private List<int> AllocStmtTempList() {
+        int n = this.stmtTempListPool.Count;
+        if (n > 0) {
+            int last = n - 1;
+            List<int> list = this.stmtTempListPool[last];
+            this.stmtTempListPool.RemoveAt(last);
+            list.Clear();
+            return list;
+        }
+        return new List<int>();
+    }
+
     private List<int> SaveStmtTemps() {
         List<int> saved = this.stmtOwnedTemps;
         this.savedStmtTemps.Add(saved);
         this.savedStmtTempOwners.Add(this.curFunc);
-        this.stmtOwnedTemps = new List<int>();
+        this.stmtOwnedTemps = this.AllocStmtTempList();
         return saved;
     }
 
@@ -421,9 +455,21 @@ public partial class MirLowerer {
     }
 
     private void PopSavedStmtTemps(List<int> saved) {
+        int topIdx = this.savedStmtTemps.Count - 1;
+        if (topIdx >= 0 && this.savedStmtTemps[topIdx] == saved) {
+            List<int> current = this.stmtOwnedTemps;
+            this.savedStmtTemps.RemoveAt(topIdx);
+            this.savedStmtTempOwners.RemoveAt(topIdx);
+            if (current != null && current != saved) {
+                current.Clear();
+                this.stmtTempListPool.Add(current);
+            }
+            this.stmtOwnedTemps = saved;
+            return;
+        }
         // Drop the entry and anything saved above it (a terminated path may never restore its
         // inner lists); an entry restored earlier on another path is simply absent.
-        for (int i = this.savedStmtTemps.Count - 1; i >= 0; i = i - 1) {
+        for (int i = topIdx; i >= 0; i = i - 1) {
             if (this.savedStmtTemps[i] != saved) { continue; }
             while (this.savedStmtTemps.Count > i) {
                 this.savedStmtTemps.RemoveAt(this.savedStmtTemps.Count - 1);
@@ -500,7 +546,7 @@ public partial class MirLowerer {
         valLocal = this.BoxIfNeeded(valLocal, retTypeId, span);
         int retTmp = this.AllocTemp(retTypeId, span);
         this.Emit(MirInst.MakeCopy(retTmp, retTypeId, valLocal, span));
-        if (this.NeedsArcType(retTypeId)) {
+        if (this.NeedsArcType(retTypeId) && !this.TryMoveOwnedTemp(valLocal, retTypeId)) {
             this.Emit(MirInst.MakeArcOp(MirOp.Retain, retTmp, retTypeId, span));
         }
         return retTmp;

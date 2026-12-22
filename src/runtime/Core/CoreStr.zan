@@ -38,19 +38,119 @@ public static class CoreStr {
         return s;
     }
 
+    // ---- Immortal 16B-stride Compact Static Literal Pool ("" / bool / ASCII 0..127 / -9..999) ----
+    // Layout per 16B slot (base aligned to 16B so string ptr s = base + slot*16 + 8 always has
+    // (s & 15) == 8, guaranteeing (s & 4095) >= 8 across every 4KB page boundary):
+    //   [+0..+7]  u64 hdrWord = (CoreAbi.StrLitTag << 32) | u32_len   (bit 63 = 1 -> O(1) RC skip)
+    //   [+8..+15] UTF-8 bytes (0..5 bytes) + NUL
+    // Slots: 0="", 1="false", 2="true", 3..130=ASCII 0..127, 131..1139=integers -9..999.
+    const int ImmortalIntMin = -9;
+    const int ImmortalIntMax = 999;
+    const int ImmortalIntBase = 131;
+    const int ImmortalSlots = 1140;
+
+    static nint s_immortalSlab = (nint)0;
+    static int s_immortalState = 0;
+
+    [AlwaysInline]
+    [NoAlloc]
+    static void InitImmortalSlot(nint slab, int slot, nint src, uint len) {
+        nint cell = slab + (nint)(slot << 4);
+        NativeMemory.Write<ulong>(cell, (CoreAbi.StrLitTag << 32) | (ulong)len);
+        nint dst = cell + (nint)8;
+        for (uint i = 0U; i < len; i++) {
+            NativeMemory.At<byte>(dst, (long)i) = NativeMemory.At<byte>(src, (long)i);
+        }
+        NativeMemory.At<byte>(dst, (long)len) = (byte)0;
+    }
+
+    [NoInline]
+    [NoAlloc]
+    static nint InitImmortalSlabSlow() {
+        int st = Atomic.Load(ref s_immortalState, MemoryOrder.Acquire);
+        if (st == 0 && Atomic.CompareExchangeBool(ref s_immortalState, 0, 1, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+            nint raw = CoreCrt.CCalloc(1UL, (ulong)(ImmortalSlots * 16 + 16));
+            if (raw == (nint)0) CoreMem.PanicOom();
+            nint slab = (nint)(((ulong)raw + 15UL) & ~15UL);
+
+            NativeMemory.Write<ulong>(slab, CoreAbi.StrLitTag << 32);
+            InitImmortalSlot(slab, 1, (nint)"false", 5U);
+            InitImmortalSlot(slab, 2, (nint)"true", 4U);
+
+            for (int cp = 0; cp < 128; cp++) {
+                nint cell = slab + (nint)((3 + cp) << 4);
+                NativeMemory.Write<ulong>(cell, (CoreAbi.StrLitTag << 32) | 1UL);
+                NativeMemory.At<byte>(cell + (nint)8, 0L) = (byte)cp;
+                NativeMemory.At<byte>(cell + (nint)8, 1L) = (byte)0;
+            }
+
+            for (int v = ImmortalIntMin; v <= ImmortalIntMax; v++) {
+                nint cell = slab + (nint)((ImmortalIntBase + (v - ImmortalIntMin)) << 4);
+                nint dst = cell + (nint)8;
+                long n = CoreMem.FmtI64Direct((long)v, dst);
+                NativeMemory.At<byte>(dst, n) = (byte)0;
+                NativeMemory.Write<ulong>(cell, (CoreAbi.StrLitTag << 32) | (ulong)(uint)n);
+            }
+
+            s_immortalSlab = slab;
+            Atomic.Store(ref s_immortalState, 2, MemoryOrder.Release);
+            return slab;
+        }
+        while (Atomic.Load(ref s_immortalState, MemoryOrder.Acquire) != 2) {
+            Atomic.Pause();
+        }
+        return s_immortalSlab;
+    }
+
+    [AlwaysInline]
+    [NoAlloc]
+    static nint ImmortalAt(int slot) {
+        nint slab = Atomic.Load(ref s_immortalState, MemoryOrder.Acquire) == 2
+            ? s_immortalSlab
+            : InitImmortalSlabSlow();
+        return slab + (nint)((slot << 4) + 8);
+    }
+
+    [AlwaysInline]
+    [NoAlloc]
+    static long ExactU64Digits(ulong v) {
+        if (v < 10000UL) {
+            if (v < 100UL) return v < 10UL ? 1L : 2L;
+            return v < 1000UL ? 3L : 4L;
+        }
+        if (v < 100000000UL) {
+            if (v < 1000000UL) return v < 100000UL ? 5L : 6L;
+            return v < 10000000UL ? 7L : 8L;
+        }
+        if (v < 1000000000000UL) {
+            if (v < 10000000000UL) return v < 1000000000UL ? 9L : 10L;
+            return v < 100000000000UL ? 11L : 12L;
+        }
+        if (v < 10000000000000000UL) {
+            if (v < 100000000000000UL) return v < 10000000000000UL ? 13L : 14L;
+            return v < 1000000000000000UL ? 15L : 16L;
+        }
+        if (v < 1000000000000000000UL) {
+            return v < 100000000000000000UL ? 17L : 18L;
+        }
+        return v < 10000000000000000000UL ? 19L : 20L;
+    }
+
     // ---- Allocation & Reference Counting ----
 
     [Export("zan_str_new")]
     [NoAlloc]
     public static nint StrNew(nint bytes, long len) {
-        if (len < 0L) len = 0L;
+        if (len <= 0L) return ImmortalAt(0);
+        if (len == 1L && bytes != (nint)0) {
+            uint b0 = (uint)NativeMemory.At<byte>(bytes, 0L);
+            if (b0 <= 0x7FU) return ImmortalAt(3 + (int)b0);
+        }
         nint s = AllocHeapString(len);
-        if (len > 0L) {
-            if (bytes != (nint)0) {
-                CopyBytesFast(s, bytes, len);
-            } else {
-                CoreCrt.CMemset(s, 0, (ulong)len);
-            }
+        if (bytes != (nint)0) {
+            CopyBytesFast(s, bytes, len);
+        } else {
+            CoreCrt.CMemset(s, 0, (ulong)len);
         }
         return s;
     }
@@ -287,7 +387,7 @@ public static class CoreStr {
     public static nint StrConcat(nint a, nint b) {
         long la = FastStrLen(a);
         long lb = FastStrLen(b);
-        if (la == 0L && lb == 0L) return AllocHeapString(0L);
+        if (la == 0L && lb == 0L) return ImmortalAt(0);
         if (la > CoreAbi.LongMax - lb) CoreMem.PanicOom();
         long total = la + lb;
         nint res = AllocHeapString(total);
@@ -397,10 +497,10 @@ public static class CoreStr {
     [Export("zan_str_slice")]
     [NoAlloc]
     public static nint StrSlice(nint s, long start, long len) {
-        if (s == (nint)0 || len <= 0L) return AllocHeapString(0L);
+        if (s == (nint)0 || len <= 0L) return ImmortalAt(0);
         long slen = FastStrLen(s);
         if (start < 0L) start = 0L;
-        if (start >= slen) return AllocHeapString(0L);
+        if (start >= slen) return ImmortalAt(0);
         long avail = slen - start;
         long take = (len < avail) ? len : avail;
         return StrNew(s + (nint)start, take);
@@ -435,24 +535,46 @@ public static class CoreStr {
     [AlwaysInline]
     [NoAlloc]
     static long FirstZeroOrLen64(nint s, long limit) {
-        long i = 0L;
-        while (i + 8L <= limit) {
-            ulong w = NativeMemory.ReadUnaligned<ulong>(s + (nint)i);
-            ulong z = (w - 0x0101010101010101UL) & (~w) & 0x8080808080808080UL;
-            if (z != 0UL) {
 #if !BIG_ENDIAN
-                return i + (long)(BitOperations.TrailingZeroCount(z) >> 3);
-#else
-                for (long k = 0L; k < 8L; k++) {
-                    if (NativeMemory.At<byte>(s, i + k) == (byte)0) return i + k;
+        if (limit >= 8L) {
+            long i = 0L;
+            while (i + 8L <= limit) {
+                ulong w = NativeMemory.ReadUnaligned<ulong>(s + (nint)i);
+                ulong z = (w - 0x0101010101010101UL) & (~w) & 0x8080808080808080UL;
+                if (z != 0UL) {
+                    return i + (long)(BitOperations.TrailingZeroCount(z) >> 3);
                 }
-#endif
+                i += 8L;
             }
-            i += 8L;
+            if (i < limit) {
+                long tail = limit - 8L;
+                ulong wt = NativeMemory.ReadUnaligned<ulong>(s + (nint)tail);
+                ulong zt = (wt - 0x0101010101010101UL) & (~wt) & 0x8080808080808080UL;
+                if (zt != 0UL) {
+                    return tail + (long)(BitOperations.TrailingZeroCount(zt) >> 3);
+                }
+            }
+            return limit;
         }
-        while (i < limit) {
-            if (NativeMemory.At<byte>(s, i) == (byte)0) return i;
-            i++;
+        if (limit >= 4L) {
+            uint u0 = NativeMemory.ReadUnaligned<uint>(s);
+            uint z0 = (u0 - 0x01010101U) & (~u0) & 0x80808080U;
+            if (z0 != 0U) {
+                return (long)(BitOperations.TrailingZeroCount(z0) >> 3);
+            }
+            long tail4 = limit - 4L;
+            uint u1 = NativeMemory.ReadUnaligned<uint>(s + (nint)tail4);
+            uint z1 = (u1 - 0x01010101U) & (~u1) & 0x80808080U;
+            if (z1 != 0U) {
+                return tail4 + (long)(BitOperations.TrailingZeroCount(z1) >> 3);
+            }
+            return limit;
+        }
+#endif
+        long j = 0L;
+        while (j < limit) {
+            if (NativeMemory.At<byte>(s, j) == (byte)0) return j;
+            j++;
         }
         return limit;
     }
@@ -587,29 +709,34 @@ public static class CoreStr {
                 nint p1 = CoreCrt.CMemchr(hay + (nint)start, (int)first, (ulong)span1);
                 return p1 == (nint)0 ? -1L : (long)(p1 - hay);
             }
+            byte last = NativeMemory.At<byte>(needle, nlen - 1L);
             ushort nw2 = NativeMemory.ReadUnaligned<ushort>(needle);
-            byte nb2 = nlen == 3L ? NativeMemory.At<byte>(needle, 2L) : (byte)0;
+            byte nb2 = nlen == 3L ? last : (byte)0;
             uint nwLo4 = nlen >= 4L && nlen <= 8L ? NativeMemory.ReadUnaligned<uint>(needle) : 0U;
             uint nwHi4 = nlen >= 4L && nlen <= 8L ? NativeMemory.ReadUnaligned<uint>(needle + (nint)(nlen - 4L)) : 0U;
             ulong nwLo8 = nlen >= 9L ? NativeMemory.ReadUnaligned<ulong>(needle) : 0UL;
             ulong nwHi8 = nlen >= 9L ? NativeMemory.ReadUnaligned<ulong>(needle + (nint)(nlen - 8L)) : 0UL;
             long i = start;
 #if !BIG_ENDIAN
-            if (limit - i < 96L) {
+            if (limit - i < 256L) {
                 ulong maskF = 0x0101010101010101UL * (ulong)first;
                 while (i + 8L <= limit + 1L) {
                     ulong x = NativeMemory.ReadUnaligned<ulong>(hay + (nint)i) ^ maskF;
-                    ulong m = (x - 0x0101010101010101UL) & (~x) & 0x8080808080808080UL;
-                    while (m != 0UL) {
-                        long cand = i + (long)(BitOperations.TrailingZeroCount(m) >> 3);
+                    ulong z = ~(((x & 0x7F7F7F7F7F7F7F7FUL) + 0x7F7F7F7F7F7F7F7FUL) | x | 0x7F7F7F7F7F7F7F7FUL);
+                    while (z != 0UL) {
+                        long cand = i + (long)(BitOperations.TrailingZeroCount(z) >> 3);
                         if (cand > limit) return -1L;
-                        if (MatchShortNeedle(hay + (nint)cand, nlen, nw2, nb2, nwLo4, nwHi4, nwLo8, nwHi8)) return cand;
-                        m &= m - 1UL;
+                        if (NativeMemory.At<byte>(hay, cand + nlen - 1L) == last &&
+                            MatchShortNeedle(hay + (nint)cand, nlen, nw2, nb2, nwLo4, nwHi4, nwLo8, nwHi8)) {
+                            return cand;
+                        }
+                        z &= z - 1UL;
                     }
                     i += 8L;
                 }
                 while (i <= limit) {
                     if (NativeMemory.At<byte>(hay, i) == first &&
+                        NativeMemory.At<byte>(hay, i + nlen - 1L) == last &&
                         MatchShortNeedle(hay + (nint)i, nlen, nw2, nb2, nwLo4, nwHi4, nwLo8, nwHi8)) {
                         return i;
                     }
@@ -622,7 +749,8 @@ public static class CoreStr {
                 nint p = CoreCrt.CMemchr(hay + (nint)i, (int)first, (ulong)(limit - i + 1L));
                 if (p == (nint)0) return -1L;
                 i = (long)(p - hay);
-                if (MatchShortNeedle(p, nlen, nw2, nb2, nwLo4, nwHi4, nwLo8, nwHi8)) {
+                if (NativeMemory.At<byte>(p, nlen - 1L) == last &&
+                    MatchShortNeedle(p, nlen, nw2, nb2, nwLo4, nwHi4, nwLo8, nwHi8)) {
                     return i;
                 }
                 i++;
@@ -749,21 +877,37 @@ public static class CoreStr {
         if (first < 0L) return (nint)0;
         long rlen = rep == (nint)0 ? 0L : FastCStrLen(rep);
         if (nlen == 1L && rlen == 1L) {
-            nint r1 = AllocHeapString(hlen);
-            CopyBytesFast(r1, s, hlen);
-            int nb = (int)NativeMemory.At<byte>(needle, 0L);
+            byte nb = NativeMemory.At<byte>(needle, 0L);
             byte rb = NativeMemory.At<byte>(rep, 0L);
+            nint r1 = AllocHeapString(hlen);
+            if (nb == rb) {
+                CopyBytesFast(r1, s, hlen);
+                return r1;
+            }
+            if (first > 0L) {
+                CopyBytesFast(r1, s, first);
+            }
             NativeMemory.At<byte>(r1, first) = rb;
             long cur = first + 1L;
+#if !BIG_ENDIAN
+            ulong nMask = 0x0101010101010101UL * (ulong)nb;
+            ulong xorDiff = (ulong)(nb ^ rb);
+            while (cur + 8L <= hlen) {
+                ulong w = NativeMemory.ReadUnaligned<ulong>(s + (nint)cur);
+                ulong x = w ^ nMask;
+                ulong z = ~(((x & 0x7F7F7F7F7F7F7F7FUL) + 0x7F7F7F7F7F7F7F7FUL) | x | 0x7F7F7F7F7F7F7F7FUL);
+                NativeMemory.WriteUnaligned<ulong>(r1 + (nint)cur, w ^ ((z >> 7) * xorDiff));
+                cur += 8L;
+            }
+#endif
             while (cur < hlen) {
-                long hitIdx = FindBytes(r1, hlen, needle, 1L, cur);
-                if (hitIdx < 0L) break;
-                NativeMemory.At<byte>(r1, hitIdx) = rb;
-                cur = hitIdx + 1L;
+                byte b = NativeMemory.At<byte>(s, cur);
+                NativeMemory.At<byte>(r1, cur) = b == nb ? rb : b;
+                cur += 1L;
             }
             return r1;
         }
-        // Cache first 16 match offsets on stack (128B = CoreBuf256 half) so <=16 matches never re-scan.
+        // Cache first 32 match offsets on stack (256B = full CoreBuf256) so <=32 matches never re-scan.
         CoreBuf256 matchBuf = new CoreBuf256();
         nint mp = NativeMemory.AddressOf(ref matchBuf);
         NativeMemory.At<long>(mp, 0L) = first;
@@ -773,7 +917,7 @@ public static class CoreStr {
             long count = 1L;
             long scan = FindBytes(s, hlen, needle, nlen, first + nlen);
             while (scan >= 0L) {
-                if (cached < 16L) {
+                if (cached < 32L) {
                     NativeMemory.At<long>(mp, cached) = scan;
                     cached += 1L;
                 }
@@ -794,7 +938,7 @@ public static class CoreStr {
                 dst += rlen;
                 src = mPos + nlen;
             }
-            if (count > 16L) {
+            if (count > 32L) {
                 long pos = FindBytes(s, hlen, needle, nlen, src);
                 while (pos >= 0L) {
                     long keep = pos - src;
@@ -845,19 +989,34 @@ public static class CoreStr {
     [Export("zan_str_from_i64")]
     [NoAlloc]
     public static nint StrFromI64(long v) {
-        CoreBuf32 buf = new CoreBuf32();
-        nint bp = NativeMemory.AddressOf(ref buf);
-        long n = CoreMem.FmtI64Direct(v, bp);
-        return StrNew(bp, n);
+        ulong idx = (ulong)(v - (long)ImmortalIntMin);
+        if (idx <= (ulong)(ImmortalIntMax - ImmortalIntMin)) {
+            return ImmortalAt(ImmortalIntBase + (int)idx);
+        }
+        if (v < 0L) {
+            ulong uv = (ulong)(-(v + 1L)) + 1UL;
+            long len = 1L + ExactU64Digits(uv);
+            nint s = AllocHeapString(len);
+            NativeMemory.At<byte>(s, 0L) = (byte)45;
+            CoreMem.FmtU64Direct(uv, s + (nint)1);
+            return s;
+        }
+        long plen = ExactU64Digits((ulong)v);
+        nint ps = AllocHeapString(plen);
+        CoreMem.FmtU64Direct((ulong)v, ps);
+        return ps;
     }
 
     [Export("zan_str_from_u64")]
     [NoAlloc]
     public static nint StrFromU64(ulong v) {
-        CoreBuf32 buf = new CoreBuf32();
-        nint bp = NativeMemory.AddressOf(ref buf);
-        long n = CoreMem.FmtU64Direct(v, bp);
-        return StrNew(bp, n);
+        if (v <= (ulong)ImmortalIntMax) {
+            return ImmortalAt(ImmortalIntBase + (0 - ImmortalIntMin) + (int)v);
+        }
+        long len = ExactU64Digits(v);
+        nint s = AllocHeapString(len);
+        CoreMem.FmtU64Direct(v, s);
+        return s;
     }
 
     [NoAlloc]
@@ -1187,41 +1346,41 @@ public static class CoreStr {
     [Export("zan_str_from_bool")]
     [NoAlloc]
     public static nint StrFromBool(int b) {
-        if (b != 0) return StrNew((nint)"true", 4L);
-        return StrNew((nint)"false", 5L);
+        return ImmortalAt(b != 0 ? 2 : 1);
     }
 
     [Export("zan_str_from_char")]
     [NoAlloc]
     public static nint StrFromChar(uint cp) {
-        CoreBuf32 buf = new CoreBuf32();
-        nint bp = NativeMemory.AddressOf(ref buf);
-        long len = 0L;
         if (cp <= 0x7FU) {
-            NativeMemory.At<byte>(bp, 0L) = (byte)cp;
-            len = 1L;
-        } else if (cp <= 0x7FFU) {
-            NativeMemory.At<byte>(bp, 0L) = (byte)(0xC0U | (cp >> 6));
-            NativeMemory.At<byte>(bp, 1L) = (byte)(0x80U | (cp & 0x3FU));
-            len = 2L;
-        } else if (cp <= 0xFFFFU) {
-            NativeMemory.At<byte>(bp, 0L) = (byte)(0xE0U | (cp >> 12));
-            NativeMemory.At<byte>(bp, 1L) = (byte)(0x80U | ((cp >> 6) & 0x3FU));
-            NativeMemory.At<byte>(bp, 2L) = (byte)(0x80U | (cp & 0x3FU));
-            len = 3L;
-        } else if (cp <= 0x10FFFFU) {
-            NativeMemory.At<byte>(bp, 0L) = (byte)(0xF0U | (cp >> 18));
-            NativeMemory.At<byte>(bp, 1L) = (byte)(0x80U | ((cp >> 12) & 0x3FU));
-            NativeMemory.At<byte>(bp, 2L) = (byte)(0x80U | ((cp >> 6) & 0x3FU));
-            NativeMemory.At<byte>(bp, 3L) = (byte)(0x80U | (cp & 0x3FU));
-            len = 4L;
-        } else {
-            NativeMemory.At<byte>(bp, 0L) = (byte)0xEF;
-            NativeMemory.At<byte>(bp, 1L) = (byte)0xBF;
-            NativeMemory.At<byte>(bp, 2L) = (byte)0xBD;
-            len = 3L;
+            return ImmortalAt(3 + (int)cp);
         }
-        return StrNew(bp, len);
+        if (cp <= 0x7FFU) {
+            nint s2 = AllocHeapString(2L);
+            NativeMemory.At<byte>(s2, 0L) = (byte)(0xC0U | (cp >> 6));
+            NativeMemory.At<byte>(s2, 1L) = (byte)(0x80U | (cp & 0x3FU));
+            return s2;
+        }
+        if (cp <= 0xFFFFU) {
+            nint s3 = AllocHeapString(3L);
+            NativeMemory.At<byte>(s3, 0L) = (byte)(0xE0U | (cp >> 12));
+            NativeMemory.At<byte>(s3, 1L) = (byte)(0x80U | ((cp >> 6) & 0x3FU));
+            NativeMemory.At<byte>(s3, 2L) = (byte)(0x80U | (cp & 0x3FU));
+            return s3;
+        }
+        if (cp <= 0x10FFFFU) {
+            nint s4 = AllocHeapString(4L);
+            NativeMemory.At<byte>(s4, 0L) = (byte)(0xF0U | (cp >> 18));
+            NativeMemory.At<byte>(s4, 1L) = (byte)(0x80U | ((cp >> 12) & 0x3FU));
+            NativeMemory.At<byte>(s4, 2L) = (byte)(0x80U | ((cp >> 6) & 0x3FU));
+            NativeMemory.At<byte>(s4, 3L) = (byte)(0x80U | (cp & 0x3FU));
+            return s4;
+        }
+        nint sr = AllocHeapString(3L);
+        NativeMemory.At<byte>(sr, 0L) = (byte)0xEF;
+        NativeMemory.At<byte>(sr, 1L) = (byte)0xBF;
+        NativeMemory.At<byte>(sr, 2L) = (byte)0xBD;
+        return sr;
     }
 
     [NoAlloc]
@@ -2122,7 +2281,56 @@ public static class CoreStr {
     public static ulong StrHash(nint s) {
         if (s == (nint)0) return 0UL;
         long len = FastStrLen(s);
-        ulong h = 0xCBF29CE484222325UL ^ (ulong)len;
+        ulong h = 0xCBF29CE484222325UL ^ ((ulong)len * 0x9E3779B97F4A7C15UL);
+#if !BIG_ENDIAN
+        if (len <= 32L) {
+            ulong a = 0UL;
+            ulong b = 0UL;
+            if (len >= 8L) {
+                if (len <= 16L) {
+                    a = NativeMemory.ReadUnaligned<ulong>(s);
+                    b = NativeMemory.ReadUnaligned<ulong>(s + (nint)(len - 8L));
+                } else {
+                    ulong a0 = NativeMemory.ReadUnaligned<ulong>(s);
+                    ulong a1 = NativeMemory.ReadUnaligned<ulong>(s + (nint)8);
+                    ulong b0 = NativeMemory.ReadUnaligned<ulong>(s + (nint)(len - 16L));
+                    ulong b1 = NativeMemory.ReadUnaligned<ulong>(s + (nint)(len - 8L));
+                    a = (a0 ^ 0xBF58476D1CE4E5B9UL) * (b0 ^ 0x94D049BB133111EBUL);
+                    b = (a1 ^ 0x9E3779B97F4A7C15UL) * (b1 ^ h);
+                }
+            } else if (len >= 4L) {
+                a = (ulong)NativeMemory.ReadUnaligned<uint>(s);
+                b = (ulong)NativeMemory.ReadUnaligned<uint>(s + (nint)(len - 4L));
+            } else if (len > 0L) {
+                ulong c0 = (ulong)NativeMemory.At<byte>(s, 0L);
+                ulong c1 = (ulong)NativeMemory.At<byte>(s, len >> 1);
+                ulong c2 = (ulong)NativeMemory.At<byte>(s, len - 1L);
+                a = (c0 << 16) | (c1 << 8) | c2;
+                b = len == 1L ? c0 : ((c2 << 8) | c0);
+            }
+            h ^= a + (b << 17) + (b >> 47);
+            h ^= h >> 30;
+            h *= 0xBF58476D1CE4E5B9UL;
+            h ^= (b ^ (h >> 27));
+            h *= 0x94D049BB133111EBUL;
+            return h ^ (h >> 31);
+        }
+        long i = 0L;
+        ulong lane1 = h ^ 0x94D049BB133111EBUL;
+        while (i + 16L <= len) {
+            h = (h ^ NativeMemory.ReadUnaligned<ulong>(s + (nint)i)) * 0xBF58476D1CE4E5B9UL;
+            lane1 = (lane1 ^ NativeMemory.ReadUnaligned<ulong>(s + (nint)(i + 8L))) * 0x94D049BB133111EBUL;
+            i += 16L;
+        }
+        if (i + 8L <= len) {
+            h = (h ^ NativeMemory.ReadUnaligned<ulong>(s + (nint)i)) * 0xBF58476D1CE4E5B9UL;
+        }
+        ulong tail = NativeMemory.ReadUnaligned<ulong>(s + (nint)(len - 8L));
+        h ^= lane1 ^ (tail * 0x9E3779B97F4A7C15UL);
+        h ^= h >> 30;
+        h *= 0xBF58476D1CE4E5B9UL;
+        return h ^ (h >> 27);
+#else
         long i = 0L;
         while (i + 8L <= len) {
             h ^= NativeMemory.ReadUnaligned<ulong>(s + (nint)i);
@@ -2143,5 +2351,6 @@ public static class CoreStr {
         h *= 0xBF58476D1CE4E5B9UL;
         h ^= h >> 27;
         return h;
+#endif
     }
 }

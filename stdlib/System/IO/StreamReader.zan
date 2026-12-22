@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.Intrinsics;
 
 namespace System.IO;
 
@@ -15,6 +16,7 @@ public class StreamReader : IDisposable {
     bool eof;      // 流中已无更多字节
     int chunk;
 
+    [AlwaysInline]
     public StreamReader() {
         this.stream = null;
         this.owns = false;
@@ -22,7 +24,7 @@ public class StreamReader : IDisposable {
         this.bufLen = 0;
         this.pos = 0;
         this.eof = false;
-        this.chunk = 8192;
+        this.chunk = 4096;
     }
 
     private static string[] GetAsciiSingleChars() {
@@ -45,12 +47,14 @@ public class StreamReader : IDisposable {
     }
 
     // 从现有流读取文本（不由本 reader 关闭）。
+    [AlwaysInline]
     public StreamReader(Stream s) : this() {
         this.stream = s;
         this.owns = false;
     }
 
     // 从现有流读取文本（不由本 reader 关闭）。
+    [AlwaysInline]
     public static StreamReader Wrap(Stream s) {
         return new StreamReader(s);
     }
@@ -80,9 +84,8 @@ public class StreamReader : IDisposable {
         return this.pos >= this.bufLen;
     }
 
-    // 缓冲区耗尽时直接填充复用字节缓冲（零托管 string 分配与多余拷贝）。
-    void Fill() {
-        if (this.pos < this.bufLen || this.eof) { return; }
+    [NoInline]
+    void FillSlow() {
         if (this.stream == null) {
             this.bufLen = 0;
             this.pos = 0;
@@ -99,6 +102,13 @@ public class StreamReader : IDisposable {
         }
         this.bufLen = n;
         this.pos = 0;
+    }
+
+    // 缓冲区耗尽时直接填充复用字节缓冲（零托管 string 分配与多余拷贝）。
+    [AlwaysInline]
+    void Fill() {
+        if (this.pos < this.bufLen || this.eof) { return; }
+        this.FillSlow();
     }
 
     // 异步拉取一块数据到复用字节缓冲。
@@ -207,22 +217,61 @@ public class StreamReader : IDisposable {
         if (len <= 0) { return ""; }
 #if ZAN_SPAN_BYTE_PTR
         nint src = basePtr + (nint)start;
+        if (len == 1) {
+            byte b0 = NativeMemory.At<byte>(src, 0L);
+            if (b0 == (byte)13) { return ""; }
+            return ZanCoreRt.StrNew(src, 1L);
+        }
         string res = ZanCoreRt.StrAlloc(len);
         nint dst = (nint)res;
-        ulong crMask = 0UL;
-        int k = 0;
-        while (k + 8 <= len) {
-            ulong w = NativeMemory.ReadUnaligned<ulong>(src + (nint)k);
-            ulong x = w ^ 0x0D0D0D0D0D0D0D0DUL;
-            crMask = crMask | ((x - 0x0101010101010101UL) & ~x & 0x8080808080808080UL);
-            NativeMemory.WriteUnaligned<ulong>(dst + (nint)k, w);
-            k = k + 8;
+#if !BIG_ENDIAN && !ZAN_NO_SIMD_INTRINSICS
+        if (len >= 16) {
+            Vector128 crVec = Vector128.Create((byte)13);
+            Vector128 acc = Vector128.Zero;
+            int k = 0;
+            while (k + 16 <= len) {
+                Vector128 v = Vector128.Load(src + (nint)k);
+                acc = Vector128.Or(acc, Vector128.Equals(v, crVec));
+                Vector128.Store(dst + (nint)k, v);
+                k = k + 16;
+            }
+            if (k < len) {
+                int tail = len - 16;
+                Vector128 vt = Vector128.Load(src + (nint)tail);
+                acc = Vector128.Or(acc, Vector128.Equals(vt, crVec));
+                Vector128.Store(dst + (nint)tail, vt);
+            }
+            if (Vector128.ExtractMostSignificantBits(acc) == 0) {
+                return res;
+            }
+            return res.Replace("\r", "");
         }
-        while (k < len) {
-            byte b = NativeMemory.At<byte>(src, (long)k);
-            if (b == (byte)13) { crMask = 1UL; }
-            NativeMemory.At<byte>(dst, (long)k) = b;
-            k = k + 1;
+#endif
+        ulong crMask = 0UL;
+        if (len >= 8) {
+            ulong w0 = NativeMemory.ReadUnaligned<ulong>(src);
+            ulong w1 = NativeMemory.ReadUnaligned<ulong>(src + (nint)(len - 8));
+            ulong x0 = w0 ^ 0x0D0D0D0D0D0D0D0DUL;
+            ulong x1 = w1 ^ 0x0D0D0D0D0D0D0D0DUL;
+            crMask = ((x0 - 0x0101010101010101UL) & ~x0 & 0x8080808080808080UL) |
+                     ((x1 - 0x0101010101010101UL) & ~x1 & 0x8080808080808080UL);
+            NativeMemory.WriteUnaligned<ulong>(dst, w0);
+            NativeMemory.WriteUnaligned<ulong>(dst + (nint)(len - 8), w1);
+        } else if (len >= 4) {
+            uint u0 = NativeMemory.ReadUnaligned<uint>(src);
+            uint u1 = NativeMemory.ReadUnaligned<uint>(src + (nint)(len - 4));
+            uint y0 = u0 ^ 0x0D0D0D0DU;
+            uint y1 = u1 ^ 0x0D0D0D0DU;
+            crMask = (ulong)(((y0 - 0x01010101U) & ~y0 & 0x80808080U) |
+                             ((y1 - 0x01010101U) & ~y1 & 0x80808080U));
+            NativeMemory.WriteUnaligned<uint>(dst, u0);
+            NativeMemory.WriteUnaligned<uint>(dst + (nint)(len - 4), u1);
+        } else {
+            for (int k = 0; k < len; k = k + 1) {
+                byte b = NativeMemory.At<byte>(src, (long)k);
+                if (b == (byte)13) { crMask = 1UL; }
+                NativeMemory.At<byte>(dst, (long)k) = b;
+            }
         }
         if (crMask == 0UL) {
             return res;

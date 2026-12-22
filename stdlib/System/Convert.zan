@@ -1,6 +1,7 @@
 using System;
 using System.Text;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 
 namespace System;
 
@@ -134,9 +135,6 @@ public class Convert {
         if (len > 0 && s[len - 1] == 61) { pad = pad + 1; }
         if (len > 1 && s[len - 2] == 61) { pad = pad + 1; }
 
-        // (len*3)/4 按 64 位算：int 乘法在 len > 715827882
-        // 时会回绕成负值，分配出错误长度的缓冲。输出上限 1GB，超长拒入
-        // ——返回 null，与本函数"非法输入返回 null"的既有约定一致。
         long outLenL = ((long)len * 3) / 4 - pad;
         if (outLenL < 0) { outLenL = 0; }
         if (outLenL > 1073741824) { return null; }
@@ -188,7 +186,6 @@ public class Convert {
         if (outLenL > 2147483647L || outOff < 0 || (long)outOff + outLenL > (long)outBuf.Length) { return -1; }
         int req = (int)outLenL;
 
-        // 硬件 AVX2/256-LUT 快路径（标准 4 字节对齐 Base64，含 0/1/2 位 '=' 填充）。
         long written = NativeMemory.Base64Decode(
             (nint)outBuf + (nint)outOff, (nint)inBuf + (nint)inOff, (long)inLen);
         if (written == (long)req) { return req; }
@@ -201,14 +198,6 @@ public class Convert {
         return Convert.ToHexString(inArray, 0, inArray.Length);
     }
 
-    // ---- A443：Convert.ToString 公开面进 stdlib ----
-    // 这组重载此前只存在于编译器内建特判（irgen_call.c 的成员表里没有
-    // ToString），IDE 符号索引补全补不出它。现在真方法住在 stdlib：
-    // 检查器走常规重载解析，内建特判经 !zan_type_defines /
-    // !UserDefinesClsMember 守卫自动让路。体内委托实例 x.ToString()——
-    // 两侧 lowering 现成，渲染与原内建逐字节一致（bool 小写、浮点最短
-    // 往返、整型 itoa、无符号原宽）。object/枚举/数组/可空形状不在此
-    // 声明，继续走内建（object 指针拷贝、可空 emit_to_cstr_u 同现状）。
     public static string ToString(object o) { return o == null ? "" : o.ToString(); }
     public static string ToString(string s) { return s; }
     public static string ToString(char c) { return c.ToString(); }
@@ -225,7 +214,7 @@ public class Convert {
     public static string ToString(double v) { return v.ToString(); }
     public static string ToString(float v) { return v.ToString(); }
 
-    // 将字节数组切片编码为小写十六进制文本（256 项双字符 ushort LUT + 64 位非对齐批量读写，零循环内 Span 构造）。
+    // 将字节数组切片编码为小写十六进制文本（Vector128 硬件 Shuffle/Unpack 批处理 + 单次 StrAlloc 直写）。
     public static string ToHexString(byte[] inArray, int offset, int length) {
         if (inArray == null || length <= 0) { return ""; }
         if (offset < 0) { offset = 0; }
@@ -234,36 +223,64 @@ public class Convert {
         if (endL > (long)inArray.Length) { endL = (long)inArray.Length; }
         int realLen = (int)(endL - (long)offset);
         if (realLen <= 0) { return ""; }
-        if ((long)realLen * 2L > 2147483591L) { throw new ArgumentOutOfRangeException("length"); }
-        byte[] buf = new byte[realLen * 2];
-        ushort[] lut = Convert.GetHexEncLut();
+        long outBytesL = (long)realLen * 2L;
+        if (outBytesL > 2147483591L) { throw new ArgumentOutOfRangeException("length"); }
         nint srcPtr = (nint)inArray + (nint)offset;
+#if ZAN_SPAN_BYTE_PTR
+        string outStr = ZanCoreRt.StrAlloc(outBytesL);
+        nint dstPtr = (nint)outStr;
+#else
+        byte[] buf = new byte[(int)outBytesL];
         nint dstPtr = (nint)buf;
-        nint lutPtr = (nint)lut;
+#endif
         int i = 0;
-        while (i + 8 <= realLen) {
-            ulong w = NativeMemory.ReadUnaligned<ulong>(srcPtr + (nint)i);
-            ulong loOut = (ulong)NativeMemory.At<ushort>(lutPtr, (long)(w & 255UL))
-                | ((ulong)NativeMemory.At<ushort>(lutPtr, (long)((w >> 8) & 255UL)) << 16)
-                | ((ulong)NativeMemory.At<ushort>(lutPtr, (long)((w >> 16) & 255UL)) << 32)
-                | ((ulong)NativeMemory.At<ushort>(lutPtr, (long)((w >> 24) & 255UL)) << 48);
-            ulong hiOut = (ulong)NativeMemory.At<ushort>(lutPtr, (long)((w >> 32) & 255UL))
-                | ((ulong)NativeMemory.At<ushort>(lutPtr, (long)((w >> 40) & 255UL)) << 16)
-                | ((ulong)NativeMemory.At<ushort>(lutPtr, (long)((w >> 48) & 255UL)) << 32)
-                | ((ulong)NativeMemory.At<ushort>(lutPtr, (long)((w >> 56) & 255UL)) << 48);
-            nint dOff = dstPtr + (nint)(i * 2);
-            NativeMemory.WriteUnaligned<ulong>(dOff, loOut);
-            NativeMemory.WriteUnaligned<ulong>(dOff + (nint)8, hiOut);
-            i = i + 8;
+        if (realLen >= 16) {
+            Vector128 hexTbl = Vector128.Create(0x3736353433323130L, 0x6665646362613938L);
+            Vector128 mask0F = Vector128.Create((byte)15);
+            while (i + 16 <= realLen) {
+                Vector128 v = Vector128.Load(srcPtr + (nint)i);
+                Vector128 vHi = Vector128.Create(
+                    (long)(((ulong)v.Low >> 4) & 0x0F0F0F0F0F0F0F0FUL),
+                    (long)(((ulong)v.High >> 4) & 0x0F0F0F0F0F0F0F0FUL));
+                Vector128 vLo = Vector128.And(v, mask0F);
+                Vector128 hiChars = Vector128.Shuffle(hexTbl, vHi);
+                Vector128 loChars = Vector128.Shuffle(hexTbl, vLo);
+                nint dOff = dstPtr + (nint)(i * 2);
+                Vector128.Store(dOff, Vector128.UnpackLow(hiChars, loChars));
+                Vector128.Store(dOff + (nint)16, Vector128.UnpackHigh(hiChars, loChars));
+                i = i + 16;
+            }
         }
-        int di = i * 2;
-        while (i < realLen) {
-            uint pair = (uint)NativeMemory.At<ushort>(lutPtr, (long)((int)NativeMemory.At<byte>(srcPtr, (long)i) & 255));
-            NativeMemory.WriteUnaligned<ushort>(dstPtr + (nint)di, (ushort)pair);
-            i = i + 1;
-            di = di + 2;
+        if (i < realLen) {
+            nint lutPtr = (nint)Convert.GetHexEncLut();
+            if (i + 8 <= realLen) {
+                ulong w = NativeMemory.ReadUnaligned<ulong>(srcPtr + (nint)i);
+                ulong loOut = (ulong)NativeMemory.At<ushort>(lutPtr, (long)(w & 255UL))
+                    | ((ulong)NativeMemory.At<ushort>(lutPtr, (long)((w >> 8) & 255UL)) << 16)
+                    | ((ulong)NativeMemory.At<ushort>(lutPtr, (long)((w >> 16) & 255UL)) << 32)
+                    | ((ulong)NativeMemory.At<ushort>(lutPtr, (long)((w >> 24) & 255UL)) << 48);
+                ulong hiOut = (ulong)NativeMemory.At<ushort>(lutPtr, (long)((w >> 32) & 255UL))
+                    | ((ulong)NativeMemory.At<ushort>(lutPtr, (long)((w >> 40) & 255UL)) << 16)
+                    | ((ulong)NativeMemory.At<ushort>(lutPtr, (long)((w >> 48) & 255UL)) << 32)
+                    | ((ulong)NativeMemory.At<ushort>(lutPtr, (long)((w >> 56) & 255UL)) << 48);
+                nint dOff8 = dstPtr + (nint)(i * 2);
+                NativeMemory.WriteUnaligned<ulong>(dOff8, loOut);
+                NativeMemory.WriteUnaligned<ulong>(dOff8 + (nint)8, hiOut);
+                i = i + 8;
+            }
+            int di = i * 2;
+            while (i < realLen) {
+                uint pair = (uint)NativeMemory.At<ushort>(lutPtr, (long)((int)NativeMemory.At<byte>(srcPtr, (long)i) & 255));
+                NativeMemory.WriteUnaligned<ushort>(dstPtr + (nint)di, (ushort)pair);
+                i = i + 1;
+                di = di + 2;
+            }
         }
-        return buf.ToStr(0, realLen * 2);
+#if ZAN_SPAN_BYTE_PTR
+        return outStr;
+#else
+        return buf.ToStr(0, (int)outBytesL);
+#endif
     }
 
     // 单个十六进制字符转数值
@@ -274,7 +291,7 @@ public class Convert {
         return 0;
     }
 
-    // 十六进制字符串解码为字节数组（256 项查找表 + 64 位非对齐批量读取与单次符号位校验，零循环内 Span 构造）。
+    // 十六进制字符串解码为字节数组（Vector128 硬件并行范围校验与 Shuffle 奇偶半字节合流）。
     public static byte[] FromHexString(string hex) {
         if (hex == null || hex.Length == 0) { return new byte[0]; }
         int len = hex.Length;
@@ -284,45 +301,72 @@ public class Convert {
         }
         int n = len >> 1;
         byte[] outb = new byte[n];
-        int[] lut = Convert.GetHexDecLut();
         nint srcPtr = (nint)hex;
         nint dstPtr = (nint)outb;
-        nint lutPtr = (nint)lut;
         int i = 0;
         int si = 0;
-        while (i + 4 <= n) {
-            ulong s8 = NativeMemory.ReadUnaligned<ulong>(srcPtr + (nint)si);
-            int h0 = NativeMemory.At<int>(lutPtr, (long)(s8 & 255UL));
-            int l0 = NativeMemory.At<int>(lutPtr, (long)((s8 >> 8) & 255UL));
-            int h1 = NativeMemory.At<int>(lutPtr, (long)((s8 >> 16) & 255UL));
-            int l1 = NativeMemory.At<int>(lutPtr, (long)((s8 >> 24) & 255UL));
-            int h2 = NativeMemory.At<int>(lutPtr, (long)((s8 >> 32) & 255UL));
-            int l2 = NativeMemory.At<int>(lutPtr, (long)((s8 >> 40) & 255UL));
-            int h3 = NativeMemory.At<int>(lutPtr, (long)((s8 >> 48) & 255UL));
-            int l3 = NativeMemory.At<int>(lutPtr, (long)((s8 >> 56) & 255UL));
-            if ((h0 | l0 | h1 | l1 | h2 | l2 | h3 | l3) < 0) {
-                break;
+        if (n >= 8) {
+            Vector128 vZero = Vector128.Zero;
+            Vector128 v48 = Vector128.Create((byte)48);
+            Vector128 v9 = Vector128.Create((byte)9);
+            Vector128 v32 = Vector128.Create((byte)32);
+            Vector128 v97 = Vector128.Create((byte)97);
+            Vector128 v5 = Vector128.Create((byte)5);
+            Vector128 v10 = Vector128.Create((byte)10);
+            Vector128 deintMask = Vector128.Create(0x0E0C0A0806040200L, 0x0F0D0B0907050301L);
+            while (i + 8 <= n) {
+                Vector128 v = Vector128.Load(srcPtr + (nint)si);
+                Vector128 d = Vector128.Subtract(v, v48);
+                Vector128 isDig = Vector128.Equals(Vector128.SubtractSaturate(d, v9), vZero);
+                Vector128 a = Vector128.Subtract(Vector128.Or(v, v32), v97);
+                Vector128 isLet = Vector128.Equals(Vector128.SubtractSaturate(a, v5), vZero);
+                if (Vector128.ExtractMostSignificantBits(Vector128.Or(isDig, isLet)) != 65535) {
+                    break;
+                }
+                Vector128 nib = Vector128.Or(Vector128.And(isDig, d), Vector128.And(isLet, Vector128.Add(a, v10)));
+                Vector128 deint = Vector128.Shuffle(nib, deintMask);
+                ulong packed8 = ((ulong)deint.Low << 4) | (ulong)deint.High;
+                NativeMemory.WriteUnaligned<ulong>(dstPtr + (nint)i, packed8);
+                i = i + 8;
+                si = si + 16;
             }
-            uint out4 = (uint)((h0 << 4) | l0)
-                | ((uint)((h1 << 4) | l1) << 8)
-                | ((uint)((h2 << 4) | l2) << 16)
-                | ((uint)((h3 << 4) | l3) << 24);
-            NativeMemory.WriteUnaligned<uint>(dstPtr + (nint)i, out4);
-            i = i + 4;
-            si = si + 8;
         }
-        while (i < n) {
-            int hi = lut[hex[si] & 255];
-            if (hi < 0) {
-                throw new ArgumentException("FromHexString: invalid hex character at " + si);
+        if (i < n) {
+            int[] lut = Convert.GetHexDecLut();
+            nint lutPtr = (nint)lut;
+            if (i + 4 <= n) {
+                ulong s8 = NativeMemory.ReadUnaligned<ulong>(srcPtr + (nint)si);
+                int h0 = NativeMemory.At<int>(lutPtr, (long)(s8 & 255UL));
+                int l0 = NativeMemory.At<int>(lutPtr, (long)((s8 >> 8) & 255UL));
+                int h1 = NativeMemory.At<int>(lutPtr, (long)((s8 >> 16) & 255UL));
+                int l1 = NativeMemory.At<int>(lutPtr, (long)((s8 >> 24) & 255UL));
+                int h2 = NativeMemory.At<int>(lutPtr, (long)((s8 >> 32) & 255UL));
+                int l2 = NativeMemory.At<int>(lutPtr, (long)((s8 >> 40) & 255UL));
+                int h3 = NativeMemory.At<int>(lutPtr, (long)((s8 >> 48) & 255UL));
+                int l3 = NativeMemory.At<int>(lutPtr, (long)((s8 >> 56) & 255UL));
+                if ((h0 | l0 | h1 | l1 | h2 | l2 | h3 | l3) >= 0) {
+                    uint out4 = (uint)((h0 << 4) | l0)
+                        | ((uint)((h1 << 4) | l1) << 8)
+                        | ((uint)((h2 << 4) | l2) << 16)
+                        | ((uint)((h3 << 4) | l3) << 24);
+                    NativeMemory.WriteUnaligned<uint>(dstPtr + (nint)i, out4);
+                    i = i + 4;
+                    si = si + 8;
+                }
             }
-            int lo = lut[hex[si + 1] & 255];
-            if (lo < 0) {
-                throw new ArgumentException("FromHexString: invalid hex character at " + (si + 1));
+            while (i < n) {
+                int hi = lut[hex[si] & 255];
+                if (hi < 0) {
+                    throw new ArgumentException("FromHexString: invalid hex character at " + si);
+                }
+                int lo = lut[hex[si + 1] & 255];
+                if (lo < 0) {
+                    throw new ArgumentException("FromHexString: invalid hex character at " + (si + 1));
+                }
+                outb[i] = (byte)((hi << 4) | lo);
+                i = i + 1;
+                si = si + 2;
             }
-            outb[i] = (byte)((hi << 4) | lo);
-            i = i + 1;
-            si = si + 2;
         }
         return outb;
     }

@@ -19,14 +19,15 @@ namespace Zan.Compiler.Codegen;
 // without it the inlined code is left as the inliner produced it).
 public static class ClosureInliner {
     private const int MaxWrapperInsts = 48;
-    private const int MaxDelegateInsts = 12;
-    private const int MaxDelegateSites = 8;
+    private const int MaxDelegateInsts = 16;
+    private const int MaxDelegateSites = 16;
     private const int MaxProbeSitesPerFunction = 64;
     private const int MaxArcInlineCallerInsts = 360;
     private const int MaxArcInlineSitesPerFunction = 24;
     private const int MaxDtorArcInlineInsts = 48;
     private const int MaxDtorArcInlineSites = 4;
     private const uint FunctionIndex = 0xFFFFFFFFU;
+    private const string PreDelegateSimplify = "instcombine<no-verify-fixpoint>,simplifycfg";
     private const string CallerCleanup =
         "function(sroa,early-cse<memssa>,gvn,instcombine<no-verify-fixpoint>,reassociate,simplifycfg,loop-mssa(licm),indvars,simple-loop-unswitch,loop-vectorize,reassociate,instcombine<no-verify-fixpoint>,simplifycfg)";
 
@@ -55,6 +56,9 @@ public static class ClosureInliner {
             f = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextFunction, f);
         }
         nint lenProbe = ClosureInliner.FindFunction(m, "zan_str_len_fast");
+        nint clenProbe = ClosureInliner.FindFunction(m, "zan_str_clen_fast");
+        nint hashProbe = ClosureInliner.FindFunction(m, "zan_str_hash_fast");
+        nint eqProbe = ClosureInliner.FindFunction(m, "zan_str_eq_fast");
         nint idxProbe = ClosureInliner.FindFunction(m, "zan_str_idx_limit");
         nint ehTls = ClosureInliner.FindFunction(m, "zan_eh_tls_cached");
         nint arcRetAll = ClosureInliner.FindFunction(m, "zan_arc_retain_fast");
@@ -82,16 +86,59 @@ public static class ClosureInliner {
             LlvmLib.FreeCString(attrName);
             if (noInline != 0U) { delegateKind = mod.Context.GetMDKindID("zan.delegate"); }
         }
-        if (!canEraseNullArc && delegateKind == 0U && smallCount == 0 && lenProbe == 0 && idxProbe == 0 && ehTls == 0 &&
+        // Propagate constant function/closure arguments exposed by post-IPSCCP wrapper inlining
+        // (e.g. List<T>.Sort -> recursive IntroSortCmp) into internal workers so indirect
+        // delegate calls become direct before the closure/delegate inline scan below.
+        if (!optSize && delegateKind != 0U && (smallCount > 0 || LlvmLib.FnIsAFunction != 0)) {
+            List<nint> indirectDelegateFns = null;
+            nint sf = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstFunction, m);
+            while (sf != 0) {
+                if (NativeMemory.Invoke<int>(LlvmLib.FnIsDeclaration, sf) == 0 && !small.Contains((long)sf)) {
+                    bool hasUnresolvedDel = false;
+                    nint sbb = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstBasicBlock, sf);
+                    while (sbb != 0 && !hasUnresolvedDel) {
+                        nint sins = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstInstruction, sbb);
+                        while (sins != 0) {
+                            if (NativeMemory.Invoke<nint>(LlvmLib.FnIsACallInst, sins) != 0 &&
+                                NativeMemory.Invoke<nint>(LlvmLib.FnGetMetadata, sins, delegateKind) != 0) {
+                                nint sc = NativeMemory.Invoke<nint>(LlvmLib.FnGetCalledValue, sins);
+                                if (sc != 0 && NativeMemory.Invoke<nint>(LlvmLib.FnIsAFunction, sc) == 0) {
+                                    hasUnresolvedDel = true;
+                                    break;
+                                }
+                            }
+                            sins = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextInstruction, sins);
+                        }
+                        sbb = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextBasicBlock, sbb);
+                    }
+                    if (hasUnresolvedDel) {
+                        if (indirectDelegateFns == null) { indirectDelegateFns = new List<nint>(); }
+                        indirectDelegateFns.Add(sf);
+                    }
+                }
+                sf = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextFunction, sf);
+            }
+            if (indirectDelegateFns != null && indirectDelegateFns.Count > 0) {
+                string ipErr = "";
+                if (tm.RunPasses(mod, "ipsccp", out ipErr)) {
+                    for (int k = 0; k < indirectDelegateFns.Count; k = k + 1) {
+                        tm.RunPassesOnFunction(indirectDelegateFns[k], PreDelegateSimplify, out ipErr);
+                    }
+                }
+            }
+        }
+        if (!canEraseNullArc && delegateKind == 0U && smallCount == 0 && lenProbe == 0 && clenProbe == 0 && hashProbe == 0 && eqProbe == 0 && idxProbe == 0 && ehTls == 0 &&
             arcRet == 0 && arcRel == 0 && strRet == 0 && strRel == 0 && arrRet == 0 && arrRel == 0) {
             return 0;
         }
 
         List<nint> callers = new List<nint>();
         int sites = 0;
+        int erasedSites = 0;
         f = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstFunction, m);
         while (f != 0) {
             bool hit = false;
+            bool erasedInFn = false;
             if (NativeMemory.Invoke<int>(LlvmLib.FnIsDeclaration, f) == 0 && !small.Contains((long)f)) {
                 string fnName = ClosureInliner.ValueName(f);
                 bool isDtor = fnName.StartsWith("zan_dtor_");
@@ -114,8 +161,10 @@ public static class ClosureInliner {
                                  callee == strRetAll || callee == strRelAll ||
                                  callee == arrRetAll || callee == arrRelAll) &&
                                 NativeMemory.Invoke<int>(LlvmLib.FnGetNumOperands, ins) >= 2 &&
-                                NativeMemory.Invoke<int>(LlvmLib.FnIsNull, NativeMemory.Invoke<nint>(LlvmLib.FnGetOperand, ins, 0U)) != 0) {
+                                ClosureInliner.IsImmortalArcOperand(callee, strRetAll, strRelAll, NativeMemory.Invoke<nint>(LlvmLib.FnGetOperand, ins, 0U))) {
                                 NativeMemory.InvokeVoid(LlvmLib.FnInstructionEraseFromParent, ins);
+                                erasedSites = erasedSites + 1;
+                                if (!optSize && !coldSynthetic) { erasedInFn = true; }
                                 ins = nextIns;
                                 continue;
                             }
@@ -124,7 +173,7 @@ public static class ClosureInliner {
                                 mod.AddValueAttr(ins, FunctionIndex, "alwaysinline", 0UL, true)) {
                                 sites = sites + 1;
                                 hit = true;
-                            } else if (callee != 0 && (callee == lenProbe || callee == idxProbe || callee == ehTls)) {
+                            } else if (callee != 0 && (callee == lenProbe || callee == clenProbe || callee == hashProbe || callee == eqProbe || callee == idxProbe || callee == ehTls)) {
                                 probeSites.Add(ins);
                             } else if ((!coldSynthetic || isDtor) && callee != 0 && (callee == arcRet || callee == arcRel ||
                                  callee == strRet || callee == strRel || callee == arrRet || callee == arrRel)) {
@@ -149,8 +198,10 @@ public static class ClosureInliner {
                 int probeCap = optSize ? 8 : MaxProbeSitesPerFunction;
                 if (!coldSynthetic && probeSites.Count > 0 && probeSites.Count <= probeCap) {
                     for (int h = 0; h < probeSites.Count; h = h + 1) {
+                        nint pCallee = NativeMemory.Invoke<nint>(LlvmLib.FnGetCalledValue, probeSites[h]);
                         if (mod.AddValueAttr(probeSites[h], FunctionIndex, "alwaysinline", 0UL, true)) {
                             sites = sites + 1;
+                            if (!optSize && (pCallee == hashProbe || pCallee == eqProbe)) { hit = true; }
                         }
                     }
                 }
@@ -169,16 +220,39 @@ public static class ClosureInliner {
                     }
                 }
             }
-            if (hit) { callers.Add(f); }
+            if (hit || erasedInFn) { callers.Add(f); }
             f = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextFunction, f);
         }
-        if (sites == 0) { return 0; }
+        if (sites == 0 && erasedSites == 0) { return 0; }
         string err = "";
-        if (!tm.RunPasses(mod, "always-inline", out err)) { return 0; }
+        if (sites > 0 && !tm.RunPasses(mod, "always-inline", out err)) { return erasedSites; }
         for (int i = 0; i < callers.Count; i = i + 1) {
             tm.RunPassesOnFunction(callers[i], CallerCleanup, out err);
         }
-        return sites;
+        return sites + erasedSites;
+    }
+
+    private static bool IsImmortalArcOperand(nint callee, nint strRetAll, nint strRelAll, nint op) {
+        if (op == 0) { return false; }
+        if (NativeMemory.Invoke<int>(LlvmLib.FnIsNull, op) != 0) { return true; }
+        if ((callee == strRetAll || callee == strRelAll) &&
+            LlvmLib.FnIsConstant != 0 && LlvmLib.FnIsAGlobalVariable != 0 &&
+            NativeMemory.Invoke<int>(LlvmLib.FnIsConstant, op) != 0) {
+            nint cur = op;
+            int depth = 0;
+            while (cur != 0 && depth < 4 && NativeMemory.Invoke<nint>(LlvmLib.FnIsAGlobalVariable, cur) == 0) {
+                if (NativeMemory.Invoke<int>(LlvmLib.FnIsConstant, cur) == 0 ||
+                    NativeMemory.Invoke<int>(LlvmLib.FnGetNumOperands, cur) < 1) {
+                    return false;
+                }
+                cur = NativeMemory.Invoke<nint>(LlvmLib.FnGetOperand, cur, 0U);
+                depth = depth + 1;
+            }
+            if (cur != 0 && NativeMemory.Invoke<nint>(LlvmLib.FnIsAGlobalVariable, cur) != 0) {
+                return ClosureInliner.ValueName(cur).StartsWith("zan_strlit_");
+            }
+        }
+        return false;
     }
 
     // Only a resolved, single-block leaf is eligible. Leave unresolved callbacks, explicit
