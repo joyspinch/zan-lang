@@ -327,6 +327,16 @@ public class MirDevirtPass {
             singleConcrete[l] = 0;
             copySrc[l] = -1;
         }
+        if (!fn.IsStatic && !fn.IsClosure && n > 0 && fn.Locals[0].IsParam && !addrTaken[0] &&
+            fn.OwnerTypeSymId > 0 && fn.OwnerTypeSymId < this.symCount) {
+            Symbol ownS = this.mod.Symbols.GetSymbol(fn.OwnerTypeSymId);
+            if (ownS.IsValid() && ownS.Kind == SymbolKind.Class && (ownS.Flags & AstFlags.Abstract()) == 0 &&
+                this.mod.Symbols.GetTypeParamCount(fn.OwnerTypeSymId) == 0 &&
+                ((ownS.Flags & AstFlags.Sealed()) != 0 ||
+                 (this.allowClosedWorld && !this.nonUniqueTypes[fn.OwnerTypeSymId] && this.classChildren[fn.OwnerTypeSymId] == null))) {
+                singleConcrete[0] = fn.OwnerTypeSymId;
+            }
+        }
         int nb = fn.Blocks.Count;
         for (int b = 0; b < nb; b = b + 1) {
             MirBlock blk = fn.Blocks[b];
@@ -450,63 +460,84 @@ public class MirDevirtPass {
 
         int nb = fn.Blocks.Count;
         int converted = 0;
-        for (int b = 0; b < nb; b = b + 1) {
-            MirBlock blk = fn.Blocks[b];
-            for (int l = 0; l < n; l = l + 1) { concreteSym[l] = singleConcrete[l]; }
-            List<MirInst> insts = blk.Insts;
-            int ni = insts.Count;
-            for (int i = 0; i < ni; i = i + 1) {
-                MirInst inst = insts[i];
-                if (inst.Op == MirOp.CallVirtual) {
-                    int targetFid = this.TryResolveDirectTarget(fn, inst, concreteSym, addrTaken);
-                    if (targetFid >= 0) {
-                        inst.Op = MirOp.Call;
-                        inst.SymId = targetFid;
-                        inst.FieldIdx = 0;
-                        inst.Flags = MirInstFlags.DirectFuncId();
-                        insts[i] = inst;
-                        converted = converted + 1;
-                    }
-                }
-                int d = inst.DstLocal;
-                if (d < 0 || d >= n) { continue; }
-                if (addrTaken[d]) {
-                    concreteSym[d] = 0;
-                } else if (inst.Op == MirOp.NewObj) {
-                    concreteSym[d] = this.ExtractNewObjConcreteTag(inst);
-                } else if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) && inst.SrcA >= 0 && inst.SrcA < n) {
-                    concreteSym[d] = addrTaken[inst.SrcA] ? 0 : concreteSym[inst.SrcA];
-                } else if (inst.Op == MirOp.Call) {
-                    int cfid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0
-                        ? inst.SymId
-                        : this.mod.LookupFuncBySym(inst.SymId);
-                    int callTag = (this.funcReturnConcrete != null && cfid >= 0 && cfid < this.funcReturnConcrete.Length)
-                        ? this.funcReturnConcrete[cfid]
-                        : 0;
-                    if (callTag == 0 && inst.ArgLen > 0) {
-                        int recvLoc = fn.ArgPool[inst.ArgStart];
-                        if (recvLoc >= 0 && recvLoc < n && !addrTaken[recvLoc] && concreteSym[recvLoc] != 0 &&
-                            this.IsIdentityThisCallee(cfid)) {
-                            callTag = concreteSym[recvLoc];
+        for (int pass = 0; pass < 2; pass = pass + 1) {
+            int passConv = 0;
+            for (int b = 0; b < nb; b = b + 1) {
+                MirBlock blk = fn.Blocks[b];
+                for (int l = 0; l < n; l = l + 1) { concreteSym[l] = singleConcrete[l]; }
+                List<MirInst> insts = blk.Insts;
+                int ni = insts.Count;
+                for (int i = 0; i < ni; i = i + 1) {
+                    MirInst inst = insts[i];
+                    if (inst.Op == MirOp.CallVirtual) {
+                        int targetFid = this.TryResolveDirectTarget(fn, inst, concreteSym, addrTaken);
+                        if (targetFid >= 0) {
+                            inst.Op = MirOp.Call;
+                            inst.SymId = targetFid;
+                            inst.FieldIdx = 0;
+                            inst.Flags = MirInstFlags.DirectFuncId();
+                            insts[i] = inst;
+                            passConv = passConv + 1;
                         }
                     }
-                    if (callTag != 0) {
-                        concreteSym[d] = callTag;
-                        if (defCount[d] == 1 && singleConcrete[d] == 0) {
-                            singleConcrete[d] = callTag;
+                    int d = inst.DstLocal;
+                    if (d < 0 || d >= n) { continue; }
+                    if (addrTaken[d]) {
+                        concreteSym[d] = 0;
+                    } else if (inst.Op == MirOp.NewObj) {
+                        concreteSym[d] = this.ExtractNewObjConcreteTag(inst);
+                    } else if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) && inst.SrcA >= 0 && inst.SrcA < n) {
+                        int cTag = addrTaken[inst.SrcA] ? 0 : concreteSym[inst.SrcA];
+                        concreteSym[d] = cTag;
+                        if (cTag != 0 && defCount[d] == 1 && singleConcrete[d] == 0) {
+                            singleConcrete[d] = cTag;
+                        }
+                    } else if (inst.Op == MirOp.Call) {
+                        int cfid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0
+                            ? inst.SymId
+                            : this.mod.LookupFuncBySym(inst.SymId);
+                        int callTag = (this.funcReturnConcrete != null && cfid >= 0 && cfid < this.funcReturnConcrete.Length)
+                            ? this.funcReturnConcrete[cfid]
+                            : 0;
+                        if (callTag == 0 && inst.ArgLen > 0) {
+                            int recvLoc = fn.ArgPool[inst.ArgStart];
+                            if (recvLoc >= 0 && recvLoc < n && !addrTaken[recvLoc] && concreteSym[recvLoc] != 0 &&
+                                this.IsIdentityThisCallee(cfid)) {
+                                callTag = concreteSym[recvLoc];
+                            }
+                        }
+                        if (callTag != 0) {
+                            concreteSym[d] = callTag;
+                            if (defCount[d] == 1 && singleConcrete[d] == 0) {
+                                singleConcrete[d] = callTag;
+                            }
+                        } else {
+                            concreteSym[d] = singleConcrete[d];
                         }
                     } else {
                         concreteSym[d] = singleConcrete[d];
                     }
-                } else {
-                    concreteSym[d] = singleConcrete[d];
                 }
             }
+            converted = converted + passConv;
+            if (passConv == 0 || !this.HasEligibleCallVirtual(fn)) { break; }
         }
         if (this.allowClosedWorld && !fn.IsAsync && fn.EhFrameCount == 0) {
             converted = converted + this.TryExpandPolymorphicIfaceCalls(fn);
         }
         return converted;
+    }
+
+    private int GetClassDepth(int clsSym) {
+        int depth = 0;
+        int cur = clsSym;
+        while (cur > 0 && cur < this.symCount && depth < 64) {
+            Symbol s = this.mod.Symbols.GetSymbol(cur);
+            if (!s.IsValid() || s.BaseSymId <= 0) { break; }
+            depth = depth + 1;
+            cur = s.BaseSymId;
+        }
+        return depth;
     }
 
     private int TryExpandPolymorphicIfaceCalls(MirFunc fn) {
@@ -549,6 +580,8 @@ public class MirDevirtPass {
                 if (impls == null || impls.Count < 2 || impls.Count > 3) { continue; }
 
                 int kCount = impls.Count;
+                int[] implSyms = new int[kCount];
+                int[] implDepths = new int[kCount];
                 int[] implTypes = new int[kCount];
                 int[] implFids = new int[kCount];
                 bool allOk = true;
@@ -575,10 +608,33 @@ public class MirDevirtPass {
                         allOk = false;
                         break;
                     }
+                    implSyms[k] = clsSym;
+                    implDepths[k] = this.GetClassDepth(clsSym);
                     implTypes[k] = clsTid;
                     implFids[k] = fid;
                 }
                 if (!allOk) { continue; }
+
+                // MirOp.IsInst is a subtype check (`recv is ImplK`), so more-derived
+                // classes must be tested strictly before their base classes.
+                for (int p = 1; p < kCount; p = p + 1) {
+                    int sKey = implSyms[p];
+                    int dKey = implDepths[p];
+                    int tKey = implTypes[p];
+                    int fKey = implFids[p];
+                    int q = p - 1;
+                    while (q >= 0 && (implDepths[q] < dKey || (implDepths[q] == dKey && implSyms[q] > sKey))) {
+                        implSyms[q + 1] = implSyms[q];
+                        implDepths[q + 1] = implDepths[q];
+                        implTypes[q + 1] = implTypes[q];
+                        implFids[q + 1] = implFids[q];
+                        q = q - 1;
+                    }
+                    implSyms[q + 1] = sKey;
+                    implDepths[q + 1] = dKey;
+                    implTypes[q + 1] = tKey;
+                    implFids[q + 1] = fKey;
+                }
 
                 bool isFallbackOfExpand = false;
                 if (i == 0 && insts.Count == 1 && blk.Term.Kind == MirTermKind.Goto) {
