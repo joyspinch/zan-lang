@@ -133,7 +133,6 @@ stdlib/
 │   ├── Interop/                     # namespace System — FFI/marshaling: NativeMemory (Copy/Fill/AsF32/AsF64/AsI32/AsI64), Marshal, SafeHandle, Com, Wide
 │   ├── Extensions/                  # namespace System — ListExtensions, StringExtensions, MemoryExtensions
 │   ├── Buffers/                     # namespace System.Buffers — ArrayPool 等缓冲池
-│   ├── DependencyInjection/         # namespace System.DependencyInjection — 轻量 DI 容器
 │   ├── Diagnostics/                 # namespace System.Diagnostics — Process 子进程派生、输出捕获与 Tracing/Activity
 │   │
 │   ├── IO/                          # System.IO 原语基石
