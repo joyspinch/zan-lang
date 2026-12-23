@@ -333,6 +333,10 @@ public partial class MirLowerer {
         AstNode n = this.Arena.GetNode(nodeId);
         if (n.Kind == AstKind.LambdaExpr || n.Kind == AstKind.MethodDecl) { return false; }
         if (n.Kind == AstKind.IsExpr && n.NameId > 0) { return true; }
+        if (n.Kind == AstKind.PatternNode && n.NameId > 0) {
+            string pNm = this.Interner != null ? this.Interner.Get(n.NameId) : "";
+            if (pNm != "_" && pNm != "and" && pNm != "or") { return true; }
+        }
         if (this.CondHasPatternBinding(n.A) || this.CondHasPatternBinding(n.B) ||
             this.CondHasPatternBinding(n.C) || this.CondHasPatternBinding(n.D)) {
             return true;
@@ -360,7 +364,12 @@ public partial class MirLowerer {
         AstNode n = this.Arena.GetNode(nodeId);
         bool condScope = this.CondHasPatternBinding(n.A);
         if (condScope) { this.PushCondScope(); }
+        int borrowSliceSym = this.TryFindBorrowableIfListSlice(n.A, n.B, n.C);
+        int prevBorrowSym = this.curBorrowListSliceSymId;
+        int prevViewDepth = this.listSliceViewStack != null ? this.listSliceViewStack.Count : 0;
+        this.curBorrowListSliceSymId = borrowSliceSym;
         int condLocal = this.LowerExpr(n.A);
+        this.curBorrowListSliceSymId = prevBorrowSym;
         this.FlushStmtTemps(n.Span);
 
         int thenBB = this.curFunc.AddBlock();
@@ -373,6 +382,9 @@ public partial class MirLowerer {
         this.SwitchToBlock(thenBB);
         this.PushScope();
         this.LowerStmt(n.B);
+        while (this.listSliceViewStack != null && this.listSliceViewStack.Count > prevViewDepth) {
+            this.listSliceViewStack.RemoveAt(this.listSliceViewStack.Count - 1);
+        }
         this.PopScopeWithCleanup(n.Span);
         if (!this.IsCurTerminated()) {
             this.Terminate(MirTerm.MakeGoto(mergeBB, n.Span));
@@ -547,6 +559,11 @@ public partial class MirLowerer {
     private void LowerForeachStmt(int nodeId) {
         AstNode n = this.Arena.GetNode(nodeId);
         this.PushScope();
+        if (n.B >= 0 && this.Arena.GetNode(n.B).Kind == AstKind.Ident &&
+            this.TryLowerForeachListSliceView(nodeId)) {
+            this.PopScopeWithCleanup(n.Span);
+            return;
+        }
         if (n.B >= 0 && this.Arena.GetNode(n.B).Kind == AstKind.QueryExpr &&
             this.TryLowerForeachStreamingQuery(nodeId, n.B)) {
             this.PopScopeWithCleanup(n.Span);
@@ -569,57 +586,46 @@ public partial class MirLowerer {
             return;
         }
 
+        bool roForeachBody = this.CanBorrowReadOnlyForeach(nodeId);
         int iterExprLocal = this.LowerExpr(n.B);
         int iterType = this.GetNodeTypeSubst(n.B);
         if (iterType <= 0 && iterExprLocal >= 0) {
             iterType = this.curFunc.Locals[iterExprLocal].TypeId;
         }
         // `foreach (x in list)` over a nullable reference `List<T>?` iterates the List itself.
-        SemaType iterTi = this.Sema.Types.GetType(iterType);
-        if (iterTi.Kind == TypeKind.Nullable && iterTi.ElemTypeId > 0 && !this.Sema.Types.IsValueType(iterTi.ElemTypeId)) {
-            iterType = iterTi.ElemTypeId;
+        SemaType iterTi0 = this.Sema.Types.GetType(iterType);
+        if (iterTi0.Kind == TypeKind.Nullable && iterTi0.ElemTypeId > 0 && !this.Sema.Types.IsValueType(iterTi0.ElemTypeId)) {
+            iterType = iterTi0.ElemTypeId;
+            roForeachBody = false;
         }
-        int iterLocal = this.AllocTemp(iterType, n.Span);
-        this.Emit(MirInst.MakeCopy(iterLocal, iterType, iterExprLocal, n.Span));
-        if (this.NeedsArcType(iterType)) {
-            this.Emit(MirInst.MakeArcOp(MirOp.Retain, iterLocal, iterType, n.Span));
-            this.RegisterArcLocal(iterLocal);
+        int iterLocal = iterExprLocal;
+        if (!roForeachBody || iterLocal < 0) {
+            iterLocal = this.AllocTemp(iterType, n.Span);
+            this.Emit(MirInst.MakeCopy(iterLocal, iterType, iterExprLocal, n.Span));
+            if (this.NeedsArcType(iterType)) {
+                this.Emit(MirInst.MakeArcOp(MirOp.Retain, iterLocal, iterType, n.Span));
+                this.RegisterArcLocal(iterLocal);
+            }
         }
         this.FlushStmtTemps(n.Span);
 
-        if (this.TryLowerForeachPreludeList(nodeId, iterLocal, iterType)) {
+        bool prevRoBody = this.curForeachReadOnlyBody;
+        this.curForeachReadOnlyBody = roForeachBody;
+        if (this.TryLowerForeachPreludeList(nodeId, iterLocal, iterType) ||
+            this.TryLowerForeachReadOnlyCollection(nodeId, iterLocal, iterType) ||
+            this.TryLowerForeachPreludeDictionary(nodeId, iterLocal, iterType) ||
+            this.TryLowerForeachPreludeHashSet(nodeId, iterLocal, iterType) ||
+            this.TryLowerForeachStdlibHashSet(nodeId, iterLocal, iterType) ||
+            this.TryLowerForeachQueue(nodeId, iterLocal, iterType) ||
+            this.TryLowerForeachStack(nodeId, iterLocal, iterType) ||
+            this.TryLowerForeachSpan(nodeId, iterLocal, iterType) ||
+            this.TryLowerForeachLinkedList(nodeId, iterLocal, iterType) ||
+            this.TryLowerForeachEnumerator(nodeId, iterLocal, iterType) ||
+            this.TryLowerForeachIndexable(nodeId, iterLocal, iterType)) {
+            this.curForeachReadOnlyBody = prevRoBody;
             return;
         }
-        if (this.TryLowerForeachReadOnlyCollection(nodeId, iterLocal, iterType)) {
-            return;
-        }
-        if (this.TryLowerForeachPreludeDictionary(nodeId, iterLocal, iterType)) {
-            return;
-        }
-        if (this.TryLowerForeachPreludeHashSet(nodeId, iterLocal, iterType)) {
-            return;
-        }
-        if (this.TryLowerForeachStdlibHashSet(nodeId, iterLocal, iterType)) {
-            return;
-        }
-        if (this.TryLowerForeachQueue(nodeId, iterLocal, iterType)) {
-            return;
-        }
-        if (this.TryLowerForeachStack(nodeId, iterLocal, iterType)) {
-            return;
-        }
-        if (this.TryLowerForeachSpan(nodeId, iterLocal, iterType)) {
-            return;
-        }
-        if (this.TryLowerForeachLinkedList(nodeId, iterLocal, iterType)) {
-            return;
-        }
-        if (this.TryLowerForeachEnumerator(nodeId, iterLocal, iterType)) {
-            return;
-        }
-        if (this.TryLowerForeachIndexable(nodeId, iterLocal, iterType)) {
-            return;
-        }
+        this.curForeachReadOnlyBody = prevRoBody;
 
         SemaType iterArrTi = this.Sema.Types.GetType(this.Sema.Types.UnwrapRef(iterType));
         bool isMultiDimArr = iterArrTi.Kind == TypeKind.Array && iterArrTi.Rank > 1;
@@ -671,7 +677,7 @@ public partial class MirLowerer {
         int varSymId = this.Sema.GetNodeSymbol(nodeId);
         int varType = this.Sema.GetNodeType(nodeId);
         if (varType <= 0) { varType = this.Sema.Types.TypeI32; }
-        bool varArc = this.NeedsArcType(varType);
+        bool varArc = (!roForeachBody || isMultiDimArr) && this.NeedsArcType(varType);
         int elemLocal = this.curFunc.AddLocal(n.NameId, varType, false, false, false, false, varArc, n.Span);
         if (varSymId > 0) {
             this.symToLocal[varSymId] = elemLocal;

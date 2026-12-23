@@ -12,6 +12,7 @@ namespace Zan.Compiler.Codegen;
 public partial class MirCodegen {
     private bool[] funcCanThrow;
     private bool[] funcUsesErrOut;
+    private bool[] funcAlwaysThrows;
     private bool[] funcMayRunInTry;
     private int closedWorldClosuresState;
     private bool curFuncMayRunInTry;
@@ -37,6 +38,7 @@ public partial class MirCodegen {
     private void ResetEhCodegenState() {
         this.funcCanThrow = new bool[0];
         this.funcUsesErrOut = new bool[0];
+        this.funcAlwaysThrows = new bool[0];
         this.funcMayRunInTry = new bool[0];
         this.closedWorldClosuresState = 0;
         this.curFuncMayRunInTry = true;
@@ -79,6 +81,13 @@ public partial class MirCodegen {
             return false;
         }
         return this.funcUsesErrOut[fid];
+    }
+
+    private bool FuncAlwaysThrows(int fid) {
+        if (this.funcAlwaysThrows == null || fid < 0 || fid >= this.funcAlwaysThrows.Length) {
+            return false;
+        }
+        return this.funcAlwaysThrows[fid];
     }
 
     private bool IsEhRuntimeSelfFunc(int fid) {
@@ -850,10 +859,61 @@ public partial class MirCodegen {
     private void ComputeFuncUsesErrOut() {
         int n = this.mir != null && this.mir.Funcs != null ? this.mir.Funcs.Count : 0;
         this.funcUsesErrOut = new bool[n];
+        this.funcAlwaysThrows = new bool[n];
         if (n == 0) { return; }
         bool[] internalDirect = this.ComputeInternalDirectOnly();
+        bool[] zeroReturnCand = new bool[n];
         for (int f = 0; f < n; f = f + 1) {
-            this.funcUsesErrOut[f] = this.funcCanThrow[f] && internalDirect[f];
+            bool usesOut = this.funcCanThrow[f] && internalDirect[f];
+            this.funcUsesErrOut[f] = usesOut;
+            if (!usesOut) { continue; }
+            MirFunc fn = this.mir.Funcs[f];
+            if (fn == null || fn.IsPruned || fn.IsExtern || fn.IsAsync || fn.EhFrameCount != 0 ||
+                fn.Blocks.Count == 0 || this.IsEhRuntimeSelfFunc(f)) {
+                continue;
+            }
+            bool hasReturn = false;
+            bool hasDirectThrow = false;
+            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                MirTermKind tk = fn.Blocks[b].Term.Kind;
+                if (tk == MirTermKind.Return || tk == MirTermKind.TryEnter) {
+                    hasReturn = true;
+                    break;
+                }
+                if (tk == MirTermKind.Throw) {
+                    hasDirectThrow = true;
+                }
+            }
+            if (!hasReturn) {
+                zeroReturnCand[f] = true;
+                if (hasDirectThrow) {
+                    this.funcAlwaysThrows[f] = true;
+                }
+            }
+        }
+        bool changed = true;
+        int iter = 0;
+        while (changed && iter < 16) {
+            changed = false;
+            iter = iter + 1;
+            for (int f = 0; f < n; f = f + 1) {
+                if (!zeroReturnCand[f] || this.funcAlwaysThrows[f]) { continue; }
+                MirFunc fn = this.mir.Funcs[f];
+                for (int b = 0; b < fn.Blocks.Count && !this.funcAlwaysThrows[f]; b = b + 1) {
+                    List<MirInst> insts = fn.Blocks[b].Insts;
+                    for (int k = 0; k < insts.Count; k = k + 1) {
+                        MirInst inst = insts[k];
+                        if (inst.Op != MirOp.Call) { continue; }
+                        bool isDirect = (inst.Flags & MirInstFlags.DirectFuncId()) != 0;
+                        int cf = isDirect ? inst.SymId : this.mir.LookupFuncBySym(inst.SymId);
+                        if (cf >= 0 && cf < n && this.funcAlwaysThrows[cf]) {
+                            this.funcAlwaysThrows[f] = true;
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1287,6 +1347,16 @@ public partial class MirCodegen {
         nint unwindBb = this.GetCallUnwindLlvmBb();
         this.eh.EmitErrSlotCheck(
             this.builder, this.curErrSlot, this.curLlvmFn, unwindBb, this.mdUnlikelyBranch);
+    }
+
+    private void EmitAlwaysThrowErrOutUnwind() {
+        if (this.curErrSlot == 0 || this.curLlvmFn == 0) {
+            return;
+        }
+        nint unwindBb = this.GetCallUnwindLlvmBb();
+        this.builder.BuildBr(unwindBb);
+        nint deadContBb = this.mod.AppendBasicBlock(this.curLlvmFn, "eh.noreturn.dead");
+        this.builder.PositionAtEnd(deadContBb);
     }
 
     // Checks an inline returned exception pointer (from cold guard helpers) without TLS PendingExc.

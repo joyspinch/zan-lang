@@ -1808,6 +1808,8 @@ public partial class MirLowerer {
             }
         }
 
+        bool swCondScope = this.CondHasPatternBinding(nodeId);
+        if (swCondScope) { this.PushCondScope(); }
         for (int i = 0; i < n.ListLen; i = i + 1) {
             int armId = this.Arena.GetChild(nodeId, i);
             AstNode arm = this.Arena.GetNode(armId);
@@ -1829,8 +1831,11 @@ public partial class MirLowerer {
                 : ((unconditionalLastAdt || unconditionalLastNonNull || isDefault) ? mergeBB : failBB);
             if (isLastArm && nextArmBB == failBB && n.B >= 0) { failBBReachable = true; }
 
+            int armViewDepth = this.listSliceViewStack != null ? this.listSliceViewStack.Count : 0;
             int patMatch = -1;
             if (!isDefault && !unconditionalLastAdt) {
+                int prevArmBorrow = this.curBorrowListSliceSymId;
+                this.curBorrowListSliceSymId = (adtVarSym <= 0) ? this.TryFindBorrowableSwitchArmListSlice(n.A, scrutType, arm.A, arm.B, arm.C) : 0;
                 this.swSkipCurrentArmOuterCheck = unconditionalLastNonNull;
                 if (adtVarSym > 0) {
                     patMatch = this.EmitAdtTagCheck(scrutLocal, adtVarSym, arm.Span);
@@ -1838,6 +1843,7 @@ public partial class MirLowerer {
                     patMatch = this.EmitSwitchPatternTest(arm.A, scrutLocal, scrutType, out bindName, out bindType, out bindIsScrutinee, arm.Span);
                 }
                 this.swSkipCurrentArmOuterCheck = false;
+                this.curBorrowListSliceSymId = prevArmBorrow;
             }
 
             int matchedBB = this.curFunc.AddBlock();
@@ -1906,6 +1912,9 @@ public partial class MirLowerer {
             }
 
             int armVal = this.BoxIfNeeded(this.LowerExpr(arm.C), resType, arm.Span);
+            while (this.listSliceViewStack != null && this.listSliceViewStack.Count > armViewDepth) {
+                this.listSliceViewStack.RemoveAt(this.listSliceViewStack.Count - 1);
+            }
             this.Emit(MirInst.MakeCopy(resLocal, resType, armVal, arm.Span));
             if (needsArc) {
                 this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, resType, arm.Span));
@@ -1935,6 +1944,7 @@ public partial class MirLowerer {
         }
         if (n.B >= 0 && failBBReachable) {
             this.SwitchToBlock(failBB);
+            if (swCondScope) { this.EmitTopScopeCleanup(n.Span); }
             List<int> pending = this.SaveStmtTemps();
             this.LowerThrowStmt(n.B);
             this.RestoreStmtTemps(pending, n.Span);
@@ -1946,6 +1956,7 @@ public partial class MirLowerer {
         this.swCachedScrutFields = prevCachedFields;
 
         this.SwitchToBlock(mergeBB);
+        if (swCondScope) { this.PopScopeWithCleanup(n.Span); }
         if (needsArc) {
             this.TrackOwnedTemp(resLocal);
         }
@@ -2007,12 +2018,8 @@ public partial class MirLowerer {
             int name = 0; int bound = 0; bool direct = false;
             int test = this.EmitSwitchPatternTest(child, value, fieldType, out name, out bound, out direct, sp);
             int symbol = this.Sema.GetNodeSymbol(child);
-            if (name > 0 && symbol > 0 && direct) {
-                this.symToLocal[symbol] = value;
-                if (this.NeedsArcType(fieldType)) {
-                    this.Emit(MirInst.MakeArcOp(MirOp.Retain, value, fieldType, sp));
-                    this.RegisterArcLocal(value);
-                }
+            if (name > 0 && symbol > 0) {
+                this.BindMatchedSubPatternLocal(symbol, value, fieldType, bound, direct, test, true, sp);
             }
             this.Emit(MirInst.MakeCopy(matched, boolean, test, sp));
             this.RestoreStmtTemps(temps, sp);
@@ -2035,6 +2042,20 @@ public partial class MirLowerer {
         bool preNonNull = receiver >= 0 && receiver == this.swPrecheckedScrutLocal && this.swCachedSeqLenLocal >= 0;
         bool skipLenCheck = preNonNull && this.swSkipCurrentArmOuterCheck;
         int matched = this.EmitDefaultValue(boolean, sp);
+        int borrowBackingArrLoc = -1;
+        int borrowSliceLenLoc = -1;
+        if (list.IntVal >= 0L && list.A >= 0 && this.curBorrowListSliceSymId > 0 &&
+            this.Sema.GetNodeSymbol(list.A) == this.curBorrowListSliceSymId) {
+            borrowSliceLenLoc = this.curFunc.AddLocal(0, number, false, true, false, true, false, sp);
+            this.Emit(MirInst.MakeConstInt(borrowSliceLenLoc, number, 0L, sp));
+            if (array) {
+                borrowBackingArrLoc = receiver;
+            } else {
+                int itemsArrTy = this.Sema.Types.MakeArray(elem, 1);
+                borrowBackingArrLoc = this.curFunc.AddLocal(0, itemsArrTy, false, true, false, true, false, sp);
+                this.Emit(MirInst.MakeConstNull(borrowBackingArrLoc, itemsArrTy, sp));
+            }
+        }
         int end = skipLenCheck ? -1 : this.curFunc.AddBlock();
         int length = -1;
         if (preNonNull) {
@@ -2082,26 +2103,21 @@ public partial class MirLowerer {
                 string cnm = (cn.NameId > 0 && this.Interner != null) ? this.Interner.Get(cn.NameId) : "";
                 int symbol = this.Sema.GetNodeSymbol(child);
                 if (cn.NameId > 0 && cnm != "_" && symbol > 0) {
-                    this.symToLocal[symbol] = value;
-                    if (array && this.NeedsArcType(elem)) {
-                        this.Emit(MirInst.MakeArcOp(MirOp.Retain, value, elem, sp));
-                        this.RegisterArcLocal(value);
-                    }
+                    this.BindMatchedSubPatternLocal(symbol, value, elem, elem, true, -1, array, sp);
                 }
             } else {
                 int name = 0; int boundType = 0; bool direct = false;
                 int test = this.EmitSwitchPatternTest(child, value, elem, out name, out boundType, out direct, sp);
                 int symbol = this.Sema.GetNodeSymbol(child);
-                if (name > 0 && symbol > 0 && direct) {
-                    this.symToLocal[symbol] = value;
-                    if (array && this.NeedsArcType(elem)) {
-                        this.Emit(MirInst.MakeArcOp(MirOp.Retain, value, elem, sp));
-                        this.RegisterArcLocal(value);
-                    }
+                if (name > 0 && symbol > 0) {
+                    this.BindMatchedSubPatternLocal(symbol, value, elem, boundType, direct, test, array, sp);
                 }
                 this.Emit(MirInst.MakeCopy(matched, boolean, test, sp));
                 needGate = !skipLenCheck;
             }
+        }
+        if (list.IntVal >= 0L && list.A >= 0) {
+            this.EmitListSliceSubPattern(list, receiver, length, ty, elem, array, matched, skipLenCheck, end, ref needGate, borrowBackingArrLoc, borrowSliceLenLoc, sp);
         }
         if (!skipLenCheck) {
             this.Terminate(MirTerm.MakeGoto(end, sp));
@@ -2211,8 +2227,11 @@ public partial class MirLowerer {
                 }
                 bindName = pat.NameId;
                 bindType = targetTy;
+                bindIsScrutinee = targetTy == scrutType;
                 int isRes = this.AllocTemp(this.Sema.Types.TypeBool, span);
-                if (this.InGctxContext() &&
+                if (bindIsScrutinee && this.Sema.Types.IsValueType(scrutType) && !this.Sema.Types.IsNullableType(scrutType)) {
+                    this.Emit(MirInst.MakeConstBool(isRes, this.Sema.Types.TypeBool, true, span));
+                } else if (this.InGctxContext() &&
                     MirGenericBuilder.HasOpenTypeParam(this.Sema.Types, openTargetTy)) {
                     this.EmitGctxTypeTestInst(MirOp.IsInst, isRes, this.Sema.Types.TypeBool, scrutLocal, openTargetTy, span);
                 } else {

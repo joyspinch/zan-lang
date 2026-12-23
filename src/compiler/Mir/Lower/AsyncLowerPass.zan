@@ -179,10 +179,13 @@ public partial class AsyncLowerPass {
                                         targetFid = foundFid;
                                     }
                                 }
-                                // Task.Spawn targets must always use a deferred launcher (even with 0 awaits)
-                                // so the callee runs inside its own spawned task/TaskTree context rather than
-                                // eagerly on the caller's stack before Task.Spawn attaches a child task frame.
-                                if (targetFid >= 0) {
+                                // Task.Spawn targets use a deferred launcher so callees that suspend
+                                // or make calls (e.g. reading TaskTree.Current() or channel operations)
+                                // execute inside their spawned child TaskTree context. Pure call-free,
+                                // loop-free, non-throwing 0-await leaf methods stay on the zero-alloc
+                                // completed-singleton fast path.
+                                if (targetFid >= 0 &&
+                                    !AsyncLowerPass.IsPureImmediateZeroAwaitSpawnSafe(mod, mod.Funcs[targetFid])) {
                                     needsDefer[targetFid] = true;
                                     spawnCallerFuncs.Add(f);
                                     spawnCallerBlocks.Add(b);
@@ -1165,6 +1168,55 @@ public partial class AsyncLowerPass {
         return false;
     }
 
+    private static bool IsPureImmediateZeroAwaitSpawnSafe(MirModule mod, MirFunc fn) {
+        if (fn == null || fn.IsPruned || fn.IsExtern || !fn.IsAsync || fn.EhFrameCount != 0 ||
+            fn.IsEntry || fn.IsStaticInit || fn.IsClosure || fn.UsesGctx) {
+            return false;
+        }
+        if (fn.ReturnTypeId <= 0 || mod.Types == null) { return false; }
+        SemaType retTy = mod.Types.GetType(fn.ReturnTypeId);
+        if (retTy.Kind != TypeKind.Task) { return false; }
+        int elemRet = retTy.ElemTypeId > 0 ? retTy.ElemTypeId : mod.Types.TypeVoid;
+        if (elemRet != mod.Types.TypeVoid) { return false; }
+
+        int nb = fn.Blocks.Count;
+        if (nb <= 0 || nb > 16 || AsyncLowerPass.EntryBlockHasPred(fn)) { return false; }
+        for (int b = 0; b < nb; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            if (blk.IsUnwind || !blk.HasTerminator) { return false; }
+            MirTermKind tk = blk.Term.Kind;
+            if (tk != MirTermKind.Return && tk != MirTermKind.Goto &&
+                tk != MirTermKind.Branch && tk != MirTermKind.Switch) {
+                return false;
+            }
+            List<MirInst> insts = blk.Insts;
+            for (int i = 0; i < insts.Count; i = i + 1) {
+                MirInst inst = insts[i];
+                if ((inst.Flags & MirInstFlags.Checked()) != 0) { return false; }
+                MirOp op = inst.Op;
+                if (op == MirOp.Await || op == MirOp.AsyncWait || op == MirOp.AsyncFrameAlloc ||
+                    op == MirOp.AsyncSuspend || op == MirOp.AsyncComplete || op == MirOp.AsyncPreemptPoll ||
+                    op == MirOp.BlockingStart || op == MirOp.BlockingStatus || op == MirOp.GctxSlot ||
+                    op == MirOp.Call || op == MirOp.CallVirtual || op == MirOp.CallIndirect ||
+                    op == MirOp.NewObj || op == MirOp.NewArray || op == MirOp.MakeClosure) {
+                    return false;
+                }
+                if (op == MirOp.Binary &&
+                    (inst.TokenOp == TokenKind.Slash || inst.TokenOp == TokenKind.Percent) &&
+                    (inst.Flags & MirInstFlags.KnownSafeDivisor()) == 0) {
+                    return false;
+                }
+            }
+        }
+        byte[] color = new byte[nb];
+        for (int b = 0; b < nb; b = b + 1) {
+            if (color[b] == 0 && AsyncLowerPass.DfsHasCycle(fn, b, color)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static bool CanSynthesizeSyncCompanion(
         MirModule mod,
         MirFunc fn,
@@ -1562,7 +1614,7 @@ public partial class AsyncLowerPass {
         AsyncLowerPass.SynthesizeAndFuseTrySyncPrefixes(mod, origCount, isAsyncFunc, syncFuncIds, symToAsyncFuncId);
     }
 
-    private static bool IsPureFastPrefixBlock(MirModule mod, MirFunc fn, int b, int paramCount) {
+    private static bool IsPureFastPrefixBlock(MirModule mod, MirFunc fn, int b, int paramCount, bool isSynthIter) {
         MirBlock blk = fn.Blocks[b];
         if (blk.IsUnwind || !blk.HasTerminator) { return false; }
         MirTermKind tk = blk.Term.Kind;
@@ -1598,8 +1650,9 @@ public partial class AsyncLowerPass {
                 }
                 continue;
             }
-            if (op == MirOp.Release) {
+            if (op == MirOp.Retain || op == MirOp.Release) {
                 if (inst.SrcA >= 0 && inst.SrcA < paramCount) { continue; }
+                if (isSynthIter && inst.SrcA >= paramCount) { continue; }
                 return false;
             }
             if (op == MirOp.GetField) {
@@ -1610,8 +1663,20 @@ public partial class AsyncLowerPass {
                 if (leadsToReturn && (inst.Flags & MirInstFlags.StaticField()) == 0) { continue; }
                 return false;
             }
+            if (op == MirOp.SetField) {
+                if (isSynthIter && inst.SrcA == 0 && (inst.Flags & MirInstFlags.StaticField()) == 0 &&
+                    inst.TypeId > 0 && !mod.Types.NeedsArc(inst.TypeId)) {
+                    continue;
+                }
+                return false;
+            }
+            if (op == MirOp.BoundsCheck) {
+                if (isSynthIter) { continue; }
+                return false;
+            }
             if (op == MirOp.GetElem) {
                 if (leadsToReturn) { continue; }
+                if (isSynthIter && inst.TypeId > 0 && !mod.Types.NeedsArc(inst.TypeId)) { continue; }
                 return false;
             }
             return false;
@@ -1644,14 +1709,72 @@ public partial class AsyncLowerPass {
         return false;
     }
 
+    private static bool ValidateSynthIterBorrowedArcInReach(MirModule mod, MirFunc fn, List<int> q, int paramCount, out bool[] borrowedArc) {
+        int nLoc = fn.Locals.Count;
+        borrowedArc = new bool[nLoc];
+        int[] defCnt = new int[nLoc];
+        for (int i = 0; i < q.Count; i = i + 1) {
+            List<MirInst> insts = fn.Blocks[q[i]].Insts;
+            for (int k = 0; k < insts.Count; k = k + 1) {
+                MirInst inst = insts[k];
+                int d = inst.DstLocal;
+                if (d < 0 || d >= nLoc) { continue; }
+                defCnt[d] = defCnt[d] + 1;
+                if (!fn.Locals[d].NeedsArc) { continue; }
+                if (d < paramCount || fn.Locals[d].IsRef || defCnt[d] > 1) { return false; }
+                if (inst.Op == MirOp.GetField && inst.SrcA == 0 && (inst.Flags & MirInstFlags.StaticField()) == 0) {
+                    borrowedArc[d] = true;
+                } else if (inst.Op == MirOp.Copy && inst.SrcA >= paramCount && inst.SrcA < nLoc && borrowedArc[inst.SrcA]) {
+                    borrowedArc[d] = true;
+                } else {
+                    return false;
+                }
+            }
+        }
+        int lenMask = MirInstFlags.ArrayLength() | MirInstFlags.StringLength();
+        for (int i = 0; i < q.Count; i = i + 1) {
+            MirBlock blk = fn.Blocks[q[i]];
+            MirTerm tm = blk.Term;
+            if ((tm.CondLocal >= paramCount && tm.CondLocal < nLoc && fn.Locals[tm.CondLocal].NeedsArc) ||
+                (tm.RetLocal >= paramCount && tm.RetLocal < nLoc && fn.Locals[tm.RetLocal].NeedsArc)) {
+                return false;
+            }
+            List<MirInst> insts = blk.Insts;
+            for (int k = 0; k < insts.Count; k = k + 1) {
+                MirInst inst = insts[k];
+                int sa = inst.SrcA;
+                int sb = inst.SrcB;
+                int sc = inst.SrcC;
+                if (sc >= paramCount && sc < nLoc && fn.Locals[sc].NeedsArc) { return false; }
+                if (sb >= paramCount && sb < nLoc && fn.Locals[sb].NeedsArc) {
+                    if (inst.Op != MirOp.Cmp || !borrowedArc[sb]) { return false; }
+                }
+                if (sa >= paramCount && sa < nLoc && fn.Locals[sa].NeedsArc) {
+                    if (!borrowedArc[sa]) { return false; }
+                    MirOp op = inst.Op;
+                    bool okUse = op == MirOp.Retain || op == MirOp.Release || op == MirOp.Cmp ||
+                        op == MirOp.BoundsCheck || op == MirOp.GetElem ||
+                        (op == MirOp.Copy && inst.DstLocal >= paramCount && inst.DstLocal < nLoc && borrowedArc[inst.DstLocal]) ||
+                        (op == MirOp.GetField && (inst.Flags & lenMask) != 0);
+                    if (!okUse) { return false; }
+                }
+            }
+        }
+        return true;
+    }
+
     private static int TryBuildSyncPrefixHelper(
         MirModule mod,
         MirFunc fn,
         out int elemRetTypeId,
-        out int paramCount
+        out int paramCount,
+        out bool outTriBool,
+        out bool outGuaranteedNoThrow
     ) {
         elemRetTypeId = 0;
         paramCount = 0;
+        outTriBool = false;
+        outGuaranteedNoThrow = false;
         if (fn == null || fn.IsPruned || fn.IsExtern || !fn.IsAsync ||
             fn.IsEntry || fn.IsStaticInit || fn.IsClosure || fn.UsesGctx ||
             fn.EhFrameCount != 0 || mod.RuntimeSourceFlagsOf(fn) != 0) {
@@ -1664,22 +1787,33 @@ public partial class AsyncLowerPass {
         if (elemRetTypeId != mod.Types.TypeVoid && mod.Types.NeedsArc(elemRetTypeId)) {
             return -1;
         }
-        int nb = fn.Blocks.Count;
-        if (nb < 2 || nb > 32 || AsyncLowerPass.EntryBlockHasPred(fn)) { return -1; }
 
         for (int l = 0; l < fn.Locals.Count; l = l + 1) {
             MirLocal loc = fn.Locals[l];
             if (loc.IsParam) {
                 if (l != paramCount || loc.IsRef) { return -1; }
                 paramCount = paramCount + 1;
-            } else if (loc.NeedsArc) {
-                // Keep prefix locals strictly scalar/borrowed so fallback paths need zero ARC unwind.
             }
         }
 
+        bool isSynthIter = false;
+        if (!fn.IsStatic && paramCount == 1 && fn.OwnerTypeSymId > 0 &&
+            elemRetTypeId == mod.Types.TypeBool && mod.Interner != null && mod.Symbols != null) {
+            Symbol ownSym = mod.Symbols.GetSymbol(fn.OwnerTypeSymId);
+            if (ownSym.IsValid() && (ownSym.Flags & AstFlags.Sealed()) != 0 &&
+                ownSym.NameId > 0 && mod.Interner.Get(ownSym.NameId).StartsWith("__Iter_") &&
+                fn.NameId > 0 && mod.Interner.Get(fn.NameId) == "MoveNextAsync") {
+                isSynthIter = true;
+            }
+        }
+
+        int nb = fn.Blocks.Count;
+        int maxNb = isSynthIter ? 48 : 32;
+        if (nb < 2 || nb > maxNb || AsyncLowerPass.EntryBlockHasPred(fn)) { return -1; }
+
         bool[] cand = new bool[nb];
         for (int b = 0; b < nb; b = b + 1) {
-            cand[b] = AsyncLowerPass.IsPureFastPrefixBlock(mod, fn, b, paramCount);
+            cand[b] = AsyncLowerPass.IsPureFastPrefixBlock(mod, fn, b, paramCount, isSynthIter);
         }
         if (!cand[0]) { return -1; }
 
@@ -1689,12 +1823,13 @@ public partial class AsyncLowerPass {
         q.Add(0);
         int qi = 0;
         int fastCount = 0;
+        int maxFast = isSynthIter ? 32 : 12;
         bool hasFastReturn = false;
         while (qi < q.Count) {
             int cur = q[qi];
             qi = qi + 1;
             fastCount = fastCount + 1;
-            if (fastCount > 12) { return -1; }
+            if (fastCount > maxFast) { return -1; }
             MirTerm t = fn.Blocks[cur].Term;
             if (t.Kind == MirTermKind.Return) {
                 hasFastReturn = true;
@@ -1722,27 +1857,40 @@ public partial class AsyncLowerPass {
         byte[] color = new byte[nb];
         if (AsyncLowerPass.DfsPrefixCycle(fn, 0, reach, color)) { return -1; }
 
-        // Ensure no local written inside `reach` is NeedsArc.
-        for (int i = 0; i < q.Count; i = i + 1) {
-            List<MirInst> insts = fn.Blocks[q[i]].Insts;
-            for (int k = 0; k < insts.Count; k = k + 1) {
-                int d = insts[k].DstLocal;
-                if (d >= 0 && d < fn.Locals.Count && fn.Locals[d].NeedsArc) {
-                    return -1;
+        bool[] borrowedArc = null;
+        if (isSynthIter) {
+            if (!AsyncLowerPass.ValidateSynthIterBorrowedArcInReach(mod, fn, q, paramCount, out borrowedArc)) {
+                return -1;
+            }
+        } else {
+            for (int i = 0; i < q.Count; i = i + 1) {
+                List<MirInst> insts = fn.Blocks[q[i]].Insts;
+                for (int k = 0; k < insts.Count; k = k + 1) {
+                    int d = insts[k].DstLocal;
+                    if (d >= 0 && d < fn.Locals.Count && fn.Locals[d].NeedsArc) {
+                        return -1;
+                    }
                 }
             }
         }
 
-        bool hasValue = elemRetTypeId != mod.Types.TypeVoid;
-        int shift = hasValue ? 1 : 0;
         int boolT = mod.Types.TypeBool;
+        int i32T = mod.Types.TypeI32;
+        int u32T = mod.Types.TypeU32;
+        bool triBool = elemRetTypeId == boolT;
+        outTriBool = triBool;
+        outGuaranteedNoThrow = isSynthIter;
+        bool hasValue = elemRetTypeId != mod.Types.TypeVoid;
+        int shift = (hasValue && !triBool) ? 1 : 0;
+        int helperRetTy = triBool ? i32T : boolT;
+
         string baseName = (mod.Interner != null && fn.NameId > 0)
             ? mod.Interner.Get(fn.NameId)
             : ("fn" + Convert.ToString(fn.FuncId));
         int helperNameId = mod.Interner != null
             ? mod.Interner.Intern(baseName + "_async_trysync_" + Convert.ToString(fn.FuncId))
             : 0;
-        MirFunc helper = new MirFunc(0, 0, helperNameId, fn.OwnerTypeSymId, boolT);
+        MirFunc helper = new MirFunc(0, 0, helperNameId, fn.OwnerTypeSymId, helperRetTy);
         helper.IsStatic = fn.IsStatic;
         helper.IsAsync = false;
         helper.IsSpecialized = fn.IsSpecialized;
@@ -1751,7 +1899,7 @@ public partial class AsyncLowerPass {
             helper.Locals.Add(fn.Locals[p]);
         }
         int outParamIdx = -1;
-        if (hasValue) {
+        if (hasValue && !triBool) {
             int refRetTy = mod.Types.MakeRef(elemRetTypeId);
             outParamIdx = helper.AddLocal(0, refRetTy, true, false, true, false, false, SourceSpan.Invalid());
         }
@@ -1759,29 +1907,115 @@ public partial class AsyncLowerPass {
             MirLocal copy = fn.Locals[l];
             copy.Id = l + shift;
             copy.AsyncFrameOffset = -1;
+            if (borrowedArc != null && borrowedArc[l]) {
+                copy.NeedsArc = false;
+            }
             helper.Locals.Add(copy);
+        }
+
+        // Collect modified `%0` scalar fields in `isSynthIter` for transactional rollback on miss.
+        List<int> modSyms = null;
+        List<int> modIdxs = null;
+        List<int> modFlags = null;
+        List<int> modTypes = null;
+        List<int> savedLocs = null;
+        if (isSynthIter) {
+            modSyms = new List<int>();
+            modIdxs = new List<int>();
+            modFlags = new List<int>();
+            modTypes = new List<int>();
+            savedLocs = new List<int>();
+            for (int i = 0; i < q.Count; i = i + 1) {
+                List<MirInst> insts = fn.Blocks[q[i]].Insts;
+                for (int k = 0; k < insts.Count; k = k + 1) {
+                    MirInst inst = insts[k];
+                    if (inst.Op == MirOp.SetField && inst.SrcA == 0) {
+                        bool dup = false;
+                        for (int m = 0; m < modSyms.Count; m = m + 1) {
+                            if (modSyms[m] == inst.SymId && modIdxs[m] == inst.FieldIdx && modFlags[m] == inst.Flags) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) {
+                            modSyms.Add(inst.SymId);
+                            modIdxs.Add(inst.FieldIdx);
+                            modFlags.Add(inst.Flags);
+                            modTypes.Add(inst.TypeId);
+                            savedLocs.Add(helper.AddTemp(inst.TypeId, false, SourceSpan.Invalid()));
+                        }
+                    }
+                }
+            }
         }
 
         int[] blkMap = new int[nb];
         for (int b = 0; b < nb; b = b + 1) { blkMap[b] = -1; }
+        int entryGuardBlkId = isSynthIter ? helper.AddBlock() : -1;
         for (int i = 0; i < q.Count; i = i + 1) {
             blkMap[q[i]] = helper.AddBlock();
         }
         int missBlkId = helper.AddBlock();
-        int falseLoc = helper.AddTemp(boolT, false, SourceSpan.Invalid());
-        helper.Blocks[missBlkId].AddInst(MirInst.MakeConstBool(falseLoc, boolT, false, SourceSpan.Invalid()));
-        helper.Blocks[missBlkId].SetTerm(MirTerm.MakeReturn(falseLoc, SourceSpan.Invalid()));
+        int retOneBlkId = triBool ? helper.AddBlock() : -1;
+        int retTwoBlkId = triBool ? helper.AddBlock() : -1;
 
-        int trueLoc = helper.AddTemp(boolT, false, SourceSpan.Invalid());
+        if (isSynthIter) {
+            int nullThisBlkId = helper.AddBlock();
+            int zNull = helper.AddTemp(i32T, false, SourceSpan.Invalid());
+            helper.Blocks[nullThisBlkId].AddInst(MirInst.MakeConstInt(zNull, i32T, 0L, SourceSpan.Invalid()));
+            helper.Blocks[nullThisBlkId].SetTerm(MirTerm.MakeReturn(zNull, SourceSpan.Invalid()));
+
+            int thisTy = helper.Locals[0].TypeId;
+            int nullThisLoc = helper.AddTemp(thisTy, false, SourceSpan.Invalid());
+            int thisOkLoc = helper.AddTemp(boolT, false, SourceSpan.Invalid());
+            helper.Blocks[entryGuardBlkId].AddInst(MirInst.MakeConstNull(nullThisLoc, thisTy, SourceSpan.Invalid()));
+            helper.Blocks[entryGuardBlkId].AddInst(MirInst.MakeCmp(thisOkLoc, boolT, TokenKind.BangEq, 0, nullThisLoc, MirInstFlags.None(), SourceSpan.Invalid()));
+            helper.Blocks[entryGuardBlkId].SetTerm(MirTerm.MakeBranch(thisOkLoc, blkMap[0], nullThisBlkId, SourceSpan.Invalid()));
+
+            MirBlock b0 = helper.Blocks[blkMap[0]];
+            for (int m = 0; m < modSyms.Count; m = m + 1) {
+                b0.AddInst(MirInst.MakeGetField(savedLocs[m], modTypes[m], 0, modSyms[m], modIdxs[m], modFlags[m], SourceSpan.Invalid()));
+            }
+            for (int m = 0; m < modSyms.Count; m = m + 1) {
+                helper.Blocks[missBlkId].AddInst(MirInst.MakeSetField(0, savedLocs[m], modTypes[m], modSyms[m], modIdxs[m], modFlags[m], SourceSpan.Invalid()));
+            }
+        }
+
+        if (triBool) {
+            int zeroRc = helper.AddTemp(i32T, false, SourceSpan.Invalid());
+            helper.Blocks[missBlkId].AddInst(MirInst.MakeConstInt(zeroRc, i32T, 0L, SourceSpan.Invalid()));
+            helper.Blocks[missBlkId].SetTerm(MirTerm.MakeReturn(zeroRc, SourceSpan.Invalid()));
+
+            int oneRc = helper.AddTemp(i32T, false, SourceSpan.Invalid());
+            helper.Blocks[retOneBlkId].AddInst(MirInst.MakeConstInt(oneRc, i32T, 1L, SourceSpan.Invalid()));
+            helper.Blocks[retOneBlkId].SetTerm(MirTerm.MakeReturn(oneRc, SourceSpan.Invalid()));
+
+            int twoRc = helper.AddTemp(i32T, false, SourceSpan.Invalid());
+            helper.Blocks[retTwoBlkId].AddInst(MirInst.MakeConstInt(twoRc, i32T, 2L, SourceSpan.Invalid()));
+            helper.Blocks[retTwoBlkId].SetTerm(MirTerm.MakeReturn(twoRc, SourceSpan.Invalid()));
+        } else {
+            int falseLoc = helper.AddTemp(boolT, false, SourceSpan.Invalid());
+            helper.Blocks[missBlkId].AddInst(MirInst.MakeConstBool(falseLoc, boolT, false, SourceSpan.Invalid()));
+            helper.Blocks[missBlkId].SetTerm(MirTerm.MakeReturn(falseLoc, SourceSpan.Invalid()));
+        }
+
+        int trueLoc = triBool ? -1 : helper.AddTemp(boolT, false, SourceSpan.Invalid());
+        int seqLenMask = MirInstFlags.ArrayLength() | MirInstFlags.StringLength();
         for (int i = 0; i < q.Count; i = i + 1) {
             int sb = q[i];
-            int db = blkMap[sb];
+            int curDb = blkMap[sb];
             MirBlock srcBlk = fn.Blocks[sb];
-            MirBlock dstBlk = helper.Blocks[db];
             for (int k = 0; k < srcBlk.Insts.Count; k = k + 1) {
                 MirInst inst = srcBlk.Insts[k];
-                if (inst.Op == MirOp.Release && inst.SrcA >= 0 && inst.SrcA < paramCount) {
+                int origSrcA = inst.SrcA;
+                if (inst.Op == MirOp.BoundsCheck) {
                     continue;
+                }
+                if (inst.Op == MirOp.Retain || inst.Op == MirOp.Release) {
+                    if (origSrcA >= 0 && origSrcA < paramCount) { continue; }
+                    if (borrowedArc != null && origSrcA >= 0 && origSrcA < borrowedArc.Length && borrowedArc[origSrcA]) {
+                        continue;
+                    }
                 }
                 inst.EhCleanup = 0;
                 if (shift > 0) {
@@ -1789,16 +2023,56 @@ public partial class AsyncLowerPass {
                     if (inst.SrcA >= paramCount) { inst.SrcA = inst.SrcA + shift; }
                     if (inst.SrcB >= paramCount) { inst.SrcB = inst.SrcB + shift; }
                 }
-                dstBlk.AddInst(inst);
+                if (isSynthIter && inst.Op == MirOp.GetField && (inst.Flags & seqLenMask) != 0 && inst.SrcA >= 0) {
+                    int arrTy = helper.Locals[inst.SrcA].TypeId;
+                    int nullArr = helper.AddTemp(arrTy, false, inst.Span);
+                    int arrOk = helper.AddTemp(boolT, false, inst.Span);
+                    int nextDb = helper.AddBlock();
+                    helper.Blocks[curDb].AddInst(MirInst.MakeConstNull(nullArr, arrTy, inst.Span));
+                    helper.Blocks[curDb].AddInst(MirInst.MakeCmp(arrOk, boolT, TokenKind.BangEq, inst.SrcA, nullArr, MirInstFlags.None(), inst.Span));
+                    helper.Blocks[curDb].SetTerm(MirTerm.MakeBranch(arrOk, nextDb, missBlkId, inst.Span));
+                    curDb = nextDb;
+                } else if (isSynthIter && inst.Op == MirOp.GetElem && inst.SrcA >= 0 && inst.SrcB >= 0) {
+                    int arrTy = helper.Locals[inst.SrcA].TypeId;
+                    int nullArr = helper.AddTemp(arrTy, false, inst.Span);
+                    int arrOk = helper.AddTemp(boolT, false, inst.Span);
+                    int idxChkDb = helper.AddBlock();
+                    int elemOkDb = helper.AddBlock();
+                    helper.Blocks[curDb].AddInst(MirInst.MakeConstNull(nullArr, arrTy, inst.Span));
+                    helper.Blocks[curDb].AddInst(MirInst.MakeCmp(arrOk, boolT, TokenKind.BangEq, inst.SrcA, nullArr, MirInstFlags.None(), inst.Span));
+                    helper.Blocks[curDb].SetTerm(MirTerm.MakeBranch(arrOk, idxChkDb, missBlkId, inst.Span));
+
+                    int lenLoc = helper.AddTemp(i32T, false, inst.Span);
+                    int uIdx = helper.AddTemp(u32T, false, inst.Span);
+                    int uLen = helper.AddTemp(u32T, false, inst.Span);
+                    int inBnd = helper.AddTemp(boolT, false, inst.Span);
+                    helper.Blocks[idxChkDb].AddInst(MirInst.MakeGetField(lenLoc, i32T, inst.SrcA, 0, -1, MirInstFlags.ArrayLength(), inst.Span));
+                    helper.Blocks[idxChkDb].AddInst(MirInst.MakeCast(uIdx, u32T, inst.SrcB, inst.Span));
+                    helper.Blocks[idxChkDb].AddInst(MirInst.MakeCast(uLen, u32T, lenLoc, inst.Span));
+                    helper.Blocks[idxChkDb].AddInst(MirInst.MakeCmp(inBnd, boolT, TokenKind.Less, uIdx, uLen, MirInstFlags.None(), inst.Span));
+                    helper.Blocks[idxChkDb].SetTerm(MirTerm.MakeBranch(inBnd, elemOkDb, missBlkId, inst.Span));
+                    curDb = elemOkDb;
+                }
+                helper.Blocks[curDb].AddInst(inst);
             }
+            MirBlock dstBlk = helper.Blocks[curDb];
             MirTerm st = srcBlk.Term;
             if (st.Kind == MirTermKind.Return) {
-                if (hasValue && st.RetLocal >= 0) {
+                if (triBool) {
                     int rLoc = (shift > 0 && st.RetLocal >= paramCount) ? (st.RetLocal + shift) : st.RetLocal;
-                    dstBlk.AddInst(MirInst.MakeStore(outParamIdx, rLoc, elemRetTypeId, st.Span));
+                    if (rLoc >= 0) {
+                        dstBlk.SetTerm(MirTerm.MakeBranch(rLoc, retTwoBlkId, retOneBlkId, st.Span));
+                    } else {
+                        dstBlk.SetTerm(MirTerm.MakeGoto(retOneBlkId, st.Span));
+                    }
+                } else {
+                    if (hasValue && st.RetLocal >= 0) {
+                        int rLoc = (shift > 0 && st.RetLocal >= paramCount) ? (st.RetLocal + shift) : st.RetLocal;
+                        dstBlk.AddInst(MirInst.MakeStore(outParamIdx, rLoc, elemRetTypeId, st.Span));
+                    }
+                    dstBlk.AddInst(MirInst.MakeConstBool(trueLoc, boolT, true, st.Span));
+                    dstBlk.SetTerm(MirTerm.MakeReturn(trueLoc, st.Span));
                 }
-                dstBlk.AddInst(MirInst.MakeConstBool(trueLoc, boolT, true, st.Span));
-                dstBlk.SetTerm(MirTerm.MakeReturn(trueLoc, st.Span));
             } else if (st.Kind == MirTermKind.Goto) {
                 int mTarget = (st.TargetA >= 0 && st.TargetA < nb && blkMap[st.TargetA] >= 0) ? blkMap[st.TargetA] : missBlkId;
                 dstBlk.SetTerm(MirTerm.MakeGoto(mTarget, st.Span));
@@ -1822,27 +2096,34 @@ public partial class AsyncLowerPass {
         int[] trySyncFids = new int[origCount];
         int[] tryRetTypes = new int[origCount];
         int[] tryParamCounts = new int[origCount];
+        bool[] tryTriBool = new bool[origCount];
+        bool[] tryNoThrow = new bool[origCount];
         bool anyHelper = false;
         for (int f = 0; f < origCount; f = f + 1) {
             trySyncFids[f] = -1;
             if (!isAsyncFunc[f] || syncFuncIds[f] >= 0) { continue; }
             int eRet = 0;
             int pCnt = 0;
-            int hFid = AsyncLowerPass.TryBuildSyncPrefixHelper(mod, mod.Funcs[f], out eRet, out pCnt);
+            bool isTri = false;
+            bool isNt = false;
+            int hFid = AsyncLowerPass.TryBuildSyncPrefixHelper(mod, mod.Funcs[f], out eRet, out pCnt, out isTri, out isNt);
             if (hFid >= 0) {
                 trySyncFids[f] = hFid;
                 tryRetTypes[f] = eRet;
                 tryParamCounts[f] = pCnt;
+                tryTriBool[f] = isTri;
+                tryNoThrow[f] = isNt;
                 anyHelper = true;
             }
         }
         if (!anyHelper) { return; }
 
         int boolT = mod.Types.TypeBool;
+        int i32T = mod.Types.TypeI32;
         for (int f = 0; f < origCount; f = f + 1) {
             MirFunc caller = mod.Funcs[f];
             if (caller == null || caller.IsPruned || caller.IsExtern || caller.Blocks.Count == 0 ||
-                caller.EhFrameCount != 0) {
+                (!caller.IsAsync && caller.EhFrameCount != 0)) {
                 continue;
             }
             int origLocCount = caller.Locals.Count;
@@ -1867,7 +2148,9 @@ public partial class AsyncLowerPass {
             }
 
             int expandedInCaller = 0;
+            List<int> slowFallbackBBs = null;
             for (int b = 0; b < caller.Blocks.Count && expandedInCaller < 8; b = b + 1) {
+                if (slowFallbackBBs != null && slowFallbackBBs.Contains(b)) { continue; }
                 MirBlock blk = caller.Blocks[b];
                 List<MirInst> insts = blk.Insts;
                 for (int i = 0; i + 1 < insts.Count; i = i + 1) {
@@ -1903,6 +2186,7 @@ public partial class AsyncLowerPass {
                     }
                     if (calleeFid < 0 || trySyncFids[calleeFid] < 0) { continue; }
                     if (callInst.ArgLen != tryParamCounts[calleeFid]) { continue; }
+                    if (caller.EhFrameCount != 0 && !tryTriBool[calleeFid]) { continue; }
 
                     int syncRet = tryRetTypes[calleeFid];
                     bool hasVal = syncRet != mod.Types.TypeVoid;
@@ -1916,6 +2200,8 @@ public partial class AsyncLowerPass {
                     int fastHitBB = caller.AddBlock();
                     int slowAwaitBB = caller.AddBlock();
                     int contBB = caller.AddBlock();
+                    if (slowFallbackBBs == null) { slowFallbackBBs = new List<int>(); }
+                    slowFallbackBBs.Add(slowAwaitBB);
 
                     MirBlock contBlk = caller.Blocks[contBB];
                     for (int k = i + 2; k < insts.Count; k = k + 1) {
@@ -1935,24 +2221,45 @@ public partial class AsyncLowerPass {
                     for (int a = 0; a < callInst.ArgLen; a = a + 1) {
                         tryArgs.Add(caller.ArgPool[callInst.ArgStart + a]);
                     }
+                    bool useTri = tryTriBool[calleeFid];
                     int outValLoc = -1;
-                    if (hasVal) {
-                        outValLoc = caller.AddTemp(syncRet, false, awaitInst.Span);
-                        int refTy = mod.Types.MakeRef(syncRet);
-                        int outAddrLoc = caller.AddTemp(refTy, false, awaitInst.Span);
-                        insts.Add(MirInst.MakeAddrOfLocal(outAddrLoc, refTy, outValLoc, awaitInst.Span));
-                        tryArgs.Add(outAddrLoc);
+                    int triRcLoc = -1;
+                    int hitLoc = -1;
+                    if (useTri) {
+                        int tryArgStart = caller.AppendArgs(tryArgs);
+                        triRcLoc = caller.AddTemp(i32T, false, awaitInst.Span);
+                        MirInst tryCall = MirInst.MakeCallDirectFunc(triRcLoc, i32T, trySyncFids[calleeFid], tryArgStart, tryArgs.Count, awaitInst.Span);
+                        tryCall.EhCleanup = tryNoThrow[calleeFid] ? 0 : callInst.EhCleanup;
+                        insts.Add(tryCall);
+                        int zeroCmp = caller.AddTemp(i32T, false, awaitInst.Span);
+                        hitLoc = caller.AddTemp(boolT, false, awaitInst.Span);
+                        insts.Add(MirInst.MakeConstInt(zeroCmp, i32T, 0L, awaitInst.Span));
+                        insts.Add(MirInst.MakeCmp(hitLoc, boolT, TokenKind.BangEq, triRcLoc, zeroCmp, MirInstFlags.None(), awaitInst.Span));
+                    } else {
+                        if (hasVal) {
+                            outValLoc = caller.AddTemp(syncRet, false, awaitInst.Span);
+                            int refTy = mod.Types.MakeRef(syncRet);
+                            int outAddrLoc = caller.AddTemp(refTy, false, awaitInst.Span);
+                            insts.Add(MirInst.MakeAddrOfLocal(outAddrLoc, refTy, outValLoc, awaitInst.Span));
+                            tryArgs.Add(outAddrLoc);
+                        }
+                        int tryArgStart = caller.AppendArgs(tryArgs);
+                        hitLoc = caller.AddTemp(boolT, false, awaitInst.Span);
+                        MirInst tryCall = MirInst.MakeCallDirectFunc(hitLoc, boolT, trySyncFids[calleeFid], tryArgStart, tryArgs.Count, awaitInst.Span);
+                        tryCall.EhCleanup = tryNoThrow[calleeFid] ? 0 : callInst.EhCleanup;
+                        insts.Add(tryCall);
                     }
-                    int tryArgStart = caller.AppendArgs(tryArgs);
-                    int hitLoc = caller.AddTemp(boolT, false, awaitInst.Span);
-                    MirInst tryCall = MirInst.MakeCallDirectFunc(hitLoc, boolT, trySyncFids[calleeFid], tryArgStart, tryArgs.Count, awaitInst.Span);
-                    tryCall.EhCleanup = callInst.EhCleanup;
-                    insts.Add(tryCall);
                     blk.SetTerm(MirTerm.MakeBranch(hitLoc, fastHitBB, slowAwaitBB, awaitInst.Span));
 
                     MirBlock hitBlk = caller.Blocks[fastHitBB];
                     if (hasVal && awaitInst.DstLocal >= 0) {
-                        hitBlk.AddInst(MirInst.MakeCopy(awaitInst.DstLocal, syncRet, outValLoc, awaitInst.Span));
+                        if (useTri) {
+                            int twoCmp = caller.AddTemp(i32T, false, awaitInst.Span);
+                            hitBlk.AddInst(MirInst.MakeConstInt(twoCmp, i32T, 2L, awaitInst.Span));
+                            hitBlk.AddInst(MirInst.MakeCmp(awaitInst.DstLocal, boolT, TokenKind.EqEq, triRcLoc, twoCmp, MirInstFlags.None(), awaitInst.Span));
+                        } else {
+                            hitBlk.AddInst(MirInst.MakeCopy(awaitInst.DstLocal, syncRet, outValLoc, awaitInst.Span));
+                        }
                     }
                     hitBlk.SetTerm(MirTerm.MakeGoto(contBB, awaitInst.Span));
 

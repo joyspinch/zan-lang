@@ -134,6 +134,53 @@ public partial class MirLowerer {
         return ti.Kind == TypeKind.Nullable && ti.ElemTypeId == this.Sema.Types.TypeString;
     }
 
+    private bool IsInlineToStringScalarType(int rawTypeId, bool allowChar) {
+        if (rawTypeId <= 0) { return false; }
+        int tid = this.Sema.Types.UnwrapRef(rawTypeId);
+        if (tid != rawTypeId) { return false; }
+        TypeKind tk = this.Sema.Types.GetType(tid).Kind;
+        if (tk == TypeKind.I8 || tk == TypeKind.U8 || tk == TypeKind.I16 || tk == TypeKind.U16 ||
+            tk == TypeKind.I32 || tk == TypeKind.U32 || tk == TypeKind.I64 || tk == TypeKind.U64 ||
+            tk == TypeKind.Bool) {
+            return true;
+        }
+        return allowChar && tk == TypeKind.Char;
+    }
+
+    private bool TryUnwrapInlineToStringExpr(int exprNodeId, bool allowChar, out int innerExprId) {
+        innerExprId = -1;
+        if (exprNodeId < 0 || this.Interner == null) { return false; }
+        AstNode cn = this.Arena.GetNode(exprNodeId);
+        if (cn.Kind != AstKind.Call || cn.A < 0) { return false; }
+        if (cn.ListLen == 1) {
+            int callSym = this.Sema.GetNodeSymbol(exprNodeId);
+            if (callSym <= 0) { return false; }
+            Symbol cs = this.Sema.Symbols.GetSymbol(callSym);
+            if (!cs.IsValid() || !cs.IsStatic() || cs.FullNameId <= 0 ||
+                this.Interner.Get(cs.FullNameId) != "System.Convert.ToString") {
+                return false;
+            }
+            int arg0 = this.Arena.GetChild(exprNodeId, 0);
+            int argTy = this.SubstType(this.GetNodeTypeSubst(arg0));
+            if (!this.IsInlineToStringScalarType(argTy, allowChar)) { return false; }
+            innerExprId = arg0;
+            return true;
+        }
+        if (cn.ListLen == 0) {
+            if (this.HasQualifyingNullChainKey(exprNodeId)) { return false; }
+            AstNode cal = this.Arena.GetNode(cn.A);
+            if (cal.Kind != AstKind.MemberAccess || cal.Op == TokenKind.QuestionDot || cal.A < 0 ||
+                cal.NameId <= 0 || this.Interner.Get(cal.NameId) != "ToString") {
+                return false;
+            }
+            int recvTy = this.SubstType(this.GetNodeTypeSubst(cal.A));
+            if (!this.IsInlineToStringScalarType(recvTy, allowChar)) { return false; }
+            innerExprId = cal.A;
+            return true;
+        }
+        return false;
+    }
+
     // `a + b + c + …` lowers its operands left to right (the order the nested form evaluates
     // them in) and joins them three at a time, so `a + "x" + b` allocates one string instead of
     // an intermediate per `+` (Stage0 emit_str_concat_n). Adjacent constant string operands are
@@ -166,8 +213,10 @@ public partial class MirLowerer {
                 parts.Add(cDst);
                 constRun = null;
             }
-            int v = this.LowerExpr(leaf);
-            int t = v >= 0 ? this.curFunc.Locals[v].TypeId : this.GetNodeTypeSubst(leaf);
+            int rawScalarExpr = -1;
+            int evalLeaf = (leaves.Count >= 2 && this.TryUnwrapInlineToStringExpr(leaf, false, out rawScalarExpr)) ? rawScalarExpr : leaf;
+            int v = this.LowerExpr(evalLeaf);
+            int t = v >= 0 ? this.curFunc.Locals[v].TypeId : this.GetNodeTypeSubst(evalLeaf);
             int pLoc = -1;
             if (leaves.Count >= 2 && this.TryPrepareInlineConcatPart(v, t, span, out pLoc)) {
                 parts.Add(pLoc);
@@ -270,7 +319,10 @@ public partial class MirLowerer {
         }
 
         if (this.IsStringConcatNode(nodeId)) {
-            if (this.IsStringConcatNode(n.A)) {
+            int uwDummy = -1;
+            if (this.IsStringConcatNode(n.A) ||
+                this.TryUnwrapInlineToStringExpr(n.A, false, out uwDummy) ||
+                this.TryUnwrapInlineToStringExpr(n.B, false, out uwDummy)) {
                 return this.LowerStringConcatChain(nodeId);
             }
             string cL = "";

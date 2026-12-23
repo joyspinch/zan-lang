@@ -75,6 +75,7 @@ public partial class MirCodegen {
     private bool curFuncIsDeterministic;
     private nint curLlvmFn;
     private nint curEntryBb;
+    private nint curCoPollTickPtr;
     private nint[] curLocalPtrs;
     private nint[] curStackObjBufs;
     private nint[] curStackArrBufs;
@@ -1098,6 +1099,12 @@ public partial class MirCodegen {
 
         // Entry block: allocate stack slots for every non-void local and store formal params.
         this.builder.PositionAtEnd(entryBb);
+        this.curCoPollTickPtr = 0;
+        if (!this.curFuncIsDeterministic && MirCodegen.FuncHasAsyncPreemptPoll(fn)) {
+            nint i32PollTy = this.ctx.Int32Type();
+            this.curCoPollTickPtr = this.builder.BuildAlloca(i32PollTy, "copoll.tick");
+            this.builder.BuildStore(this.ctx.ConstInt(i32PollTy, 0UL, false), this.curCoPollTickPtr);
+        }
         int localCount = fn.Locals.Count;
         this.curLocalPtrs = new nint[localCount];
         this.curStackObjBufs = new nint[localCount];
@@ -1552,6 +1559,38 @@ public partial class MirCodegen {
                 return;
 
             case MirOp.AsyncPreemptPoll: {
+                if (this.curCoPollTickPtr != 0) {
+                    nint i32Ll = this.ctx.Int32Type();
+                    nint curTick = this.builder.BuildLoad2(i32Ll, this.curCoPollTickPtr, "cp.t");
+                    nint nextTick = this.builder.BuildAdd(curTick, this.ctx.ConstInt(i32Ll, 1UL, false), "cp.n");
+                    nint masked = this.builder.BuildAnd(nextTick, this.ctx.ConstInt(i32Ll, 63UL, false), "cp.m");
+                    this.builder.BuildStore(masked, this.curCoPollTickPtr);
+                    nint doCall = this.builder.BuildICmp(LlvmIntPredicate.Eq, masked, this.ctx.ConstInt(i32Ll, 0UL, false), "cp.do");
+                    nint fastBb = this.builder.GetInsertBlock();
+                    nint slowBb = this.mod.AppendBasicBlock(this.curLlvmFn, "cp.slow");
+                    nint contBb = this.mod.AppendBasicBlock(this.curLlvmFn, "cp.cont");
+                    this.builder.BuildCondBr(doCall, slowBb, contBb);
+                    this.builder.PositionAtEnd(slowBb);
+                    nint pollTySlow = 0;
+                    nint pollFnSlow = this.rt.GetCoPoll(out pollTySlow);
+                    nint[] noArgsSlow = new nint[0];
+                    nint slowRes = this.builder.BuildCall2(pollTySlow, pollFnSlow, noArgsSlow, "co.poll");
+                    nint slowEndBb = this.builder.GetInsertBlock();
+                    this.builder.BuildBr(contBb);
+                    this.builder.PositionAtEnd(contBb);
+                    if (inst.DstLocal >= 0) {
+                        nint phi = this.builder.BuildPhi(i32Ll, "cp.res");
+                        nint[] inVals = new nint[2];
+                        inVals[0] = this.ctx.ConstInt(i32Ll, 0UL, false);
+                        inVals[1] = slowRes;
+                        nint[] inBbs = new nint[2];
+                        inBbs[0] = fastBb;
+                        inBbs[1] = slowEndBb;
+                        this.builder.AddIncoming(phi, inVals, inBbs);
+                        this.StoreLocalRaw(inst.DstLocal, phi, this.curFunc.Locals[inst.DstLocal].TypeId);
+                    }
+                    return;
+                }
                 nint pollTy = 0;
                 nint pollFn = this.rt.GetCoPoll(out pollTy);
                 nint[] noArgs = new nint[0];
@@ -1841,5 +1880,18 @@ public partial class MirCodegen {
 
         this.builder.PositionAtEnd(okBb);
         return srcVal;
+    }
+
+    private static bool FuncHasAsyncPreemptPoll(MirFunc fn) {
+        if (fn == null) { return false; }
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            List<MirInst> insts = fn.Blocks[b].Insts;
+            for (int i = 0; i < insts.Count; i = i + 1) {
+                if (insts[i].Op == MirOp.AsyncPreemptPoll) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 }

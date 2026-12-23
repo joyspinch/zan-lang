@@ -388,6 +388,7 @@ public class ArcNeutralCallPass {
             }
             pass = pass + 1;
         }
+        ArcNeutralCallPass.MarkIsolatedCannotDecrement(mod, ok, work);
         return ok;
     }
 
@@ -518,7 +519,7 @@ public class ArcNeutralCallPass {
                ext == "zan_str_from_f64" || ext == "zan_str_from_f32" ||
                ext == "zan_str_from_bool" || ext == "zan_str_from_char" ||
                ext == "zan_char_to_upper" || ext == "zan_char_to_lower" ||
-               ext == "zan_eh_try_depth" ||
+               ext == "zan_eh_try_depth" || ext == "zan_core_guard_report" || ext == "zan_guard_report" ||
                ext == "memcpy" || ext == "memmove" || ext == "memset" ||
                ext == "memcmp" || ext == "strlen" || ext == "strcmp" || ext == "strncmp" ||
                ext == "memchr" || ext == "strchr" || ext == "strstr";
@@ -1701,5 +1702,263 @@ public class ArcNeutralCallPass {
         }
         fn.EhCleanups.Add(arr);
         return fn.EhCleanups.Count;
+    }
+
+    private static bool IsScalarOrStringType(MirModule mod, int typeId) {
+        if (ArcNeutralCallPass.IsPlainScalarType(mod, typeId)) { return true; }
+        return mod != null && mod.Types != null && typeId > 0 && mod.Types.GetType(typeId).Kind == TypeKind.String;
+    }
+
+    // Closed-world isolation proof for cold guard/throw helpers and fresh-object constructors:
+    // a static function taking only value scalars/strings (never dropping borrowed params and never
+    // touching static ARC state, indirect calls, or external objects) can only mutate or release
+    // objects freshly allocated during its own execution, so it can never decrement any pre-existing
+    // caller ARC reference count.
+    private static void MarkIsolatedCannotDecrement(MirModule mod, bool[] ok, ArcNeutralWork work) {
+        if (mod == null || mod.Types == null || ok == null) { return; }
+        int n = mod.Funcs.Count;
+        bool[] ctorCand = new bool[n];
+        bool[] isoCand = new bool[n];
+        bool[][] targetObjs = new bool[n][];
+        bool anyCand = false;
+        for (int f = 0; f < n; f = f + 1) {
+            if (f < ok.Length && ok[f]) { continue; }
+            MirFunc fn = mod.Funcs[f];
+            if (fn == null || fn.IsPruned || fn.IsExtern || fn.IsAsync || fn.EhFrameCount != 0 || fn.Blocks.Count == 0) {
+                continue;
+            }
+            bool[] tObj = null;
+            if (fn.IsStatic) {
+                if (ArcNeutralCallPass.CheckIsolatedBody(mod, fn, false, out tObj)) {
+                    isoCand[f] = true;
+                    targetObjs[f] = tObj;
+                    anyCand = true;
+                }
+            } else {
+                if (ArcNeutralCallPass.CheckIsolatedBody(mod, fn, true, out tObj)) {
+                    ctorCand[f] = true;
+                    targetObjs[f] = tObj;
+                    anyCand = true;
+                }
+            }
+        }
+        if (!anyCand) { return; }
+
+        bool changed = true;
+        int iter = 0;
+        while (changed && iter < n + 2) {
+            changed = false;
+            iter = iter + 1;
+            for (int f = 0; f < n; f = f + 1) {
+                if (!isoCand[f] && !ctorCand[f]) { continue; }
+                MirFunc fn = mod.Funcs[f];
+                bool[] tObj = targetObjs[f];
+                if (!ArcNeutralCallPass.IsolatedCalleesValid(mod, fn, ok, isoCand, ctorCand, tObj, work)) {
+                    isoCand[f] = false;
+                    ctorCand[f] = false;
+                    changed = true;
+                }
+            }
+        }
+        for (int f = 0; f < n && f < ok.Length; f = f + 1) {
+            if (isoCand[f]) {
+                ok[f] = true;
+            }
+        }
+    }
+
+    private static bool CheckIsolatedBody(MirModule mod, MirFunc fn, bool isCtor, out bool[] outTargetObj) {
+        outTargetObj = null;
+        int nLocs = fn.Locals.Count;
+        if (nLocs > 96 || fn.Blocks.Count > 24) { return false; }
+        if (isCtor) {
+            if (nLocs == 0 || !fn.Locals[0].IsParam || fn.Locals[0].IsRef) { return false; }
+            if (fn.ReturnTypeId > 0 && mod.Types.GetType(fn.ReturnTypeId).Kind != TypeKind.Void) { return false; }
+        } else {
+            if (fn.ReturnTypeId > 0 && mod.Types.GetType(fn.ReturnTypeId).Kind != TypeKind.Void &&
+                !ArcNeutralCallPass.IsScalarOrStringType(mod, fn.ReturnTypeId)) {
+                return false;
+            }
+        }
+        bool[] paramTaint = new bool[nLocs];
+        for (int l = 0; l < nLocs; l = l + 1) {
+            MirLocal loc = fn.Locals[l];
+            if (!loc.IsParam) { continue; }
+            if (loc.IsRef) { return false; }
+            if (isCtor && l == 0) { continue; }
+            if (!ArcNeutralCallPass.IsScalarOrStringType(mod, loc.TypeId)) { return false; }
+            if (mod.Types.NeedsArc(loc.TypeId)) { paramTaint[l] = true; }
+        }
+        int[] defs = new int[nLocs];
+        bool[] addrTaken = new bool[nLocs];
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            if (blk.IsUnwind) { return false; }
+            MirTermKind tk = blk.Term.Kind;
+            if (tk != MirTermKind.Goto && tk != MirTermKind.Branch && tk != MirTermKind.Switch &&
+                tk != MirTermKind.Return && tk != MirTermKind.Throw && tk != MirTermKind.Unreachable) {
+                return false;
+            }
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if (inst.DstLocal >= 0 && inst.DstLocal < nLocs) { defs[inst.DstLocal] = defs[inst.DstLocal] + 1; }
+                if (inst.Op == MirOp.AddrOfLocal) { return false; }
+            }
+        }
+        bool[] targetObj = new bool[nLocs];
+        if (isCtor && !addrTaken[0]) { targetObj[0] = true; }
+        bool tChanged = true;
+        while (tChanged) {
+            tChanged = false;
+            for (int l = 0; l < nLocs; l = l + 1) {
+                if (addrTaken[l] || defs[l] <= 0) { continue; }
+                if (!targetObj[l]) {
+                    bool allTarget = true;
+                    bool sawNonNull = false;
+                    for (int b = 0; b < fn.Blocks.Count && allTarget; b = b + 1) {
+                        List<MirInst> insts = fn.Blocks[b].Insts;
+                        for (int i = 0; i < insts.Count; i = i + 1) {
+                            MirInst inst = insts[i];
+                            if (inst.DstLocal != l) { continue; }
+                            if (inst.Op == MirOp.ConstNull) { continue; }
+                            if (!isCtor && inst.Op == MirOp.NewObj) { sawNonNull = true; continue; }
+                            if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) &&
+                                inst.SrcA >= 0 && inst.SrcA < nLocs && targetObj[inst.SrcA]) {
+                                sawNonNull = true;
+                                continue;
+                            }
+                            allTarget = false;
+                            break;
+                        }
+                    }
+                    if (allTarget && sawNonNull) {
+                        targetObj[l] = true;
+                        tChanged = true;
+                    }
+                }
+            }
+            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                List<MirInst> insts = fn.Blocks[b].Insts;
+                for (int i = 0; i < insts.Count; i = i + 1) {
+                    MirInst inst = insts[i];
+                    int d = inst.DstLocal;
+                    if (d < 0 || d >= nLocs || paramTaint[d]) { continue; }
+                    if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) &&
+                        inst.SrcA >= 0 && inst.SrcA < nLocs && paramTaint[inst.SrcA]) {
+                        paramTaint[d] = true;
+                        tChanged = true;
+                    } else if (inst.Op == MirOp.Phi) {
+                        for (int a = 1; a < inst.ArgLen; a = a + 2) {
+                            int inL = fn.ArgPool[inst.ArgStart + a];
+                            if (inL >= 0 && inL < nLocs && paramTaint[inL]) {
+                                paramTaint[d] = true;
+                                tChanged = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            List<MirInst> insts = fn.Blocks[b].Insts;
+            for (int i = 0; i < insts.Count; i = i + 1) {
+                MirInst inst = insts[i];
+                if ((inst.Flags & MirInstFlags.StaticField()) != 0 && !ArcNeutralCallPass.IsPlainScalarType(mod, inst.TypeId)) {
+                    return false;
+                }
+                MirOp op = inst.Op;
+                if ((op == MirOp.Release || op == MirOp.Drop || op == MirOp.WeakRelease || op == MirOp.Move) &&
+                    inst.SrcA >= 0 && inst.SrcA < nLocs && paramTaint[inst.SrcA]) {
+                    return false;
+                }
+                switch (op) {
+                    case MirOp.Nop:
+                    case MirOp.ConstInt:
+                    case MirOp.ConstFloat:
+                    case MirOp.ConstBool:
+                    case MirOp.ConstString:
+                    case MirOp.ConstNull:
+                    case MirOp.Copy:
+                    case MirOp.Move:
+                    case MirOp.Phi:
+                    case MirOp.Unary:
+                    case MirOp.Binary:
+                    case MirOp.Cmp:
+                    case MirOp.Cast:
+                    case MirOp.SizeOf:
+                    case MirOp.NewObj:
+                    case MirOp.Retain:
+                    case MirOp.Release:
+                    case MirOp.StrConcat:
+                    case MirOp.EhSetCurrent:
+                    case MirOp.BoundsCheck:
+                    case MirOp.TypeOf:
+                        break;
+                    case MirOp.GetField:
+                        if ((inst.Flags & MirInstFlags.StaticField()) != 0) {
+                            if (!ArcNeutralCallPass.IsPlainScalarType(mod, inst.TypeId)) { return false; }
+                        } else if ((inst.Flags & MirInstFlags.StringLength()) == 0) {
+                            if (inst.SrcA < 0 || inst.SrcA >= nLocs ||
+                                (!targetObj[inst.SrcA] && !ArcNeutralCallPass.IsScalarOrStringType(mod, fn.Locals[inst.SrcA].TypeId))) {
+                                return false;
+                            }
+                        }
+                        break;
+                    case MirOp.SetField:
+                        if (!ArcNeutralCallPass.IsNonArcValueType(mod, inst.TypeId)) {
+                            if ((inst.Flags & MirInstFlags.StaticField()) != 0 ||
+                                inst.SrcA < 0 || inst.SrcA >= nLocs || !targetObj[inst.SrcA]) {
+                                return false;
+                            }
+                        }
+                        break;
+                    case MirOp.Call:
+                        if (inst.SymId <= 0 && ((inst.Flags & MirInstFlags.DirectFuncId()) == 0 || inst.SymId < 0)) {
+                            return false;
+                        }
+                        break;
+                    default:
+                        return false;
+                }
+            }
+        }
+        outTargetObj = targetObj;
+        return true;
+    }
+
+    private static bool IsolatedCalleesValid(
+        MirModule mod, MirFunc fn, bool[] ok, bool[] isoCand, bool[] ctorCand, bool[] targetObj, ArcNeutralWork work
+    ) {
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            List<MirInst> insts = fn.Blocks[b].Insts;
+            for (int i = 0; i < insts.Count; i = i + 1) {
+                MirInst inst = insts[i];
+                if (inst.Op != MirOp.Call) { continue; }
+                int fid = -1;
+                int sym = 0;
+                if ((inst.Flags & MirInstFlags.DirectFuncId()) != 0) {
+                    fid = inst.SymId;
+                    if (fid >= 0 && fid < mod.Funcs.Count) { sym = mod.Funcs[fid].SymId; }
+                } else if (inst.SymId > 0) {
+                    sym = inst.SymId;
+                    fid = work.LookupFid(mod, sym);
+                }
+                if (fid >= 0 && fid < ok.Length && ok[fid]) { continue; }
+                if (fid >= 0 && fid < isoCand.Length && isoCand[fid]) { continue; }
+                if (fid >= 0 && fid < ctorCand.Length && ctorCand[fid] && inst.ArgLen >= 1) {
+                    int recv = fn.ArgPool[inst.ArgStart];
+                    if (recv >= 0 && targetObj != null && recv < targetObj.Length && targetObj[recv]) {
+                        continue;
+                    }
+                }
+                int tag = ArcNeutralCallPass.GetSymIntrinsicTag(mod, sym, work.SymTag);
+                if (tag == 2 || tag == 5 || (tag == 3 && ArcNeutralCallPass.ScalarOnlyCall(mod, fn, inst))) {
+                    continue;
+                }
+                return false;
+            }
+        }
+        return true;
     }
 }
