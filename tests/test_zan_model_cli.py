@@ -1,6 +1,6 @@
 """End-to-end automated regression suite for `tools/zan-model` CLI.
 
-Compiles `tools/zan-model/Main.zan` + `tools/zan-model/Studio.zan` with `--check-leaks`
+Compiles `tools/zan-model/ModelTool.zan` + `Studio.zan` + `StudioVertex.zan` with `--check-leaks`
 and verifies:
 1. Every CLI invocation exits with the expected code (0 pass, 3 QA/tolerance gate fail,
    1 runtime/input fail, 2 usage fail) and emits zero ARC memory-leak or integrity errors.
@@ -49,25 +49,26 @@ def build_env():
 
 
 def resolve_pkg_dirs(root: Path, explicit_pkg_dir: Path | None) -> list[Path]:
-    dirs: list[Path] = []
     if explicit_pkg_dir is not None:
-        dirs.append(explicit_pkg_dir.resolve())
-        return dirs
+        return [explicit_pkg_dir.resolve()]
+    locked_pkgs = root / "packages"
+    if (locked_pkgs / "Zan.Modeling" / "src" / "Zan" / "Modeling" / "Exchange").is_dir():
+        return [locked_pkgs.resolve()]
     sibling_split = root.parent / "zan-packages-split"
     if (sibling_split / "zan-modeling" / "src" / "Zan" / "Modeling" / "Exchange").is_dir():
-        dirs.append(sibling_split.resolve())
-    locked_pkgs = root / "packages"
+        return [sibling_split.resolve()]
     if locked_pkgs.is_dir():
-        dirs.append(locked_pkgs.resolve())
-    return dirs
+        return [locked_pkgs.resolve()]
+    return []
 
 
 def compile_zan_model_leaks(zanc: Path, root: Path, out_exe: Path, pkg_dirs: list[Path], env: dict):
     out_exe.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         str(zanc),
-        str(root / "tools" / "zan-model" / "Main.zan"),
+        str(root / "tools" / "zan-model" / "ModelTool.zan"),
         str(root / "tools" / "zan-model" / "Studio.zan"),
+        str(root / "tools" / "zan-model" / "StudioVertex.zan"),
         "--auto-stdlib",
         "--stdlib-path",
         str(root / "stdlib"),

@@ -3,7 +3,7 @@
 Convert 3 orthogonal views (Front XY, Side ZY, Top XZ) into a 1:1 proportional
 zan-model `.pipe` file, with closed-loop orthogonal IoU verification via `zan-model preview`.
 
-Coordinate conventions (matching tools/zan-model/Main.zan):
+Coordinate conventions (matching tools/zan-model/ModelTool.zan):
   - X: width  (Front horizontal, Top vertical)
   - Y: height (Front vertical,   Side vertical)
   - Z: depth  (Side horizontal,  Top horizontal)

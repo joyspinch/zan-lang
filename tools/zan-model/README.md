@@ -6,7 +6,7 @@
 
 ```bash
 # macOS / Linux（若依赖包位于同级 zan-packages-split 目录，附带 --pkg-dir）
-build/zanc tools/zan-model/Main.zan tools/zan-model/Studio.zan --auto-stdlib --pkg-dir ../zan-packages-split -O2 -o build/zan-model
+build/zanc tools/zan-model/ModelTool.zan tools/zan-model/Studio.zan tools/zan-model/StudioVertex.zan --auto-stdlib --pkg-dir ../zan-packages-split -O2 -o build/zan-model
 
 # 1. 拓扑流形、欧拉亏格、壁厚与装配接触图质检
 build/zan-model inspect tools/zan-model/vase.pipe

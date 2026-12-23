@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
   Zan 游戏引擎素材与图集自动化处理工具
 .EXAMPLE
@@ -16,7 +16,7 @@ param(
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $Zanc = Join-Path $RepoRoot "build\zanc.exe"
-$ToolSrc = Join-Path $RepoRoot "packages\Zan.Game\tools\game_asset_tool.zan"
+$ToolSrc = Join-Path $RepoRoot "packages\Zan.Game\tools\GameAssetToolApp.zan"
 $OutExe = Join-Path $RepoRoot "_scratch\game_asset_tool_cli.exe"
 
 if (-not (Test-Path $Zanc)) {
@@ -28,9 +28,9 @@ if (-not (Test-Path (Split-Path $OutExe))) {
 }
 
 # 编译
-$proc = Start-Process -FilePath $Zanc -ArgumentList @($ToolSrc, "--auto-stdlib", "-o", $OutExe) -NoNewWindow -Wait -PassThru
+$proc = Start-Process -FilePath $Zanc -ArgumentList @($ToolSrc, "--auto-stdlib", "--package-project", $RepoRoot, "-o", $OutExe) -NoNewWindow -Wait -PassThru
 if ($proc.ExitCode -ne 0) {
-    throw "Failed to compile game_asset_tool.zan (exit code $($proc.ExitCode))"
+    throw "Failed to compile GameAssetToolApp.zan (exit code $($proc.ExitCode))"
 }
 
 if ([string]::IsNullOrEmpty($Command)) {
