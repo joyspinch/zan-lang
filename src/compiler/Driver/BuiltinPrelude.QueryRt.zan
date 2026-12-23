@@ -1,0 +1,610 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+
+namespace Zan.Compiler.Driver;
+
+// Compiler-synthesized query runtime helpers (`<builtin:query_rt>`):
+//   - `System.ZanJoinIndex64` / `System.ZanJoinIndexStr`: O(N+M) 1-based bucket-chained hash join
+//   - `System.ZanOrderRt`: presorted/reverse/counting/8-bit-LSD-radix/merge stable permutation sort
+//   - `System.ZanGroupAgg64`: 1-based flat open-addressing first-appearance group aggregator
+// Injected on demand only when a translation unit contains `AstKind.QueryExpr` (or `includeAll`).
+public partial class BuiltinPrelude {
+    internal static void InjectQueryPrelude(
+        AstArena arena,
+        StringInterner interner,
+        DiagEngine diag,
+        TargetSpec target,
+        SourceMap sourceMap,
+        Parser parser,
+        List<int> unitRoots,
+        bool includeAll
+    ) {
+        if (!includeAll && (arena == null || !arena.HasQueryExpr)) { return; }
+        if (!BuiltinPrelude.HasTypeDecl(arena, interner, unitRoots, "ZanJoinIndex64")) {
+            BuiltinPrelude.ParsePreludeUnit("<builtin:query_rt>", QueryRtUnit, sourceMap, interner, diag, target, parser, unitRoots);
+        }
+        if (!BuiltinPrelude.HasTypeDecl(arena, interner, unitRoots, "Grouping")) {
+            BuiltinPrelude.ParsePreludeUnit("<builtin:query_grouping>", GroupingFallbackUnit, sourceMap, interner, diag, target, parser, unitRoots);
+        }
+    }
+
+    private const string GroupingFallbackUnit =
+        "namespace System;\n" +
+        "internal sealed class Grouping<T> {\n" +
+        "    public string Key;\n" +
+        "    public int IntKey;\n" +
+        "    public System.Collections.Generic.List<T> Items;\n" +
+        "    public Grouping() {\n" +
+        "        this.Key = \"\";\n" +
+        "        this.IntKey = 0;\n" +
+        "        this.Items = new System.Collections.Generic.List<T>();\n" +
+        "    }\n" +
+        "}\n";
+
+    private const string QueryRtUnit =
+        "namespace System;\n" +
+        "internal sealed class ZanJoinIndex64 {\n" +
+        "    private int[] heads;\n" +
+        "    private int[] tails;\n" +
+        "    private int[] nexts;\n" +
+        "    private long[] keys;\n" +
+        "    private int mask;\n" +
+        "    private int end;\n" +
+        "    public ZanJoinIndex64(int n) {\n" +
+        "        if (n < 0) { n = 0; }\n" +
+        "        int cap = 16;\n" +
+        "        int need = n < 536870912 ? n * 2 : 1073741824;\n" +
+        "        while (cap < need) { cap = cap << 1; }\n" +
+        "        this.mask = cap - 1;\n" +
+        "        this.end = n;\n" +
+        "        this.heads = new int[cap];\n" +
+        "        this.tails = new int[cap];\n" +
+        "        int sz = n > 0 ? n : 1;\n" +
+        "        this.nexts = new int[sz];\n" +
+        "        this.keys = new long[sz];\n" +
+        "    }\n" +
+        "    [AlwaysInline]\n" +
+        "    private static int Bucket(long key, int mask) {\n" +
+        "        ulong h = (ulong)key * 11400714819323198485UL;\n" +
+        "        return (int)((h ^ (h >> 32)) & (ulong)mask);\n" +
+        "    }\n" +
+        "    [AlwaysInline]\n" +
+        "    public void Add(long key, int pos) {\n" +
+        "        int b = ZanJoinIndex64.Bucket(key, this.mask);\n" +
+        "        this.keys[pos] = key;\n" +
+        "        this.nexts[pos] = 0;\n" +
+        "        int p1 = pos + 1;\n" +
+        "        if (this.heads[b] == 0) {\n" +
+        "            this.heads[b] = p1;\n" +
+        "            this.tails[b] = pos;\n" +
+        "        } else {\n" +
+        "            this.nexts[this.tails[b]] = p1;\n" +
+        "            this.tails[b] = pos;\n" +
+        "        }\n" +
+        "    }\n" +
+        "    [AlwaysInline]\n" +
+        "    public int First(long key) {\n" +
+        "        int p1 = this.heads[ZanJoinIndex64.Bucket(key, this.mask)];\n" +
+        "        while (p1 != 0) {\n" +
+        "            int p = p1 - 1;\n" +
+        "            if (this.keys[p] == key) { return p; }\n" +
+        "            p1 = this.nexts[p];\n" +
+        "        }\n" +
+        "        return this.end;\n" +
+        "    }\n" +
+        "    [AlwaysInline]\n" +
+        "    public int Next(long key, int pos) {\n" +
+        "        int p1 = this.nexts[pos];\n" +
+        "        while (p1 != 0) {\n" +
+        "            int p = p1 - 1;\n" +
+        "            if (this.keys[p] == key) { return p; }\n" +
+        "            p1 = this.nexts[p];\n" +
+        "        }\n" +
+        "        return this.end;\n" +
+        "    }\n" +
+        "}\n" +
+        "internal sealed class ZanJoinIndexStr {\n" +
+        "    private int[] heads;\n" +
+        "    private int[] tails;\n" +
+        "    private int[] nexts;\n" +
+        "    private int[] hashes;\n" +
+        "    private string[] keys;\n" +
+        "    private int mask;\n" +
+        "    private int end;\n" +
+        "    private int nullHead1;\n" +
+        "    private int nullTail;\n" +
+        "    public ZanJoinIndexStr(int n) {\n" +
+        "        if (n < 0) { n = 0; }\n" +
+        "        int cap = 16;\n" +
+        "        int need = n < 536870912 ? n * 2 : 1073741824;\n" +
+        "        while (cap < need) { cap = cap << 1; }\n" +
+        "        this.mask = cap - 1;\n" +
+        "        this.end = n;\n" +
+        "        this.nullHead1 = 0;\n" +
+        "        this.nullTail = -1;\n" +
+        "        this.heads = new int[cap];\n" +
+        "        this.tails = new int[cap];\n" +
+        "        int sz = n > 0 ? n : 1;\n" +
+        "        this.nexts = new int[sz];\n" +
+        "        this.hashes = new int[sz];\n" +
+        "        this.keys = new string[sz];\n" +
+        "    }\n" +
+        "    [AlwaysInline]\n" +
+        "    private static int HashStr(string s) {\n" +
+        "        uint h = 2166136261u;\n" +
+        "        int len = s.Length;\n" +
+        "        int step = len > 64 ? (len >> 5) : 1;\n" +
+        "        for (int i = 0; i < len; i = i + step) {\n" +
+        "            h = (h ^ (uint)s[i]) * 16777619u;\n" +
+        "        }\n" +
+        "        h = (h ^ (uint)len) * 16777619u;\n" +
+        "        return (int)(h & 2147483647u);\n" +
+        "    }\n" +
+        "    [AlwaysInline]\n" +
+        "    public void Add(string key, int pos) {\n" +
+        "        this.keys[pos] = key;\n" +
+        "        this.nexts[pos] = 0;\n" +
+        "        int p1 = pos + 1;\n" +
+        "        if (key == null) {\n" +
+        "            if (this.nullTail < 0) { this.nullHead1 = p1; this.nullTail = pos; }\n" +
+        "            else { this.nexts[this.nullTail] = p1; this.nullTail = pos; }\n" +
+        "            return;\n" +
+        "        }\n" +
+        "        int kh = ZanJoinIndexStr.HashStr(key);\n" +
+        "        this.hashes[pos] = kh;\n" +
+        "        int b = kh & this.mask;\n" +
+        "        if (this.heads[b] == 0) { this.heads[b] = p1; this.tails[b] = pos; }\n" +
+        "        else { this.nexts[this.tails[b]] = p1; this.tails[b] = pos; }\n" +
+        "    }\n" +
+        "    [AlwaysInline]\n" +
+        "    public int First(string key) {\n" +
+        "        if (key == null) {\n" +
+        "            return this.nullHead1 != 0 ? (this.nullHead1 - 1) : this.end;\n" +
+        "        }\n" +
+        "        int kh = ZanJoinIndexStr.HashStr(key);\n" +
+        "        int p1 = this.heads[kh & this.mask];\n" +
+        "        while (p1 != 0) {\n" +
+        "            int p = p1 - 1;\n" +
+        "            if (this.hashes[p] == kh && this.keys[p] == key) { return p; }\n" +
+        "            p1 = this.nexts[p];\n" +
+        "        }\n" +
+        "        return this.end;\n" +
+        "    }\n" +
+        "    [AlwaysInline]\n" +
+        "    public int Next(string key, int pos) {\n" +
+        "        int p1 = this.nexts[pos];\n" +
+        "        if (key == null) {\n" +
+        "            return p1 != 0 ? (p1 - 1) : this.end;\n" +
+        "        }\n" +
+        "        int kh = this.hashes[pos];\n" +
+        "        while (p1 != 0) {\n" +
+        "            int p = p1 - 1;\n" +
+        "            if (this.hashes[p] == kh && this.keys[p] == key) { return p; }\n" +
+        "            p1 = this.nexts[p];\n" +
+        "        }\n" +
+        "        return this.end;\n" +
+        "    }\n" +
+        "}\n" +
+        "internal sealed class ZanOrderRt {\n" +
+        "    [DllImport(\"zanrt_core\", EntryPoint = \"zan_f64_to_bits\")]\n" +
+        "    private static extern long F64ToBits(double v);\n" +
+        "    [AlwaysInline]\n" +
+        "    private static long DoubleOrderKey(double v) {\n" +
+        "        if (v != v) { return -9223372036854775807L - 1L; }\n" +
+        "        if (v == 0.0) { return 0L; }\n" +
+        "        long b = ZanOrderRt.F64ToBits(v);\n" +
+        "        return b < 0L ? (b ^ 9223372036854775807L) : b;\n" +
+        "    }\n" +
+        "    public static int[] SortPermInt(int[] perm, int[] keys, int n, bool desc) {\n" +
+        "        if (n < 2) { return perm; }\n" +
+        "        int p0 = perm[0];\n" +
+        "        int prev = keys[p0];\n" +
+        "        int minK = prev;\n" +
+        "        int maxK = prev;\n" +
+        "        int varying = 0;\n" +
+        "        bool ordered = true;\n" +
+        "        bool strictRev = true;\n" +
+        "        for (int i = 1; i < n; i = i + 1) {\n" +
+        "            int kv = keys[perm[i]];\n" +
+        "            if (desc) {\n" +
+        "                if (prev < kv) { ordered = false; }\n" +
+        "                if (prev >= kv) { strictRev = false; }\n" +
+        "            } else {\n" +
+        "                if (prev > kv) { ordered = false; }\n" +
+        "                if (prev <= kv) { strictRev = false; }\n" +
+        "            }\n" +
+        "            if (kv < minK) { minK = kv; }\n" +
+        "            if (kv > maxK) { maxK = kv; }\n" +
+        "            varying = varying | (prev ^ kv);\n" +
+        "            prev = kv;\n" +
+        "        }\n" +
+        "        if (ordered) { return perm; }\n" +
+        "        if (strictRev) {\n" +
+        "            int lo = 0;\n" +
+        "            int hi = n - 1;\n" +
+        "            while (lo < hi) { int t = perm[lo]; perm[lo] = perm[hi]; perm[hi] = t; lo = lo + 1; hi = hi - 1; }\n" +
+        "            return perm;\n" +
+        "        }\n" +
+        "        if (n <= 48) {\n" +
+        "            for (int i = 1; i < n; i = i + 1) {\n" +
+        "                int curIdx = perm[i];\n" +
+        "                int curK = keys[curIdx];\n" +
+        "                int pos = i;\n" +
+        "                while (pos > 0) {\n" +
+        "                    int prevIdx = perm[pos - 1];\n" +
+        "                    int prevK = keys[prevIdx];\n" +
+        "                    if (desc ? prevK >= curK : prevK <= curK) { break; }\n" +
+        "                    perm[pos] = prevIdx;\n" +
+        "                    pos = pos - 1;\n" +
+        "                }\n" +
+        "                perm[pos] = curIdx;\n" +
+        "            }\n" +
+        "            return perm;\n" +
+        "        }\n" +
+        "        long span = (long)maxK - (long)minK;\n" +
+        "        if (span >= 0L && span <= 4095L) {\n" +
+        "            int range = (int)span + 1;\n" +
+        "            int[] counts = new int[range];\n" +
+        "            for (int i = 0; i < n; i = i + 1) {\n" +
+        "                int d = keys[perm[i]] - minK;\n" +
+        "                counts[d] = counts[d] + 1;\n" +
+        "            }\n" +
+        "            int sum = 0;\n" +
+        "            if (desc) {\n" +
+        "                for (int d = range - 1; d >= 0; d = d - 1) { int c = counts[d]; counts[d] = sum; sum = sum + c; }\n" +
+        "            } else {\n" +
+        "                for (int d = 0; d < range; d = d + 1) { int c = counts[d]; counts[d] = sum; sum = sum + c; }\n" +
+        "            }\n" +
+        "            int[] outP = new int[n];\n" +
+        "            for (int i = 0; i < n; i = i + 1) {\n" +
+        "                int pi = perm[i];\n" +
+        "                int d = keys[pi] - minK;\n" +
+        "                int dst = counts[d];\n" +
+        "                counts[d] = dst + 1;\n" +
+        "                outP[dst] = pi;\n" +
+        "            }\n" +
+        "            return outP;\n" +
+        "        }\n" +
+        "        int[] buf = new int[n];\n" +
+        "        int[] cnts = new int[256];\n" +
+        "        int[] src = perm;\n" +
+        "        int[] dstB = buf;\n" +
+        "        for (int shift = 0; shift < 32; shift = shift + 8) {\n" +
+        "            if (((varying >> shift) & 255) == 0) { continue; }\n" +
+        "            int flip = (desc ? 255 : 0) ^ (shift == 24 ? 128 : 0);\n" +
+        "            for (int b = 0; b < 256; b = b + 1) { cnts[b] = 0; }\n" +
+        "            for (int i = 0; i < n; i = i + 1) {\n" +
+        "                int dig = ((keys[src[i]] >> shift) & 255) ^ flip;\n" +
+        "                cnts[dig] = cnts[dig] + 1;\n" +
+        "            }\n" +
+        "            int acc = 0;\n" +
+        "            for (int b = 0; b < 256; b = b + 1) { int c = cnts[b]; cnts[b] = acc; acc = acc + c; }\n" +
+        "            for (int i = 0; i < n; i = i + 1) {\n" +
+        "                int si = src[i];\n" +
+        "                int dig = ((keys[si] >> shift) & 255) ^ flip;\n" +
+        "                int pos = cnts[dig];\n" +
+        "                cnts[dig] = pos + 1;\n" +
+        "                dstB[pos] = si;\n" +
+        "            }\n" +
+        "            int[] tmp = src; src = dstB; dstB = tmp;\n" +
+        "        }\n" +
+        "        return src;\n" +
+        "    }\n" +
+        "    public static int[] SortPermLong(int[] perm, long[] keys, int n, bool desc) {\n" +
+        "        if (n < 2) { return perm; }\n" +
+        "        long prev = keys[perm[0]];\n" +
+        "        long minK = prev;\n" +
+        "        long maxK = prev;\n" +
+        "        long varying = 0L;\n" +
+        "        bool ordered = true;\n" +
+        "        bool strictRev = true;\n" +
+        "        for (int i = 1; i < n; i = i + 1) {\n" +
+        "            long kv = keys[perm[i]];\n" +
+        "            if (desc) {\n" +
+        "                if (prev < kv) { ordered = false; }\n" +
+        "                if (prev >= kv) { strictRev = false; }\n" +
+        "            } else {\n" +
+        "                if (prev > kv) { ordered = false; }\n" +
+        "                if (prev <= kv) { strictRev = false; }\n" +
+        "            }\n" +
+        "            if (kv < minK) { minK = kv; }\n" +
+        "            if (kv > maxK) { maxK = kv; }\n" +
+        "            varying = varying | (prev ^ kv);\n" +
+        "            prev = kv;\n" +
+        "        }\n" +
+        "        if (ordered) { return perm; }\n" +
+        "        if (strictRev) {\n" +
+        "            int lo = 0;\n" +
+        "            int hi = n - 1;\n" +
+        "            while (lo < hi) { int t = perm[lo]; perm[lo] = perm[hi]; perm[hi] = t; lo = lo + 1; hi = hi - 1; }\n" +
+        "            return perm;\n" +
+        "        }\n" +
+        "        if (n <= 48) {\n" +
+        "            for (int i = 1; i < n; i = i + 1) {\n" +
+        "                int curIdx = perm[i];\n" +
+        "                long curK = keys[curIdx];\n" +
+        "                int pos = i;\n" +
+        "                while (pos > 0) {\n" +
+        "                    int prevIdx = perm[pos - 1];\n" +
+        "                    long prevK = keys[prevIdx];\n" +
+        "                    if (desc ? prevK >= curK : prevK <= curK) { break; }\n" +
+        "                    perm[pos] = prevIdx;\n" +
+        "                    pos = pos - 1;\n" +
+        "                }\n" +
+        "                perm[pos] = curIdx;\n" +
+        "            }\n" +
+        "            return perm;\n" +
+        "        }\n" +
+        "        ulong uSpan = (ulong)maxK - (ulong)minK;\n" +
+        "        if (maxK >= minK && uSpan <= 4095UL) {\n" +
+        "            int range = (int)uSpan + 1;\n" +
+        "            int[] counts = new int[range];\n" +
+        "            for (int i = 0; i < n; i = i + 1) {\n" +
+        "                int d = (int)((ulong)keys[perm[i]] - (ulong)minK);\n" +
+        "                counts[d] = counts[d] + 1;\n" +
+        "            }\n" +
+        "            int sum = 0;\n" +
+        "            if (desc) {\n" +
+        "                for (int d = range - 1; d >= 0; d = d - 1) { int c = counts[d]; counts[d] = sum; sum = sum + c; }\n" +
+        "            } else {\n" +
+        "                for (int d = 0; d < range; d = d + 1) { int c = counts[d]; counts[d] = sum; sum = sum + c; }\n" +
+        "            }\n" +
+        "            int[] outP = new int[n];\n" +
+        "            for (int i = 0; i < n; i = i + 1) {\n" +
+        "                int pi = perm[i];\n" +
+        "                int d = (int)((ulong)keys[pi] - (ulong)minK);\n" +
+        "                int dst = counts[d];\n" +
+        "                counts[d] = dst + 1;\n" +
+        "                outP[dst] = pi;\n" +
+        "            }\n" +
+        "            return outP;\n" +
+        "        }\n" +
+        "        int[] buf = new int[n];\n" +
+        "        int[] cnts = new int[256];\n" +
+        "        int[] src = perm;\n" +
+        "        int[] dstB = buf;\n" +
+        "        for (int shift = 0; shift < 64; shift = shift + 8) {\n" +
+        "            if (((int)(varying >> shift) & 255) == 0) { continue; }\n" +
+        "            int flip = (desc ? 255 : 0) ^ (shift == 56 ? 128 : 0);\n" +
+        "            for (int b = 0; b < 256; b = b + 1) { cnts[b] = 0; }\n" +
+        "            for (int i = 0; i < n; i = i + 1) {\n" +
+        "                int dig = ((int)(keys[src[i]] >> shift) & 255) ^ flip;\n" +
+        "                cnts[dig] = cnts[dig] + 1;\n" +
+        "            }\n" +
+        "            int acc = 0;\n" +
+        "            for (int b = 0; b < 256; b = b + 1) { int c = cnts[b]; cnts[b] = acc; acc = acc + c; }\n" +
+        "            for (int i = 0; i < n; i = i + 1) {\n" +
+        "                int si = src[i];\n" +
+        "                int dig = ((int)(keys[si] >> shift) & 255) ^ flip;\n" +
+        "                int pos = cnts[dig];\n" +
+        "                cnts[dig] = pos + 1;\n" +
+        "                dstB[pos] = si;\n" +
+        "            }\n" +
+        "            int[] tmp = src; src = dstB; dstB = tmp;\n" +
+        "        }\n" +
+        "        return src;\n" +
+        "    }\n" +
+        "    public static int[] SortPermDouble(int[] perm, double[] keys, int n, bool desc) {\n" +
+        "        if (n < 2) { return perm; }\n" +
+        "        long[] bitKeys = new long[n];\n" +
+        "        for (int i = 0; i < n; i = i + 1) { bitKeys[i] = ZanOrderRt.DoubleOrderKey(keys[i]); }\n" +
+        "        return ZanOrderRt.SortPermLong(perm, bitKeys, n, desc);\n" +
+        "    }\n" +
+        "    [AlwaysInline]\n" +
+        "    private static int CmpStr(string a, string b) {\n" +
+        "        if (a == null) { return b == null ? 0 : -1; }\n" +
+        "        if (b == null) { return 1; }\n" +
+        "        int la = a.Length;\n" +
+        "        int lb = b.Length;\n" +
+        "        int m = la < lb ? la : lb;\n" +
+        "        for (int i = 0; i < m; i = i + 1) {\n" +
+        "            int ca = (int)a[i];\n" +
+        "            int cb = (int)b[i];\n" +
+        "            if (ca != cb) { return ca < cb ? -1 : 1; }\n" +
+        "        }\n" +
+        "        return la < lb ? -1 : (la > lb ? 1 : 0);\n" +
+        "    }\n" +
+        "    public static int[] SortPermStr(int[] perm, string[] keys, int n, bool desc) {\n" +
+        "        if (n < 2) { return perm; }\n" +
+        "        if (n <= 32) {\n" +
+        "            for (int i = 1; i < n; i = i + 1) {\n" +
+        "                int curIdx = perm[i];\n" +
+        "                string curK = keys[curIdx];\n" +
+        "                int pos = i;\n" +
+        "                while (pos > 0) {\n" +
+        "                    int prevIdx = perm[pos - 1];\n" +
+        "                    int cmp = ZanOrderRt.CmpStr(keys[prevIdx], curK);\n" +
+        "                    if (desc ? cmp >= 0 : cmp <= 0) { break; }\n" +
+        "                    perm[pos] = prevIdx;\n" +
+        "                    pos = pos - 1;\n" +
+        "                }\n" +
+        "                perm[pos] = curIdx;\n" +
+        "            }\n" +
+        "            return perm;\n" +
+        "        }\n" +
+        "        int[] buf = new int[n];\n" +
+        "        int[] src = perm;\n" +
+        "        int[] dstB = buf;\n" +
+        "        for (int width = 1; width < n; width = width << 1) {\n" +
+        "            for (int i = 0; i < n; i = i + (width << 1)) {\n" +
+        "                int mid = i + width;\n" +
+        "                if (mid > n) { mid = n; }\n" +
+        "                int right = i + (width << 1);\n" +
+        "                if (right > n) { right = n; }\n" +
+        "                int l = i;\n" +
+        "                int r = mid;\n" +
+        "                int k = i;\n" +
+        "                while (l < mid && r < right) {\n" +
+        "                    int cmp = ZanOrderRt.CmpStr(keys[src[l]], keys[src[r]]);\n" +
+        "                    if (desc ? cmp >= 0 : cmp <= 0) { dstB[k] = src[l]; l = l + 1; }\n" +
+        "                    else { dstB[k] = src[r]; r = r + 1; }\n" +
+        "                    k = k + 1;\n" +
+        "                }\n" +
+        "                while (l < mid) { dstB[k] = src[l]; l = l + 1; k = k + 1; }\n" +
+        "                while (r < right) { dstB[k] = src[r]; r = r + 1; k = k + 1; }\n" +
+        "            }\n" +
+        "            int[] tmp = src; src = dstB; dstB = tmp;\n" +
+        "        }\n" +
+        "        return src;\n" +
+        "    }\n" +
+        "}\n" +
+        "internal sealed class ZanGroupAgg64 {\n" +
+        "    private int[] slotGrp;\n" +
+        "    private long[] slotKey;\n" +
+        "    private int slotMask;\n" +
+        "    private int slotLimit;\n" +
+        "    public long[] Keys;\n" +
+        "    public int[] Counts;\n" +
+        "    public long[] SumsLong;\n" +
+        "    public double[] SumsDbl;\n" +
+        "    public long[] MinsLong;\n" +
+        "    public long[] MaxsLong;\n" +
+        "    public int GroupCount;\n" +
+        "    private int aggMask;\n" +
+        "    public ZanGroupAgg64(int hint, int mask) {\n" +
+        "        this.aggMask = mask;\n" +
+        "        int cap = 64;\n" +
+        "        if (hint > 0 && hint < 256) { while (cap < hint * 2) { cap = cap << 1; } }\n" +
+        "        else if (hint >= 256) { cap = 512; }\n" +
+        "        this.InitSlots(cap);\n" +
+        "        int gCap = cap >> 1;\n" +
+        "        this.Keys = new long[gCap];\n" +
+        "        this.Counts = new int[gCap];\n" +
+        "        if ((mask & 8) != 0) { this.SumsLong = new long[gCap]; }\n" +
+        "        if ((mask & 16) != 0) { this.SumsDbl = new double[gCap]; }\n" +
+        "        if ((mask & 32) != 0) { this.MinsLong = new long[gCap]; }\n" +
+        "        if ((mask & 64) != 0) { this.MaxsLong = new long[gCap]; }\n" +
+        "        this.GroupCount = 0;\n" +
+        "    }\n" +
+        "    private void InitSlots(int cap) {\n" +
+        "        this.slotGrp = new int[cap];\n" +
+        "        this.slotKey = new long[cap];\n" +
+        "        this.slotMask = cap - 1;\n" +
+        "        this.slotLimit = (cap * 7) / 10;\n" +
+        "    }\n" +
+        "    [NoInline]\n" +
+        "    private void Grow() {\n" +
+        "        int oldGCap = this.Keys.Length;\n" +
+        "        if (this.GroupCount >= oldGCap) {\n" +
+        "            int newGCap = oldGCap << 1;\n" +
+        "            long[] nk = new long[newGCap];\n" +
+        "            int[] nc = new int[newGCap];\n" +
+        "            for (int i = 0; i < this.GroupCount; i = i + 1) { nk[i] = this.Keys[i]; nc[i] = this.Counts[i]; }\n" +
+        "            this.Keys = nk;\n" +
+        "            this.Counts = nc;\n" +
+        "            if (this.SumsLong != null) {\n" +
+        "                long[] ns = new long[newGCap];\n" +
+        "                for (int i = 0; i < this.GroupCount; i = i + 1) { ns[i] = this.SumsLong[i]; }\n" +
+        "                this.SumsLong = ns;\n" +
+        "            }\n" +
+        "            if (this.SumsDbl != null) {\n" +
+        "                double[] nd = new double[newGCap];\n" +
+        "                for (int i = 0; i < this.GroupCount; i = i + 1) { nd[i] = this.SumsDbl[i]; }\n" +
+        "                this.SumsDbl = nd;\n" +
+        "            }\n" +
+        "            if (this.MinsLong != null) {\n" +
+        "                long[] nmn = new long[newGCap];\n" +
+        "                for (int i = 0; i < this.GroupCount; i = i + 1) { nmn[i] = this.MinsLong[i]; }\n" +
+        "                this.MinsLong = nmn;\n" +
+        "            }\n" +
+        "            if (this.MaxsLong != null) {\n" +
+        "                long[] nmx = new long[newGCap];\n" +
+        "                for (int i = 0; i < this.GroupCount; i = i + 1) { nmx[i] = this.MaxsLong[i]; }\n" +
+        "                this.MaxsLong = nmx;\n" +
+        "            }\n" +
+        "        }\n" +
+        "        if (this.GroupCount >= this.slotLimit) {\n" +
+        "            int newCap = (this.slotMask + 1) << 1;\n" +
+        "            this.InitSlots(newCap);\n" +
+        "            int m = this.slotMask;\n" +
+        "            for (int g = 0; g < this.GroupCount; g = g + 1) {\n" +
+        "                long k = this.Keys[g];\n" +
+        "                ulong kh = (ulong)k * 11400714819323198485UL;\n" +
+        "                int pos = (int)((kh ^ (kh >> 32)) & (ulong)m);\n" +
+        "                while (this.slotGrp[pos] != 0) { pos = (pos + 1) & m; }\n" +
+        "                this.slotGrp[pos] = g + 1;\n" +
+        "                this.slotKey[pos] = k;\n" +
+        "            }\n" +
+        "        }\n" +
+        "    }\n" +
+        "    [NoInline]\n" +
+        "    private int InsertNewSlot(long key, int pos) {\n" +
+        "        if (this.GroupCount >= this.Keys.Length || this.GroupCount >= this.slotLimit) {\n" +
+        "            this.Grow();\n" +
+        "            int m = this.slotMask;\n" +
+        "            ulong kh = (ulong)key * 11400714819323198485UL;\n" +
+        "            pos = (int)((kh ^ (kh >> 32)) & (ulong)m);\n" +
+        "            while (this.slotGrp[pos] != 0) { pos = (pos + 1) & m; }\n" +
+        "        }\n" +
+        "        int gid = this.GroupCount;\n" +
+        "        this.GroupCount = gid + 1;\n" +
+        "        this.slotGrp[pos] = gid + 1;\n" +
+        "        this.slotKey[pos] = key;\n" +
+        "        this.Keys[gid] = key;\n" +
+        "        this.Counts[gid] = 1;\n" +
+        "        return gid;\n" +
+        "    }\n" +
+        "    [AlwaysInline]\n" +
+        "    public int FindOrAddFast(long key) {\n" +
+        "        int m = this.slotMask;\n" +
+        "        ulong kh = (ulong)key * 11400714819323198485UL;\n" +
+        "        int pos = (int)((kh ^ (kh >> 32)) & (ulong)m);\n" +
+        "        while (true) {\n" +
+        "            int sg1 = this.slotGrp[pos];\n" +
+        "            if (sg1 == 0) {\n" +
+        "                return this.InsertNewSlot(key, pos);\n" +
+        "            }\n" +
+        "            if (this.slotKey[pos] == key) {\n" +
+        "                int gid = sg1 - 1;\n" +
+        "                this.Counts[gid] = this.Counts[gid] + 1;\n" +
+        "                return gid;\n" +
+        "            }\n" +
+        "            pos = (pos + 1) & m;\n" +
+        "        }\n" +
+        "    }\n" +
+        "    [AlwaysInline]\n" +
+        "    public int FindOrAdd(long key, out bool isNew) {\n" +
+        "        int m = this.slotMask;\n" +
+        "        ulong kh = (ulong)key * 11400714819323198485UL;\n" +
+        "        int pos = (int)((kh ^ (kh >> 32)) & (ulong)m);\n" +
+        "        while (true) {\n" +
+        "            int sg1 = this.slotGrp[pos];\n" +
+        "            if (sg1 == 0) {\n" +
+        "                isNew = true;\n" +
+        "                return this.InsertNewSlot(key, pos);\n" +
+        "            }\n" +
+        "            if (this.slotKey[pos] == key) {\n" +
+        "                int gid = sg1 - 1;\n" +
+        "                this.Counts[gid] = this.Counts[gid] + 1;\n" +
+        "                isNew = false;\n" +
+        "                return gid;\n" +
+        "            }\n" +
+        "            pos = (pos + 1) & m;\n" +
+        "        }\n" +
+        "    }\n" +
+        "    [AlwaysInline]\n" +
+        "    public void AddCountOnly(long key) {\n" +
+        "        this.FindOrAddFast(key);\n" +
+        "    }\n" +
+        "    [AlwaysInline]\n" +
+        "    public void AddSumLong(long key, long val) {\n" +
+        "        int gid = this.FindOrAddFast(key);\n" +
+        "        this.SumsLong[gid] = this.SumsLong[gid] + val;\n" +
+        "    }\n" +
+        "    [AlwaysInline]\n" +
+        "    public void AddLong(long key, long val) {\n" +
+        "        bool isNew = false;\n" +
+        "        int gid = this.FindOrAdd(key, out isNew);\n" +
+        "        if (this.SumsLong != null) { this.SumsLong[gid] = this.SumsLong[gid] + val; }\n" +
+        "        if (this.MinsLong != null) { if (isNew || val < this.MinsLong[gid]) { this.MinsLong[gid] = val; } }\n" +
+        "        if (this.MaxsLong != null) { if (isNew || val > this.MaxsLong[gid]) { this.MaxsLong[gid] = val; } }\n" +
+        "    }\n" +
+        "    [AlwaysInline]\n" +
+        "    public void AddDouble(long key, double val) {\n" +
+        "        int gid = this.FindOrAddFast(key);\n" +
+        "        this.SumsDbl[gid] = this.SumsDbl[gid] + val;\n" +
+        "    }\n" +
+        "}\n";
+}

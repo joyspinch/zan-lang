@@ -621,10 +621,67 @@ public partial class MirCodegen {
                     MirClosureInfo ci = this.mir.GetClosure(inst.FieldIdx);
                     payloadBytes = (ci != null && ci.EnvPayloadSize >= 16) ? ci.EnvPayloadSize : 16;
                     hasDtor = ci != null && this.ClosureNeedsDestructor(ci);
+                    if (hasDtor && this.CanElideStackClosureDtor(fn, localId, inst, ci)) {
+                        hasDtor = false;
+                    }
                     return;
                 }
             }
         }
+    }
+
+    private bool CanElideStackClosureDtor(MirFunc fn, int clsLocalId, MirInst mcInst, MirClosureInfo ci) {
+        if (ci == null || ci.HasWeakCapture() || ci.DirectFuncId >= 0) { return false; }
+        int capCount = mcInst.ArgLen < ci.CaptureOffsets.Count ? mcInst.ArgLen : ci.CaptureOffsets.Count;
+        if (capCount != ci.CaptureTypes.Count) { return false; }
+        MirFunc wfn = (ci.WrapperFuncId >= 0 && ci.WrapperFuncId < this.mir.Funcs.Count) ? this.mir.Funcs[ci.WrapperFuncId] : null;
+        if (wfn == null) { return false; }
+
+        int clsDefs = 0;
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            List<MirInst> insts = fn.Blocks[b].Insts;
+            for (int i = 0; i < insts.Count; i = i + 1) {
+                MirInst mi = insts[i];
+                if (mi.DstLocal == clsLocalId && mi.Op != MirOp.ConstNull) { clsDefs = clsDefs + 1; }
+                if ((mi.Op == MirOp.AddrOfLocal || mi.Op == MirOp.FieldAddr) && mi.SrcA == clsLocalId) { return false; }
+            }
+        }
+        if (clsDefs != 1) { return false; }
+
+        for (int k = 0; k < capCount; k = k + 1) {
+            int capTid = ci.CaptureTypes[k];
+            if (!this.FieldTypeNeedsArcOrDtor(capTid)) { continue; }
+            int argLocal = fn.ArgPool[mcInst.ArgStart + k];
+            if (argLocal < 0 || argLocal >= this.curStackArrBufs.Length || this.curStackArrBufs[argLocal] == 0) {
+                return false;
+            }
+            if (this.curStackArrLens[argLocal] > 0L && this.mir.Types.NeedsArc(this.curStackArrElemTids[argLocal])) {
+                return false;
+            }
+            if (fn.Locals[argLocal].IsParam || fn.Locals[argLocal].IsRef) { return false; }
+            int argDefs = 0;
+            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                List<MirInst> insts = fn.Blocks[b].Insts;
+                for (int i = 0; i < insts.Count; i = i + 1) {
+                    MirInst mi = insts[i];
+                    if (mi.DstLocal == argLocal && mi.Op != MirOp.ConstNull) { argDefs = argDefs + 1; }
+                    if ((mi.Op == MirOp.AddrOfLocal || mi.Op == MirOp.FieldAddr) && mi.SrcA == argLocal) { return false; }
+                }
+            }
+            if (argDefs != 1) { return false; }
+            int capOff = ci.CaptureOffsets[k];
+            for (int wb = 0; wb < wfn.Blocks.Count; wb = wb + 1) {
+                List<MirInst> wInsts = wfn.Blocks[wb].Insts;
+                if (wInsts == null) { return false; }
+                for (int wi = 0; wi < wInsts.Count; wi = wi + 1) {
+                    MirInst wmi = wInsts[wi];
+                    if (wmi.Op == MirOp.SetField && wmi.SrcA == 0 && wmi.FieldIdx == capOff) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
     }
 
     private bool IsPlainManagedPtrLocal(MirLocal loc) {
@@ -1681,6 +1738,11 @@ public partial class MirCodegen {
             nint[] callArgs = new nint[1];
             callArgs[0] = one32;
             this.builder.BuildCall2(fnTy, fnVal, callArgs, "");
+        }
+        if (this.opts.StrictRuntime || this.opts.ArcGuard) {
+            nint btFnTy = 0;
+            nint btFnVal = this.rt.GetCrashInstallBacktrace(out btFnTy);
+            this.builder.BuildCall2(btFnTy, btFnVal, new nint[0], "");
         }
     }
 

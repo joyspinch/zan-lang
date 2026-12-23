@@ -2,119 +2,418 @@ using System;
 
 namespace System.Collections.Generic;
 
-// 唯一项的集合：直接复用单一 Dict<T, int> 底层（SwissTable SIMD 开放寻址 +
-// 按插入序稠密键表 + O(1) 墓碑删除与原地压缩），消除额外并行表双写冗余。
-// 相等性沿用 Dict 的键规则：
-// 1. 值类型（int、long、double、bool、enum）按值比较；
-// 2. string 按内容比较（Dict 的内建哈希/比较即内容感知）；
-// 3. 其他引用类型按身份（同一实例）比较。
-// 可直接 foreach（按插入次序，跳过已移除项）；迭代期间修改集合时，下一次 MoveNext 抛 InvalidOperationException。
+// 唯一项的扁平开放寻址集合：直接内嵌 64 位哈希桶与按插入序稠密键表，
+// 消除外包 Dict<T, int> 的双层堆对象分配、冗余 int 值槽与二次指针解引用。
 public class HashSet<T> : IEnumerable<T> {
-    public Dict<T, int> map;
+    private long[] buckets;
+    private int[] hashes;
+    private T[] keys;
     public int live;
+    private int entryEnd;
+    private int tombstones;
+    private int bucketCap;
+    private int growLimit;
     public int version;
+    private bool mixed;
+    private int maxProbe;
+    private long probeSum;
+
+    public HashSet<T> map {
+        [AlwaysInline]
+        get { return this; }
+    }
 
     [AlwaysInline]
     public HashSet() {
-        this.map = new Dict<T, int>();
+        this.bucketCap = 16;
+        this.growLimit = 11;
+        this.buckets = new long[16];
+        this.hashes = new int[8];
+        this.keys = new T[8];
         this.live = 0;
+        this.entryEnd = 0;
+        this.tombstones = 0;
         this.version = 0;
     }
 
     [AlwaysInline]
     public HashSet(int capacity) {
-        this.map = new Dict<T, int>(capacity);
+        long target = capacity > 0 ? ((long)capacity * 10L) / 7L + 1L : 16L;
+        int c = 16;
+        while ((long)c < target && c < 1073741824) {
+            c = c << 1;
+        }
+        int ec = capacity > 8 ? capacity : 8;
+        this.bucketCap = c;
+        this.growLimit = (int)(((long)c * 7L) / 10L);
+        this.buckets = new long[c];
+        this.hashes = new int[ec];
+        this.keys = new T[ec];
         this.live = 0;
+        this.entryEnd = 0;
+        this.tombstones = 0;
         this.version = 0;
     }
 
-    // 若尚不存在则添加该项；已添加返回 true，
-    // 若已有相等项则返回 false（单次哈希查找，零二次探测）。
+    public void EnumerationModified() {
+        if (ZanCoreRt.EhTryDepth() > 0) {
+            throw new InvalidOperationException("Collection was modified; enumeration operation may not execute");
+        }
+        Console.ErrorWriteLine("runtime error: Collection was modified; enumeration operation may not execute");
+    }
+
+    [AlwaysInline]
+    private bool IdentityHashDegraded(long sum, int n, int disp) {
+        return !this.mixed && (disp > 1024 || (n >= 64 && sum > (long)n * 8L));
+    }
+
+    [AlwaysInline]
+    private int HomeHash(T key) {
+        ulong h = this.mixed ? ZanCoreRt.HashKey<T>(key) : ZanCoreRt.HashKeyFast<T>(key);
+        return (int)(h & 0x7FFFFFFFUL);
+    }
+
+    [NoInline]
+    private int FindBucketProbe(T key, int h, int b, int mask) {
+        int lim = this.maxProbe;
+        for (int step = 1; step <= lim; step = step + 1) {
+            b = (b + 1) & mask;
+            long slot = ZanCoreRt.ArrAt<long>(this.buckets, b);
+            if (slot == 0L) { return -1; }
+            if ((int)(slot >> 32) == h) {
+                int idx = (int)(slot & 0xFFFFFFFFL) - 1;
+                if (ZanCoreRt.ArrAt<T>(this.keys, idx) == key) { return b; }
+            }
+        }
+        return -1;
+    }
+
+    [AlwaysInline]
+    private int FindBucket(T key) {
+        int h = this.HomeHash(key);
+        int mask = this.bucketCap - 1;
+        int b = h & mask;
+        long slot0 = ZanCoreRt.ArrAt<long>(this.buckets, b);
+        if (slot0 == 0L) { return -1; }
+        if ((int)(slot0 >> 32) == h) {
+            int idx0 = (int)(slot0 & 0xFFFFFFFFL) - 1;
+            if (ZanCoreRt.ArrAt<T>(this.keys, idx0) == key) { return b; }
+        }
+        return this.maxProbe > 0 ? this.FindBucketProbe(key, h, b, mask) : -1;
+    }
+
+    [NoInline]
+    private void GrowEntries(int minCap) {
+        long curLen = (long)this.keys.Length;
+        long capL = curLen > 0L ? (curLen >= 65536L ? curLen + (curLen >> 1) : curLen * 2L) : 8L;
+        long minL = (long)minCap;
+        while (capL < minL && capL < 1073741824L) {
+            capL = capL >= 65536L ? capL + (capL >> 1) : capL * 2L;
+        }
+        if (capL < minL) { capL = minL <= 2147483647L ? minL : 2147483647L; }
+        int newCap = (int)capL;
+        int n = this.entryEnd;
+        if (this.hashes.Length <= 0 || !ZanCoreRt.ArrGrowUnique<int>(ref this.hashes, newCap)) {
+            int[] nh = new int[newCap];
+            if (n > 0) { ZanCoreRt.ArrCopy<int>(this.hashes, 0, nh, 0, n); }
+            this.hashes = nh;
+        }
+        if (this.keys.Length <= 0 || !ZanCoreRt.ArrGrowUnique<T>(ref this.keys, newCap)) {
+            T[] nk = new T[newCap];
+            if (n > 0) { ZanCoreRt.ArrCopy<T>(this.keys, 0, nk, 0, n); }
+            this.keys = nk;
+        }
+    }
+
+    [NoInline]
+    private void CompactEntries() {
+        if (this.entryEnd == this.live) { return; }
+        int[] hs = this.hashes;
+        T[] ks = this.keys;
+        int end = this.entryEnd;
+        int w = 0;
+        for (int i = 0; i < end; i = i + 1) {
+            int h = ZanCoreRt.ArrAt<int>(hs, i);
+            if (h < 0) { continue; }
+            if (w != i) {
+                ZanCoreRt.ArrSet<int>(hs, w, h);
+                ZanCoreRt.ArrSet<T>(ks, w, ZanCoreRt.ArrAt<T>(ks, i));
+                ZanCoreRt.ArrSet<int>(hs, i, -1);
+                ZanCoreRt.ArrSet<T>(ks, i, default(T));
+            }
+            w = w + 1;
+        }
+        this.entryEnd = w;
+    }
+
+    [NoInline]
+    private void RebuildBuckets(int newBucketCap, bool rehash) {
+        this.CompactEntries();
+        this.buckets = new long[0];
+        long[] nb = new long[newBucketCap];
+        int[] hs = this.hashes;
+        T[] ks = this.keys;
+        int mask = newBucketCap - 1;
+        int n = this.live;
+        while (true) {
+            int mp = 0;
+            long sum = 0L;
+            bool degraded = false;
+            for (int i = 0; i < n; i = i + 1) {
+                int h = rehash ? this.HomeHash(ZanCoreRt.ArrAt<T>(ks, i)) : ZanCoreRt.ArrAt<int>(hs, i);
+                if (rehash) { ZanCoreRt.ArrSet<int>(hs, i, h); }
+                int b = h & mask;
+                int d = 0;
+                while (ZanCoreRt.ArrAt<long>(nb, b) != 0L) { b = (b + 1) & mask; d = d + 1; }
+                if (this.IdentityHashDegraded(0L, 0, d)) {
+                    degraded = true;
+                    break;
+                }
+                sum = sum + (long)d;
+                ZanCoreRt.ArrSet<long>(nb, b, ((long)h << 32) | (long)(i + 1));
+                if (d > mp) { mp = d; }
+            }
+            if (degraded || this.IdentityHashDegraded(sum, n, 0)) {
+                this.mixed = true;
+                rehash = true;
+                ZanCoreRt.ClearBuckets(nb);
+                continue;
+            }
+            this.buckets = nb;
+            this.probeSum = sum;
+            this.maxProbe = mp;
+            this.bucketCap = newBucketCap;
+            this.growLimit = (int)(((long)newBucketCap * 7L) / 10L);
+            this.tombstones = 0;
+            return;
+        }
+    }
+
+    [NoInline]
+    private bool AddResizeOrGrowSlow(T key, int h, int b, int disp, int firstTomb) {
+        int bCap = this.bucketCap;
+        if (this.live + this.tombstones >= this.growLimit) {
+            bool grow = this.live >= this.growLimit && bCap < 1073741824;
+            if (grow || this.tombstones > 0) {
+                this.RebuildBuckets(grow ? bCap * 2 : bCap, false);
+                return this.Add(key);
+            }
+        }
+        if (this.entryEnd >= this.keys.Length) {
+            if (this.live <= this.keys.Length / 2) {
+                this.RebuildBuckets(bCap, false);
+                return this.Add(key);
+            }
+            this.GrowEntries(this.entryEnd + 1);
+        }
+        if (this.IdentityHashDegraded(this.probeSum + (long)disp, this.live + 1, disp)) {
+            this.mixed = true;
+            this.RebuildBuckets(bCap, true);
+            return this.Add(key);
+        }
+        if (disp > this.maxProbe) { this.maxProbe = disp; }
+        this.probeSum = this.probeSum + (long)disp;
+        int dstB = firstTomb >= 0 ? firstTomb : b;
+        if (firstTomb >= 0) { this.tombstones = this.tombstones - 1; }
+        int idx = this.entryEnd;
+        ZanCoreRt.ArrSet<int>(this.hashes, idx, h);
+        ZanCoreRt.ArrSet<T>(this.keys, idx, key);
+        this.entryEnd = idx + 1;
+        this.live = this.live + 1;
+        ZanCoreRt.ArrSet<long>(this.buckets, dstB, ((long)h << 32) | (long)(idx + 1));
+        this.version = this.version + 1;
+        return true;
+    }
+
+    [NoInline]
+    private bool AddProbe(T key, int h, int b, int mask, long slot0) {
+        int bCap = mask + 1;
+        int firstTomb = slot0 == -1L ? b : -1;
+        int tombStep = 0;
+        for (int step = 1; step < bCap; step = step + 1) {
+            b = (b + 1) & mask;
+            long slot = ZanCoreRt.ArrAt<long>(this.buckets, b);
+            if (slot == 0L) {
+                int disp = firstTomb >= 0 ? tombStep : step;
+                long nextSum = this.probeSum + (long)disp;
+                int nextCnt = this.live + 1;
+                if (this.live + this.tombstones >= this.growLimit ||
+                    this.entryEnd >= this.keys.Length ||
+                    this.IdentityHashDegraded(nextSum, nextCnt, disp)) {
+                    return this.AddResizeOrGrowSlow(key, h, b, disp, firstTomb);
+                }
+                if (disp > this.maxProbe) { this.maxProbe = disp; }
+                this.probeSum = nextSum;
+                int dstB = firstTomb >= 0 ? firstTomb : b;
+                if (firstTomb >= 0) { this.tombstones = this.tombstones - 1; }
+                int idx = this.entryEnd;
+                ZanCoreRt.ArrSet<int>(this.hashes, idx, h);
+                ZanCoreRt.ArrSet<T>(this.keys, idx, key);
+                this.entryEnd = idx + 1;
+                this.live = nextCnt;
+                ZanCoreRt.ArrSet<long>(this.buckets, dstB, ((long)h << 32) | (long)(idx + 1));
+                this.version = this.version + 1;
+                return true;
+            }
+            if ((int)(slot >> 32) == h) {
+                if (ZanCoreRt.ArrAt<T>(this.keys, (int)(slot & 0xFFFFFFFFL) - 1) == key) { return false; }
+            }
+            if (slot == -1L && firstTomb < 0) { firstTomb = b; tombStep = step; }
+        }
+        return false;
+    }
+
     [AlwaysInline]
     public bool Add(T v) {
-        if (!this.map.TryAdd(v, 0)) { return false; }
-        this.live = this.live + 1;
-        this.version = this.version + 1;
-        return true;
+        int h = this.HomeHash(v);
+        int mask = this.bucketCap - 1;
+        int b = h & mask;
+        long slot0 = ZanCoreRt.ArrAt<long>(this.buckets, b);
+        if (slot0 == 0L) {
+            int nextCnt = this.live + 1;
+            int idx = this.entryEnd;
+            if (this.live + this.tombstones < this.growLimit &&
+                idx < this.keys.Length &&
+                (this.mixed || nextCnt < 64 || this.probeSum <= (long)nextCnt * 8L)) {
+                ZanCoreRt.ArrSet<int>(this.hashes, idx, h);
+                ZanCoreRt.ArrSet<T>(this.keys, idx, v);
+                this.entryEnd = idx + 1;
+                this.live = nextCnt;
+                ZanCoreRt.ArrSet<long>(this.buckets, b, ((long)h << 32) | (long)(idx + 1));
+                this.version = this.version + 1;
+                return true;
+            }
+            return this.AddResizeOrGrowSlow(v, h, b, 0, -1);
+        }
+        if ((int)(slot0 >> 32) == h) {
+            if (ZanCoreRt.ArrAt<T>(this.keys, (int)(slot0 & 0xFFFFFFFFL) - 1) == v) { return false; }
+        }
+        return this.AddProbe(v, h, b, mask, slot0);
     }
 
-    // 是否存在相等的项。
     [AlwaysInline]
     public bool Contains(T v) {
-        return this.map.ContainsKey(v);
+        return this.FindBucket(v) >= 0;
     }
 
-    // 移除相等的项（若存在），返回是否实际移除（O(1) 墓碑删除）。
-    [AlwaysInline]
     public bool Remove(T v) {
-        if (!this.map.Remove(v)) { return false; }
+        int b = this.FindBucket(v);
+        if (b < 0) { return false; }
+        int[] hs = this.hashes;
+        int idx = (int)(ZanCoreRt.ArrAt<long>(this.buckets, b) & 0xFFFFFFFFL) - 1;
+        ZanCoreRt.ArrSet<long>(this.buckets, b, -1L);
+        this.tombstones = this.tombstones + 1;
+        ZanCoreRt.ArrSet<int>(hs, idx, -1);
+        ZanCoreRt.ArrSet<T>(this.keys, idx, default(T));
         this.live = this.live - 1;
-        this.version = this.version + 1;
         if (this.live <= 0) {
-            this.live = 0;
-            this.map.Clear();
+            this.Clear();
+            return true;
         }
+        int end = this.entryEnd;
+        while (end > 0 && ZanCoreRt.ArrAt<int>(hs, end - 1) < 0) { end = end - 1; }
+        this.entryEnd = end;
+        if (this.tombstones > this.live && this.entryEnd >= 16) {
+            this.RebuildBuckets(this.bucketCap, false);
+        }
+        this.version = this.version + 1;
         return true;
     }
 
-    // 压实底层墓碑并重建哈希桶。
     public void Compact() {
-        this.map.Compact();
+        if (this.entryEnd != this.live || this.tombstones > 0) {
+            this.RebuildBuckets(this.bucketCap, false);
+        }
         this.version = this.version + 1;
     }
 
-    // 不同项的数量。
     [AlwaysInline]
     public int Count() {
         return this.live;
     }
 
-    // 集合是否为空。
     [AlwaysInline]
     public bool IsEmpty() {
         return this.live == 0;
     }
 
-    // 清空所有项（原地复用底层连续分配容量与索引，零堆垃圾开销）。
     public void Clear() {
-        this.map.Clear();
+        long[] bkts = this.buckets;
+        int[] hs = this.hashes;
+        T[] ks = this.keys;
+        if (this.entryEnd == this.live && this.tombstones == 0 && this.live < this.bucketCap / 64) {
+            for (int i = 0; i < this.live; i = i + 1) {
+                ZanCoreRt.ClearProbeRun(bkts, ZanCoreRt.ArrAt<int>(hs, i));
+            }
+        } else {
+            ZanCoreRt.ClearBuckets(bkts);
+        }
+        if (this.entryEnd > 0) { ZanCoreRt.ArrDrop<T>(ks, 0, this.entryEnd); }
         this.live = 0;
+        this.entryEnd = 0;
+        this.tombstones = 0;
+        this.maxProbe = 0;
+        this.probeSum = 0L;
         this.version = this.version + 1;
     }
 
-    // 全部有效项的快照（按插入次序）。修改快照不影响集合本身。
     public List<T> Keys() {
-        return this.map.Keys;
+        return this.ToList();
     }
 
-    // 全部有效项的列表快照（按插入次序）。
     public List<T> ToList() {
-        return this.map.Keys;
+        List<T> res = new List<T>(this.live > 4 ? this.live : 4);
+        for (int i = 0; i < this.entryEnd; i = i + 1) {
+            if (ZanCoreRt.ArrAt<int>(this.hashes, i) >= 0) {
+                res.Add(ZanCoreRt.ArrAt<T>(this.keys, i));
+            }
+        }
+        return res;
     }
 
-    // 全部有效项的数组快照（按插入次序）。
     public T[] ToArray() {
         int liveCnt = this.live;
         T[] arr = new T[liveCnt];
         if (liveCnt == 0) { return arr; }
-        int raw = -1;
-        for (int i = 0; i < liveCnt; i = i + 1) {
-            raw = this.map.NextLiveIndex(raw);
-            if (raw < 0) { throw new InvalidOperationException("HashSet changed during ToArray"); }
-            arr[i] = this.map.RawKeyAt(raw);
+        int w = 0;
+        for (int i = 0; i < this.entryEnd && w < liveCnt; i = i + 1) {
+            if (ZanCoreRt.ArrAt<int>(this.hashes, i) >= 0) {
+                ZanCoreRt.ArrSet<T>(arr, w, ZanCoreRt.ArrAt<T>(this.keys, i));
+                w = w + 1;
+            }
         }
         return arr;
     }
 
-    // 第 i 个有效项（从 0 开始，按插入次序，稠密时 O(1)，有墓碑时顺序扫描）；越界抛 InvalidOperationException。
     public T ElementAt(int i) {
         if (i < 0 || i >= this.live) {
             throw new InvalidOperationException("HashSet.ElementAt index out of range");
         }
-        return this.map.KeyAt(i);
+        if (this.entryEnd == this.live) {
+            return ZanCoreRt.ArrAt<T>(this.keys, i);
+        }
+        int seen = 0;
+        for (int k = 0; k < this.entryEnd; k = k + 1) {
+            if (ZanCoreRt.ArrAt<int>(this.hashes, k) < 0) { continue; }
+            if (seen == i) { return ZanCoreRt.ArrAt<T>(this.keys, k); }
+            seen = seen + 1;
+        }
+        throw new InvalidOperationException("HashSet.ElementAt index out of range");
     }
 
-    // 创建一个按插入次序遍历有效项的枚举器（foreach 降级入口）。
+    public int NextLiveIndex(int afterRaw) {
+        int start = afterRaw < -1 ? 0 : afterRaw + 1;
+        for (int i = start; i < this.entryEnd; i = i + 1) {
+            if (ZanCoreRt.ArrAt<int>(this.hashes, i) >= 0) { return i; }
+        }
+        return -1;
+    }
+
+    public T RawKeyAt(int rawIdx) {
+        if (rawIdx < 0 || rawIdx >= this.entryEnd) { return default(T); }
+        return ZanCoreRt.ArrAt<T>(this.keys, rawIdx);
+    }
+
     public IEnumerator<T> GetEnumerator() {
         return new HashSetEnumerator<T>(this);
     }

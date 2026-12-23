@@ -8,6 +8,10 @@ using System.Threading;
 namespace ZanCrashRuntime {
 #if WASM32
     static class CrashRt {
+        [Export("zan_crash_install_backtrace")]
+        public static void InstallBacktrace() {
+        }
+
         [Export("zan__crash_install")]
         public static void Install() {
         }
@@ -34,7 +38,7 @@ namespace ZanCrashRuntime {
     struct StatBuf144 { public InlineArray<144, byte> Data; }
     struct SigActionBuf152 { public InlineArray<152, byte> Data; }
     struct StackTBuf24 { public InlineArray<24, byte> Data; }
-    struct DlInfoBuf32 { public InlineArray<32, byte> Data; }
+    struct DlInfoBuf32 { public InlineArray<4, nint> Data; }
 
     static class CrashRt {
         const int STDERR_FILENO = 2;
@@ -151,6 +155,15 @@ namespace ZanCrashRuntime {
 
         [DllImport("crt", EntryPoint = "dladdr")]
         static extern int PosixDladdr(nint addr, nint info);
+
+        [DllImport("crt", EntryPoint = "_Unwind_Backtrace")]
+        static extern int PosixUnwindBacktrace(nint traceFn, nint arg);
+
+        [DllImport("crt", EntryPoint = "_Unwind_GetIP")]
+        static extern ulong PosixUnwindGetIP(nint ctx);
+
+        [DllImport("crt", EntryPoint = "zan_core_set_backtrace_hook")]
+        static extern void CoreSetBacktraceHook(nint fn);
 
         [DllImport("crt", EntryPoint = "pthread_self")]
         static extern ulong PosixPthreadSelf();
@@ -385,16 +398,16 @@ namespace ZanCrashRuntime {
 
         // Async-signal-safe frame writer by default (raw PC hex only).
         // Set ZAN_CRASH_SYMBOLIZE=1 to opt into dladdr() symbolization when debugging.
-        static void WriteFrame(int fd, nint pc) {
+        static void WriteFrameEx(int fd, nint pc, bool symbolize) {
             WrStr(fd, (nint)("  # "));
-            if (s_symbolize != 0) {
+            if (symbolize) {
                 DlInfoBuf32 di = new DlInfoBuf32();
                 nint diP = NativeMemory.AddressOf(ref di);
                 CMemset(diP, 0, 32UL);
                 if (PosixDladdr(pc, diP) != 0) {
-                    nint fname = NativeMemory.AsRef<nint>(diP);
-                    nint fbase = NativeMemory.AsRef<nint>((nint)((ulong)diP + 8UL));
-                    nint sname = NativeMemory.AsRef<nint>((nint)((ulong)diP + 16UL));
+                    nint fname = NativeMemory.At<nint>(diP, 0);
+                    nint fbase = NativeMemory.At<nint>(diP, 1);
+                    nint sname = NativeMemory.At<nint>(diP, 2);
                     if (fname != (nint)0) {
                         WrStr(fd, fname);
                         WrStr(fd, (nint)("+0x"));
@@ -411,6 +424,48 @@ namespace ZanCrashRuntime {
             }
             WrHex(fd, (ulong)pc, true);
             WrStr(fd, (nint)("\n"));
+        }
+
+        static void WriteFrame(int fd, nint pc) {
+            WriteFrameEx(fd, pc, s_symbolize != 0);
+        }
+
+        [UnmanagedCallersOnly]
+        static int UnwindStepCallback(nint ctx, nint arg) {
+            ulong ip = PosixUnwindGetIP(ctx);
+            if (ip == 0UL) return 5;
+            int skip = (int)NativeMemory.At<nint>(arg, 3);
+            if (skip > 0) {
+                NativeMemory.At<nint>(arg, 3) = (nint)(skip - 1);
+                return 0;
+            }
+            int count = (int)NativeMemory.At<nint>(arg, 1);
+            int max = (int)NativeMemory.At<nint>(arg, 2);
+            if (count >= max) return 5;
+            nint frames = NativeMemory.At<nint>(arg, 0);
+            NativeMemory.At<nint>(frames, count) = (nint)(ip > 1UL ? (ip - 1UL) : ip);
+            NativeMemory.At<nint>(arg, 1) = (nint)(count + 1);
+            return 0;
+        }
+
+        [UnmanagedCallersOnly]
+        static void DumpLiveBacktraceStderr(int skipFrames) {
+            InlineArray<32, nint> frames = new InlineArray<32, nint>();
+            InlineArray<4, nint> st = new InlineArray<4, nint>();
+            nint stP = NativeMemory.AddressOf(ref st);
+            nint framesP = NativeMemory.AddressOf(ref frames);
+            NativeMemory.At<nint>(stP, 0) = framesP;
+            NativeMemory.At<nint>(stP, 1) = (nint)0;
+            NativeMemory.At<nint>(stP, 2) = (nint)32;
+            NativeMemory.At<nint>(stP, 3) = (nint)(skipFrames > 0 ? skipFrames : 1);
+            PosixUnwindBacktrace(NativeMemory.FunctionPointer(UnwindStepCallback), stP);
+            int count = (int)NativeMemory.At<nint>(stP, 1);
+            if (count <= 0) return;
+            int fd = s_errFd >= 0 ? s_errFd : STDERR_FILENO;
+            WrStr(fd, (nint)("  backtrace:\n"));
+            for (int i = 0; i < count; i++) {
+                WriteFrameEx(fd, NativeMemory.At<nint>(framesP, i), true);
+            }
         }
 
         // Async-signal-safe frame-pointer backtrace collector from ucontext_t across all POSIX targets.
@@ -820,13 +875,20 @@ namespace ZanCrashRuntime {
             PosixRaise(sig);
         }
 
+        [Export("zan_crash_install_backtrace")]
+        public static void InstallBacktrace() {
+            CoreSetBacktraceHook(NativeMemory.FunctionPointer(DumpLiveBacktraceStderr));
+        }
+
         [ModuleInitializer]
         static void AutoInstall() {
+            CoreSetBacktraceHook(NativeMemory.FunctionPointer(DumpLiveBacktraceStderr));
             Install();
         }
 
         [Export("zan__crash_install")]
         public static void Install() {
+            CoreSetBacktraceHook(NativeMemory.FunctionPointer(DumpLiveBacktraceStderr));
             int st = Atomic.Load(ref s_installed, MemoryOrder.Acquire);
             if (st == 2) return;
             if (st != 0 || !Atomic.CompareExchangeBool(ref s_installed, 0, 1, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {

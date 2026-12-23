@@ -1,0 +1,689 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+internal class MirQueryJoinIndex {
+    public int TypeId;
+    public int Local;
+    public int AddSym;
+    public int FirstSym;
+    public int NextSym;
+    public int KeyTypeId;
+    public bool NextTakesKey;
+}
+
+public partial class MirLowerer {
+    // Only range variables and their direct instance fields can be read once per row.
+    // Getters, calls, captured values and conversions keep the original evaluation order.
+    private int QueryKeyRange(int exprId) {
+        AstNode expr = this.Arena.GetNode(exprId);
+        if (expr.Kind == AstKind.MemberAccess && expr.Op != TokenKind.QuestionDot && expr.A >= 0) {
+            int field = this.Sema.GetNodeSymbol(exprId);
+            if (field <= 0) { return 0; }
+            Symbol member = this.Sema.Symbols.GetSymbol(field);
+            if (member.Kind != SymbolKind.Field || member.IsStatic()) { return 0; }
+            exprId = expr.A;
+        }
+        if (this.Arena.GetNode(exprId).Kind != AstKind.Ident) { return 0; }
+        return this.Sema.GetNodeSymbol(exprId);
+    }
+
+    private bool QueryClassifyHashJoinKey(int cmpKeyTy, out bool isStrKey) {
+        isStrKey = false;
+        if (cmpKeyTy <= 0 || this.Sema.Types.IsError(cmpKeyTy)) { return false; }
+        int u = this.Sema.Types.UnwrapRef(cmpKeyTy);
+        SemaType kt = this.Sema.Types.GetType(u);
+        if (kt.Kind == TypeKind.String) {
+            isStrKey = true;
+            return true;
+        }
+        if (kt.Kind == TypeKind.I8 || kt.Kind == TypeKind.U8 ||
+            kt.Kind == TypeKind.I16 || kt.Kind == TypeKind.U16 ||
+            kt.Kind == TypeKind.I32 || kt.Kind == TypeKind.U32 ||
+            kt.Kind == TypeKind.I64 || kt.Kind == TypeKind.U64 ||
+            kt.Kind == TypeKind.NInt || kt.Kind == TypeKind.NUInt ||
+            kt.Kind == TypeKind.Char || kt.Kind == TypeKind.Bool ||
+            kt.Kind == TypeKind.Enum) {
+            return true;
+        }
+        return false;
+    }
+
+    private int QueryCoerceJoinIndexKey64(int valLoc, int srcKeyTy, SourceSpan sp) {
+        int i64 = this.Sema.Types.TypeI64;
+        int u64 = this.Sema.Types.TypeU64;
+        int u = this.Sema.Types.UnwrapRef(srcKeyTy);
+        if (u == i64) { return valLoc; }
+        SemaType kt = this.Sema.Types.GetType(u);
+        if (kt.Kind == TypeKind.U8 || kt.Kind == TypeKind.U16 || kt.Kind == TypeKind.U32 ||
+            kt.Kind == TypeKind.U64 || kt.Kind == TypeKind.NUInt ||
+            kt.Kind == TypeKind.Char || kt.Kind == TypeKind.Bool) {
+            int zLoc = valLoc;
+            if (u != u64) {
+                zLoc = this.AllocTemp(u64, sp);
+                this.Emit(MirInst.MakeCast(zLoc, u64, valLoc, sp));
+            }
+            int iLoc = this.AllocTemp(i64, sp);
+            this.Emit(MirInst.MakeCast(iLoc, i64, zLoc, sp));
+            return iLoc;
+        }
+        int sLoc = this.AllocTemp(i64, sp);
+        this.Emit(MirInst.MakeCast(sLoc, i64, valLoc, sp));
+        return sLoc;
+    }
+
+    private MirQueryJoinIndex QueryTryNativeJoinIndex(int cmpKeyTy, int innerLen, SourceSpan sp) {
+        bool isStrKey = false;
+        if (!this.QueryClassifyHashJoinKey(cmpKeyTy, out isStrKey) || this.Interner == null) {
+            return null;
+        }
+        string clsName = isStrKey ? "System.ZanJoinIndexStr" : "System.ZanJoinIndex64";
+        int owner = this.Sema.Symbols.LookupFullName(this.Interner.Intern(clsName));
+        if (owner <= 0) { return null; }
+        Symbol def = this.Sema.Symbols.GetSymbol(owner);
+        if (def.Kind != SymbolKind.Class) { return null; }
+        List<int> ctorArgs = new List<int>();
+        ctorArgs.Add(this.Sema.Types.TypeI32);
+        int ctor = this.Sema.Symbols.ResolveCtorOverload(owner, ctorArgs, this.Sema.Types);
+        int addSym = this.FindMethodByNameAndArity(owner, "Add", 2);
+        int firstSym = this.FindMethodByNameAndArity(owner, "First", 1);
+        int nextSym = this.FindMethodByNameAndArity(owner, "Next", 2);
+        if (ctor <= 0 || addSym <= 0 || firstSym <= 0 || nextSym <= 0) { return null; }
+
+        int idxType = def.TypeId;
+        int idxLoc = this.AllocTemp(idxType, sp);
+        this.Emit(MirInst.MakeNewObj(idxLoc, idxType, owner, sp));
+        List<int> cArgs = new List<int>();
+        cArgs.Add(idxLoc);
+        cArgs.Add(innerLen);
+        this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, ctor, cArgs, false, false, -1, sp);
+        this.TrackOwnedTemp(idxLoc);
+
+        MirQueryJoinIndex index = new MirQueryJoinIndex();
+        index.TypeId = idxType;
+        index.Local = idxLoc;
+        index.AddSym = addSym;
+        index.FirstSym = firstSym;
+        index.NextSym = nextSym;
+        index.KeyTypeId = isStrKey ? this.Sema.Types.TypeString : this.Sema.Types.TypeI64;
+        index.NextTakesKey = true;
+        return index;
+    }
+
+    private MirQueryJoinIndex QueryTryJoinIndex(AstNode clause, List<int> colSyms, int joinSym,
+                                               int outerTy, int innerTy, int cmpKeyTy, int innerLen) {
+        if (joinSym <= 0) { return null; }
+        int outerSym = this.QueryKeyRange(clause.B);
+        if (outerSym <= 0 || !colSyms.Contains(outerSym) || this.QueryKeyRange(clause.C) != joinSym) {
+            return null;
+        }
+        return this.QueryTryNativeJoinIndex(cmpKeyTy, innerLen, clause.Span);
+    }
+
+    private void QueryIndexAddCall(MirQueryJoinIndex index, int keyLoc, int posLoc, SourceSpan sp) {
+        List<int> args = new List<int>();
+        args.Add(index.Local);
+        args.Add(keyLoc);
+        args.Add(posLoc);
+        this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, index.AddSym, args, false, false, -1, sp);
+    }
+
+    private void QueryIndexFirstCall(MirQueryJoinIndex index, int keyLoc, int dstLoc, SourceSpan sp) {
+        List<int> args = new List<int>();
+        args.Add(index.Local);
+        args.Add(keyLoc);
+        this.EmitCallOrInvoke(dstLoc, this.Sema.Types.TypeI32, index.FirstSym, args, false, false, -1, sp);
+    }
+
+    private void QueryIndexNextCall(MirQueryJoinIndex index, int keyLoc, int posLoc, int dstLoc, SourceSpan sp) {
+        List<int> args = new List<int>();
+        args.Add(index.Local);
+        if (index.NextTakesKey) { args.Add(keyLoc); }
+        args.Add(posLoc);
+        this.EmitCallOrInvoke(dstLoc, this.Sema.Types.TypeI32, index.NextSym, args, false, false, -1, sp);
+    }
+
+    // Entered after evaluating the first outer key. An empty outer never touches an inner field.
+    private void QueryBuildJoinIndex(MirQueryJoinIndex index, int listSym, AstNode clause, int joinSym,
+                                     int outerPos, int innerList, int innerListTy, int elemTy, int innerLen,
+                                     int innerKeyTy, int cmpKeyTy) {
+        SourceSpan sp = clause.Span;
+        int pos = this.AllocTemp(this.Sema.Types.TypeI32, sp);
+        this.Emit(MirInst.MakeConstInt(pos, this.Sema.Types.TypeI32, 0L, sp));
+        int first = this.AllocTemp(this.Sema.Types.TypeBool, sp);
+        this.Emit(MirInst.MakeCmp(first, this.Sema.Types.TypeBool, TokenKind.EqEq, outerPos, pos, MirInstFlags.None(), sp));
+        int cond = this.curFunc.AddBlock();
+        int body = this.curFunc.AddBlock();
+        int done = this.curFunc.AddBlock();
+        this.Terminate(MirTerm.MakeBranch(first, cond, done, sp));
+        this.SwitchToBlock(cond);
+        int more = this.AllocTemp(this.Sema.Types.TypeBool, sp);
+        this.Emit(MirInst.MakeCmp(more, this.Sema.Types.TypeBool, TokenKind.Less, pos, innerLen, MirInstFlags.None(), sp));
+        this.Terminate(MirTerm.MakeBranch(more, body, done, sp));
+        this.SwitchToBlock(body);
+        List<int> saved = this.SaveStmtTemps();
+        int row = this.QueryListGet(listSym, innerList, innerListTy, elemTy, pos, sp);
+        int rawKey = this.QueryInnerKey(clause, joinSym, row, innerKeyTy, cmpKeyTy);
+        int idxKey = index.KeyTypeId == this.Sema.Types.TypeString
+            ? rawKey
+            : this.QueryCoerceJoinIndexKey64(rawKey, cmpKeyTy, sp);
+        this.QueryIndexAddCall(index, idxKey, pos, sp);
+        this.RestoreStmtTemps(saved, sp);
+        this.QueryEmitIncGoto(pos, cond, sp);
+        this.SwitchToBlock(done);
+    }
+
+    private int QueryInnerKey(AstNode clauseN, int joinSym, int inVal, int innerKeyTy, int cmpKeyTy) {
+        int prevJSym = -1;
+        bool hadJSym = joinSym > 0 && this.symToLocal.TryGetValue(joinSym, out prevJSym);
+        if (joinSym > 0) { this.symToLocal[joinSym] = inVal; }
+        int prevJName = -1;
+        bool hadJName = clauseN.NameId > 0 && this.curExtraNameLocals.TryGetValue(clauseN.NameId, out prevJName);
+        if (clauseN.NameId > 0) { this.curExtraNameLocals[clauseN.NameId] = inVal; }
+
+        int ikVal = this.LowerExpr(clauseN.C);
+        if (cmpKeyTy > 0 && innerKeyTy != cmpKeyTy) {
+            int cIk = this.AllocTemp(cmpKeyTy, clauseN.Span);
+            this.Emit(MirInst.MakeCast(cIk, cmpKeyTy, ikVal, clauseN.Span));
+            ikVal = cIk;
+        }
+        if (joinSym > 0) {
+            if (hadJSym) { this.symToLocal[joinSym] = prevJSym; }
+            else { this.symToLocal.Remove(joinSym); }
+        }
+        if (clauseN.NameId > 0) {
+            if (hadJName) { this.curExtraNameLocals[clauseN.NameId] = prevJName; }
+            else { this.curExtraNameLocals.Remove(clauseN.NameId); }
+        }
+        return ikVal;
+    }
+
+    private void QueryLowerJoinClause(
+        int listSymId, int clauseId, AstNode clauseN,
+        List<int> colSyms, List<int> colNames, List<int> colTypes, List<int> colLists, List<int> colListTypes
+    ) {
+        int innerElemType = 0;
+        int innerListType = 0;
+        int innerList = this.QueryMaterializeSource(listSymId, clauseN.A, clauseN.Span, out innerElemType, out innerListType);
+        int innerLen = this.QueryListCount(listSymId, innerList, innerListType, clauseN.Span);
+        int outerLen = this.QueryListCount(listSymId, colLists[0], colListTypes[0], clauseN.Span);
+        int joinSym = this.Sema.GetNodeSymbol(clauseId);
+        int outerKeyTy = this.Sema.Types.UnwrapRef(this.SubstType(this.GetNodeTypeSubst(clauseN.B)));
+        int innerKeyTy = this.Sema.Types.UnwrapRef(this.SubstType(this.GetNodeTypeSubst(clauseN.C)));
+        int cmpKeyTy = outerKeyTy;
+        if (outerKeyTy != innerKeyTy && this.Sema.Types.IsNumeric(outerKeyTy) && this.Sema.Types.IsNumeric(innerKeyTy)) {
+            cmpKeyTy = this.Sema.Types.CommonNumericType(outerKeyTy, innerKeyTy);
+        }
+
+        MirQueryJoinIndex index = this.QueryTryJoinIndex(clauseN, colSyms, joinSym, outerKeyTy, innerKeyTy, cmpKeyTy, innerLen);
+        bool isGroupJoin = clauseN.D >= 0;
+        int nCols = colLists.Count;
+        List<int> newLists = new List<int>();
+        List<int> newListTypes = new List<int>();
+        if (!isGroupJoin) {
+            for (int c = 0; c < nCols; c = c + 1) {
+                int lt = 0;
+                newLists.Add(this.QueryNewList(listSymId, colTypes[c], clauseN.Span, out lt));
+                newListTypes.Add(lt);
+            }
+        }
+        int extraElemType = isGroupJoin ? innerListType : innerElemType;
+        int extraListType = 0;
+        int extraList = this.QueryNewList(listSymId, extraElemType, clauseN.Span, out extraListType);
+
+        int iLoc = this.AllocTemp(this.Sema.Types.TypeI32, clauseN.Span);
+        this.Emit(MirInst.MakeConstInt(iLoc, this.Sema.Types.TypeI32, 0L, clauseN.Span));
+        int oCond = this.curFunc.AddBlock();
+        int oBody = this.curFunc.AddBlock();
+        int oExit = this.curFunc.AddBlock();
+        this.Terminate(MirTerm.MakeGoto(oCond, clauseN.Span));
+
+        this.SwitchToBlock(oCond);
+        int oCmp = this.AllocTemp(this.Sema.Types.TypeBool, clauseN.Span);
+        this.Emit(MirInst.MakeCmp(oCmp, this.Sema.Types.TypeBool, TokenKind.Less, iLoc, outerLen, MirInstFlags.None(), clauseN.Span));
+        this.Terminate(MirTerm.MakeBranch(oCmp, oBody, oExit, clauseN.Span));
+
+        this.SwitchToBlock(oBody);
+        List<int> savedOuter = this.SaveStmtTemps();
+        List<int> rowVals = new List<int>();
+        List<bool> hadS = new List<bool>();
+        List<int> prevS = new List<int>();
+        List<bool> hadN = new List<bool>();
+        List<int> prevN = new List<int>();
+        this.QueryBindRow(listSymId, colSyms, colNames, colTypes, colLists, colListTypes, iLoc, clauseN.Span, rowVals, hadS, prevS, hadN, prevN);
+        int okVal = this.LowerExpr(clauseN.B);
+        if (cmpKeyTy > 0 && outerKeyTy != cmpKeyTy) {
+            int cOk = this.AllocTemp(cmpKeyTy, clauseN.Span);
+            this.Emit(MirInst.MakeCast(cOk, cmpKeyTy, okVal, clauseN.Span));
+            okVal = cOk;
+        }
+        this.QueryUnbindRow(colSyms, colNames, hadS, prevS, hadN, prevN);
+
+        int bucketLoc = -1;
+        int bucketListTy = 0;
+        if (isGroupJoin) {
+            bucketLoc = this.QueryNewList(listSymId, innerElemType, clauseN.Span, out bucketListTy);
+        }
+
+        int jLoc = this.AllocTemp(this.Sema.Types.TypeI32, clauseN.Span);
+        int idxOkVal = okVal;
+        if (index != null) {
+            this.QueryBuildJoinIndex(index, listSymId, clauseN, joinSym, iLoc, innerList, innerListType, innerElemType, innerLen, innerKeyTy, cmpKeyTy);
+            idxOkVal = index.KeyTypeId == this.Sema.Types.TypeString
+                ? okVal
+                : this.QueryCoerceJoinIndexKey64(okVal, cmpKeyTy, clauseN.Span);
+            this.QueryIndexFirstCall(index, idxOkVal, jLoc, clauseN.Span);
+        } else {
+            this.Emit(MirInst.MakeConstInt(jLoc, this.Sema.Types.TypeI32, 0L, clauseN.Span));
+        }
+        int jCond = this.curFunc.AddBlock();
+        int jBody = this.curFunc.AddBlock();
+        int jMatch = index == null ? this.curFunc.AddBlock() : -1;
+        int jStep = this.curFunc.AddBlock();
+        int jExit = this.curFunc.AddBlock();
+        this.Terminate(MirTerm.MakeGoto(jCond, clauseN.Span));
+
+        this.SwitchToBlock(jCond);
+        int jCmp = this.AllocTemp(this.Sema.Types.TypeBool, clauseN.Span);
+        this.Emit(MirInst.MakeCmp(jCmp, this.Sema.Types.TypeBool, TokenKind.Less, jLoc, innerLen, MirInstFlags.None(), clauseN.Span));
+        this.Terminate(MirTerm.MakeBranch(jCmp, jBody, jExit, clauseN.Span));
+
+        this.SwitchToBlock(jBody);
+        List<int> savedInner = this.SaveStmtTemps();
+        int inVal = this.QueryListGet(listSymId, innerList, innerListType, innerElemType, jLoc, clauseN.Span);
+        if (index == null) {
+            int ikVal = this.QueryInnerKey(clauseN, joinSym, inVal, innerKeyTy, cmpKeyTy);
+            int eqLoc = this.AllocTemp(this.Sema.Types.TypeBool, clauseN.Span);
+            this.Emit(MirInst.MakeCmp(eqLoc, this.Sema.Types.TypeBool, TokenKind.EqEq, okVal, ikVal, MirInstFlags.None(), clauseN.Span));
+            this.Terminate(MirTerm.MakeBranch(eqLoc, jMatch, jStep, clauseN.Span));
+            this.SwitchToBlock(jMatch);
+        }
+
+        if (isGroupJoin) {
+            this.QueryListAdd(listSymId, bucketLoc, bucketListTy, inVal, clauseN.Span);
+        } else {
+            for (int c = 0; c < nCols; c = c + 1) {
+                this.QueryListAdd(listSymId, newLists[c], newListTypes[c], rowVals[c], clauseN.Span);
+            }
+            this.QueryListAdd(listSymId, extraList, extraListType, inVal, clauseN.Span);
+        }
+        this.Terminate(MirTerm.MakeGoto(jStep, clauseN.Span));
+
+        this.SwitchToBlock(jStep);
+        this.RestoreStmtTemps(savedInner, clauseN.Span);
+        if (index != null) {
+            int next = this.AllocTemp(this.Sema.Types.TypeI32, clauseN.Span);
+            this.QueryIndexNextCall(index, idxOkVal, jLoc, next, clauseN.Span);
+            this.Emit(MirInst.MakeCopy(jLoc, this.Sema.Types.TypeI32, next, clauseN.Span));
+            this.Terminate(MirTerm.MakeGoto(jCond, clauseN.Span));
+        } else {
+            this.QueryEmitIncGoto(jLoc, jCond, clauseN.Span);
+        }
+
+        this.SwitchToBlock(jExit);
+        if (isGroupJoin) {
+            this.QueryListAdd(listSymId, extraList, extraListType, bucketLoc, clauseN.Span);
+        }
+        this.RestoreStmtTemps(savedOuter, clauseN.Span);
+        this.QueryEmitIncGoto(iLoc, oCond, clauseN.Span);
+
+        this.SwitchToBlock(oExit);
+        if (isGroupJoin) {
+            AstNode intoN = this.Arena.GetNode(clauseN.D);
+            colSyms.Add(this.Sema.GetNodeSymbol(clauseN.D));
+            colNames.Add(intoN.NameId);
+            colTypes.Add(innerListType);
+            colLists.Add(extraList);
+            colListTypes.Add(extraListType);
+        } else {
+            for (int c = 0; c < nCols; c = c + 1) {
+                colLists[c] = newLists[c];
+                colListTypes[c] = newListTypes[c];
+            }
+            colSyms.Add(joinSym);
+            colNames.Add(clauseN.NameId);
+            colTypes.Add(innerElemType);
+            colLists.Add(extraList);
+            colListTypes.Add(extraListType);
+        }
+    }
+
+    // Zero-List<T> O(N+M) hash-join streaming for:
+    //   `foreach (var v in from a in outer [where/let]* join b in inner on a.K equals b.K [where/let]* select proj)`
+    private bool TryLowerForeachJoinStreamingQuery(int foreachNodeId, int queryNodeId, int listSymId) {
+        if (this.InGctxContext() || this.Interner == null) { return false; }
+        AstNode fn = this.Arena.GetNode(foreachNodeId);
+        AstNode qn = this.Arena.GetNode(queryNodeId);
+        if (qn.A < 0 || qn.ListLen < 2 || fn.C < 0) { return false; }
+
+        int joinClauseIdx = -1;
+        int joinClauseId = -1;
+        int projExprId = -1;
+        SourceSpan projSpan = qn.Span;
+        for (int i = 0; i < qn.ListLen; i = i + 1) {
+            int cid = this.Arena.GetChild(queryNodeId, i);
+            AstNode c = this.Arena.GetNode(cid);
+            bool isLast = i == qn.ListLen - 1;
+            if (c.Kind != AstKind.QueryClause) {
+                if (isLast) { projExprId = cid; projSpan = c.Span; continue; }
+                return false;
+            }
+            if (isLast) {
+                if (c.Flags != 6 || c.NameId > 0 || c.A < 0) { return false; }
+                projExprId = c.A;
+                projSpan = c.Span;
+            } else if (c.Flags == 4) {
+                if (joinClauseIdx >= 0 || c.D >= 0 || c.A < 0 || c.B < 0 || c.C < 0) { return false; }
+                joinClauseIdx = i;
+                joinClauseId = cid;
+            } else if (c.Flags == 1) {
+                if (c.A < 0) { return false; }
+            } else {
+                return false;
+            }
+        }
+        if (joinClauseIdx < 0 || projExprId < 0) { return false; }
+
+        AstNode jn = this.Arena.GetNode(joinClauseId);
+        int outerSym = this.Sema.GetNodeSymbol(queryNodeId);
+        int joinSym = this.Sema.GetNodeSymbol(joinClauseId);
+        if (outerSym <= 0 || joinSym <= 0) { return false; }
+        if (this.QueryKeyRange(jn.B) != outerSym || this.QueryKeyRange(jn.C) != joinSym) { return false; }
+
+        int outerKeyTy = this.Sema.Types.UnwrapRef(this.SubstType(this.GetNodeTypeSubst(jn.B)));
+        int innerKeyTy = this.Sema.Types.UnwrapRef(this.SubstType(this.GetNodeTypeSubst(jn.C)));
+        int cmpKeyTy = outerKeyTy;
+        if (outerKeyTy != innerKeyTy && this.Sema.Types.IsNumeric(outerKeyTy) && this.Sema.Types.IsNumeric(innerKeyTy)) {
+            cmpKeyTy = this.Sema.Types.CommonNumericType(outerKeyTy, innerKeyTy);
+        }
+        bool isStrKey = false;
+        if (!this.QueryClassifyHashJoinKey(cmpKeyTy, out isStrKey)) { return false; }
+
+        int rawItemsSym = this.Sema.Symbols.LookupMember(listSymId, this.Interner.Intern("items"));
+        int rawCountSym = this.Sema.Symbols.LookupMember(listSymId, this.Interner.Intern("count"));
+        if (rawItemsSym <= 0 || rawCountSym <= 0 ||
+            this.Sema.Symbols.GetSymbol(rawItemsSym).Kind != SymbolKind.Field ||
+            this.Sema.Symbols.GetSymbol(rawCountSym).Kind != SymbolKind.Field) {
+            return false;
+        }
+
+        int outerType = 0; int outerElemType = 0; int outerItemsType = 0; bool outerIsArr = false;
+        int innerType = 0; int innerElemType = 0; int innerItemsType = 0; bool innerIsArr = false;
+        if (!this.TryClassifyArrayOrListQuerySource(qn.A, listSymId, rawItemsSym, out outerType, out outerElemType, out outerItemsType, out outerIsArr) ||
+            !this.TryClassifyArrayOrListQuerySource(jn.A, listSymId, rawItemsSym, out innerType, out innerElemType, out innerItemsType, out innerIsArr)) {
+            return false;
+        }
+
+        if (this.AstMayMutateQuerySource(jn.A, 2) || this.AstMayMutateQuerySource(jn.B, 2) ||
+            this.AstMayMutateQuerySource(jn.C, 2) || this.AstMayMutateQuerySource(projExprId, 2) ||
+            this.AstMayMutateQuerySource(fn.C, 2)) {
+            return false;
+        }
+        for (int i = 0; i < qn.ListLen - 1; i = i + 1) {
+            if (i == joinClauseIdx) { continue; }
+            AstNode wc = this.Arena.GetNode(this.Arena.GetChild(queryNodeId, i));
+            if (this.AstMayMutateQuerySource(wc.A, 2)) { return false; }
+        }
+
+        SourceSpan sp = fn.Span;
+        int i32 = this.Sema.Types.TypeI32;
+        int boolT = this.Sema.Types.TypeBool;
+
+        // Evaluate outer then inner once; hold both in the enclosing foreach scope.
+        int outerExprLoc = this.LowerExpr(qn.A);
+        int outerLocal = this.AllocTemp(outerType, sp);
+        this.Emit(MirInst.MakeCopy(outerLocal, outerType, outerExprLoc, sp));
+        if (this.NeedsArcType(outerType)) {
+            this.Emit(MirInst.MakeArcOp(MirOp.Retain, outerLocal, outerType, sp));
+            this.RegisterArcLocal(outerLocal);
+        }
+        int innerExprLoc = this.LowerExpr(jn.A);
+        int innerLocal = this.AllocTemp(innerType, sp);
+        this.Emit(MirInst.MakeCopy(innerLocal, innerType, innerExprLoc, sp));
+        if (this.NeedsArcType(innerType)) {
+            this.Emit(MirInst.MakeArcOp(MirOp.Retain, innerLocal, innerType, sp));
+            this.RegisterArcLocal(innerLocal);
+        }
+        this.FlushStmtTemps(sp);
+
+        int startBB = this.curFunc.AddBlock();
+        int exitBB = this.curFunc.AddBlock();
+        int oNonNull = this.EmitIsNonNullCheck(outerLocal, outerType, sp);
+        int checkInBB = this.curFunc.AddBlock();
+        this.Terminate(MirTerm.MakeBranch(oNonNull, checkInBB, exitBB, sp));
+        this.SwitchToBlock(checkInBB);
+        int iNonNull = this.EmitIsNonNullCheck(innerLocal, innerType, sp);
+        this.Terminate(MirTerm.MakeBranch(iNonNull, startBB, exitBB, sp));
+
+        this.SwitchToBlock(startBB);
+        int outerArr = outerLocal;
+        int outerLen = -1;
+        if (outerIsArr) {
+            outerLen = this.AllocTemp(i32, sp);
+            this.Emit(MirInst.MakeGetField(outerLen, i32, outerLocal, 0, -1, MirInstFlags.ArrayLength(), sp));
+        } else {
+            int oRawCnt = this.EmitListField(outerLocal, outerType, rawCountSym, i32, sp);
+            int oLoaded = this.EmitListField(outerLocal, outerType, rawItemsSym, outerItemsType, sp);
+            outerArr = this.AllocTemp(outerItemsType, sp);
+            this.Emit(MirInst.MakeCopy(outerArr, outerItemsType, oLoaded, sp));
+            if (this.NeedsArcType(outerItemsType)) {
+                this.Emit(MirInst.MakeArcOp(MirOp.Retain, outerArr, outerItemsType, sp));
+                this.RegisterArcLocal(outerArr);
+            }
+            outerLen = this.EmitClampedListItemsLimit(oRawCnt, outerArr, outerItemsType, sp);
+        }
+
+        int innerArr = innerLocal;
+        int innerLen = -1;
+        if (innerIsArr) {
+            innerLen = this.AllocTemp(i32, sp);
+            this.Emit(MirInst.MakeGetField(innerLen, i32, innerLocal, 0, -1, MirInstFlags.ArrayLength(), sp));
+        } else {
+            int iRawCnt = this.EmitListField(innerLocal, innerType, rawCountSym, i32, sp);
+            int iLoaded = this.EmitListField(innerLocal, innerType, rawItemsSym, innerItemsType, sp);
+            innerArr = this.AllocTemp(innerItemsType, sp);
+            this.Emit(MirInst.MakeCopy(innerArr, innerItemsType, iLoaded, sp));
+            if (this.NeedsArcType(innerItemsType)) {
+                this.Emit(MirInst.MakeArcOp(MirOp.Retain, innerArr, innerItemsType, sp));
+                this.RegisterArcLocal(innerArr);
+            }
+            innerLen = this.EmitClampedListItemsLimit(iRawCnt, innerArr, innerItemsType, sp);
+        }
+
+        int zeroLoc = this.AllocTemp(i32, sp);
+        this.Emit(MirInst.MakeConstInt(zeroLoc, i32, 0L, sp));
+        int oPosCmp = this.AllocTemp(boolT, sp);
+        this.Emit(MirInst.MakeCmp(oPosCmp, boolT, TokenKind.Greater, outerLen, zeroLoc, MirInstFlags.None(), sp));
+        int checkInLenBB = this.curFunc.AddBlock();
+        this.Terminate(MirTerm.MakeBranch(oPosCmp, checkInLenBB, exitBB, sp));
+        this.SwitchToBlock(checkInLenBB);
+        int iPosCmp = this.AllocTemp(boolT, sp);
+        this.Emit(MirInst.MakeCmp(iPosCmp, boolT, TokenKind.Greater, innerLen, zeroLoc, MirInstFlags.None(), sp));
+        int initIdxBB = this.curFunc.AddBlock();
+        this.Terminate(MirTerm.MakeBranch(iPosCmp, initIdxBB, exitBB, sp));
+
+        this.SwitchToBlock(initIdxBB);
+        MirQueryJoinIndex index = this.QueryTryNativeJoinIndex(cmpKeyTy, innerLen, jn.Span);
+        if (index == null) { return false; }
+        // Keep index alive for the entire outer/inner streaming loop, not just the init statement.
+        this.Emit(MirInst.MakeArcOp(MirOp.Retain, index.Local, index.TypeId, sp));
+        this.RegisterArcLocal(index.Local);
+        this.FlushStmtTemps(sp);
+
+        int builtLoc = this.AllocTemp(boolT, sp);
+        this.Emit(MirInst.MakeConstBool(builtLoc, boolT, false, sp));
+        int oIdx = this.AllocTemp(i32, sp);
+        this.Emit(MirInst.MakeConstInt(oIdx, i32, 0L, sp));
+
+        int oCondBB = this.curFunc.AddBlock();
+        int oBodyBB = this.curFunc.AddBlock();
+        int oStepBB = this.curFunc.AddBlock();
+        this.Terminate(MirTerm.MakeGoto(oCondBB, sp));
+
+        this.SwitchToBlock(oCondBB);
+        int oMore = this.AllocTemp(boolT, sp);
+        this.Emit(MirInst.MakeCmp(oMore, boolT, TokenKind.Less, oIdx, outerLen, MirInstFlags.None(), sp));
+        this.Terminate(MirTerm.MakeBranch(oMore, oBodyBB, exitBB, sp));
+
+        this.SwitchToBlock(oBodyBB);
+        int outerVal = this.AllocTemp(outerElemType, sp);
+        this.Emit(MirInst.MakeGetElem(outerVal, outerElemType, outerArr, oIdx, sp));
+
+        int prevOS = -1;
+        bool hadOS = this.symToLocal.TryGetValue(outerSym, out prevOS);
+        this.symToLocal[outerSym] = outerVal;
+        int prevON = -1;
+        bool hadON = qn.NameId > 0 && this.curExtraNameLocals.TryGetValue(qn.NameId, out prevON);
+        if (qn.NameId > 0) { this.curExtraNameLocals[qn.NameId] = outerVal; }
+
+        for (int wi = 0; wi < joinClauseIdx; wi = wi + 1) {
+            AstNode wc = this.Arena.GetNode(this.Arena.GetChild(queryNodeId, wi));
+            List<int> wSaved = this.SaveStmtTemps();
+            int wPred = this.LowerExpr(wc.A);
+            this.RestoreStmtTemps(wSaved, wc.Span);
+            int wPassBB = this.curFunc.AddBlock();
+            this.Terminate(MirTerm.MakeBranch(wPred, wPassBB, oStepBB, wc.Span));
+            this.SwitchToBlock(wPassBB);
+        }
+
+        List<int> okSaved = this.SaveStmtTemps();
+        int okRaw = this.LowerExpr(jn.B);
+        if (cmpKeyTy > 0 && outerKeyTy != cmpKeyTy) {
+            int cOk = this.AllocTemp(cmpKeyTy, jn.Span);
+            this.Emit(MirInst.MakeCast(cOk, cmpKeyTy, okRaw, jn.Span));
+            okRaw = cOk;
+        }
+        int idxOk = isStrKey ? okRaw : this.QueryCoerceJoinIndexKey64(okRaw, cmpKeyTy, jn.Span);
+        int okHold = this.AllocTemp(index.KeyTypeId, jn.Span);
+        this.Emit(MirInst.MakeCopy(okHold, index.KeyTypeId, idxOk, jn.Span));
+        this.RestoreStmtTemps(okSaved, jn.Span);
+
+        // Lazily populate `index` on the first outer row that reaches the join.
+        int buildChkBB = this.curFunc.AddBlock();
+        int buildLoopCond = this.curFunc.AddBlock();
+        int buildLoopBody = this.curFunc.AddBlock();
+        int probeStartBB = this.curFunc.AddBlock();
+        this.Terminate(MirTerm.MakeBranch(builtLoc, probeStartBB, buildChkBB, jn.Span));
+
+        this.SwitchToBlock(buildChkBB);
+        this.Emit(MirInst.MakeConstBool(builtLoc, boolT, true, jn.Span));
+        int bPos = this.AllocTemp(i32, jn.Span);
+        this.Emit(MirInst.MakeConstInt(bPos, i32, 0L, jn.Span));
+        this.Terminate(MirTerm.MakeGoto(buildLoopCond, jn.Span));
+
+        this.SwitchToBlock(buildLoopCond);
+        int bMore = this.AllocTemp(boolT, jn.Span);
+        this.Emit(MirInst.MakeCmp(bMore, boolT, TokenKind.Less, bPos, innerLen, MirInstFlags.None(), jn.Span));
+        this.Terminate(MirTerm.MakeBranch(bMore, buildLoopBody, probeStartBB, jn.Span));
+
+        this.SwitchToBlock(buildLoopBody);
+        List<int> bSaved = this.SaveStmtTemps();
+        int bInVal = this.AllocTemp(innerElemType, jn.Span);
+        this.Emit(MirInst.MakeGetElem(bInVal, innerElemType, innerArr, bPos, jn.Span));
+        int bRawKey = this.QueryInnerKey(jn, joinSym, bInVal, innerKeyTy, cmpKeyTy);
+        int bIdxKey = isStrKey ? bRawKey : this.QueryCoerceJoinIndexKey64(bRawKey, cmpKeyTy, jn.Span);
+        this.QueryIndexAddCall(index, bIdxKey, bPos, jn.Span);
+        this.RestoreStmtTemps(bSaved, jn.Span);
+        this.QueryEmitIncGoto(bPos, buildLoopCond, jn.Span);
+
+        this.SwitchToBlock(probeStartBB);
+        int jIdx = this.AllocTemp(i32, jn.Span);
+        this.QueryIndexFirstCall(index, okHold, jIdx, jn.Span);
+        int jCondBB = this.curFunc.AddBlock();
+        int jBodyBB = this.curFunc.AddBlock();
+        int jStepBB = this.curFunc.AddBlock();
+        this.Terminate(MirTerm.MakeGoto(jCondBB, jn.Span));
+
+        this.SwitchToBlock(jCondBB);
+        int jMore = this.AllocTemp(boolT, jn.Span);
+        this.Emit(MirInst.MakeCmp(jMore, boolT, TokenKind.Less, jIdx, innerLen, MirInstFlags.None(), jn.Span));
+        this.Terminate(MirTerm.MakeBranch(jMore, jBodyBB, oStepBB, jn.Span));
+
+        this.SwitchToBlock(jBodyBB);
+        int loopScopeDepth = this.scopes.Count;
+        this.PushScope();
+        int innerVal = this.AllocTemp(innerElemType, jn.Span);
+        this.Emit(MirInst.MakeGetElem(innerVal, innerElemType, innerArr, jIdx, jn.Span));
+
+        int prevIS = -1;
+        bool hadIS = this.symToLocal.TryGetValue(joinSym, out prevIS);
+        this.symToLocal[joinSym] = innerVal;
+        int prevIN = -1;
+        bool hadIN = jn.NameId > 0 && this.curExtraNameLocals.TryGetValue(jn.NameId, out prevIN);
+        if (jn.NameId > 0) { this.curExtraNameLocals[jn.NameId] = innerVal; }
+
+        for (int wi = joinClauseIdx + 1; wi < qn.ListLen - 1; wi = wi + 1) {
+            AstNode wc = this.Arena.GetNode(this.Arena.GetChild(queryNodeId, wi));
+            List<int> wSaved = this.SaveStmtTemps();
+            int wPred = this.LowerExpr(wc.A);
+            this.RestoreStmtTemps(wSaved, wc.Span);
+            int wPassBB = this.curFunc.AddBlock();
+            int wSkipBB = this.curFunc.AddBlock();
+            this.Terminate(MirTerm.MakeBranch(wPred, wPassBB, wSkipBB, wc.Span));
+            this.SwitchToBlock(wSkipBB);
+            this.EmitCleanupToDepth(loopScopeDepth, -1, wc.Span);
+            this.Terminate(MirTerm.MakeGoto(jStepBB, wc.Span));
+            this.SwitchToBlock(wPassBB);
+        }
+
+        int varSymId = this.Sema.GetNodeSymbol(foreachNodeId);
+        int varType = this.SubstType(this.GetNodeTypeSubst(foreachNodeId));
+        if (varType <= 0 || this.Sema.Types.IsError(varType)) {
+            varType = this.Sema.Types.UnwrapRef(this.SubstType(this.GetNodeTypeSubst(projExprId)));
+        }
+        bool varArc = this.NeedsArcType(varType);
+        List<int> selSaved = this.SaveStmtTemps();
+        int rawProj = this.LowerExpr(projExprId);
+        int projVal = this.BoxIfNeeded(rawProj, varType, projSpan);
+        int projHold = this.AllocTemp(varType, projSpan);
+        this.Emit(MirInst.MakeCopy(projHold, varType, projVal, projSpan));
+        if (varArc) {
+            this.Emit(MirInst.MakeArcOp(MirOp.Retain, projHold, varType, projSpan));
+        }
+        this.RestoreStmtTemps(selSaved, projSpan);
+
+        if (hadIS) { this.symToLocal[joinSym] = prevIS; } else { this.symToLocal.Remove(joinSym); }
+        if (jn.NameId > 0) {
+            if (hadIN) { this.curExtraNameLocals[jn.NameId] = prevIN; } else { this.curExtraNameLocals.Remove(jn.NameId); }
+        }
+        this.PopScopeWithCleanup(projSpan);
+
+        this.jumpStack.Add(new JumpTarget(exitBB, jStepBB, loopScopeDepth, true));
+        this.PushScope();
+        int elemLocal = this.curFunc.AddLocal(fn.NameId, varType, false, false, false, false, varArc, sp);
+        if (varSymId > 0) { this.symToLocal[varSymId] = elemLocal; }
+        if (varArc) {
+            this.Emit(MirInst.MakeMove(elemLocal, varType, projHold, sp));
+            this.RegisterArcLocal(elemLocal);
+        } else {
+            this.Emit(MirInst.MakeCopy(elemLocal, varType, projHold, sp));
+        }
+        this.LowerStmt(fn.C);
+        this.PopScopeWithCleanup(sp);
+        this.jumpStack.RemoveAt(this.jumpStack.Count - 1);
+        if (!this.IsCurTerminated()) {
+            this.Terminate(MirTerm.MakeGoto(jStepBB, sp));
+        }
+
+        this.SwitchToBlock(jStepBB);
+        int nextJ = this.AllocTemp(i32, jn.Span);
+        this.QueryIndexNextCall(index, okHold, jIdx, nextJ, jn.Span);
+        this.Emit(MirInst.MakeCopy(jIdx, i32, nextJ, jn.Span));
+        this.Terminate(MirTerm.MakeGoto(jCondBB, jn.Span));
+
+        this.SwitchToBlock(oStepBB);
+        this.QueryEmitIncGoto(oIdx, oCondBB, sp);
+
+        if (hadOS) { this.symToLocal[outerSym] = prevOS; } else { this.symToLocal.Remove(outerSym); }
+        if (qn.NameId > 0) {
+            if (hadON) { this.curExtraNameLocals[qn.NameId] = prevON; } else { this.curExtraNameLocals.Remove(qn.NameId); }
+        }
+
+        this.SwitchToBlock(exitBB);
+        return true;
+    }
+}

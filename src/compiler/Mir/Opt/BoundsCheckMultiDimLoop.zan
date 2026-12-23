@@ -1,0 +1,426 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+// Inner-loop multi-dimensional rectangular array bounds versioning:
+// hoists remaining SoftBoundsCheck | MultiDimArray guards out of tight 2-block
+// inner loops `hdr <-> body` into a preheader dimension-check chain so the
+// hot cloned loop executes unchecked flat-index loads/stores and vectorizes.
+internal class BoundsCheckMultiDimLoop {
+    internal static void TryVersionInnerLoops(
+        MirModule mod,
+        MirFunc fn,
+        int[] defs,
+        BceWorkState work,
+        ref MirOptStats stats
+    ) {
+        if (mod == null || mod.Types == null || fn == null || fn.EhFrameCount != 0 || fn.IsAsync) {
+            return;
+        }
+        int origNBlocks = fn.Blocks.Count;
+        int origNLocals = fn.Locals.Count;
+        if (origNBlocks < 3 || origNBlocks > 200 || origNLocals == 0) { return; }
+
+        int mdSoftMask = MirInstFlags.MultiDimArray() | MirInstFlags.SoftBoundsCheck();
+        int lenFlag = MirInstFlags.ArrayLength();
+        bool anyRemaining = false;
+        for (int b = 0; b < origNBlocks && !anyRemaining; b = b + 1) {
+            List<MirInst> insts = fn.Blocks[b].Insts;
+            for (int i = 0; i < insts.Count; i = i + 1) {
+                MirInst inst = insts[i];
+                if ((inst.Flags & mdSoftMask) == mdSoftMask && (inst.Flags & lenFlag) == 0 &&
+                    (inst.Op == MirOp.GetElem || inst.Op == MirOp.SetElem)) {
+                    anyRemaining = true;
+                    break;
+                }
+            }
+        }
+        if (!anyRemaining) { return; }
+
+        int[] predCnt = new int[origNBlocks];
+        int[] firstOutsidePred = new int[origNBlocks];
+        for (int b = 0; b < origNBlocks; b = b + 1) { firstOutsidePred[b] = -1; }
+        for (int b = 0; b < origNBlocks; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            if (!blk.HasTerminator) { continue; }
+            MirTerm tm = blk.Term;
+            if (tm.Kind == MirTermKind.Goto) {
+                BoundsCheckMultiDimLoop.RecordPred(b, tm.TargetA, origNBlocks, predCnt, firstOutsidePred);
+            } else if (tm.Kind == MirTermKind.Branch || tm.Kind == MirTermKind.Invoke || tm.Kind == MirTermKind.TryEnter) {
+                BoundsCheckMultiDimLoop.RecordPred(b, tm.TargetA, origNBlocks, predCnt, firstOutsidePred);
+                BoundsCheckMultiDimLoop.RecordPred(b, tm.TargetB, origNBlocks, predCnt, firstOutsidePred);
+            } else if (tm.Kind == MirTermKind.Switch) {
+                BoundsCheckMultiDimLoop.RecordPred(b, tm.TargetA, origNBlocks, predCnt, firstOutsidePred);
+                for (int c = 0; c < tm.CaseLen; c = c + 1) {
+                    BoundsCheckMultiDimLoop.RecordPred(b, fn.SwitchCases[tm.CaseStart + c].TargetBlock, origNBlocks, predCnt, firstOutsidePred);
+                }
+            }
+        }
+
+        int versionedLoops = 0;
+        for (int hdr = 0; hdr < origNBlocks && versionedLoops < 8; hdr = hdr + 1) {
+            MirBlock hdrBlk = fn.Blocks[hdr];
+            if (!hdrBlk.HasTerminator || hdrBlk.Term.Kind != MirTermKind.Branch || predCnt[hdr] != 2) {
+                continue;
+            }
+            int body = hdrBlk.Term.TargetA;
+            int exit = hdrBlk.Term.TargetB;
+            if (body < 0 || body >= origNBlocks || exit < 0 || exit >= origNBlocks ||
+                body == hdr || exit == hdr || exit == body || predCnt[body] != 1) {
+                continue;
+            }
+            MirBlock bodyBlk = fn.Blocks[body];
+            if (!bodyBlk.HasTerminator || bodyBlk.Term.Kind != MirTermKind.Goto || bodyBlk.Term.TargetA != hdr) {
+                continue;
+            }
+            int pre = firstOutsidePred[hdr];
+            if (pre == -1) { continue; }
+            if (pre >= 0) {
+                if (pre >= origNBlocks || pre == hdr || pre == body) { continue; }
+                MirBlock preBlk = fn.Blocks[pre];
+                if (!preBlk.HasTerminator || preBlk.Term.Kind != MirTermKind.Goto || preBlk.Term.TargetA != hdr) {
+                    continue;
+                }
+                if (!work.Dominates(pre, hdr, origNBlocks)) { continue; }
+            }
+            if (BoundsCheckMultiDimLoop.BlockHasPhi(fn.Blocks[exit])) { continue; }
+
+            if (BoundsCheckMultiDimLoop.TryVersionOneInnerLoop(
+                    mod, fn, defs, work, origNBlocks, origNLocals, pre, hdr, body, exit, ref stats)) {
+                versionedLoops = versionedLoops + 1;
+            }
+        }
+    }
+
+    private static void RecordPred(int src, int dst, int nBlocks, int[] predCnt, int[] firstOutside) {
+        if (dst < 0 || dst >= nBlocks) { return; }
+        predCnt[dst] = predCnt[dst] + 1;
+        if (firstOutside[dst] == -1) {
+            firstOutside[dst] = src;
+        } else if (firstOutside[dst] >= 0) {
+            // Keep tracking smoothly in TryVersionInnerLoops by scanning actual preds when needed;
+            // here 2 preds where one is body leaves the other recoverable below.
+            firstOutside[dst] = -2;
+        }
+    }
+
+    private static bool BlockHasPhi(MirBlock blk) {
+        for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+            if (blk.Insts[i].Op == MirOp.Phi) { return true; }
+        }
+        return false;
+    }
+
+    private static bool TryVersionOneInnerLoop(
+        MirModule mod,
+        MirFunc fn,
+        int[] defs,
+        BceWorkState work,
+        int origNBlocks,
+        int origNLocals,
+        int preHint,
+        int hdr,
+        int body,
+        int exit,
+        ref MirOptStats stats
+    ) {
+        MirBlock hdrBlk = fn.Blocks[hdr];
+        MirBlock bodyBlk = fn.Blocks[body];
+        if (hdrBlk.Insts.Count == 0 || bodyBlk.Insts.Count == 0 || bodyBlk.Insts.Count > 64) {
+            return false;
+        }
+
+        // Identify exact outside preheader from hdr's first Phi (if preHint was -2).
+        int pre = preHint;
+        if (pre < 0) {
+            for (int i = 0; i < hdrBlk.Insts.Count; i = i + 1) {
+                MirInst pi = hdrBlk.Insts[i];
+                if (pi.Op == MirOp.Phi && pi.ArgLen == 4) {
+                    int b0 = fn.ArgPool[pi.ArgStart];
+                    int b1 = fn.ArgPool[pi.ArgStart + 2];
+                    pre = (b0 == body) ? b1 : ((b1 == body) ? b0 : -1);
+                    break;
+                }
+            }
+            if (pre < 0 || pre >= origNBlocks || pre == hdr || pre == body) { return false; }
+            MirBlock preBlk = fn.Blocks[pre];
+            if (!preBlk.HasTerminator || preBlk.Term.Kind != MirTermKind.Goto || preBlk.Term.TargetA != hdr ||
+                !work.Dominates(pre, hdr, origNBlocks)) {
+                return false;
+            }
+        }
+
+        bool[] defInLoop = new bool[origNLocals];
+        for (int i = 0; i < hdrBlk.Insts.Count; i = i + 1) {
+            MirInst inst = hdrBlk.Insts[i];
+            if (inst.Op == MirOp.Nop) { continue; }
+            if (inst.Op != MirOp.Phi && inst.Op != MirOp.Cmp && inst.Op != MirOp.Copy && inst.Op != MirOp.ConstInt) {
+                return false;
+            }
+            if (inst.Op == MirOp.Phi && inst.ArgLen != 4) { return false; }
+            int d = inst.DstLocal;
+            if (d >= 0 && d < origNLocals) {
+                if (work.AddrTaken[d]) { return false; }
+                defInLoop[d] = true;
+            }
+        }
+
+        int condLoc = hdrBlk.Term.CondLocal;
+        if (condLoc < 0 || condLoc >= origNLocals) { return false; }
+        int jLoc = -1;
+        int colsLimit = -1;
+        for (int i = hdrBlk.Insts.Count - 1; i >= 0; i = i - 1) {
+            MirInst inst = hdrBlk.Insts[i];
+            if (inst.DstLocal == condLoc) {
+                if (inst.Op == MirOp.Cmp && inst.TokenOp == TokenKind.Less &&
+                    (inst.Flags & MirInstFlags.UnsignedOp()) == 0) {
+                    jLoc = inst.SrcA;
+                    colsLimit = inst.SrcB;
+                }
+                break;
+            }
+        }
+        if (jLoc < 0 || jLoc >= origNLocals || colsLimit < 0 || colsLimit >= origNLocals ||
+            !defInLoop[jLoc] || defInLoop[colsLimit] || work.AddrTaken[jLoc] || work.AddrTaken[colsLimit] ||
+            work.LocalKinds[jLoc] != TypeKind.I32 || work.LocalKinds[colsLimit] != TypeKind.I32 ||
+            !work.AlwaysNonNeg[jLoc]) {
+            return false;
+        }
+
+        int mdSoftMask = MirInstFlags.MultiDimArray() | MirInstFlags.SoftBoundsCheck();
+        int lenFlag = MirInstFlags.ArrayLength();
+        int softFlag = MirInstFlags.SoftBoundsCheck();
+        List<int> chkArrs = new List<int>();
+        List<int> chkAxes = new List<int>();
+        List<int> chkLimits = new List<int>();
+        int softMdAccessCount = 0;
+
+        for (int i = 0; i < bodyBlk.Insts.Count; i = i + 1) {
+            MirInst inst = bodyBlk.Insts[i];
+            int d = inst.DstLocal;
+            if (d >= 0 && d < origNLocals) {
+                if (work.AddrTaken[d]) { return false; }
+                defInLoop[d] = true;
+            }
+            MirOp op = inst.Op;
+            if (op == MirOp.Nop || op == MirOp.ConstInt || op == MirOp.ConstFloat || op == MirOp.ConstBool ||
+                op == MirOp.Copy || op == MirOp.Move || op == MirOp.Cmp) {
+                continue;
+            }
+            if (op == MirOp.Binary) {
+                if ((inst.Flags & MirInstFlags.Checked()) != 0) { return false; }
+                if ((inst.TokenOp == TokenKind.Slash || inst.TokenOp == TokenKind.Percent) &&
+                    (inst.Flags & (MirInstFlags.KnownSafeDivisor() | MirInstFlags.NoArithmeticGuard())) == 0) {
+                    return false;
+                }
+                continue;
+            }
+            if (op == MirOp.Unary || op == MirOp.Cast) {
+                if ((inst.Flags & MirInstFlags.Checked()) != 0) { return false; }
+                continue;
+            }
+            if (op == MirOp.GetElem || op == MirOp.SetElem) {
+                if ((inst.Flags & softFlag) == 0) { continue; }
+                if ((inst.Flags & mdSoftMask) != mdSoftMask || (inst.Flags & lenFlag) != 0) {
+                    return false;
+                }
+                int arr = inst.SrcA;
+                int rank = inst.ArgLen;
+                if (arr < 0 || arr >= origNLocals || defInLoop[arr] || work.AddrTaken[arr] || defs[arr] > 1 ||
+                    rank < 2 || rank > 4 || mod.Types.GetType(fn.Locals[arr].TypeId).Rank != rank) {
+                    return false;
+                }
+                for (int axis = 0; axis < rank; axis = axis + 1) {
+                    int idx = fn.ArgPool[inst.ArgStart + axis];
+                    if (idx < 0 || idx >= origNLocals || work.AddrTaken[idx] || work.LocalKinds[idx] != TypeKind.I32) {
+                        return false;
+                    }
+                    int reqLimit = -1;
+                    if (idx == jLoc) {
+                        reqLimit = colsLimit;
+                    } else if (!defInLoop[idx] && defs[idx] <= 1 &&
+                               (work.AlwaysNonNeg[idx] || (work.HasConstInt[idx] && work.ConstIntVal[idx] >= 0L))) {
+                        for (int g = work.GuardHead[idx]; g >= 0; g = work.GuardNext[g]) {
+                            BoundsGuardFact gf = work.Guards[g];
+                            if (work.Dominates(gf.GuardedBlock, pre, origNBlocks) &&
+                                gf.UpperBoundSlack == 0L && gf.UpperBoundVar >= 0 && gf.UpperBoundVar < origNLocals &&
+                                !defInLoop[gf.UpperBoundVar] && defs[gf.UpperBoundVar] <= 1 &&
+                                !work.AddrTaken[gf.UpperBoundVar] && work.LocalKinds[gf.UpperBoundVar] == TypeKind.I32) {
+                                reqLimit = gf.UpperBoundVar;
+                                break;
+                            }
+                        }
+                    }
+                    if (reqLimit < 0) { return false; }
+                    if (work.MdDimLenArr[reqLimit] == arr && work.MdDimLenAxis[reqLimit] == axis) {
+                        continue;
+                    }
+                    bool dup = false;
+                    for (int k = 0; k < chkArrs.Count; k = k + 1) {
+                        if (chkArrs[k] == arr && chkAxes[k] == axis && chkLimits[k] == reqLimit) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        if (chkArrs.Count >= 12) { return false; }
+                        chkArrs.Add(arr);
+                        chkAxes.Add(axis);
+                        chkLimits.Add(reqLimit);
+                    }
+                }
+                softMdAccessCount = softMdAccessCount + 1;
+                continue;
+            }
+            return false;
+        }
+        if (softMdAccessCount == 0 || chkArrs.Count == 0) { return false; }
+
+        // Ensure no local defined in {hdr, body} is read outside {hdr, body}.
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            if (b == hdr || b == body) { continue; }
+            MirBlock blk = fn.Blocks[b];
+            if (blk.HasTerminator) {
+                MirTerm tm = blk.Term;
+                if (tm.CondLocal >= 0 && tm.CondLocal < origNLocals && defInLoop[tm.CondLocal]) { return false; }
+                if (tm.RetLocal >= 0 && tm.RetLocal < origNLocals && defInLoop[tm.RetLocal]) { return false; }
+                if (tm.Kind == MirTermKind.Invoke) {
+                    for (int a = 0; a < tm.ArgLen; a = a + 1) {
+                        int al = fn.ArgPool[tm.ArgStart + a];
+                        if (al >= 0 && al < origNLocals && defInLoop[al]) { return false; }
+                    }
+                }
+            }
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if (inst.SrcA >= 0 && inst.SrcA < origNLocals && defInLoop[inst.SrcA]) { return false; }
+                if (inst.SrcB >= 0 && inst.SrcB < origNLocals && defInLoop[inst.SrcB]) { return false; }
+                if (inst.SrcC >= 0 && inst.SrcC < origNLocals && defInLoop[inst.SrcC]) { return false; }
+                if (inst.Op == MirOp.Phi) {
+                    for (int a = 1; a < inst.ArgLen; a = a + 2) {
+                        int al = fn.ArgPool[inst.ArgStart + a];
+                        if (al >= 0 && al < origNLocals && defInLoop[al]) { return false; }
+                    }
+                } else if (inst.ArgLen > 0) {
+                    for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                        int al = fn.ArgPool[inst.ArgStart + a];
+                        if (al >= 0 && al < origNLocals && defInLoop[al]) { return false; }
+                    }
+                }
+            }
+        }
+
+        SourceSpan span = hdrBlk.Term.Span;
+        int i32Tid = mod.Types.TypeI32;
+        int boolTid = mod.Types.TypeBool;
+        int slowPreBB = fn.AddBlock();
+        fn.Blocks[slowPreBB].SetTerm(MirTerm.MakeGoto(hdr, span));
+
+        int totalChecks = 1 + chkArrs.Count; // check 0: colsLimit > 0; checks 1..K: arr.GetLength(axis) >= reqLimit
+        int[] chkBBs = new int[totalChecks];
+        for (int c = 0; c < totalChecks; c = c + 1) {
+            chkBBs[c] = fn.AddBlock();
+        }
+        int hdrFast = fn.AddBlock();
+        int bodyFast = fn.AddBlock();
+
+        // Check 0: colsLimit > 0 (guarantees colsLimit >= 1 on fast path; colsLimit <= 0 exits immediately via slow hdr).
+        MirBlock chk0 = fn.Blocks[chkBBs[0]];
+        int zeroLoc = fn.AddTemp(i32Tid, false, span);
+        int posCmp = fn.AddTemp(boolTid, false, span);
+        chk0.AddInst(MirInst.MakeConstInt(zeroLoc, i32Tid, 0L, span));
+        chk0.AddInst(MirInst.MakeCmp(posCmp, boolTid, TokenKind.Greater, colsLimit, zeroLoc, MirInstFlags.None(), span));
+        chk0.SetTerm(MirTerm.MakeBranch(posCmp, chkBBs[1], slowPreBB, span));
+
+        int mdLenFlags = MirInstFlags.MultiDimArray() | MirInstFlags.ArrayLength();
+        for (int k = 0; k < chkArrs.Count; k = k + 1) {
+            MirBlock cb = fn.Blocks[chkBBs[1 + k]];
+            int axisLoc = fn.AddTemp(i32Tid, false, span);
+            int dimLoc = fn.AddTemp(i32Tid, false, span);
+            int okLoc = fn.AddTemp(boolTid, false, span);
+            cb.AddInst(MirInst.MakeConstInt(axisLoc, i32Tid, (long)chkAxes[k], span));
+            MirInst lenInst = MirInst.MakeGetElem(dimLoc, i32Tid, chkArrs[k], axisLoc, span);
+            lenInst.Flags = mdLenFlags;
+            cb.AddInst(lenInst);
+            cb.AddInst(MirInst.MakeCmp(okLoc, boolTid, TokenKind.GreaterEq, dimLoc, chkLimits[k], MirInstFlags.None(), span));
+            int nextTarget = (k + 1 < chkArrs.Count) ? chkBBs[2 + k] : hdrFast;
+            cb.SetTerm(MirTerm.MakeBranch(okLoc, nextTarget, slowPreBB, span));
+        }
+
+        // Redirect pre -> chkBBs[0], and rewrite hdr's incoming Phi predecessor pre -> slowPreBB.
+        fn.Blocks[pre].SetTerm(MirTerm.MakeGoto(chkBBs[0], fn.Blocks[pre].Term.Span));
+        for (int i = 0; i < hdrBlk.Insts.Count; i = i + 1) {
+            MirInst pi = hdrBlk.Insts[i];
+            if (pi.Op == MirOp.Phi) {
+                for (int a = 0; a < pi.ArgLen; a = a + 2) {
+                    if (fn.ArgPool[pi.ArgStart + a] == pre) {
+                        fn.ArgPool[pi.ArgStart + a] = slowPreBB;
+                    }
+                }
+            }
+        }
+
+        // Clone locals defined in {hdr, body} for {hdrFast, bodyFast}.
+        int[] lMap = new int[origNLocals];
+        for (int l = 0; l < origNLocals; l = l + 1) {
+            if (defInLoop[l]) {
+                MirLocal orig = fn.Locals[l];
+                lMap[l] = fn.AddLocal(orig.NameId, orig.TypeId, false, true, false, true, orig.NeedsArc, orig.Span);
+            } else {
+                lMap[l] = l;
+            }
+        }
+
+        int lastChkBB = chkBBs[totalChecks - 1];
+        MirBlock hfBlk = fn.Blocks[hdrFast];
+        for (int i = 0; i < hdrBlk.Insts.Count; i = i + 1) {
+            MirInst ci = hdrBlk.Insts[i];
+            if (ci.DstLocal >= 0 && ci.DstLocal < origNLocals) { ci.DstLocal = lMap[ci.DstLocal]; }
+            if (ci.SrcA >= 0 && ci.SrcA < origNLocals) { ci.SrcA = lMap[ci.SrcA]; }
+            if (ci.SrcB >= 0 && ci.SrcB < origNLocals) { ci.SrcB = lMap[ci.SrcB]; }
+            if (ci.SrcC >= 0 && ci.SrcC < origNLocals) { ci.SrcC = lMap[ci.SrcC]; }
+            if (ci.Op == MirOp.Phi) {
+                int newStart = fn.ArgPool.Count;
+                for (int a = 0; a < ci.ArgLen; a = a + 2) {
+                    int inBlk = fn.ArgPool[ci.ArgStart + a];
+                    int inVal = fn.ArgPool[ci.ArgStart + a + 1];
+                    int mappedBlk = (inBlk == slowPreBB || inBlk == pre) ? lastChkBB : ((inBlk == body) ? bodyFast : inBlk);
+                    int mappedVal = (inVal >= 0 && inVal < origNLocals) ? lMap[inVal] : inVal;
+                    fn.ArgPool.Add(mappedBlk);
+                    fn.ArgPool.Add(mappedVal);
+                }
+                ci.ArgStart = newStart;
+            }
+            hfBlk.AddInst(ci);
+        }
+        hfBlk.SetTerm(MirTerm.MakeBranch(lMap[condLoc], bodyFast, exit, span));
+
+        MirBlock bfBlk = fn.Blocks[bodyFast];
+        for (int i = 0; i < bodyBlk.Insts.Count; i = i + 1) {
+            MirInst ci = bodyBlk.Insts[i];
+            if (ci.DstLocal >= 0 && ci.DstLocal < origNLocals) { ci.DstLocal = lMap[ci.DstLocal]; }
+            if (ci.SrcA >= 0 && ci.SrcA < origNLocals) { ci.SrcA = lMap[ci.SrcA]; }
+            if (ci.SrcB >= 0 && ci.SrcB < origNLocals) { ci.SrcB = lMap[ci.SrcB]; }
+            if (ci.SrcC >= 0 && ci.SrcC < origNLocals) { ci.SrcC = lMap[ci.SrcC]; }
+            if (ci.ArgLen > 0) {
+                int newStart = fn.ArgPool.Count;
+                for (int a = 0; a < ci.ArgLen; a = a + 1) {
+                    int oldArg = fn.ArgPool[ci.ArgStart + a];
+                    fn.ArgPool.Add((oldArg >= 0 && oldArg < origNLocals) ? lMap[oldArg] : oldArg);
+                }
+                ci.ArgStart = newStart;
+            }
+            if ((ci.Op == MirOp.GetElem || ci.Op == MirOp.SetElem) && (ci.Flags & mdSoftMask) == mdSoftMask) {
+                ci.Flags = ci.Flags & (~softFlag);
+                stats.BoundsChecksEliminated = stats.BoundsChecksEliminated + 1;
+            }
+            bfBlk.AddInst(ci);
+        }
+        bfBlk.SetTerm(MirTerm.MakeGoto(hdrFast, bodyBlk.Term.Span));
+        return true;
+    }
+}

@@ -321,6 +321,7 @@ public partial class MirCodegen {
             }
             this.ApplyPerFunctionSections();
             this.ApplySanitizerAttributes();
+            this.ApplyDiagnosticBacktraceAttributes();
             this.EmitPgoProfileFilename();
             if (!this.ApplyAndValidateCpuProfile(cpu, features)) {
                 return false;
@@ -744,6 +745,30 @@ public partial class MirCodegen {
         }
     }
 
+    private void ApplyDiagnosticBacktraceAttributes() {
+        if (this.opts == null || (!this.opts.ArcGuard && !this.opts.StrictRuntime)) {
+            return;
+        }
+        if (this.mir != null && this.mir.Target != null && this.mir.Target.IsWasm) {
+            return;
+        }
+        if (LlvmLib.FnGetFirstFunction == 0 || LlvmLib.FnGetNextFunction == 0 || LlvmLib.FnIsDeclaration == 0) {
+            return;
+        }
+        nint m = this.mod.Handle;
+        nint f = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstFunction, m);
+        while (f != 0) {
+            if (NativeMemory.Invoke<int>(LlvmLib.FnIsDeclaration, f) == 0) {
+                string name = this.GetLlvmValueName(f);
+                if (!name.StartsWith("llvm.")) {
+                    this.AddFnStringAttr(f, "frame-pointer", "non-leaf");
+                    this.mod.AddFunctionAttrValue(f, "uwtable", 2UL);
+                }
+            }
+            f = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextFunction, f);
+        }
+    }
+
     // Zan exceptions propagate via the error-return channel rather than DWARF stack unwinding, and
     // crash backtraces walk frame pointers directly. Marking non-interop functions nounwind in
     // non-debug builds eliminates dead __eh_frame and __unwind_info tables.
@@ -980,9 +1005,19 @@ public partial class MirCodegen {
                     this.unitSharder.AfterLower(f, this.funcDecls[f].FnVal);
                 }
             }
-            if (consume) {
+            if (consume && !fn.IsClosure) {
                 for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
                     fn.Blocks[b].Insts = null;
+                }
+            }
+        }
+        if (consume) {
+            for (int f = 0; f < this.mir.Funcs.Count; f = f + 1) {
+                MirFunc cfn = this.mir.Funcs[f];
+                if (cfn != null && cfn.IsClosure) {
+                    for (int b = 0; b < cfn.Blocks.Count; b = b + 1) {
+                        cfn.Blocks[b].Insts = null;
+                    }
                 }
             }
         }
@@ -1113,8 +1148,8 @@ public partial class MirCodegen {
                 this.debugInfo.DeclareLocal(loc, loc.IsParam ? paramIdx : 0, slot, this.builder);
             }
 
-            // Pre-allocate stack buffer in entry block for stack-promoted NewObj / MakeClosure / small fixed NewArray locals
-            // so loops never grow the stack frame dynamically.
+            // Pre-allocate stack buffer in entry block for stack-promoted small fixed NewArray locals first
+            // so ResolveStackObjInfo can inspect curStackArrBufs for co-promoted closure captures.
             if (loc.StackPromoted && !this.mapper.IsStructValueType(loc.TypeId)) {
                 SemaType objTi = this.mir.Types.GetType(loc.TypeId);
                 if (objTi.Kind == TypeKind.Array) {
@@ -1130,7 +1165,15 @@ public partial class MirCodegen {
                         this.curStackArrLens[i] = arrCount;
                         this.curStackArrElemTids[i] = elemTid;
                     }
-                } else {
+                }
+            }
+        }
+
+        for (int i = 0; i < localCount; i = i + 1) {
+            MirLocal loc = fn.Locals[i];
+            if (loc.StackPromoted && !this.mapper.IsStructValueType(loc.TypeId)) {
+                SemaType objTi = this.mir.Types.GetType(loc.TypeId);
+                if (objTi.Kind != TypeKind.Array) {
                     int payloadBytes = 0;
                     bool hasDtor = false;
                     this.ResolveStackObjInfo(fn, i, loc.TypeId, objTi.SymId, out payloadBytes, out hasDtor);

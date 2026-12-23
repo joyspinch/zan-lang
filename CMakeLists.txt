@@ -260,7 +260,7 @@ set(ZAN_RT_TIMER_ABI_SRC
 set(ZAN_RT_TIMER_BRIDGE_SRC
     ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_plat_bridge.zan)
 set(ZAN_RT_TIMER_DIAG_BRIDGE_SRC
-    ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_diag_bridge.zan)
+    ${CMAKE_SOURCE_DIR}/src/runtime/diag/RtTimerDiag.Bridge.zan)
 set(ZAN_RT_TIMER_BASE_ZAN_SRCS
     ${ZAN_RT_TIMER_ABI_SRC}
     ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_plat.zan
@@ -269,21 +269,21 @@ set(ZAN_RT_TIMER_BASE_ZAN_SRCS
 set(ZAN_RT_TIMER_DIAG_ZAN_SRCS
     ${ZAN_RT_TIMER_ABI_SRC}
     ${ZAN_RT_TIMER_BRIDGE_SRC}
-    ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_diag.zan)
+    ${CMAKE_SOURCE_DIR}/src/runtime/diag/RtTimerDiag.zan)
 set(ZAN_RT_TIMER_SCHED_ZAN_SRCS
     ${ZAN_RT_TIMER_ABI_SRC}
     ${ZAN_RT_TIMER_BRIDGE_SRC}
     ${ZAN_RT_TIMER_DIAG_BRIDGE_SRC}
-    ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_core.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_co.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_task.zan)
+    ${CMAKE_SOURCE_DIR}/src/runtime/sched/RtTimerCore.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/sched/RtTimerCo.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/sched/RtTimerTask.zan)
 set(ZAN_RT_TIMER_GC_ZAN_SRCS
     ${ZAN_RT_TIMER_ABI_SRC}
     ${ZAN_RT_TIMER_BRIDGE_SRC}
     ${ZAN_RT_TIMER_DIAG_BRIDGE_SRC}
-    ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_gc.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_gc_collect.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_leak.zan)
+    ${CMAKE_SOURCE_DIR}/src/runtime/diag/RtTimerGc.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/diag/RtTimerGc.Collect.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/diag/RtTimerLeak.zan)
 set(ZAN_RT_TIMER_DBL_ZAN_SRC
     ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_dbl.zan)
 set(ZAN_RT_CRASH_ZAN_SRCS

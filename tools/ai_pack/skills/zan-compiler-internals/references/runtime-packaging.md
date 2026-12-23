@@ -189,7 +189,7 @@ Chromium 隐身模式会拒绝安装，验收安装条件需要临时普通配�
   基于 `src/runtime/Core/CoreEh.zan` 的 TLS `CoreEhTls`（`CurrentExc` / `PendingExc` /
   `TryDepth`），运行时用 FLS / `pthread_key`，无 `_setjmp` / `longjmp`、无模块级
   `@zan_eh_top`、无 volatile alloca。`src/runtime/**` 全库 `longjmp` 与 `zan_eh_throw_impl`
-  均为 0 处，`_setjmp` 只剩 wasm 兼容桩与注释。读旧代码时注意 `src/compiler/Mir/MirLowerer.zan`
+  均为 0 处，`_setjmp` 只剩 wasm 兼容桩与注释。读旧代码时注意 `src/compiler/Mir/Lower/MirLowerer.zan`
   曾有描述 SJLJ 的过期注释（2026-12-04 已订正）。目标形态是 `docs/OBJECT_LAYOUT.md §5.2`
   的 `swifterror` / 隐式错误返回通道 ABI，**尚未落地**。
 - **async 走多 worker work-stealing 调度器，不是内联私有调度器**：
@@ -197,5 +197,5 @@ Chromium 隐身模式会拒绝安装，验收安装条件需要临时普通配�
   （`OffSelfStep = 64` 是**帧内字段偏移**，不是调度器体积），
   直连 `src/runtime/io/rt_io_sched.zan` 的多 worker work-stealing 调度器
   （`zan_co_sched_init` / `zan_co_sched_run_until` / `zan_co_sched_run` / `zan_co_ready`）；
-  延时经 `zan_co_delay` → `IoPlat.TimerDelay` → `src/runtime/timer/rt_timer_core.zan`
+  延时经 `zan_co_delay` → `IoPlat.TimerDelay` → `src/runtime/sched/RtTimerCore.zan`
   的分层时间轮。

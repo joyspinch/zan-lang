@@ -1,0 +1,173 @@
+// Conformance test: capturing local `weak T` variables in lambdas/closures.
+// Covers:
+// 1. Single immutable local `weak T` capture (alive -> strong owner released -> null, zero leaks).
+// 2. Multiple local `weak T` captures in one lambda + independent lifetimes.
+// 3. Null and already-dead local `weak T` at lambda capture time.
+// 4. Nested lambda capturing an enclosing lambda's captured `weak T` (independent WeakRc per level).
+// 5. Mutable reassigned local `weak T` (`WeakCell` shared across outer scope and inner lambdas).
+// 6. Parent-child callback cycle broken via `weak PanelOwner? self = this;` delegate property assignment.
+using System;
+
+public class TrackNode {
+    public static int DestroyedCount = 0;
+    public int Id;
+    public string Label;
+
+    public TrackNode(int id, string label) {
+        this.Id = id;
+        this.Label = label;
+    }
+
+    ~TrackNode() {
+        DestroyedCount = DestroyedCount + 1;
+    }
+}
+
+public class ChildWidget {
+    public Func<int> OnQuery;
+
+    public ChildWidget() {
+        this.OnQuery = () => 0;
+    }
+}
+
+public class PanelOwner {
+    public static int OwnerDestroyed = 0;
+    public ChildWidget Input;
+    public int Value;
+
+    public PanelOwner(int initial) {
+        this.Value = initial;
+        this.Input = new ChildWidget();
+        weak PanelOwner? self = this;
+        this.Input.OnQuery = () => {
+            PanelOwner? live = self;
+            if (live == null) { return -999; }
+            return live.Value + 10;
+        };
+    }
+
+    ~PanelOwner() {
+        OwnerDestroyed = OwnerDestroyed + 1;
+    }
+}
+
+public class Program {
+    private static Func<int> MakeSingleCapture(out TrackNode? strongRef) {
+        TrackNode n = new TrackNode(42, "alpha");
+        weak TrackNode? w = n;
+        strongRef = n;
+        return () => {
+            TrackNode? cur = w;
+            return cur != null ? cur.Id : -1;
+        };
+    }
+
+    private static Func<Func<string>> MakeNestedCapture(TrackNode target) {
+        weak TrackNode? w = target;
+        return () => {
+            TrackNode? mid = w;
+            string prefix = mid != null ? mid.Label : "gone";
+            return () => {
+                TrackNode? inner = w;
+                return prefix + ":" + (inner != null ? Convert.ToString(inner.Id) : "null");
+            };
+        };
+    }
+
+    private static void TestSingle() {
+        TrackNode? s1;
+        Func<int> f1 = MakeSingleCapture(out s1);
+        Console.WriteLine("single.alive=" + Convert.ToString(f1()));
+        s1 = null;
+        Console.WriteLine("single.dead=" + Convert.ToString(f1()) + " dtor=" + Convert.ToString(TrackNode.DestroyedCount));
+    }
+
+    private static void TestMulti() {
+        TrackNode? a = new TrackNode(10, "A");
+        TrackNode? b = new TrackNode(20, "B");
+        weak TrackNode? wa = a;
+        weak TrackNode? wb = b;
+        Func<string> fMulti = () => {
+            TrackNode? la = wa;
+            TrackNode? lb = wb;
+            string sa = la != null ? la.Label : "null";
+            string sb = lb != null ? lb.Label : "null";
+            return sa + "," + sb;
+        };
+        Console.WriteLine("multi.both=" + fMulti());
+        a = null;
+        Console.WriteLine("multi.a_dead=" + fMulti());
+        b = null;
+        Console.WriteLine("multi.both_dead=" + fMulti());
+    }
+
+    private static void TestNullAndDeadAtCapture() {
+        weak TrackNode? wNull = null;
+        TrackNode? temp = new TrackNode(77, "temp");
+        weak TrackNode? wDead = temp;
+        temp = null;
+        Func<int> fEdge = () => {
+            int r = 0;
+            if (wNull != null) { r = r + 100; }
+            if (wDead != null) { r = r + 200; }
+            return r;
+        };
+        Console.WriteLine("edge=" + Convert.ToString(fEdge()));
+    }
+
+    private static Func<string> BuildInnerOnly(TrackNode target) {
+        Func<Func<string>> outerFn = MakeNestedCapture(target);
+        return outerFn();
+    }
+
+    private static void TestNested() {
+        TrackNode? nNest = new TrackNode(88, "nest");
+        Func<string> innerFn = BuildInnerOnly(nNest!);
+        Console.WriteLine("nested.alive=" + innerFn());
+        nNest = null;
+        Console.WriteLine("nested.dead=" + innerFn());
+    }
+
+    private static void TestMutableWeakCell() {
+        TrackNode? m1 = new TrackNode(101, "m1");
+        TrackNode? m2 = new TrackNode(202, "m2");
+        TrackNode? m3 = new TrackNode(303, "m3");
+        weak TrackNode? wm = m1;
+        Func<int> readMut = () => {
+            TrackNode? cur = wm;
+            return cur != null ? cur.Id : -1;
+        };
+        Action<TrackNode?> writeMut = (TrackNode? next) => {
+            wm = next;
+        };
+        Console.WriteLine("mut.init=" + Convert.ToString(readMut()));
+        wm = m2;
+        m1 = null;
+        Console.WriteLine("mut.outer_rebind=" + Convert.ToString(readMut()));
+        writeMut(m3);
+        TrackNode? seenOuter = wm;
+        Console.WriteLine("mut.inner_rebind=" + Convert.ToString(seenOuter != null ? seenOuter.Id : -1));
+        seenOuter = null;
+        m2 = null;
+        m3 = null;
+        Console.WriteLine("mut.after_drop=" + Convert.ToString(readMut()));
+    }
+
+    private static void TestPanelCycleBreak() {
+        PanelOwner? panel = new PanelOwner(55);
+        ChildWidget orphanChild = panel!.Input;
+        Console.WriteLine("panel.alive=" + Convert.ToString(orphanChild.OnQuery()));
+        panel = null;
+        Console.WriteLine("panel.dead=" + Convert.ToString(orphanChild.OnQuery()) + " owner_dtor=" + Convert.ToString(PanelOwner.OwnerDestroyed));
+    }
+
+    public static void Main() {
+        TestSingle();
+        TestMulti();
+        TestNullAndDeadAtCapture();
+        TestNested();
+        TestMutableWeakCell();
+        TestPanelCycleBreak();
+    }
+}

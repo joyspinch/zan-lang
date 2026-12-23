@@ -38,7 +38,7 @@ HEADER = """# Canonical source list of the pure-Zan compiler chain (src/compiler
 def collect() -> list[str]:
     entries = []
     for sub in SUBDIRS:
-        for path in sorted((SRC / "compiler" / sub).glob("*.zan")):
+        for path in sorted((SRC / "compiler" / sub).rglob("*.zan")):
             entries.append(str(path.relative_to(SRC).with_suffix("")).replace("\\", "/"))
     # Sort by the path WITH the .zan suffix, i.e. exactly what the CMake
     # list(SORT) over the glob sees.  Sorting the suffix-stripped names

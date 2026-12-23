@@ -162,7 +162,7 @@
   - 坑出处：2026-10-21 自己写 `Convert.ToDouble` 诊断时踩到：`%s` 配 int 长度，
     编译器自己崩在诊断打印上。
 - **纯 Zan 主干守卫须落在分派入口**：`src/compiler/Sema/TypeChecker.Builtins.zan` 与
-  `src/compiler/Mir/MirLowerer.Ops.zan` 处理 `Math.*` / `Convert.*` 时守卫同样须落在
+  `src/compiler/Mir/Lower/MirLowerer.Ops.zan` 处理 `Math.*` / `Convert.*` 时守卫同样须落在
   **分派入口**，不要只补某一个分支，防止非法实参生成错误 IR 或运行期错值。
 
 ## 10. 源文件里的裸 NUL 字节会让 ripgrep 静默跳过整个文件

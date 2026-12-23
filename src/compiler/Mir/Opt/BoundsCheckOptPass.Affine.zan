@@ -1,0 +1,580 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+// Partial BoundsCheckOptPass:
+//   1. Affine shifted (`iv - c` under `c <= iv <= L`) and reflected from-end (`L - iv` / `C - iv`, e.g. `arr[^i]`, `span[N - 1 - i]`)
+//      bounds proofs for 1-D arrays and `Span<T>` / `ReadOnlySpan<T>`.
+//   2. `Span<T>` constant upper-bound vs dominating `MinLenGuards` / `NewArrLen` (`if (s.Length < N) return` + `s[0..N-1]`).
+//   3. Read-only `List<T>` inlined indexer `(uint)idx >= (uint)list.count` branch elimination (direct, shifted, and `list[^i]`).
+public partial class BoundsCheckOptPass {
+    private static bool IsListCountFieldRead(MirModule mod, MirFunc fn, MirInst inst, out int outListLocal) {
+        outListLocal = -1;
+        if (mod == null || mod.Types == null || mod.Symbols == null || mod.Interner == null) {
+            return false;
+        }
+        if (inst.Op == MirOp.Phi && inst.ArgLen == 4) {
+            int v0 = fn.ArgPool[inst.ArgStart + 1];
+            int v1 = fn.ArgPool[inst.ArgStart + 3];
+            for (int k = 0; k < 2; k = k + 1) {
+                int candV = k == 0 ? v0 : v1;
+                if (candV >= 0 && candV < fn.Locals.Count) {
+                    for (int bb = 0; bb < fn.Blocks.Count; bb = bb + 1) {
+                        List<MirInst> bi = fn.Blocks[bb].Insts;
+                        for (int ii = 0; ii < bi.Count; ii = ii + 1) {
+                            if (bi[ii].DstLocal == candV && bi[ii].Op == MirOp.GetField &&
+                                BoundsCheckOptPass.IsListCountFieldRead(mod, fn, bi[ii], out outListLocal)) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+        if (inst.Op != MirOp.GetField) {
+            return false;
+        }
+        if (inst.SrcA < 0 || inst.SrcA >= fn.Locals.Count || inst.SymId <= 0) { return false; }
+        SemaType lti = mod.Types.GetType(mod.Types.UnwrapRef(fn.Locals[inst.SrcA].TypeId));
+        if (lti.Kind != TypeKind.GenericInst || lti.SymId <= 0) { return false; }
+        Symbol os = mod.Symbols.GetSymbol(lti.SymId);
+        if (!os.IsValid() || os.Kind != SymbolKind.Class || mod.Interner.Get(os.NameId) != "List") {
+            return false;
+        }
+        Symbol fs = mod.Symbols.GetSymbol(inst.SymId);
+        if (!fs.IsValid() || fs.Kind != SymbolKind.Field || mod.Interner.Get(fs.NameId) != "count") {
+            return false;
+        }
+        outListLocal = inst.SrcA;
+        return true;
+    }
+
+    private static bool FuncHasAnyListMutationOrCallInReachableLoops(MirModule mod, MirFunc fn, BceWorkState work) {
+        if (mod == null || mod.Symbols == null || mod.Interner == null) { return true; }
+        int nBlocks = fn.Blocks.Count;
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            if (!work.Reachable[b]) { continue; }
+            MirBlock blk = fn.Blocks[b];
+            if (blk.Term.Kind == MirTermKind.Invoke) { return true; }
+            List<MirInst> insts = blk.Insts;
+            for (int i = 0; i < insts.Count; i = i + 1) {
+                MirInst inst = insts[i];
+                MirOp op = inst.Op;
+                if (op == MirOp.CallVirtual || op == MirOp.CallIndirect) { return true; }
+                if (op == MirOp.SetField && inst.SymId > 0) {
+                    Symbol fs = mod.Symbols.GetSymbol(inst.SymId);
+                    if (fs.IsValid() && fs.ParentSymId > 0) {
+                        Symbol ps = mod.Symbols.GetSymbol(fs.ParentSymId);
+                        if (ps.IsValid() && mod.Interner.Get(ps.NameId) == "List") {
+                            return true;
+                        }
+                    }
+                }
+                if (op == MirOp.Call) {
+                    // Cold throw helper `List<T>.IndexError` ends in a Throw block; null-guarded fallback calls pass ConstNull arg0.
+                    if (blk.Term.Kind == MirTermKind.Throw) { continue; }
+                    if (inst.ArgLen > 0) {
+                        int arg0 = fn.ArgPool[inst.ArgStart];
+                        MirInst arg0Def;
+                        if (BoundsCheckOptPass.TryGetSingleDefInst(fn, work.Defs, work, arg0, out arg0Def) &&
+                            arg0Def.Op == MirOp.ConstNull) {
+                            continue;
+                        }
+                    }
+                    for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                        int argLoc = fn.ArgPool[inst.ArgStart + a];
+                        if (argLoc >= 0 && argLoc < fn.Locals.Count) {
+                            SemaType ati = mod.Types.GetType(mod.Types.UnwrapRef(fn.Locals[argLoc].TypeId));
+                            if (ati.Kind == TypeKind.GenericInst || ati.Kind == TypeKind.Object || ati.Kind == TypeKind.Interface) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static bool TryGetSingleDefInst(MirFunc fn, int[] defs, BceWorkState work, int local, out MirInst outInst) {
+        outInst = MirInst.MakeNop(SourceSpan.Invalid());
+        if (local < 0 || local >= fn.Locals.Count || defs[local] != 1 || work.AddrTaken[local]) {
+            return false;
+        }
+        int db = work.SingleDefBlk[local];
+        int di = work.SingleDefIdx[local];
+        if (db < 0 || di < 0 || db >= fn.Blocks.Count || di >= fn.Blocks[db].Insts.Count) {
+            return false;
+        }
+        outInst = fn.Blocks[db].Insts[di];
+        return outInst.DstLocal == local;
+    }
+
+    private static bool SpanOrArrHasMinLen(BceWorkState work, int arr, int b, int nBlocks, long needLen) {
+        if (needLen <= 0L) { return true; }
+        if (work.NewArrLen[arr] >= needLen) { return true; }
+        for (int mg = work.MinLenHead[arr]; mg >= 0; mg = work.MinLenNext[mg]) {
+            MinArrLenFact mf = work.MinLenGuards[mg];
+            if (mf.MinLen >= needLen && work.Dominates(mf.GuardedBlock, b, nBlocks)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool BoundVarLeqTargetLen(MirFunc fn, int[] defs, BceWorkState work, int bv, int arr, int b, int nBlocks) {
+        if (bv < 0 || bv >= fn.Locals.Count || defs[bv] > 1 || work.AddrTaken[bv]) { return false; }
+        if (work.ArrLenOf[bv] == arr) { return true; }
+        if (work.HasConstInt[bv] && work.ConstIntVal[bv] >= 0L &&
+            BoundsCheckOptPass.SpanOrArrHasMinLen(work, arr, b, nBlocks, work.ConstIntVal[bv])) {
+            return true;
+        }
+        for (int lg = work.LimitLeqHead[bv]; lg >= 0; lg = work.LimitLeqNext[lg]) {
+            BoundsGuardFact lf = work.LimitLeqGuards[lg];
+            if (lf.UpperArrLocal == arr && work.Dominates(lf.GuardedBlock, b, nBlocks)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Checks if a dominating branch proves `iv <= maxConst` (when `outMaxConst >= 0`) or `iv <= outBoundVar`
+    // (including both `<` and `<=` signed comparisons on word-sized integers).
+    private static bool HasDominatingLeqArrLen(
+        MirFunc fn,
+        int[] defs,
+        BceWorkState work,
+        int iv,
+        int arr,
+        int b
+    ) {
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        // 1. Check `<` guards (`iv < L` implies `iv <= L`).
+        for (int g = work.GuardHead[iv]; g >= 0; g = work.GuardNext[g]) {
+            BoundsGuardFact gf = work.Guards[g];
+            if (!work.Dominates(gf.GuardedBlock, b, nBlocks)) { continue; }
+            if (BoundsCheckOptPass.IsLocalRedefinedBetween(fn, defs, work, gf.GuardedBlock, b, iv)) { continue; }
+            if (gf.UpperArrLocal == arr) { return true; }
+            if (gf.UpperConstLen >= 0L && BoundsCheckOptPass.SpanOrArrHasMinLen(work, arr, b, nBlocks, gf.UpperConstLen)) {
+                return true;
+            }
+            if (gf.UpperBoundVar >= 0 && BoundsCheckOptPass.BoundVarLeqTargetLen(fn, defs, work, gf.UpperBoundVar, arr, b, nBlocks)) {
+                return true;
+            }
+        }
+        // 2. Check `LimitLeqGuards` (`iv <= arr.Length`).
+        for (int lg = work.LimitLeqHead[iv]; lg >= 0; lg = work.LimitLeqNext[lg]) {
+            BoundsGuardFact lf = work.LimitLeqGuards[lg];
+            if (lf.UpperArrLocal == arr && work.Dominates(lf.GuardedBlock, b, nBlocks) &&
+                !BoundsCheckOptPass.IsLocalRedefinedBetween(fn, defs, work, lf.GuardedBlock, b, iv)) {
+                return true;
+            }
+        }
+        // 3. Walk dominator chain for `iv <= bv` (`LessEq` true edge or `Greater` false edge, or `bv >= iv` / `bv < iv`).
+        int cur = b;
+        int prev = -1;
+        int steps = 0;
+        while (cur >= 0 && steps < nBlocks) {
+            steps = steps + 1;
+            int dom = work.Idom[cur];
+            if (dom < 0 || dom == cur) { break; }
+            MirBlock dBlk = fn.Blocks[dom];
+            if (dBlk.Term.Kind == MirTermKind.Branch && dBlk.Term.CondLocal >= 0 && dBlk.Term.TargetA != dBlk.Term.TargetB) {
+                bool onTrue = work.Dominates(dBlk.Term.TargetA, b, nBlocks) && !work.Dominates(dBlk.Term.TargetB, b, nBlocks);
+                bool onFalse = !onTrue && work.Dominates(dBlk.Term.TargetB, b, nBlocks) && !work.Dominates(dBlk.Term.TargetA, b, nBlocks);
+                if (onTrue || onFalse) {
+                    MirInst cmpInst;
+                    if (BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, dBlk.Term.CondLocal, out cmpInst) &&
+                        cmpInst.Op == MirOp.Cmp && cmpInst.SrcA >= 0 && cmpInst.SrcA < nLocals &&
+                        cmpInst.SrcB >= 0 && cmpInst.SrcB < nLocals &&
+                        BoundsCheckOptPass.IsSignedWordKind(work.LocalKinds[cmpInst.SrcA]) &&
+                        work.LocalKinds[cmpInst.SrcA] == work.LocalKinds[cmpInst.SrcB]) {
+                        int lhs = cmpInst.SrcA;
+                        int rhs = cmpInst.SrcB;
+                        TokenKind op = cmpInst.TokenOp;
+                        int candBv = -1;
+                        if (lhs == iv) {
+                            if ((onTrue && (op == TokenKind.LessEq || op == TokenKind.Less)) ||
+                                (onFalse && (op == TokenKind.Greater || op == TokenKind.GreaterEq))) {
+                                candBv = rhs;
+                            }
+                        } else if (rhs == iv) {
+                            if ((onTrue && (op == TokenKind.GreaterEq || op == TokenKind.Greater)) ||
+                                (onFalse && (op == TokenKind.Less || op == TokenKind.LessEq))) {
+                                candBv = lhs;
+                            }
+                        }
+                        if (candBv >= 0 &&
+                            !BoundsCheckOptPass.IsLocalRedefinedBetween(fn, defs, work, dom, b, iv) &&
+                            BoundsCheckOptPass.BoundVarLeqTargetLen(fn, defs, work, candBv, arr, b, nBlocks)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            prev = cur;
+            cur = dom;
+        }
+        return false;
+    }
+
+    private static bool HasDominatingMaxConst(
+        MirFunc fn,
+        int[] defs,
+        BceWorkState work,
+        int iv,
+        long maxAllowed,
+        int b
+    ) {
+        if (work.HasConstInt[iv] && work.ConstIntVal[iv] <= maxAllowed) { return true; }
+        if (work.KnownMaxVal[iv] >= 0L && work.KnownMaxVal[iv] <= maxAllowed) { return true; }
+        int nBlocks = fn.Blocks.Count;
+        for (int g = work.GuardHead[iv]; g >= 0; g = work.GuardNext[g]) {
+            BoundsGuardFact gf = work.Guards[g];
+            if (!work.Dominates(gf.GuardedBlock, b, nBlocks)) { continue; }
+            if (BoundsCheckOptPass.IsLocalRedefinedBetween(fn, defs, work, gf.GuardedBlock, b, iv)) { continue; }
+            if (gf.UpperConstLen >= 0L && gf.UpperConstLen - 1L <= maxAllowed) { return true; }
+            if (gf.UpperBoundVar >= 0 && work.HasConstInt[gf.UpperBoundVar] &&
+                work.ConstIntVal[gf.UpperBoundVar] - 1L <= maxAllowed) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool TryProveAffineOrReflectedInBounds(
+        MirFunc fn,
+        int[] defs,
+        BceWorkState work,
+        int b,
+        int curStamp,
+        int arr,
+        int idx
+    ) {
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        if (arr < 0 || arr >= nLocals || idx < 0 || idx >= nLocals) { return false; }
+        if (defs[arr] > 1 || work.AddrTaken[arr] || work.AddrTaken[idx]) { return false; }
+
+        // Direct index with constant upper guard `idx < C` vs `NewArrLen[arr] >= C` or `MinLenGuards[arr] >= C`.
+        if (!BoundsCheckOptPass.BlockDefinesLocal(fn, b, idx)) {
+            bool nonNeg = work.AlwaysNonNeg[idx] || (work.HasConstInt[idx] && work.ConstIntVal[idx] >= 0L) ||
+                          BoundsCheckOptPass.HasDominatingNonNegGuard(fn, work, idx, b);
+            if (nonNeg) {
+                if (work.HasConstInt[idx] && work.ConstIntVal[idx] >= 0L &&
+                    BoundsCheckOptPass.SpanOrArrHasMinLen(work, arr, b, nBlocks, work.ConstIntVal[idx] + 1L)) {
+                    return true;
+                }
+                for (int g = work.GuardHead[idx]; g >= 0; g = work.GuardNext[g]) {
+                    BoundsGuardFact gf = work.Guards[g];
+                    if (!work.Dominates(gf.GuardedBlock, b, nBlocks)) { continue; }
+                    if (BoundsCheckOptPass.IsLocalRedefinedBetween(fn, defs, work, gf.GuardedBlock, b, idx)) { continue; }
+                    if (gf.UpperConstLen >= 0L &&
+                        BoundsCheckOptPass.SpanOrArrHasMinLen(work, arr, b, nBlocks, gf.UpperConstLen)) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        TypeKind idxKind = work.LocalKinds[idx];
+        if (!BoundsCheckOptPass.IsSignedWordKind(idxKind)) { return false; }
+
+        MirInst defInst;
+        if (!BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, idx, out defInst)) {
+            return false;
+        }
+        if (defInst.Op != MirOp.Binary || defInst.TokenOp != TokenKind.Minus) {
+            return false;
+        }
+        int lhs = defInst.SrcA;
+        int rhs = defInst.SrcB;
+        if (lhs < 0 || lhs >= nLocals || rhs < 0 || rhs >= nLocals ||
+            work.AddrTaken[lhs] || work.AddrTaken[rhs] ||
+            work.LocalKinds[lhs] != idxKind || work.LocalKinds[rhs] != idxKind) {
+            return false;
+        }
+
+        // Pattern A: `idx = iv - c` (`c >= 1`) under `iv >= c` and `iv <= L <= len(arr)`.
+        if (work.HasConstInt[rhs] && work.ConstIntVal[rhs] >= 1L && work.ConstIntVal[rhs] <= 2147483647L) {
+            long c = work.ConstIntVal[rhs];
+            bool minOk = work.KnownMinVal[lhs] >= c ||
+                         BoundsCheckOptPass.DominatingMinConstGuard(fn, work, lhs, b) >= c;
+            if (minOk && c == 1L && BoundsCheckOptPass.HasDominatingLeqArrLen(fn, defs, work, lhs, arr, b)) {
+                return true;
+            }
+        }
+
+        // Pattern B: `idx = C - iv` (`C >= 0`, e.g. `tmp[31 - i]`) under `0 <= iv <= C` and `len(arr) >= C + 1`.
+        if (work.HasConstInt[lhs] && work.ConstIntVal[lhs] >= 0L && work.ConstIntVal[lhs] < 2147483647L) {
+            long cMax = work.ConstIntVal[lhs];
+            bool ivNonNeg = work.AlwaysNonNeg[rhs] ||
+                            (work.HasConstInt[rhs] && work.ConstIntVal[rhs] >= 0L) ||
+                            BoundsCheckOptPass.HasDominatingNonNegGuard(fn, work, rhs, b);
+            if (ivNonNeg &&
+                BoundsCheckOptPass.HasDominatingMaxConst(fn, defs, work, rhs, cMax, b) &&
+                BoundsCheckOptPass.SpanOrArrHasMinLen(work, arr, b, nBlocks, cMax + 1L)) {
+                return true;
+            }
+        }
+
+        // Pattern C: `idx = L - iv` (`^i`, e.g. `arr[^i]` = `n - i`) under `1 <= iv <= L` and `L <= len(arr)`.
+        if (defs[lhs] <= 1 && BoundsCheckOptPass.BoundVarLeqTargetLen(fn, defs, work, lhs, arr, b, nBlocks)) {
+            bool ivAtLeast1 = work.KnownMinVal[rhs] >= 1L ||
+                              BoundsCheckOptPass.DominatingMinConstGuard(fn, work, rhs, b) >= 1L;
+            if (ivAtLeast1 && BoundsCheckOptPass.HasDominatingIvLeqVar(fn, defs, work, rhs, lhs, arr, b)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool HasDominatingIvLeqVar(
+        MirFunc fn,
+        int[] defs,
+        BceWorkState work,
+        int iv,
+        int boundVar,
+        int arr,
+        int b
+    ) {
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        for (int g = work.GuardHead[iv]; g >= 0; g = work.GuardNext[g]) {
+            BoundsGuardFact gf = work.Guards[g];
+            if (!work.Dominates(gf.GuardedBlock, b, nBlocks)) { continue; }
+            if (BoundsCheckOptPass.IsLocalRedefinedBetween(fn, defs, work, gf.GuardedBlock, b, iv)) { continue; }
+            if (gf.UpperBoundVar == boundVar) { return true; }
+            if (arr >= 0 && work.ArrLenOf[boundVar] == arr && gf.UpperArrLocal == arr) { return true; }
+        }
+        if (arr >= 0 && work.ArrLenOf[boundVar] == arr) {
+            for (int lg = work.LimitLeqHead[iv]; lg >= 0; lg = work.LimitLeqNext[lg]) {
+                BoundsGuardFact lf = work.LimitLeqGuards[lg];
+                if (lf.UpperArrLocal == arr && work.Dominates(lf.GuardedBlock, b, nBlocks) &&
+                    !BoundsCheckOptPass.IsLocalRedefinedBetween(fn, defs, work, lf.GuardedBlock, b, iv)) {
+                    return true;
+                }
+            }
+        }
+        int cur = b;
+        int steps = 0;
+        while (cur >= 0 && steps < nBlocks) {
+            steps = steps + 1;
+            int dom = work.Idom[cur];
+            if (dom < 0 || dom == cur) { break; }
+            MirBlock dBlk = fn.Blocks[dom];
+            if (dBlk.Term.Kind == MirTermKind.Branch && dBlk.Term.CondLocal >= 0 && dBlk.Term.TargetA != dBlk.Term.TargetB) {
+                bool onTrue = work.Dominates(dBlk.Term.TargetA, b, nBlocks) && !work.Dominates(dBlk.Term.TargetB, b, nBlocks);
+                bool onFalse = !onTrue && work.Dominates(dBlk.Term.TargetB, b, nBlocks) && !work.Dominates(dBlk.Term.TargetA, b, nBlocks);
+                if (onTrue || onFalse) {
+                    MirInst cmpInst;
+                    if (BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, dBlk.Term.CondLocal, out cmpInst) &&
+                        cmpInst.Op == MirOp.Cmp && cmpInst.SrcA >= 0 && cmpInst.SrcA < nLocals &&
+                        cmpInst.SrcB >= 0 && cmpInst.SrcB < nLocals &&
+                        BoundsCheckOptPass.IsSignedWordKind(work.LocalKinds[cmpInst.SrcA]) &&
+                        work.LocalKinds[cmpInst.SrcA] == work.LocalKinds[cmpInst.SrcB]) {
+                        int lhs = cmpInst.SrcA;
+                        int rhs = cmpInst.SrcB;
+                        TokenKind op = cmpInst.TokenOp;
+                        bool matches = false;
+                        if (lhs == iv && rhs == boundVar) {
+                            matches = (onTrue && (op == TokenKind.LessEq || op == TokenKind.Less)) ||
+                                      (onFalse && (op == TokenKind.Greater || op == TokenKind.GreaterEq));
+                        } else if (rhs == iv && lhs == boundVar) {
+                            matches = (onTrue && (op == TokenKind.GreaterEq || op == TokenKind.Greater)) ||
+                                      (onFalse && (op == TokenKind.Less || op == TokenKind.LessEq));
+                        }
+                        if (matches && !BoundsCheckOptPass.IsLocalRedefinedBetween(fn, defs, work, dom, b, iv)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            cur = dom;
+        }
+        return false;
+    }
+
+    private static bool DominatingVarLeqListCount(
+        MirModule mod,
+        MirFunc fn,
+        int[] defs,
+        BceWorkState work,
+        int boundVar,
+        int listLoc,
+        int b
+    ) {
+        MirInst bvDef;
+        if (BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, boundVar, out bvDef)) {
+            int lLoc = -1;
+            if (BoundsCheckOptPass.IsListCountFieldRead(mod, fn, bvDef, out lLoc) && lLoc == listLoc) {
+                return true;
+            }
+        }
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        int cur = b;
+        int steps = 0;
+        while (cur >= 0 && steps < nBlocks) {
+            steps = steps + 1;
+            int dom = work.Idom[cur];
+            if (dom < 0 || dom == cur) { break; }
+            MirBlock dBlk = fn.Blocks[dom];
+            if (dBlk.Term.Kind == MirTermKind.Branch && dBlk.Term.CondLocal >= 0 && dBlk.Term.TargetA != dBlk.Term.TargetB) {
+                bool onTrue = work.Dominates(dBlk.Term.TargetA, b, nBlocks) && !work.Dominates(dBlk.Term.TargetB, b, nBlocks);
+                bool onFalse = !onTrue && work.Dominates(dBlk.Term.TargetB, b, nBlocks) && !work.Dominates(dBlk.Term.TargetA, b, nBlocks);
+                if (onTrue || onFalse) {
+                    MirInst cmpInst;
+                    if (BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, dBlk.Term.CondLocal, out cmpInst) &&
+                        cmpInst.Op == MirOp.Cmp && cmpInst.SrcA >= 0 && cmpInst.SrcA < nLocals &&
+                        cmpInst.SrcB >= 0 && cmpInst.SrcB < nLocals &&
+                        BoundsCheckOptPass.IsSignedWordKind(work.LocalKinds[cmpInst.SrcA]) &&
+                        work.LocalKinds[cmpInst.SrcA] == work.LocalKinds[cmpInst.SrcB]) {
+                        int lhs = cmpInst.SrcA;
+                        int rhs = cmpInst.SrcB;
+                        TokenKind op = cmpInst.TokenOp;
+                        // Check `list.Count >= boundVar` (`list.Count < boundVar` false-edge, or `list.Count >= boundVar` true-edge).
+                        MirInst lhsDef;
+                        MirInst rhsDef;
+                        int lhsList = -1;
+                        int rhsList = -1;
+                        if (rhs == boundVar && BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, lhs, out lhsDef) &&
+                            BoundsCheckOptPass.IsListCountFieldRead(mod, fn, lhsDef, out lhsList) && lhsList == listLoc) {
+                            if ((onFalse && op == TokenKind.Less) || (onTrue && (op == TokenKind.GreaterEq || op == TokenKind.Greater))) {
+                                return true;
+                            }
+                        }
+                        if (lhs == boundVar && BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, rhs, out rhsDef) &&
+                            BoundsCheckOptPass.IsListCountFieldRead(mod, fn, rhsDef, out rhsList) && rhsList == listLoc) {
+                            if ((onFalse && op == TokenKind.Greater) || (onTrue && (op == TokenKind.LessEq || op == TokenKind.Less))) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            cur = dom;
+        }
+        return false;
+    }
+
+    private static void TryEliminateListCountBoundsBranch(
+        MirModule mod,
+        MirFunc fn,
+        int[] defs,
+        BceWorkState work,
+        int b,
+        ref int listMutCache
+    ) {
+        MirBlock blk = fn.Blocks[b];
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        int condLoc = blk.Term.CondLocal;
+        if (condLoc < 0 || condLoc >= nLocals || defs[condLoc] != 1 || work.AddrTaken[condLoc]) { return; }
+
+        int cmpIdx = -1;
+        for (int i = blk.Insts.Count - 1; i >= 0; i = i - 1) {
+            if (blk.Insts[i].DstLocal == condLoc) { cmpIdx = i; break; }
+        }
+        if (cmpIdx < 0) { return; }
+        MirInst cmp = blk.Insts[cmpIdx];
+        if (cmp.Op != MirOp.Cmp || cmp.TokenOp != TokenKind.GreaterEq) { return; }
+
+        MirInst castIdx;
+        MirInst castLen;
+        if (!BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, cmp.SrcA, out castIdx) ||
+            !BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, cmp.SrcB, out castLen)) {
+            return;
+        }
+        if (work.LocalKinds[cmp.SrcA] != TypeKind.U32 || work.LocalKinds[cmp.SrcB] != TypeKind.U32 ||
+            castIdx.Op != MirOp.Cast || castLen.Op != MirOp.Cast) {
+            return;
+        }
+        int idx = castIdx.SrcA;
+        int cntLoc = castLen.SrcA;
+        if (idx < 0 || idx >= nLocals || cntLoc < 0 || cntLoc >= nLocals ||
+            work.LocalKinds[idx] != TypeKind.I32 || work.LocalKinds[cntLoc] != TypeKind.I32) {
+            return;
+        }
+        MirInst cntDef;
+        int listLoc = -1;
+        if (!BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, cntLoc, out cntDef) ||
+            !BoundsCheckOptPass.IsListCountFieldRead(mod, fn, cntDef, out listLoc)) {
+            return;
+        }
+        if (listLoc < 0 || listLoc >= nLocals || defs[listLoc] > 1 || work.AddrTaken[listLoc]) { return; }
+
+        if (listMutCache == 0) {
+            listMutCache = BoundsCheckOptPass.FuncHasAnyListMutationOrCallInReachableLoops(mod, fn, work) ? -1 : 1;
+        }
+        if (listMutCache < 0) { return; }
+
+        bool proven = false;
+        // Case 1: `idx = list.count - iv` (`list[^i]`) where `1 <= iv <= boundVar <= list.count`.
+        MirInst idxDef;
+        if (BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, idx, out idxDef) &&
+            idxDef.Op == MirOp.Binary && idxDef.TokenOp == TokenKind.Minus) {
+            int subL = idxDef.SrcA;
+            int subR = idxDef.SrcB;
+            MirInst subLDef;
+            int subListLoc = -1;
+            if (BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, subL, out subLDef) &&
+                BoundsCheckOptPass.IsListCountFieldRead(mod, fn, subLDef, out subListLoc) &&
+                subListLoc == listLoc && subR >= 0 && subR < nLocals && !work.AddrTaken[subR]) {
+                bool ivGe1 = work.KnownMinVal[subR] >= 1L ||
+                             BoundsCheckOptPass.DominatingMinConstGuard(fn, work, subR, b) >= 1L;
+                if (ivGe1) {
+                    // Find dominating `subR <= boundVar` where `boundVar <= list.count`.
+                    int cur = b;
+                    int steps = 0;
+                    while (cur >= 0 && steps < nBlocks && !proven) {
+                        steps = steps + 1;
+                        int dom = work.Idom[cur];
+                        if (dom < 0 || dom == cur) { break; }
+                        MirBlock dBlk = fn.Blocks[dom];
+                        if (dBlk.Term.Kind == MirTermKind.Branch && dBlk.Term.CondLocal >= 0 && dBlk.Term.TargetA != dBlk.Term.TargetB) {
+                            bool onTrue = work.Dominates(dBlk.Term.TargetA, b, nBlocks) && !work.Dominates(dBlk.Term.TargetB, b, nBlocks);
+                            bool onFalse = !onTrue && work.Dominates(dBlk.Term.TargetB, b, nBlocks) && !work.Dominates(dBlk.Term.TargetA, b, nBlocks);
+                            MirInst dCmp;
+                            if ((onTrue || onFalse) &&
+                                BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, dBlk.Term.CondLocal, out dCmp) &&
+                                dCmp.Op == MirOp.Cmp && dCmp.SrcA >= 0 && dCmp.SrcA < nLocals &&
+                                dCmp.SrcB >= 0 && dCmp.SrcB < nLocals) {
+                                int bv = -1;
+                                TokenKind op = dCmp.TokenOp;
+                                if (dCmp.SrcA == subR) {
+                                    if ((onTrue && (op == TokenKind.LessEq || op == TokenKind.Less)) ||
+                                        (onFalse && (op == TokenKind.Greater || op == TokenKind.GreaterEq))) {
+                                        bv = dCmp.SrcB;
+                                    }
+                                } else if (dCmp.SrcB == subR) {
+                                    if ((onTrue && (op == TokenKind.GreaterEq || op == TokenKind.Greater)) ||
+                                        (onFalse && (op == TokenKind.Less || op == TokenKind.LessEq))) {
+                                        bv = dCmp.SrcA;
+                                    }
+                                }
+                                if (bv >= 0 && defs[bv] <= 1 && !work.AddrTaken[bv] &&
+                                    !BoundsCheckOptPass.IsLocalRedefinedBetween(fn, defs, work, dom, b, subR) &&
+                                    BoundsCheckOptPass.DominatingVarLeqListCount(mod, fn, defs, work, bv, listLoc, b)) {
+                                    proven = true;
+                                }
+                            }
+                        }
+                        cur = dom;
+                    }
+                }
+            }
+        }
+
+        if (proven) {
+            blk.Insts[cmpIdx] = MirInst.MakeConstBool(condLoc, cmp.TypeId, false, cmp.Span);
+            blk.Term = MirTerm.MakeGoto(blk.Term.TargetB, blk.Term.Span);
+        }
+    }
+}

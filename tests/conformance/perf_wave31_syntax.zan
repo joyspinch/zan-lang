@@ -1,0 +1,243 @@
+using System;
+using System.Collections.Generic;
+
+class W31Outer {
+    public long Key;
+    public string SKey;
+    public int Val;
+    public W31Outer(long key, string skey, int val) {
+        this.Key = key;
+        this.SKey = skey;
+        this.Val = val;
+    }
+}
+
+class W31Inner {
+    public long Key;
+    public string SKey;
+    public int Weight;
+    public W31Inner(long key, string skey, int weight) {
+        this.Key = key;
+        this.SKey = skey;
+        this.Weight = weight;
+    }
+}
+
+class W31Order {
+    public int Dept;
+    public int Bucket;
+    public bool Active;
+    public long Score;
+    public int Id;
+    public string Label;
+    public W31Order(int dept, int bucket, bool active, long score, int id, string label) {
+        this.Dept = dept;
+        this.Bucket = bucket;
+        this.Active = active;
+        this.Score = score;
+        this.Id = id;
+        this.Label = label;
+    }
+}
+
+class Program {
+    // W1: Compiler-native O(N+M) hash join (long & string & null/empty keys + foreach streaming + break/continue)
+    static void TestW1Join() {
+        List<W31Outer> outerL = new List<W31Outer> {
+            new W31Outer(10L, "a", 1),
+            new W31Outer(20L, null, 2),
+            new W31Outer(10L, "", 3),
+            new W31Outer(99L, "z", 4)
+        };
+        List<W31Inner> innerL = new List<W31Inner> {
+            new W31Inner(10L, "a", 100),
+            new W31Inner(20L, null, 200),
+            new W31Inner(10L, "", 300),
+            new W31Inner(20L, "", 400)
+        };
+
+        long streamSum = 0L;
+        foreach (long v in
+            from a in outerL
+            join b in innerL on a.Key equals b.Key
+            where (a.Val + b.Weight) > 101
+            select (long)(a.Val * 10 + b.Weight)) {
+            if (v == 130L) { continue; }
+            streamSum = streamSum + v;
+        }
+        // Matches for Key:
+        // a(10,1) x b(10,100) -> 1+100=101 (filtered out)
+        // a(10,1) x b(10,300) -> 10+300=310
+        // a(20,2) x b(20,200) -> 20+200=220
+        // a(20,2) x b(20,400) -> 20+400=420
+        // a(10,3) x b(10,100) -> 30+100=130 (skipped by continue)
+        // a(10,3) x b(10,300) -> 30+300=330
+        // Total = 310 + 220 + 420 + 330 = 1280
+        Console.WriteLine("w1.long=" + Convert.ToString(streamSum));
+
+        List<int> strJoined =
+            from a in outerL
+            join b in innerL on a.SKey equals b.SKey
+            select a.Val * 1000 + b.Weight;
+        // "a"=="a" -> 1100; null==null -> 2200; ""=="" -> 3300 and 3400
+        Console.WriteLine("w1.str=" + Convert.ToString(strJoined.Count) + ":" +
+            Convert.ToString(strJoined[0]) + "," + Convert.ToString(strJoined[1]) + "," +
+            Convert.ToString(strJoined[2]) + "," + Convert.ToString(strJoined[3]));
+    }
+
+    // W2: Standalone multi-key stable orderby (counting + LSD radix + string merge + presorted/empty)
+    static void TestW2OrderBy() {
+        List<W31Order> rows = new List<W31Order> {
+            new W31Order(2, 1, true,  50L, 1, "pear"),
+            new W31Order(1, 1, true,  80L, 2, "fig"),
+            new W31Order(1, 2, false, 99L, 3, "skip"),
+            new W31Order(1, 2, true,  80L, 4, "apple"),
+            new W31Order(1, 3, true,  95L, 5, "plum"),
+            new W31Order(2, 1, true,  50L, 6, "kiwi")
+        };
+
+        string seq = "";
+        foreach (int id in
+            from r in rows
+            where r.Active
+            orderby r.Dept ascending, r.Score descending
+            select r.Id) {
+            seq = seq + (seq.Length > 0 ? "," : "") + Convert.ToString(id);
+        }
+        // Dept 1: Score 95 (Id 5), Score 80 tie-preserved (Id 2, Id 4); Dept 2: Score 50 tie-preserved (Id 1, Id 6)
+        Console.WriteLine("w2.multi=" + seq);
+
+        List<string> byLabel = from r in rows where r.Active orderby r.Label ascending select r.Label;
+        Console.WriteLine("w2.str=" + byLabel[0] + "," + byLabel[1] + "," + byLabel[4]);
+
+        List<int> emptyOrd = from r in rows where r.Dept > 99 orderby r.Score descending select r.Id;
+        Console.WriteLine("w2.empty=" + Convert.ToString(emptyOrd.Count));
+    }
+
+    // W3: Flat open-addressing group ... by ... into g aggregate fusion (including dynamic growth > 64 groups)
+    static void TestW3GroupBy() {
+        List<W31Order> big = new List<W31Order>(200);
+        for (int i = 0; i < 200; i = i + 1) {
+            big.Add(new W31Order(i & 3, i % 90, (i & 1) == 0, (long)(i + 1), i, "x"));
+        }
+        int grpCnt = 0;
+        long totalItems = 0L;
+        int firstKey = -1;
+        foreach (int pack in
+            from x in big
+            where x.Active
+            group x.Id by x.Bucket into g
+            select g.IntKey * 100 + g.Items.Count) {
+            if (grpCnt == 0) { firstKey = pack / 100; }
+            grpCnt = grpCnt + 1;
+            totalItems = totalItems + (long)(pack % 100);
+        }
+        // Even i (100 active items), i % 90 produces 45 distinct even buckets (0, 2, ..., 88), first bucket = 0
+        Console.WriteLine("w3.grp=" + Convert.ToString(grpCnt) + "," + Convert.ToString(totalItems) + "," + Convert.ToString(firstKey));
+    }
+
+    // W5: Span<T> / ReadOnlySpan<T> cross-span dominance BCE + OOB safety inside try/catch
+    [NoInline]
+    static long SpanCombine(ReadOnlySpan<int> a, ReadOnlySpan<int> b, Span<int> dst) {
+        if (b.Length < a.Length || dst.Length < a.Length) { return -1L; }
+        long s = 0L;
+        for (int i = 0; i < a.Length; i = i + 1) {
+            int v = a[i] * 4 + b[i] * 2 + 1;
+            dst[i] = v;
+            s = s + (long)v;
+        }
+        return s;
+    }
+
+    static void TestW5Span() {
+        int[] a = new int[64];
+        int[] b = new int[64];
+        int[] d = new int[64];
+        for (int i = 0; i < 64; i = i + 1) {
+            a[i] = i + 1;
+            b[i] = i * 2;
+        }
+        long s1 = SpanCombine(a.AsSpan(4, 48), b.AsSpan(4, 48), d.AsSpan(4, 48));
+        long s2 = SpanCombine(a.AsSpan(0, 32), b.AsSpan(0, 16), d.AsSpan(0, 32));
+        bool caught = false;
+        try {
+            Span<int> small = d.AsSpan(0, 4);
+            int bad = small[9];
+            Console.WriteLine("unexpected=" + Convert.ToString(bad));
+        } catch (IndexOutOfRangeException) {
+            caught = true;
+        }
+        Console.WriteLine("w5.span=" + Convert.ToString(s1) + "," + Convert.ToString(s2) + "," + Convert.ToString(d[4]) + "," + (caught ? "ok" : "bad"));
+    }
+
+    // W6: TupleScalarizePass loop-carried + helper-returned ValueTuple + deconstruction
+    [AlwaysInline]
+    static (long, long, int) StepTup((long, long, int) cur, int i) {
+        return (cur.Item2 + (long)i, (cur.Item1 ^ cur.Item2) + 5L, (cur.Item3 + 1) & 15);
+    }
+
+    static void TestW6Tuple() {
+        (long, long, int) st = (3L, 7L, 0);
+        long acc = 0L;
+        for (int i = 0; i < 100; i = i + 1) {
+            st = StepTup(st, i);
+            if ((i & 7) == 7) {
+                var (x, y, t) = st;
+                acc = acc + x - y + (long)t;
+            }
+        }
+        Console.WriteLine("w6.tup=" + Convert.ToString(acc) + "," + Convert.ToString(st.Item1) + "," + Convert.ToString(st.Item3));
+    }
+
+    // W7: Multi-site nested synchronous yield return + yield break + consumer break/continue + ARC strings
+    static IEnumerable<int> GenMulti(int n) {
+        yield return 100;
+        for (int i = 0; i < n; i = i + 1) {
+            if (i == 4) { yield break; }
+            if ((i & 1) == 0) {
+                yield return i * 10 + 1;
+            } else {
+                for (int r = 0; r < 2; r = r + 1) {
+                    yield return i * 100 + r;
+                }
+            }
+        }
+        yield return 999;
+    }
+
+    static IEnumerable<string> GenWords(string prefix, int count) {
+        yield return prefix + ":start";
+        for (int i = 0; i < count; i = i + 1) {
+            yield return prefix + "#" + Convert.ToString(i);
+        }
+        yield return prefix + ":end";
+    }
+
+    static void TestW7Yield() {
+        // Full sequence with yield break at i==4: 100, (i=0: 1), (i=1: 100, 101), (i=2: 21), (i=3: 300, 301)
+        int sumAll = 0;
+        foreach (int v in GenMulti(6)) {
+            if (v == 21) { continue; }
+            sumAll = sumAll + v;
+        }
+        // Early break from consumer on ARC string generator (verifies zero ARC leaks on break!)
+        string joined = "";
+        int taken = 0;
+        var words = GenWords("tag", 5);
+        foreach (string w in words) {
+            joined = joined + (joined.Length > 0 ? "|" : "") + w;
+            taken = taken + 1;
+            if (taken == 3) { break; }
+        }
+        Console.WriteLine("w7.yield=" + Convert.ToString(sumAll) + "," + joined);
+    }
+
+    static void Main() {
+        TestW1Join();
+        TestW2OrderBy();
+        TestW3GroupBy();
+        TestW5Span();
+        TestW6Tuple();
+        TestW7Yield();
+    }
+}

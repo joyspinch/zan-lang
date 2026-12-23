@@ -79,7 +79,7 @@
     `WhenAny(Task[])` 只轮询，`Task` 和 `TaskJoin` 的 `WhenAny(List<long>)`、`WhenAll(List<long>)`
     可以转发异常。沿 `Task.Spawn`、任务转换和未改写的局部句柄追踪，`IsDone`、`Release`、`Cancel`
     都不能代替等待。用 `diag_task_handle_*` 对照错误的捕获类型、同步解析和只是查询完成状态的路径。
-    `rt_timer_co.zan` 登记时，已完成的句柄不进入待处理列表，必须单独记住它已满足 `WhenAny`。
+    `RtTimerCo.zan` 登记时，已完成的句柄不进入待处理列表，必须单独记住它已满足 `WhenAny`。
     `WhenAny` 触发后，不能再取走其他任务的异常，后续等待仍需接收它们。
     `WhenAll` 登记中途的剩余数为零可能只是暂时状态。等待时应在汇合锁内检查异常登记后的完成状态，
     直接读任务的完成位可能早于异常登记。用 `case_task_handle_recovery` 的 `Gate` 固定登记顺序。

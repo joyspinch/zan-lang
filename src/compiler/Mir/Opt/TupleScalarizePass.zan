@@ -1,0 +1,375 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+// Scalar Replacement of Aggregates (SROA) for closed, non-escaping value-only raw tuple webs
+// (`NewObj(SymId == 0, RawByteOffset, FieldIdx == 0)` connected only via `Copy` / `Move`).
+// Runs right after `MirInlinePass` and before `MirSsaPass` so loop-carried and inlined-return
+// ValueTuples (`(T1, T2, ...)`) lower directly into SSA register `Phi` nodes with zero heap
+// allocations, zero stack headers, and zero ARC operations.
+public class TupleScalarizePass {
+    public static int Run(MirModule mod) {
+        if (mod == null || mod.Types == null || mod.Funcs == null) { return 0; }
+        int totalScalarized = 0;
+        for (int f = 0; f < mod.Funcs.Count; f = f + 1) {
+            MirFunc fn = mod.Funcs[f];
+            if (fn == null || fn.IsPruned || fn.IsExtern || fn.IsAsync || fn.Blocks.Count == 0) {
+                continue;
+            }
+            totalScalarized = totalScalarized + TupleScalarizePass.RunOnFunc(mod, fn);
+        }
+        return totalScalarized;
+    }
+
+    private static int FindRoot(int[] parent, int x) {
+        int r = x;
+        while (parent[r] != r) { r = parent[r]; }
+        int cur = x;
+        while (cur != r) {
+            int nxt = parent[cur];
+            parent[cur] = r;
+            cur = nxt;
+        }
+        return r;
+    }
+
+    private static void Union(int[] parent, int a, int b) {
+        int ra = TupleScalarizePass.FindRoot(parent, a);
+        int rb = TupleScalarizePass.FindRoot(parent, b);
+        if (ra != rb) {
+            if (ra < rb) { parent[rb] = ra; }
+            else { parent[ra] = rb; }
+        }
+    }
+
+    private static bool CanDefaultInitScalarSlot(TypeInterner types, int tid, out int initKind) {
+        initKind = 0; // 1 = ConstInt(0), 2 = ConstFloat(0.0), 3 = ConstBool(false), 4 = ConstNull
+        if (tid <= 0 || tid >= types.TypeCount()) { return false; }
+        SemaType ti = types.GetType(tid);
+        if (ti.Kind == TypeKind.Bool) { initKind = 3; return true; }
+        if (ti.Kind == TypeKind.F32 || ti.Kind == TypeKind.F64) { initKind = 2; return true; }
+        if (types.IsInteger(tid) || ti.Kind == TypeKind.Char || ti.Kind == TypeKind.Ptr ||
+            (ti.Kind == TypeKind.Enum && types.IsValueType(tid))) {
+            initKind = 1;
+            return true;
+        }
+        return false;
+    }
+
+    private static MirInst MakeScalarZeroInst(int dstLoc, int tid, int initKind, SourceSpan sp) {
+        if (initKind == 3) { return MirInst.MakeConstBool(dstLoc, tid, false, sp); }
+        if (initKind == 2) { return MirInst.MakeConstFloat(dstLoc, tid, 0.0, sp); }
+        return MirInst.MakeConstInt(dstLoc, tid, 0L, sp);
+    }
+
+    private static int RunOnFunc(MirModule mod, MirFunc fn) {
+        int nLoc = fn.Locals.Count;
+        if (nLoc == 0) { return 0; }
+        int rawFlag = MirInstFlags.RawByteOffset();
+
+        bool hasSeed = false;
+        bool[] isSeed = new bool[nLoc];
+        int[] seedBytes = new int[nLoc];
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            List<MirInst> insts = fn.Blocks[b].Insts;
+            for (int i = 0; i < insts.Count; i = i + 1) {
+                MirInst inst = insts[i];
+                if (inst.Op == MirOp.NewObj && inst.SymId == 0 &&
+                    (inst.Flags & rawFlag) != 0 && inst.FieldIdx == 0 &&
+                    inst.IntVal > 0L && inst.IntVal <= 128L &&
+                    inst.DstLocal >= 0 && inst.DstLocal < nLoc) {
+                    isSeed[inst.DstLocal] = true;
+                    seedBytes[inst.DstLocal] = (int)inst.IntVal;
+                    hasSeed = true;
+                }
+            }
+        }
+        if (!hasSeed) { return 0; }
+
+        int[] parent = new int[nLoc];
+        for (int l = 0; l < nLoc; l = l + 1) { parent[l] = l; }
+
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            List<MirInst> insts = fn.Blocks[b].Insts;
+            for (int i = 0; i < insts.Count; i = i + 1) {
+                MirInst inst = insts[i];
+                if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) &&
+                    inst.DstLocal >= 0 && inst.DstLocal < nLoc &&
+                    inst.SrcA >= 0 && inst.SrcA < nLoc) {
+                    TupleScalarizePass.Union(parent, inst.DstLocal, inst.SrcA);
+                }
+            }
+        }
+
+        bool[] webHasSeed = new bool[nLoc];
+        bool[] webBad = new bool[nLoc];
+        int[] webBytes = new int[nLoc];
+        for (int l = 0; l < nLoc; l = l + 1) {
+            int r = TupleScalarizePass.FindRoot(parent, l);
+            MirLocal loc = fn.Locals[l];
+            if (loc.IsParam || loc.IsRef || loc.IsWeak || loc.DropFlag >= 0 || loc.AsyncFrameOffset >= 0) {
+                webBad[r] = true;
+            }
+            if (isSeed[l]) {
+                webHasSeed[r] = true;
+                if (webBytes[r] == 0) { webBytes[r] = seedBytes[l]; }
+                else if (webBytes[r] != seedBytes[l]) { webBad[r] = true; }
+            }
+        }
+
+        // Validate all definitions, uses, arguments, and terminators across `fn` (fail-closed).
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            List<MirInst> insts = blk.Insts;
+            for (int i = 0; i < insts.Count; i = i + 1) {
+                MirInst inst = insts[i];
+                MirOp op = inst.Op;
+                int d = inst.DstLocal;
+                int a = inst.SrcA;
+                int sb = inst.SrcB;
+                int sc = inst.SrcC;
+
+                if (d >= 0 && d < nLoc) {
+                    int rd = parent[d];
+                    if (webHasSeed[rd] && !webBad[rd]) {
+                        bool okDef = false;
+                        if (op == MirOp.NewObj && inst.SymId == 0 && (inst.Flags & rawFlag) != 0 &&
+                            inst.FieldIdx == 0 && (int)inst.IntVal == webBytes[rd]) {
+                            okDef = true;
+                        } else if ((op == MirOp.Copy || op == MirOp.Move) && a >= 0 && a < nLoc && parent[a] == rd) {
+                            okDef = true;
+                        } else if (op == MirOp.ConstNull) {
+                            okDef = true;
+                        }
+                        if (!okDef) { webBad[rd] = true; }
+                    }
+                }
+
+                if (a >= 0 && a < nLoc) {
+                    int ra = parent[a];
+                    if (webHasSeed[ra] && !webBad[ra]) {
+                        bool okUseA = false;
+                        if ((op == MirOp.Copy || op == MirOp.Move) && d >= 0 && d < nLoc && parent[d] == ra) {
+                            okUseA = true;
+                        } else if ((op == MirOp.Retain || op == MirOp.Release) && d < 0) {
+                            okUseA = true;
+                        } else if (op == MirOp.SetField && d < 0 && inst.SymId == 0 &&
+                                   (inst.Flags & rawFlag) != 0 && inst.FieldIdx >= 0 && inst.FieldIdx < webBytes[ra]) {
+                            int initK = 0;
+                            if (TupleScalarizePass.CanDefaultInitScalarSlot(mod.Types, inst.TypeId, out initK) &&
+                                (sb < 0 || (sb < nLoc && parent[sb] != ra && fn.Locals[sb].TypeId == inst.TypeId))) {
+                                okUseA = true;
+                            }
+                        } else if (op == MirOp.GetField && d >= 0 && d < nLoc && parent[d] != ra &&
+                                   fn.Locals[d].TypeId == inst.TypeId &&
+                                   inst.SymId == 0 && (inst.Flags & rawFlag) != 0 &&
+                                   inst.FieldIdx >= 0 && inst.FieldIdx < webBytes[ra]) {
+                            int initK2 = 0;
+                            if (TupleScalarizePass.CanDefaultInitScalarSlot(mod.Types, inst.TypeId, out initK2)) {
+                                okUseA = true;
+                            }
+                        }
+                        if (!okUseA) { webBad[ra] = true; }
+                    }
+                }
+
+                if (sb >= 0 && sb < nLoc && webHasSeed[parent[sb]]) {
+                    webBad[parent[sb]] = true;
+                }
+                if (sc >= 0 && sc < nLoc && webHasSeed[parent[sc]]) {
+                    webBad[parent[sc]] = true;
+                }
+                if (inst.ArgLen > 0) {
+                    for (int k = 0; k < inst.ArgLen; k = k + 1) {
+                        int al = fn.ArgPool[inst.ArgStart + k];
+                        if (al >= 0 && al < nLoc && webHasSeed[parent[al]]) {
+                            webBad[parent[al]] = true;
+                        }
+                    }
+                }
+            }
+
+            if (blk.HasTerminator) {
+                MirTerm tm = blk.Term;
+                if (tm.CondLocal >= 0 && tm.CondLocal < nLoc && webHasSeed[parent[tm.CondLocal]]) {
+                    webBad[parent[tm.CondLocal]] = true;
+                }
+                if (tm.RetLocal >= 0 && tm.RetLocal < nLoc && webHasSeed[parent[tm.RetLocal]]) {
+                    webBad[parent[tm.RetLocal]] = true;
+                }
+                if (tm.ArgLen > 0) {
+                    for (int k = 0; k < tm.ArgLen; k = k + 1) {
+                        int al = fn.ArgPool[tm.ArgStart + k];
+                        if (al >= 0 && al < nLoc && webHasSeed[parent[al]]) {
+                            webBad[parent[al]] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Collect per-web slot layouts (offset -> consistent scalar TypeId).
+        int[] webIndex = new int[nLoc];
+        List<int> activeRoots = new List<int>();
+        for (int r = 0; r < nLoc; r = r + 1) {
+            webIndex[r] = -1;
+            if (parent[r] == r && webHasSeed[r] && !webBad[r]) {
+                webIndex[r] = activeRoots.Count;
+                activeRoots.Add(r);
+            }
+        }
+        int nWebs = activeRoots.Count;
+        if (nWebs == 0) { return 0; }
+
+        List<List<int>> webOffsets = new List<List<int>>();
+        List<List<int>> webTypes = new List<List<int>>();
+        List<List<int>> webInitKinds = new List<List<int>>();
+        for (int w = 0; w < nWebs; w = w + 1) {
+            webOffsets.Add(new List<int>());
+            webTypes.Add(new List<int>());
+            webInitKinds.Add(new List<int>());
+        }
+
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            List<MirInst> insts = fn.Blocks[b].Insts;
+            for (int i = 0; i < insts.Count; i = i + 1) {
+                MirInst inst = insts[i];
+                if ((inst.Op == MirOp.SetField || inst.Op == MirOp.GetField) &&
+                    inst.SrcA >= 0 && inst.SrcA < nLoc) {
+                    int r = parent[inst.SrcA];
+                    int wi = webIndex[r];
+                    if (wi < 0 || webBad[r]) { continue; }
+                    List<int> offs = webOffsets[wi];
+                    List<int> tys = webTypes[wi];
+                    List<int> iks = webInitKinds[wi];
+                    int found = -1;
+                    for (int s = 0; s < offs.Count; s = s + 1) {
+                        if (offs[s] == inst.FieldIdx) { found = s; break; }
+                    }
+                    if (found >= 0) {
+                        if (tys[found] != inst.TypeId) { webBad[r] = true; }
+                    } else {
+                        if (offs.Count >= 16) { webBad[r] = true; continue; }
+                        int ik = 0;
+                        if (!TupleScalarizePass.CanDefaultInitScalarSlot(mod.Types, inst.TypeId, out ik)) {
+                            webBad[r] = true;
+                            continue;
+                        }
+                        offs.Add(inst.FieldIdx);
+                        tys.Add(inst.TypeId);
+                        iks.Add(ik);
+                    }
+                }
+            }
+        }
+
+        int validWebCount = 0;
+        for (int w = 0; w < nWebs; w = w + 1) {
+            int r = activeRoots[w];
+            if (!webBad[r] && webOffsets[w].Count > 0) {
+                validWebCount = validWebCount + 1;
+            } else {
+                webBad[r] = true;
+            }
+        }
+        if (validWebCount == 0) { return 0; }
+
+        // Allocate scalar replacement locals `[localId, slotIdx]` for every local in a valid web.
+        int[][] slotLocals = new int[nLoc][];
+        for (int l = 0; l < nLoc; l = l + 1) {
+            int r = parent[l];
+            if (webHasSeed[r] && !webBad[r]) {
+                int wi = webIndex[r];
+                List<int> tys = webTypes[wi];
+                int k = tys.Count;
+                int[] sl = new int[k];
+                MirLocal orig = fn.Locals[l];
+                for (int s = 0; s < k; s = s + 1) {
+                    sl[s] = fn.AddLocal(0, tys[s], false, true, false, true, false, orig.Span);
+                }
+                slotLocals[l] = sl;
+                orig.NeedsArc = false;
+                fn.Locals[l] = orig;
+            }
+        }
+
+        // Rewrite instructions in all blocks.
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            List<MirInst> insts = blk.Insts;
+            bool blkTouched = false;
+            for (int i = 0; i < insts.Count; i = i + 1) {
+                MirInst inst = insts[i];
+                int d = inst.DstLocal;
+                int a = inst.SrcA;
+                if ((d >= 0 && d < nLoc && slotLocals[d] != null) ||
+                    (a >= 0 && a < nLoc && slotLocals[a] != null)) {
+                    blkTouched = true;
+                    break;
+                }
+            }
+            if (!blkTouched) { continue; }
+
+            List<MirInst> outInsts = new List<MirInst>(insts.Count + 4);
+            for (int i = 0; i < insts.Count; i = i + 1) {
+                MirInst inst = insts[i];
+                MirOp op = inst.Op;
+                int d = inst.DstLocal;
+                int a = inst.SrcA;
+
+                if (d >= 0 && d < nLoc && slotLocals[d] != null) {
+                    int wi = webIndex[parent[d]];
+                    List<int> tys = webTypes[wi];
+                    List<int> iks = webInitKinds[wi];
+                    int[] dstSlots = slotLocals[d];
+                    if (op == MirOp.NewObj || op == MirOp.ConstNull) {
+                        for (int s = 0; s < dstSlots.Length; s = s + 1) {
+                            outInsts.Add(TupleScalarizePass.MakeScalarZeroInst(dstSlots[s], tys[s], iks[s], inst.Span));
+                        }
+                        continue;
+                    }
+                    if (op == MirOp.Copy || op == MirOp.Move) {
+                        if (d != a) {
+                            int[] srcSlots = slotLocals[a];
+                            for (int s = 0; s < dstSlots.Length; s = s + 1) {
+                                outInsts.Add(MirInst.MakeCopy(dstSlots[s], tys[s], srcSlots[s], inst.Span));
+                            }
+                        }
+                        continue;
+                    }
+                }
+
+                if (a >= 0 && a < nLoc && slotLocals[a] != null) {
+                    int wi = webIndex[parent[a]];
+                    List<int> offs = webOffsets[wi];
+                    List<int> tys = webTypes[wi];
+                    int[] aSlots = slotLocals[a];
+                    if (op == MirOp.Retain || op == MirOp.Release) {
+                        continue;
+                    }
+                    int slotIdx = -1;
+                    for (int s = 0; s < offs.Count; s = s + 1) {
+                        if (offs[s] == inst.FieldIdx) { slotIdx = s; break; }
+                    }
+                    if (op == MirOp.SetField && slotIdx >= 0) {
+                        outInsts.Add(MirInst.MakeCopy(aSlots[slotIdx], tys[slotIdx], inst.SrcB, inst.Span));
+                        continue;
+                    }
+                    if (op == MirOp.GetField && slotIdx >= 0) {
+                        outInsts.Add(MirInst.MakeCopy(d, tys[slotIdx], aSlots[slotIdx], inst.Span));
+                        continue;
+                    }
+                }
+
+                outInsts.Add(inst);
+            }
+            blk.Insts = outInsts;
+        }
+
+        return validWebCount;
+    }
+}

@@ -1,0 +1,289 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+internal class YieldFuseFrame {
+    public int InlineMethodNodeId;
+    public int EmitSymId;
+    public int ForeachNodeId;
+    public int GenBaseScopeDepth;
+    public int ForeachExitBB;
+    public bool ActiveInGenerator;
+}
+
+// Partial MirLowerer: direct producer-consumer `foreach` fusion for synchronous `static IEnumerable<T>`
+// `yield return` generators (`foreach (T v in Gen(args...)) { body }`), eliminating the `__Iter_*`
+// state-machine allocation and `switch (__state)` dispatch loop completely.
+public partial class MirLowerer {
+    private List<YieldFuseFrame> yieldFuseStack;
+
+    private YieldFuseFrame TopActiveYieldFuse() {
+        if (this.yieldFuseStack == null || this.yieldFuseStack.Count == 0) { return null; }
+        YieldFuseFrame top = this.yieldFuseStack[this.yieldFuseStack.Count - 1];
+        return top.ActiveInGenerator ? top : null;
+    }
+
+    private int CountAstNodesBounded(int nodeId, int limit, ref bool hasUnsupportedCtrl) {
+        if (nodeId < 0) { return 0; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.Kind == AstKind.GotoStmt || n.Kind == AstKind.LabelStmt ||
+            n.Kind == AstKind.AwaitExpr || n.Kind == AstKind.YieldStmt ||
+            n.Kind == AstKind.TryStmt || n.Kind == AstKind.DeferStmt) {
+            hasUnsupportedCtrl = true;
+            return limit + 1;
+        }
+        int total = 1;
+        if (n.A >= 0) {
+            total = total + this.CountAstNodesBounded(n.A, limit - total, ref hasUnsupportedCtrl);
+            if (total > limit) { return total; }
+        }
+        if (n.B >= 0) {
+            total = total + this.CountAstNodesBounded(n.B, limit - total, ref hasUnsupportedCtrl);
+            if (total > limit) { return total; }
+        }
+        if (n.C >= 0) {
+            total = total + this.CountAstNodesBounded(n.C, limit - total, ref hasUnsupportedCtrl);
+            if (total > limit) { return total; }
+        }
+        if (n.D >= 0) {
+            total = total + this.CountAstNodesBounded(n.D, limit - total, ref hasUnsupportedCtrl);
+            if (total > limit) { return total; }
+        }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            total = total + this.CountAstNodesBounded(this.Arena.GetChild(nodeId, i), limit - total, ref hasUnsupportedCtrl);
+            if (total > limit) { return total; }
+        }
+        return total;
+    }
+
+    private int CountYieldEmitCalls(int nodeId, int emitSymId) {
+        if (nodeId < 0) { return 0; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        int cnt = (n.Kind == AstKind.Call && this.Sema.GetNodeSymbol(nodeId) == emitSymId) ? 1 : 0;
+        if (n.A >= 0) { cnt = cnt + this.CountYieldEmitCalls(n.A, emitSymId); }
+        if (n.B >= 0) { cnt = cnt + this.CountYieldEmitCalls(n.B, emitSymId); }
+        if (n.C >= 0) { cnt = cnt + this.CountYieldEmitCalls(n.C, emitSymId); }
+        if (n.D >= 0) { cnt = cnt + this.CountYieldEmitCalls(n.D, emitSymId); }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            cnt = cnt + this.CountYieldEmitCalls(this.Arena.GetChild(nodeId, i), emitSymId);
+        }
+        return cnt;
+    }
+
+    private bool TryLowerForeachYieldDirect(int foreachNodeId, int callNodeId) {
+        if (this.InGctxContext() || this.Arena == null || this.Arena.YieldInlineMethods == null) {
+            return false;
+        }
+        if (this.unwindStack != null && this.unwindStack.Count > 0) { return false; }
+        AstNode fn = this.Arena.GetNode(foreachNodeId);
+        AstNode cn = this.Arena.GetNode(callNodeId);
+        if (fn.C < 0 || (fn.Flags & AstFlags.Async()) != 0 || cn.Kind != AstKind.Call) { return false; }
+
+        int callSymId = this.Sema.GetNodeSymbol(callNodeId);
+        if (callSymId <= 0) { return false; }
+        Symbol origSym = this.Sema.Symbols.GetSymbol(callSymId);
+        if (!origSym.IsValid() || !origSym.IsStatic() || origSym.AstNodeId < 0) { return false; }
+
+        int inlineMethodId = -1;
+        int emitMethodId = -1;
+        if (!this.Arena.TryGetYieldTemplate(origSym.AstNodeId, out inlineMethodId, out emitMethodId)) {
+            return false;
+        }
+        int inlineSymId = this.Sema.GetNodeSymbol(inlineMethodId);
+        int emitSymId = this.Sema.GetNodeSymbol(emitMethodId);
+        if (inlineSymId <= 0 || emitSymId <= 0) { return false; }
+        if (this.curFunc != null && this.curFunc.SymId == inlineSymId) { return false; }
+
+        if (this.yieldFuseStack != null) {
+            for (int i = 0; i < this.yieldFuseStack.Count; i = i + 1) {
+                if (this.yieldFuseStack[i].InlineMethodNodeId == inlineMethodId) { return false; }
+            }
+        }
+
+        AstNode inlN = this.Arena.GetNode(inlineMethodId);
+        if (inlN.B < 0 || inlN.ListLen != cn.ListLen) { return false; }
+        for (int i = 0; i < cn.ListLen; i = i + 1) {
+            if (this.Arena.GetNode(this.Arena.GetChild(callNodeId, i)).Kind == AstKind.NamedArg) {
+                return false;
+            }
+        }
+
+        bool badBody = false;
+        int bodySize = this.CountAstNodesBounded(fn.C, 128, ref badBody);
+        if (badBody || bodySize > 128) { return false; }
+        int yieldCalls = this.CountYieldEmitCalls(inlN.B, emitSymId);
+        if (yieldCalls <= 0 || yieldCalls > 16 || bodySize * yieldCalls > 400) { return false; }
+
+        SourceSpan sp = fn.Span;
+        // 1. Evaluate call arguments in the caller's outer scope.
+        List<int> argLocs = new List<int>(cn.ListLen);
+        for (int i = 0; i < cn.ListLen; i = i + 1) {
+            int argNode = this.Arena.GetChild(callNodeId, i);
+            int pNode = this.Arena.GetChild(inlineMethodId, i);
+            int pSym = this.Sema.GetNodeSymbol(pNode);
+            int pType = pSym > 0 ? this.Sema.Symbols.GetSymbol(pSym).TypeId : this.GetNodeTypeSubst(argNode);
+            int rawArg = this.LowerExpr(argNode);
+            int coerced = this.BoxIfNeeded(rawArg, pType, sp);
+            if (this.curFunc.Locals[coerced].TypeId != pType) {
+                int cLoc = this.AllocTemp(pType, sp);
+                this.Emit(MirInst.MakeCast(cLoc, pType, coerced, sp));
+                coerced = cLoc;
+            }
+            int hold = this.AllocTemp(pType, sp);
+            this.Emit(MirInst.MakeCopy(hold, pType, coerced, sp));
+            if (this.NeedsArcType(pType)) {
+                this.Emit(MirInst.MakeArcOp(MirOp.Retain, hold, pType, sp));
+                this.RegisterArcLocal(hold);
+            }
+            argLocs.Add(hold);
+        }
+        this.FlushStmtTemps(sp);
+
+        // 2. Bind `__YieldInline_*`'s formal parameter symbols inside a dedicated generator base scope.
+        int genBaseDepth = this.scopes.Count;
+        this.PushScope();
+        List<int> paramSyms = new List<int>(inlN.ListLen);
+        List<bool> hadPrevParam = new List<bool>(inlN.ListLen);
+        List<int> prevParamLoc = new List<int>(inlN.ListLen);
+        for (int i = 0; i < inlN.ListLen; i = i + 1) {
+            int pNode = this.Arena.GetChild(inlineMethodId, i);
+            AstNode pn = this.Arena.GetNode(pNode);
+            int pSym = this.Sema.GetNodeSymbol(pNode);
+            int pType = pSym > 0 ? this.Sema.Symbols.GetSymbol(pSym).TypeId : this.curFunc.Locals[argLocs[i]].TypeId;
+            bool pArc = this.NeedsArcType(pType);
+            int pLoc = this.curFunc.AddLocal(pn.NameId, pType, false, false, false, true, pArc, pn.Span);
+            this.Emit(MirInst.MakeCopy(pLoc, pType, argLocs[i], pn.Span));
+            if (pArc) {
+                this.Emit(MirInst.MakeArcOp(MirOp.Retain, pLoc, pType, pn.Span));
+                this.RegisterArcLocal(pLoc);
+            }
+            int prevL = -1;
+            bool hadL = pSym > 0 && this.symToLocal.TryGetValue(pSym, out prevL);
+            paramSyms.Add(pSym);
+            hadPrevParam.Add(hadL);
+            prevParamLoc.Add(prevL);
+            if (pSym > 0) { this.symToLocal[pSym] = pLoc; }
+        }
+
+        int foreachExitBB = this.curFunc.AddBlock();
+        if (this.yieldFuseStack == null) { this.yieldFuseStack = new List<YieldFuseFrame>(); }
+        YieldFuseFrame frame = new YieldFuseFrame();
+        frame.InlineMethodNodeId = inlineMethodId;
+        frame.EmitSymId = emitSymId;
+        frame.ForeachNodeId = foreachNodeId;
+        frame.GenBaseScopeDepth = genBaseDepth;
+        frame.ForeachExitBB = foreachExitBB;
+        frame.ActiveInGenerator = true;
+        this.yieldFuseStack.Add(frame);
+
+        // 3. Lower the generator body inline; every `__YieldEmit_N(expr)` splices the foreach body!
+        this.LowerStmt(inlN.B);
+
+        this.yieldFuseStack.RemoveAt(this.yieldFuseStack.Count - 1);
+        for (int i = 0; i < paramSyms.Count; i = i + 1) {
+            int pSym = paramSyms[i];
+            if (pSym > 0) {
+                if (hadPrevParam[i]) { this.symToLocal[pSym] = prevParamLoc[i]; }
+                else { this.symToLocal.Remove(pSym); }
+            }
+        }
+        this.PopScopeWithCleanup(sp);
+        if (!this.IsCurTerminated()) {
+            this.Terminate(MirTerm.MakeGoto(foreachExitBB, sp));
+        }
+
+        this.SwitchToBlock(foreachExitBB);
+        return true;
+    }
+
+    private bool TryLowerYieldFuseEmitCall(int callNodeId, out int outDummyResult) {
+        outDummyResult = -1;
+        YieldFuseFrame frame = this.TopActiveYieldFuse();
+        if (frame == null) { return false; }
+        AstNode cn = this.Arena.GetNode(callNodeId);
+        if (cn.ListLen != 1 || this.Sema.GetNodeSymbol(callNodeId) != frame.EmitSymId) {
+            return false;
+        }
+
+        AstNode fn = this.Arena.GetNode(frame.ForeachNodeId);
+        SourceSpan sp = cn.Span;
+        int varSymId = this.Sema.GetNodeSymbol(frame.ForeachNodeId);
+        int varType = this.SubstType(this.GetNodeTypeSubst(frame.ForeachNodeId));
+        int argExprId = this.Arena.GetChild(callNodeId, 0);
+        if (varType <= 0 || this.Sema.Types.IsError(varType)) {
+            varType = this.SubstType(this.GetNodeTypeSubst(argExprId));
+        }
+        bool varArc = this.NeedsArcType(varType);
+
+        int rawYield = this.LowerExpr(argExprId);
+        int coerced = this.BoxIfNeeded(rawYield, varType, sp);
+        if (this.curFunc.Locals[coerced].TypeId != varType) {
+            int cLoc = this.AllocTemp(varType, sp);
+            this.Emit(MirInst.MakeCast(cLoc, varType, coerced, sp));
+            coerced = cLoc;
+        }
+        int yieldHold = this.AllocTemp(varType, sp);
+        this.Emit(MirInst.MakeCopy(yieldHold, varType, coerced, sp));
+        if (varArc) {
+            this.Emit(MirInst.MakeArcOp(MirOp.Retain, yieldHold, varType, sp));
+        }
+        this.FlushStmtTemps(sp);
+
+        int yieldSiteDepth = this.scopes.Count;
+        int resumeBB = this.curFunc.AddBlock();
+        int breakTrampolineBB = this.curFunc.AddBlock();
+
+        int prevVarLoc = -1;
+        bool hadPrevVar = varSymId > 0 && this.symToLocal.TryGetValue(varSymId, out prevVarLoc);
+
+        this.jumpStack.Add(new JumpTarget(breakTrampolineBB, resumeBB, yieldSiteDepth, true));
+        this.PushScope();
+        int elemLocal = this.curFunc.AddLocal(fn.NameId, varType, false, false, false, false, varArc, fn.Span);
+        if (varSymId > 0) { this.symToLocal[varSymId] = elemLocal; }
+        if (varArc) {
+            this.Emit(MirInst.MakeMove(elemLocal, varType, yieldHold, fn.Span));
+            this.RegisterArcLocal(elemLocal);
+        } else {
+            this.Emit(MirInst.MakeCopy(elemLocal, varType, yieldHold, fn.Span));
+        }
+
+        // Pause `ActiveInGenerator` while lowering the consumer's foreach body so `return` inside
+        // the consumer returns from the caller function rather than acting as `yield break`.
+        frame.ActiveInGenerator = false;
+        this.LowerStmt(fn.C);
+        frame.ActiveInGenerator = true;
+
+        this.PopScopeWithCleanup(fn.Span);
+        this.jumpStack.RemoveAt(this.jumpStack.Count - 1);
+        if (varSymId > 0) {
+            if (hadPrevVar) { this.symToLocal[varSymId] = prevVarLoc; }
+            else { this.symToLocal.Remove(varSymId); }
+        }
+        if (!this.IsCurTerminated()) {
+            this.Terminate(MirTerm.MakeGoto(resumeBB, sp));
+        }
+
+        // `break` inside consumer cleaned up to `yieldSiteDepth`; clean up remaining generator scopes down to `GenBaseScopeDepth`.
+        this.SwitchToBlock(breakTrampolineBB);
+        this.EmitCleanupToDepth(frame.GenBaseScopeDepth, -1, fn.Span);
+        this.Terminate(MirTerm.MakeGoto(frame.ForeachExitBB, fn.Span));
+
+        this.SwitchToBlock(resumeBB);
+        outDummyResult = this.EmitDefaultValue(this.Sema.Types.TypeVoid, sp);
+        return true;
+    }
+
+    private bool TryLowerYieldFuseBreakReturn(int retStmtNodeId) {
+        YieldFuseFrame frame = this.TopActiveYieldFuse();
+        if (frame == null) { return false; }
+        SourceSpan sp = this.Arena.GetNode(retStmtNodeId).Span;
+        this.FlushStmtTemps(sp);
+        this.EmitCleanupToDepth(frame.GenBaseScopeDepth, -1, sp);
+        this.Terminate(MirTerm.MakeGoto(frame.ForeachExitBB, sp));
+        return true;
+    }
+}

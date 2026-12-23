@@ -1,0 +1,1093 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Mir;
+
+public partial class BoundsCheckOptPass {
+    private static void CollectAllBranchGuards(
+        MirModule mod,
+        MirFunc fn,
+        bool[] reachable,
+        int[] defs,
+        BceWorkState work
+    ) {
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        int ptrSize = mod != null && mod.Types != null ? mod.Types.PointerSize : 8;
+        bool[] addrTaken = work.AddrTaken;
+        TypeKind[] localKinds = work.LocalKinds;
+        bool[] hasConstInt = work.HasConstInt;
+        long[] constIntVal = work.ConstIntVal;
+        int[] arrLenOf = work.ArrLenOf;
+
+        int[] baseSlackArr = work.BaseSlackArr;
+        long[] baseSlackVal = work.BaseSlackVal;
+        int[] baseVarSlackVar = work.BaseVarSlackVar;
+        long[] baseVarSlackVal = work.BaseVarSlackVal;
+        for (int l = 0; l < nLocals; l = l + 1) {
+            baseSlackArr[l] = -1;
+            baseSlackVal[l] = 0L;
+            baseVarSlackVar[l] = -1;
+            baseVarSlackVal[l] = 0L;
+        }
+
+        bool hasSlack = false;
+        bool hasVarSlack = false;
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            if (!reachable[b]) { continue; }
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if (inst.Op != MirOp.Binary ||
+                    (inst.TokenOp != TokenKind.Minus && inst.TokenOp != TokenKind.Plus)) {
+                    continue;
+                }
+                int dst = inst.DstLocal;
+                if (dst < 0 || dst >= nLocals || defs[dst] != 1 || addrTaken[dst]) { continue; }
+                if (inst.SrcA < 0 || inst.SrcA >= nLocals || inst.SrcB < 0 || inst.SrcB >= nLocals) { continue; }
+                if (!BoundsCheckOptPass.IsSignedWordKind(localKinds[dst]) ||
+                    !BoundsCheckOptPass.IsSignedWordKind(localKinds[inst.SrcA]) ||
+                    !hasConstInt[inst.SrcB]) {
+                    continue;
+                }
+                long slackC = inst.TokenOp == TokenKind.Minus ? constIntVal[inst.SrcB] : (0L - constIntVal[inst.SrcB]);
+                if (slackC < 1L || slackC > 2147483647L) { continue; }
+                if (arrLenOf[inst.SrcA] >= 0) {
+                    baseSlackArr[dst] = arrLenOf[inst.SrcA];
+                    baseSlackVal[dst] = slackC;
+                    hasSlack = true;
+                } else if (defs[inst.SrcA] <= 1 && !addrTaken[inst.SrcA] && localKinds[inst.SrcA] == localKinds[dst]) {
+                    baseVarSlackVar[dst] = inst.SrcA;
+                    baseVarSlackVal[dst] = slackC;
+                    hasVarSlack = true;
+                }
+            }
+        }
+        if (hasSlack || hasVarSlack) {
+            for (int b = 0; b < nBlocks; b = b + 1) {
+                if (!reachable[b]) { continue; }
+                MirBlock blk = fn.Blocks[b];
+                for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                    MirInst inst = blk.Insts[i];
+                    if (inst.Op != MirOp.Copy && inst.Op != MirOp.Move) { continue; }
+                    int dst = inst.DstLocal;
+                    if (dst < 0 || dst >= nLocals || defs[dst] != 1 || addrTaken[dst] ||
+                        inst.SrcA < 0 || inst.SrcA >= nLocals || localKinds[inst.SrcA] != localKinds[dst]) {
+                        continue;
+                    }
+                    if (baseSlackArr[dst] < 0 && baseSlackArr[inst.SrcA] >= 0) {
+                        baseSlackArr[dst] = baseSlackArr[inst.SrcA];
+                        baseSlackVal[dst] = baseSlackVal[inst.SrcA];
+                    }
+                    if (baseVarSlackVar[dst] < 0 && baseVarSlackVar[inst.SrcA] >= 0) {
+                        baseVarSlackVar[dst] = baseVarSlackVar[inst.SrcA];
+                        baseVarSlackVal[dst] = baseVarSlackVal[inst.SrcA];
+                    }
+                }
+            }
+        }
+
+        int[] localArrLenOf = work.LocalArrLenOf;
+        int[] localSlackArr = work.LocalSlackArr;
+        long[] localSlackVal = work.LocalSlackVal;
+        int[] localVarSlackVar = work.LocalVarSlackVar;
+        long[] localVarSlackVal = work.LocalVarSlackVal;
+        for (int l = 0; l < nLocals; l = l + 1) {
+            localArrLenOf[l] = arrLenOf[l];
+            localSlackArr[l] = baseSlackArr[l];
+            localSlackVal[l] = baseSlackVal[l];
+            localVarSlackVar[l] = baseVarSlackVar[l];
+            localVarSlackVal[l] = baseVarSlackVal[l];
+        }
+        int[] dirtyLocals = work.DirtyLocals;
+        int[] dirtyStamp = work.DirtyStamp;
+
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            if (!reachable[b]) { continue; }
+            MirBlock blk = fn.Blocks[b];
+            if (blk.Term.Kind != MirTermKind.Branch) { continue; }
+            int cond = blk.Term.CondLocal;
+            if (cond < 0 || cond >= nLocals) { continue; }
+
+            work.CurDirtyStamp = work.CurDirtyStamp + 1;
+            int curStamp = work.CurDirtyStamp;
+            int dirtyCount = 0;
+            int cmpIdx = -1;
+
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                int dst = inst.DstLocal;
+                if (dst >= 0 && dst < nLocals) {
+                    if (inst.Op == MirOp.GetField &&
+                        (((inst.Flags & (MirInstFlags.ArrayLength() | MirInstFlags.StringLength())) != 0 &&
+                          (inst.Flags & MirInstFlags.MultiDimArray()) == 0) ||
+                         MirCfgUtil.IsSpanLenGetField(mod, fn, inst)) &&
+                        inst.SrcA >= 0 && inst.SrcA < nLocals) {
+                        if (dirtyStamp[dst] != curStamp) {
+                            dirtyStamp[dst] = curStamp;
+                            dirtyLocals[dirtyCount] = dst;
+                            dirtyCount = dirtyCount + 1;
+                        }
+                        localArrLenOf[dst] = inst.SrcA;
+                    } else if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Cast) &&
+                               inst.SrcA >= 0 && inst.SrcA < nLocals && localArrLenOf[inst.SrcA] >= 0) {
+                        if (dirtyStamp[dst] != curStamp) {
+                            dirtyStamp[dst] = curStamp;
+                            dirtyLocals[dirtyCount] = dst;
+                            dirtyCount = dirtyCount + 1;
+                        }
+                        localArrLenOf[dst] = localArrLenOf[inst.SrcA];
+                    } else if (inst.Op == MirOp.Binary &&
+                               (inst.TokenOp == TokenKind.Minus || inst.TokenOp == TokenKind.Plus) &&
+                               inst.SrcA >= 0 && inst.SrcA < nLocals && inst.SrcB >= 0 && inst.SrcB < nLocals &&
+                               BoundsCheckOptPass.IsSignedWordKind(localKinds[dst]) &&
+                               BoundsCheckOptPass.IsSignedWordKind(localKinds[inst.SrcA]) &&
+                               hasConstInt[inst.SrcB]) {
+                        long slackC = inst.TokenOp == TokenKind.Minus ? constIntVal[inst.SrcB] : (0L - constIntVal[inst.SrcB]);
+                        if (slackC >= 1L && slackC <= 2147483647L) {
+                            if (localArrLenOf[inst.SrcA] >= 0 &&
+                                defs[localArrLenOf[inst.SrcA]] <= 1 && !addrTaken[localArrLenOf[inst.SrcA]]) {
+                                if (dirtyStamp[dst] != curStamp) {
+                                    dirtyStamp[dst] = curStamp;
+                                    dirtyLocals[dirtyCount] = dst;
+                                    dirtyCount = dirtyCount + 1;
+                                }
+                                localSlackArr[dst] = localArrLenOf[inst.SrcA];
+                                localSlackVal[dst] = slackC;
+                            } else if (defs[inst.SrcA] <= 1 && !addrTaken[inst.SrcA] && localKinds[inst.SrcA] == localKinds[dst]) {
+                                if (dirtyStamp[dst] != curStamp) {
+                                    dirtyStamp[dst] = curStamp;
+                                    dirtyLocals[dirtyCount] = dst;
+                                    dirtyCount = dirtyCount + 1;
+                                }
+                                localVarSlackVar[dst] = inst.SrcA;
+                                localVarSlackVal[dst] = slackC;
+                            }
+                        }
+                    }
+                }
+                if (inst.Op == MirOp.Cmp && dst == cond) {
+                    cmpIdx = i;
+                }
+            }
+
+            if (cmpIdx >= 0) {
+                BoundsCheckOptPass.ExtractBranchBlockFacts(
+                    fn, defs, work, ptrSize, b, blk, cmpIdx);
+            }
+
+            for (int d = 0; d < dirtyCount; d = d + 1) {
+                int loc = dirtyLocals[d];
+                localArrLenOf[loc] = arrLenOf[loc];
+                localSlackArr[loc] = baseSlackArr[loc];
+                localSlackVal[loc] = baseSlackVal[loc];
+                localVarSlackVar[loc] = baseVarSlackVar[loc];
+                localVarSlackVal[loc] = baseVarSlackVal[loc];
+            }
+        }
+
+        BoundsCheckOptPass.PropagatePhiLimitLeqGuards(fn, reachable, defs, work);
+    }
+
+    private static void PropagatePhiLimitLeqGuards(
+        MirFunc fn,
+        bool[] reachable,
+        int[] defs,
+        BceWorkState work
+    ) {
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        for (int pb = 0; pb < nBlocks; pb = pb + 1) {
+            if (!reachable[pb]) { continue; }
+            MirBlock blk = fn.Blocks[pb];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst pInst = blk.Insts[i];
+                if (pInst.Op != MirOp.Phi || pInst.ArgLen < 4 || (pInst.ArgLen & 1) != 0) { continue; }
+                int pDst = pInst.DstLocal;
+                if (pDst < 0 || pDst >= nLocals || defs[pDst] != 1 || work.AddrTaken[pDst]) { continue; }
+
+                int firstPred = -1;
+                int firstLoc = -1;
+                bool invalidEdge = false;
+                for (int a = 0; a + 1 < pInst.ArgLen; a = a + 2) {
+                    int pred = fn.ArgPool[pInst.ArgStart + a];
+                    int loc = fn.ArgPool[pInst.ArgStart + a + 1];
+                    if (pred < 0 || pred >= nBlocks || loc < 0 || loc >= nLocals) { invalidEdge = true; break; }
+                    if (!reachable[pred]) { continue; }
+                    if (work.AddrTaken[loc]) { invalidEdge = true; break; }
+                    if (firstPred < 0) { firstPred = pred; firstLoc = loc; }
+                }
+                if (invalidEdge || firstPred < 0) { continue; }
+
+                int firstArr = work.ArrLenOf[firstLoc];
+                int cand0 = firstArr;
+                int cand1 = -1;
+                int cand2 = -1;
+                for (int lg = work.LimitLeqHead[firstLoc]; lg >= 0; lg = work.LimitLeqNext[lg]) {
+                    BoundsGuardFact lf = work.LimitLeqGuards[lg];
+                    if (lf.UpperArrLocal >= 0 && work.Dominates(lf.GuardedBlock, firstPred, nBlocks)) {
+                        if (lf.UpperArrLocal != cand0 && cand1 < 0) { cand1 = lf.UpperArrLocal; }
+                        else if (lf.UpperArrLocal != cand0 && lf.UpperArrLocal != cand1 && cand2 < 0) { cand2 = lf.UpperArrLocal; }
+                    }
+                }
+                if (firstArr >= 0 && defs[firstArr] <= 1 && !work.AddrTaken[firstArr]) {
+                    for (int gi = 0; gi < work.LimitLeqGuards.Count; gi = gi + 1) {
+                        BoundsGuardFact lf = work.LimitLeqGuards[gi];
+                        if (lf.IdxLocal >= 0 && lf.IdxLocal < nLocals && !work.AddrTaken[lf.IdxLocal] &&
+                            work.ArrLenOf[lf.IdxLocal] == firstArr && lf.UpperArrLocal >= 0 &&
+                            work.Dominates(lf.GuardedBlock, firstPred, nBlocks)) {
+                            if (lf.UpperArrLocal != cand0 && cand1 < 0) { cand1 = lf.UpperArrLocal; }
+                            else if (lf.UpperArrLocal != cand0 && lf.UpperArrLocal != cand1 && cand2 < 0) { cand2 = lf.UpperArrLocal; }
+                        }
+                    }
+                }
+
+                for (int ci = 0; ci < 3; ci = ci + 1) {
+                    int targetArr = ci == 0 ? cand0 : (ci == 1 ? cand1 : cand2);
+                    if (targetArr < 0 || targetArr >= nLocals || defs[targetArr] > 1 || work.AddrTaken[targetArr]) { continue; }
+                    bool allOk = true;
+                    for (int a = 0; a + 1 < pInst.ArgLen; a = a + 2) {
+                        int predK = fn.ArgPool[pInst.ArgStart + a];
+                        int locK = fn.ArgPool[pInst.ArgStart + a + 1];
+                        if (!reachable[predK]) { continue; }
+                        int arrK = work.ArrLenOf[locK];
+                        bool edgeOk = arrK == targetArr;
+                        if (!edgeOk) {
+                            for (int lg = work.LimitLeqHead[locK]; lg >= 0; lg = work.LimitLeqNext[lg]) {
+                                BoundsGuardFact lfK = work.LimitLeqGuards[lg];
+                                if (lfK.UpperArrLocal == targetArr && work.Dominates(lfK.GuardedBlock, predK, nBlocks)) {
+                                    edgeOk = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!edgeOk && arrK >= 0 && defs[arrK] <= 1 && !work.AddrTaken[arrK]) {
+                            for (int gi = 0; gi < work.LimitLeqGuards.Count; gi = gi + 1) {
+                                BoundsGuardFact lfAll = work.LimitLeqGuards[gi];
+                                if (lfAll.IdxLocal >= 0 && lfAll.IdxLocal < nLocals && !work.AddrTaken[lfAll.IdxLocal] &&
+                                    work.ArrLenOf[lfAll.IdxLocal] == arrK && lfAll.UpperArrLocal == targetArr &&
+                                    work.Dominates(lfAll.GuardedBlock, predK, nBlocks)) {
+                                    edgeOk = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!edgeOk) { allOk = false; break; }
+                    }
+                    if (allOk) {
+                        work.AddLimitLeqGuard(new BoundsGuardFact(pb, pb, pDst, targetArr, -1L, false));
+                    }
+                }
+            }
+        }
+    }
+
+    private static void ExtractBranchBlockFacts(
+        MirFunc fn,
+        int[] defs,
+        BceWorkState work,
+        int ptrSize,
+        int b,
+        MirBlock blk,
+        int cmpIdx
+    ) {
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        MirInst cmp = blk.Insts[cmpIdx];
+        int lhs = cmp.SrcA;
+        int rhs = cmp.SrcB;
+        if (lhs < 0 || lhs >= nLocals || rhs < 0 || rhs >= nLocals) { return; }
+        TypeKind[] localKinds = work.LocalKinds;
+        if (!BoundsCheckOptPass.IsIntegerKind(localKinds[lhs]) || !BoundsCheckOptPass.IsIntegerKind(localKinds[rhs])) {
+            return;
+        }
+        for (int i = cmpIdx + 1; i < blk.Insts.Count; i = i + 1) {
+            int d = blk.Insts[i].DstLocal;
+            if (d == lhs || d == rhs) { return; }
+        }
+
+        int trueBB = blk.Term.TargetA;
+        int falseBB = blk.Term.TargetB;
+        int[] predCount = work.PredCount;
+        bool trueUnique = trueBB >= 0 && trueBB < nBlocks && predCount[trueBB] == 1;
+        bool falseUnique = falseBB >= 0 && falseBB < nBlocks && predCount[falseBB] == 1;
+        if (!trueUnique && !falseUnique) { return; }
+
+        bool[] addrTaken = work.AddrTaken;
+        bool[] hasConstInt = work.HasConstInt;
+        long[] constIntVal = work.ConstIntVal;
+        int[] localArrLenOf = work.LocalArrLenOf;
+        int[] localSlackArr = work.LocalSlackArr;
+        long[] localSlackVal = work.LocalSlackVal;
+        int[] localVarSlackVar = work.LocalVarSlackVar;
+        long[] localVarSlackVal = work.LocalVarSlackVal;
+
+        bool signedWords = BoundsCheckOptPass.IsSignedWordKind(localKinds[lhs]) &&
+                           BoundsCheckOptPass.IsSignedWordKind(localKinds[rhs]);
+        int lhsArr = localArrLenOf[lhs];
+        int rhsArr = localArrLenOf[rhs];
+
+        if (trueUnique) {
+            if (cmp.TokenOp == TokenKind.Less) {
+                if (rhsArr >= 0) {
+                    work.AddGuard(new BoundsGuardFact(b, trueBB, lhs, rhsArr, -1L, false));
+                    if (defs[lhs] <= 1 && !addrTaken[lhs]) {
+                        work.AddLimitLeqGuard(new BoundsGuardFact(b, trueBB, lhs, rhsArr, -1L, false));
+                    }
+                    BoundsCheckOptPass.TryAddMinArrLen(fn, defs, work, ptrSize, rhsArr, rhs, lhs, 1L, trueBB);
+                } else if (signedWords && localSlackArr[rhs] >= 0) {
+                    work.AddGuard(BoundsGuardFact.MakeArrSlack(b, trueBB, lhs, localSlackArr[rhs], localSlackVal[rhs]));
+                } else if (signedWords && localVarSlackVar[rhs] >= 0) {
+                    work.AddGuard(BoundsGuardFact.MakeBoundVarSlack(b, trueBB, lhs, localVarSlackVar[rhs], localVarSlackVal[rhs]));
+                } else if (hasConstInt[rhs] && constIntVal[rhs] >= 0L) {
+                    work.AddGuard(new BoundsGuardFact(b, trueBB, lhs, -1, constIntVal[rhs], false));
+                } else if (defs[rhs] <= 1) {
+                    work.AddGuard(BoundsGuardFact.MakeBoundVar(b, trueBB, lhs, rhs));
+                }
+            } else if (cmp.TokenOp == TokenKind.Greater) {
+                if (lhsArr >= 0) {
+                    work.AddGuard(new BoundsGuardFact(b, trueBB, rhs, lhsArr, -1L, false));
+                    if (defs[rhs] <= 1 && !addrTaken[rhs]) {
+                        work.AddLimitLeqGuard(new BoundsGuardFact(b, trueBB, rhs, lhsArr, -1L, false));
+                    }
+                    BoundsCheckOptPass.TryAddMinArrLen(fn, defs, work, ptrSize, lhsArr, lhs, rhs, 1L, trueBB);
+                } else if (signedWords && localSlackArr[lhs] >= 0) {
+                    work.AddGuard(BoundsGuardFact.MakeArrSlack(b, trueBB, rhs, localSlackArr[lhs], localSlackVal[lhs]));
+                } else if (signedWords && localVarSlackVar[lhs] >= 0) {
+                    work.AddGuard(BoundsGuardFact.MakeBoundVarSlack(b, trueBB, rhs, localVarSlackVar[lhs], localVarSlackVal[lhs]));
+                } else if (hasConstInt[lhs] && constIntVal[lhs] >= 0L) {
+                    work.AddGuard(new BoundsGuardFact(b, trueBB, rhs, -1, constIntVal[lhs], false));
+                } else if (defs[lhs] <= 1) {
+                    work.AddGuard(BoundsGuardFact.MakeBoundVar(b, trueBB, rhs, lhs));
+                }
+                if (hasConstInt[rhs] && constIntVal[rhs] >= -1L) {
+                    long minV = (signedWords && constIntVal[rhs] < 2147483647L && MirCfgUtil.IntValueFitsKind(localKinds[lhs], constIntVal[rhs] + 1L, ptrSize))
+                        ? (constIntVal[rhs] + 1L) : 0L;
+                    work.AddGuard(BoundsGuardFact.MakeMinConst(b, trueBB, lhs, minV));
+                }
+            } else if (cmp.TokenOp == TokenKind.GreaterEq) {
+                if (hasConstInt[rhs] && constIntVal[rhs] >= 0L) {
+                    long minV = (signedWords && MirCfgUtil.IntValueFitsKind(localKinds[lhs], constIntVal[rhs], ptrSize)) ? constIntVal[rhs] : 0L;
+                    work.AddGuard(BoundsGuardFact.MakeMinConst(b, trueBB, lhs, minV));
+                }
+                if (lhsArr >= 0) {
+                    if (defs[rhs] <= 1 && !addrTaken[rhs]) {
+                        work.AddLimitLeqGuard(new BoundsGuardFact(b, trueBB, rhs, lhsArr, -1L, false));
+                    }
+                    BoundsCheckOptPass.TryAddMinArrLen(fn, defs, work, ptrSize, lhsArr, lhs, rhs, 0L, trueBB);
+                }
+            } else if (cmp.TokenOp == TokenKind.LessEq) {
+                if (hasConstInt[lhs] && constIntVal[lhs] >= 0L) {
+                    long minV = (signedWords && MirCfgUtil.IntValueFitsKind(localKinds[rhs], constIntVal[lhs], ptrSize)) ? constIntVal[lhs] : 0L;
+                    work.AddGuard(BoundsGuardFact.MakeMinConst(b, trueBB, rhs, minV));
+                }
+                if (rhsArr >= 0) {
+                    if (defs[lhs] <= 1 && !addrTaken[lhs]) {
+                        work.AddLimitLeqGuard(new BoundsGuardFact(b, trueBB, lhs, rhsArr, -1L, false));
+                    }
+                    BoundsCheckOptPass.TryAddMinArrLen(fn, defs, work, ptrSize, rhsArr, rhs, lhs, 0L, trueBB);
+                } else if (signedWords && localSlackArr[rhs] >= 0 && localSlackVal[rhs] >= 1L) {
+                    work.AddGuard(BoundsGuardFact.MakeArrSlack(b, trueBB, lhs, localSlackArr[rhs], localSlackVal[rhs] - 1L));
+                } else if (signedWords && localVarSlackVar[rhs] >= 0 && localVarSlackVal[rhs] >= 1L) {
+                    work.AddGuard(BoundsGuardFact.MakeBoundVarSlack(b, trueBB, lhs, localVarSlackVar[rhs], localVarSlackVal[rhs] - 1L));
+                } else if (signedWords && hasConstInt[rhs] && constIntVal[rhs] >= 0L && constIntVal[rhs] < 2147483647L) {
+                    work.AddGuard(new BoundsGuardFact(b, trueBB, lhs, -1, constIntVal[rhs] + 1L, false));
+                }
+            }
+        }
+
+        if (falseUnique) {
+            if (cmp.TokenOp == TokenKind.GreaterEq) {
+                if (rhsArr >= 0) {
+                    work.AddGuard(new BoundsGuardFact(b, falseBB, lhs, rhsArr, -1L, false));
+                    BoundsCheckOptPass.TryAddMinArrLen(fn, defs, work, ptrSize, rhsArr, rhs, lhs, 1L, falseBB);
+                } else if (signedWords && localSlackArr[rhs] >= 0) {
+                    work.AddGuard(BoundsGuardFact.MakeArrSlack(b, falseBB, lhs, localSlackArr[rhs], localSlackVal[rhs]));
+                } else if (signedWords && localVarSlackVar[rhs] >= 0) {
+                    work.AddGuard(BoundsGuardFact.MakeBoundVarSlack(b, falseBB, lhs, localVarSlackVar[rhs], localVarSlackVal[rhs]));
+                } else if (hasConstInt[rhs] && constIntVal[rhs] >= 0L) {
+                    work.AddGuard(new BoundsGuardFact(b, falseBB, lhs, -1, constIntVal[rhs], false));
+                } else if (defs[rhs] <= 1) {
+                    work.AddGuard(BoundsGuardFact.MakeBoundVar(b, falseBB, lhs, rhs));
+                }
+            } else if (cmp.TokenOp == TokenKind.Less) {
+                if (hasConstInt[rhs] && constIntVal[rhs] >= 0L) {
+                    long minV = (signedWords && MirCfgUtil.IntValueFitsKind(localKinds[lhs], constIntVal[rhs], ptrSize)) ? constIntVal[rhs] : 0L;
+                    work.AddGuard(BoundsGuardFact.MakeMinConst(b, falseBB, lhs, minV));
+                }
+                if (lhsArr >= 0) {
+                    if (defs[rhs] <= 1 && !addrTaken[rhs]) {
+                        work.AddLimitLeqGuard(new BoundsGuardFact(b, falseBB, rhs, lhsArr, -1L, false));
+                    }
+                    BoundsCheckOptPass.TryAddMinArrLen(fn, defs, work, ptrSize, lhsArr, lhs, rhs, 0L, falseBB);
+                }
+            } else if (cmp.TokenOp == TokenKind.LessEq) {
+                if (lhsArr >= 0) {
+                    work.AddGuard(new BoundsGuardFact(b, falseBB, rhs, lhsArr, -1L, false));
+                    BoundsCheckOptPass.TryAddMinArrLen(fn, defs, work, ptrSize, lhsArr, lhs, rhs, 1L, falseBB);
+                } else if (signedWords && localSlackArr[lhs] >= 0) {
+                    work.AddGuard(BoundsGuardFact.MakeArrSlack(b, falseBB, rhs, localSlackArr[lhs], localSlackVal[lhs]));
+                } else if (signedWords && localVarSlackVar[lhs] >= 0) {
+                    work.AddGuard(BoundsGuardFact.MakeBoundVarSlack(b, falseBB, rhs, localVarSlackVar[lhs], localVarSlackVal[lhs]));
+                } else if (hasConstInt[lhs] && constIntVal[lhs] >= 0L) {
+                    work.AddGuard(new BoundsGuardFact(b, falseBB, rhs, -1, constIntVal[lhs], false));
+                } else if (defs[lhs] <= 1) {
+                    work.AddGuard(BoundsGuardFact.MakeBoundVar(b, falseBB, rhs, lhs));
+                }
+                if (hasConstInt[rhs] && constIntVal[rhs] >= -1L) {
+                    long minV = (signedWords && constIntVal[rhs] < 2147483647L && MirCfgUtil.IntValueFitsKind(localKinds[lhs], constIntVal[rhs] + 1L, ptrSize))
+                        ? (constIntVal[rhs] + 1L) : 0L;
+                    work.AddGuard(BoundsGuardFact.MakeMinConst(b, falseBB, lhs, minV));
+                }
+            } else if (cmp.TokenOp == TokenKind.Greater) {
+                if (hasConstInt[lhs] && constIntVal[lhs] >= 0L) {
+                    long minV = (signedWords && MirCfgUtil.IntValueFitsKind(localKinds[rhs], constIntVal[lhs], ptrSize)) ? constIntVal[lhs] : 0L;
+                    work.AddGuard(BoundsGuardFact.MakeMinConst(b, falseBB, rhs, minV));
+                }
+                if (rhsArr >= 0) {
+                    if (defs[lhs] <= 1 && !addrTaken[lhs]) {
+                        work.AddLimitLeqGuard(new BoundsGuardFact(b, falseBB, lhs, rhsArr, -1L, false));
+                    }
+                    BoundsCheckOptPass.TryAddMinArrLen(fn, defs, work, ptrSize, rhsArr, rhs, lhs, 0L, falseBB);
+                }
+            }
+        }
+    }
+
+    private static void TryAddMinArrLen(
+        MirFunc fn,
+        int[] defs,
+        BceWorkState work,
+        int ptrSize,
+        int arrLocal,
+        int lenLocal,
+        int constLocal,
+        long delta,
+        int guardedBlock
+    ) {
+        if (arrLocal < 0 || arrLocal >= fn.Locals.Count || defs[arrLocal] > 1 || work.AddrTaken[arrLocal]) { return; }
+        if (!work.HasConstInt[constLocal]) { return; }
+        long c = work.ConstIntVal[constLocal];
+        if (c < 0L || c > 2147483647L - delta) { return; }
+        TypeKind[] localKinds = work.LocalKinds;
+        if (!MirCfgUtil.IntValueFitsKind(localKinds[constLocal], c, ptrSize) ||
+            !MirCfgUtil.IntValueFitsKind(localKinds[lenLocal], c, ptrSize)) {
+            return;
+        }
+        long minLen = c + delta;
+        if (minLen > 0L) {
+            work.AddMinLenGuard(new MinArrLenFact(guardedBlock, arrLocal, minLen));
+        }
+    }
+
+    private static bool IsBoundVarNonNegAt(
+        MirFunc fn,
+        BceWorkState work,
+        int boundVar,
+        int atBlk
+    ) {
+        if (boundVar < 0 || boundVar >= fn.Locals.Count || work.AddrTaken[boundVar] || work.Defs[boundVar] > 1) {
+            return false;
+        }
+        if (work.AlwaysNonNeg[boundVar]) { return true; }
+        if (work.HasConstInt[boundVar] && work.ConstIntVal[boundVar] >= 0L) { return true; }
+        return BoundsCheckOptPass.HasDominatingNonNegGuard(fn, work, boundVar, atBlk);
+    }
+
+    private static bool TryProve1DShiftedInBounds(
+        MirFunc fn,
+        int[] defs,
+        BceWorkState work,
+        int b,
+        int curStamp,
+        int arr,
+        int idx
+    ) {
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        TypeKind idxKind = work.LocalKinds[idx];
+        if (!BoundsCheckOptPass.IsSignedWordKind(idxKind)) { return false; }
+
+        int plusBase = work.PlusStepBase[idx];
+        long plusOff = work.PlusStepConst[idx];
+        if (plusBase >= 0 && plusBase < nLocals && plusOff > 0L && plusOff <= 2147483647L &&
+            !work.AddrTaken[plusBase] && work.RedefinedStamp[plusBase] != curStamp &&
+            work.LocalKinds[plusBase] == idxKind) {
+            bool baseNonNeg = work.AlwaysNonNeg[plusBase] ||
+                              BoundsCheckOptPass.HasDominatingNonNegGuard(fn, work, plusBase, b);
+            if (baseNonNeg) {
+                for (int g = work.GuardHead[plusBase]; g >= 0; g = work.GuardNext[g]) {
+                    BoundsGuardFact gf = work.Guards[g];
+                    if (!work.Dominates(gf.GuardedBlock, b, nBlocks)) { continue; }
+                    if (BoundsCheckOptPass.IsLocalRedefinedBetween(fn, defs, work, gf.GuardedBlock, b, plusBase)) {
+                        continue;
+                    }
+                    if (gf.UpperArrLocal == arr && gf.UpperArrSlack >= plusOff) { return true; }
+                    if (gf.UpperConstLen >= 0L && work.NewArrLen[arr] >= 0L &&
+                        gf.UpperConstLen <= work.NewArrLen[arr] - plusOff) {
+                        return true;
+                    }
+                    if (gf.UpperBoundVar >= 0 && gf.UpperBoundVar < nLocals && gf.UpperBoundSlack >= plusOff &&
+                        BoundsCheckOptPass.IsBoundVarNonNegAt(fn, work, gf.UpperBoundVar, gf.BranchBlock)) {
+                        int bv = gf.UpperBoundVar;
+                        if (work.ArrLenOf[bv] == arr) { return true; }
+                        for (int lg = work.LimitLeqHead[bv]; lg >= 0; lg = work.LimitLeqNext[lg]) {
+                            BoundsGuardFact lf = work.LimitLeqGuards[lg];
+                            if (lf.UpperArrLocal == arr && work.Dominates(lf.GuardedBlock, b, nBlocks)) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        int minusBase = work.MinusStepBase[idx];
+        long minusOff = work.MinusStepConst[idx];
+        if (minusBase >= 0 && minusBase < nLocals && minusOff > 0L && minusOff <= 2147483647L &&
+            !work.AddrTaken[minusBase] && work.RedefinedStamp[minusBase] != curStamp &&
+            work.LocalKinds[minusBase] == idxKind) {
+            bool lowerOk = work.KnownMinVal[minusBase] >= minusOff ||
+                           BoundsCheckOptPass.DominatingMinConstGuard(fn, work, minusBase, b) >= minusOff;
+            if (lowerOk) {
+                for (int g = work.GuardHead[minusBase]; g >= 0; g = work.GuardNext[g]) {
+                    BoundsGuardFact gf = work.Guards[g];
+                    if (!work.Dominates(gf.GuardedBlock, b, nBlocks)) { continue; }
+                    if (BoundsCheckOptPass.IsLocalRedefinedBetween(fn, defs, work, gf.GuardedBlock, b, minusBase)) {
+                        continue;
+                    }
+                    if (gf.UpperArrLocal == arr) { return true; }
+                    if (gf.UpperConstLen >= 0L && work.NewArrLen[arr] >= 0L &&
+                        gf.UpperConstLen - minusOff <= work.NewArrLen[arr]) {
+                        return true;
+                    }
+                    if (gf.UpperBoundVar >= 0 && gf.UpperBoundVar < nLocals &&
+                        defs[gf.UpperBoundVar] <= 1 && !work.AddrTaken[gf.UpperBoundVar] &&
+                        (gf.UpperBoundSlack == 0L || BoundsCheckOptPass.IsBoundVarNonNegAt(fn, work, gf.UpperBoundVar, gf.BranchBlock))) {
+                        int bv = gf.UpperBoundVar;
+                        if (work.ArrLenOf[bv] == arr) { return true; }
+                        for (int lg = work.LimitLeqHead[bv]; lg >= 0; lg = work.LimitLeqNext[lg]) {
+                            BoundsGuardFact lf = work.LimitLeqGuards[lg];
+                            if (lf.UpperArrLocal == arr && work.Dominates(lf.GuardedBlock, b, nBlocks)) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static int CanonicalMdRoot(BceWorkState work, int local, int nLocals) {
+        int cur = local;
+        for (int hop = 0; hop < 6 && cur >= 0 && cur < nLocals; hop = hop + 1) {
+            int p = work.MdCopyParent[cur];
+            if (p < 0 || p >= nLocals || work.AddrTaken[p] || work.Defs[p] > 1) { break; }
+            cur = p;
+        }
+        return cur;
+    }
+
+    private static int InternMdShape(BceWorkState work, int rank, long[] dConsts, int[] dVars) {
+        int count = work.MdShapeRank.Count;
+        for (int s = 0; s < count; s = s + 1) {
+            if (work.MdShapeRank[s] != rank) { continue; }
+            int start = work.MdShapeDimStart[s];
+            bool match = true;
+            for (int k = 0; k < rank; k = k + 1) {
+                if (work.MdShapeConstPool[start + k] != dConsts[k] ||
+                    work.MdShapeVarPool[start + k] != dVars[k]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) { return s; }
+        }
+        int newStart = work.MdShapeConstPool.Count;
+        for (int k = 0; k < rank; k = k + 1) {
+            work.MdShapeConstPool.Add(dConsts[k]);
+            work.MdShapeVarPool.Add(dVars[k]);
+        }
+        work.MdShapeRank.Add(rank);
+        work.MdShapeDimStart.Add(newStart);
+        return count;
+    }
+
+    private static void CollectMultiDimShapes(
+        MirModule mod,
+        MirFunc fn,
+        bool[] reachable,
+        int[] defs,
+        BceWorkState work
+    ) {
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        int ptrSize = mod != null && mod.Types != null ? mod.Types.PointerSize : 8;
+        bool[] addrTaken = work.AddrTaken;
+        TypeKind[] localKinds = work.LocalKinds;
+        bool[] hasConstInt = work.HasConstInt;
+        long[] constIntVal = work.ConstIntVal;
+        int[] mdShape = work.MdShapeId;
+        int[] mdCopyParent = work.MdCopyParent;
+        int[] candShape = work.MdCandShape;
+        int[] singleBlk = work.SingleDefBlk;
+        int[] singleIdx = work.SingleDefIdx;
+
+        bool[] entryInit = new bool[nLocals];
+        bool[] readBeforeEntryDef = new bool[nLocals];
+        bool[] badMultiDef = new bool[nLocals];
+        for (int l = 0; l < nLocals; l = l + 1) {
+            candShape[l] = -2;
+            singleBlk[l] = -1;
+            singleIdx[l] = -1;
+        }
+        if (nBlocks > 0 && reachable[0]) {
+            MirBlock b0 = fn.Blocks[0];
+            for (int k = 0; k < b0.Insts.Count; k = k + 1) {
+                MirInst i0 = b0.Insts[k];
+                if (i0.Op == MirOp.Phi) {
+                    for (int a = 1; a < i0.ArgLen; a = a + 2) {
+                        int u = fn.ArgPool[i0.ArgStart + a];
+                        if (u >= 0 && u < nLocals && !entryInit[u]) { readBeforeEntryDef[u] = true; }
+                    }
+                } else {
+                    if (i0.SrcA >= 0 && i0.SrcA < nLocals && !entryInit[i0.SrcA]) { readBeforeEntryDef[i0.SrcA] = true; }
+                    if (i0.SrcB >= 0 && i0.SrcB < nLocals && !entryInit[i0.SrcB]) { readBeforeEntryDef[i0.SrcB] = true; }
+                    if (i0.SrcC >= 0 && i0.SrcC < nLocals && !entryInit[i0.SrcC]) { readBeforeEntryDef[i0.SrcC] = true; }
+                    if (i0.ArgLen > 0) {
+                        for (int a = 0; a < i0.ArgLen; a = a + 1) {
+                            int u = fn.ArgPool[i0.ArgStart + a];
+                            if (u >= 0 && u < nLocals && !entryInit[u]) { readBeforeEntryDef[u] = true; }
+                        }
+                    }
+                }
+                int d0 = i0.DstLocal;
+                if (d0 >= 0 && d0 < nLocals && !readBeforeEntryDef[d0] && i0.Op != MirOp.ConstNull) {
+                    entryInit[d0] = true;
+                }
+            }
+        }
+
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            if (!reachable[b]) { continue; }
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                int dst = inst.DstLocal;
+                if (dst >= 0 && dst < nLocals && !addrTaken[dst]) {
+                    if (defs[dst] == 1) {
+                        singleBlk[dst] = b;
+                        singleIdx[dst] = i;
+                        if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) &&
+                            inst.SrcA >= 0 && inst.SrcA < nLocals) {
+                            mdCopyParent[dst] = inst.SrcA;
+                        }
+                    } else if (defs[dst] > 1) {
+                        if ((inst.Op != MirOp.Copy && inst.Op != MirOp.Move) || inst.SrcA < 0 || inst.SrcA >= nLocals) {
+                            badMultiDef[dst] = true;
+                        }
+                    }
+                }
+            }
+            if (blk.Term.Kind == MirTermKind.Invoke && blk.Term.RetLocal >= 0 && blk.Term.RetLocal < nLocals) {
+                badMultiDef[blk.Term.RetLocal] = true;
+                singleBlk[blk.Term.RetLocal] = -1;
+            }
+        }
+
+        long[] tmpConsts = new long[8];
+        int[] tmpVars = new int[8];
+        int[] arrCands = work.RangeCands;
+        int arrCandCount = 0;
+        bool anyMultiDefCand = false;
+
+        for (int l = 0; l < nLocals; l = l + 1) {
+            if (addrTaken[l] || localKinds[l] != TypeKind.Array) { continue; }
+            if (defs[l] == 1 && singleBlk[l] >= 0) {
+                MirInst inst = fn.Blocks[singleBlk[l]].Insts[singleIdx[l]];
+                if (inst.Op == MirOp.NewArray && (inst.Flags & MirInstFlags.MultiDimArray()) != 0 &&
+                    inst.ArgLen >= 1 && inst.ArgLen <= 8) {
+                    int rank = inst.ArgLen;
+                    for (int k = 0; k < rank; k = k + 1) {
+                        int rawD = fn.ArgPool[inst.ArgStart + k];
+                        int dCanon = BoundsCheckOptPass.CanonicalMdRoot(work, rawD, nLocals);
+                        long dc = -1L;
+                        int dv = -1;
+                        if (dCanon >= 0 && dCanon < nLocals && !addrTaken[dCanon]) {
+                            if (hasConstInt[dCanon] && constIntVal[dCanon] >= 0L &&
+                                MirCfgUtil.IntValueFitsKind(localKinds[dCanon], constIntVal[dCanon], ptrSize)) {
+                                dc = constIntVal[dCanon];
+                            }
+                            if (defs[dCanon] <= 1 && BoundsCheckOptPass.IsIntegerKind(localKinds[dCanon])) {
+                                dv = dCanon;
+                            }
+                        }
+                        tmpConsts[k] = dc;
+                        tmpVars[k] = dv;
+                    }
+                    int sid = BoundsCheckOptPass.InternMdShape(work, rank, tmpConsts, tmpVars);
+                    mdShape[l] = sid;
+                    candShape[l] = sid;
+                } else if (inst.Op == MirOp.Copy || inst.Op == MirOp.Move || inst.Op == MirOp.Phi) {
+                    candShape[l] = -1;
+                    arrCands[arrCandCount] = l;
+                    arrCandCount = arrCandCount + 1;
+                }
+            } else if (defs[l] > 1 && entryInit[l] && !badMultiDef[l]) {
+                MirLocal locL = fn.Locals[l];
+                if (!locL.IsParam && !locL.IsRef && !locL.IsWeak && locL.AsyncFrameOffset < 0) {
+                    candShape[l] = -1;
+                    arrCands[arrCandCount] = l;
+                    arrCandCount = arrCandCount + 1;
+                    anyMultiDefCand = true;
+                }
+            }
+        }
+
+        if (arrCandCount > 0) {
+            bool seeded = true;
+            int guard = 0;
+            while (seeded && guard <= arrCandCount + 2) {
+                seeded = false;
+                guard = guard + 1;
+                for (int ci = 0; ci < arrCandCount; ci = ci + 1) {
+                    int l = arrCands[ci];
+                    if (candShape[l] == -2 || defs[l] != 1) { continue; }
+                    MirInst inst = fn.Blocks[singleBlk[l]].Insts[singleIdx[l]];
+                    if (inst.Op == MirOp.Copy || inst.Op == MirOp.Move) {
+                        int s = inst.SrcA;
+                        if (s < 0 || s >= nLocals || addrTaken[s] || candShape[s] == -2) {
+                            candShape[l] = -2;
+                            seeded = true;
+                        } else if (candShape[s] >= 0) {
+                            if (candShape[l] == -1) { candShape[l] = candShape[s]; seeded = true; }
+                            else if (candShape[l] != candShape[s]) { candShape[l] = -2; seeded = true; }
+                        }
+                    } else if (inst.Op == MirOp.Phi) {
+                        if (inst.ArgLen < 2 || (inst.ArgLen & 1) != 0) {
+                            candShape[l] = -2;
+                            seeded = true;
+                            continue;
+                        }
+                        for (int a = 0; a + 1 < inst.ArgLen; a = a + 2) {
+                            int pb = fn.ArgPool[inst.ArgStart + a];
+                            int il = fn.ArgPool[inst.ArgStart + a + 1];
+                            if (pb < 0 || pb >= nBlocks) { candShape[l] = -2; seeded = true; break; }
+                            if (!reachable[pb]) { continue; }
+                            if (il < 0 || il >= nLocals || addrTaken[il] || candShape[il] == -2) {
+                                candShape[l] = -2;
+                                seeded = true;
+                                break;
+                            }
+                            if (candShape[il] >= 0) {
+                                if (candShape[l] == -1) { candShape[l] = candShape[il]; seeded = true; }
+                                else if (candShape[l] != candShape[il]) { candShape[l] = -2; seeded = true; break; }
+                            }
+                        }
+                    }
+                }
+                if (anyMultiDefCand) {
+                    for (int b = 0; b < nBlocks; b = b + 1) {
+                        if (!reachable[b]) { continue; }
+                        List<MirInst> bInsts = fn.Blocks[b].Insts;
+                        for (int i = 0; i < bInsts.Count; i = i + 1) {
+                            MirInst inst = bInsts[i];
+                            int d = inst.DstLocal;
+                            if (d < 0 || d >= nLocals || defs[d] <= 1 || candShape[d] == -2) { continue; }
+                            int s = inst.SrcA;
+                            if (s < 0 || s >= nLocals || addrTaken[s] || candShape[s] == -2) {
+                                candShape[d] = -2;
+                                seeded = true;
+                            } else if (candShape[s] >= 0) {
+                                if (candShape[d] == -1) { candShape[d] = candShape[s]; seeded = true; }
+                                else if (candShape[d] != candShape[s]) { candShape[d] = -2; seeded = true; }
+                            }
+                        }
+                    }
+                }
+            }
+
+            bool pruned = true;
+            while (pruned) {
+                pruned = false;
+                for (int ci = 0; ci < arrCandCount; ci = ci + 1) {
+                    int l = arrCands[ci];
+                    int want = candShape[l];
+                    if (want < 0 || defs[l] != 1) { continue; }
+                    MirInst inst = fn.Blocks[singleBlk[l]].Insts[singleIdx[l]];
+                    bool okShape = true;
+                    if (inst.Op == MirOp.Copy || inst.Op == MirOp.Move) {
+                        int s = inst.SrcA;
+                        okShape = s >= 0 && s < nLocals && !addrTaken[s] && candShape[s] == want;
+                    } else if (inst.Op == MirOp.Phi) {
+                        bool anyEdge = false;
+                        for (int a = 0; a + 1 < inst.ArgLen; a = a + 2) {
+                            int pb = fn.ArgPool[inst.ArgStart + a];
+                            int il = fn.ArgPool[inst.ArgStart + a + 1];
+                            if (pb < 0 || pb >= nBlocks) { okShape = false; break; }
+                            if (!reachable[pb]) { continue; }
+                            anyEdge = true;
+                            if (il < 0 || il >= nLocals || addrTaken[il] || candShape[il] != want) {
+                                okShape = false;
+                                break;
+                            }
+                        }
+                        if (!anyEdge) { okShape = false; }
+                    } else {
+                        okShape = false;
+                    }
+                    if (!okShape) {
+                        candShape[l] = -2;
+                        pruned = true;
+                    }
+                }
+                if (anyMultiDefCand) {
+                    for (int b = 0; b < nBlocks; b = b + 1) {
+                        if (!reachable[b]) { continue; }
+                        List<MirInst> bInsts = fn.Blocks[b].Insts;
+                        for (int i = 0; i < bInsts.Count; i = i + 1) {
+                            MirInst inst = bInsts[i];
+                            int d = inst.DstLocal;
+                            if (d < 0 || d >= nLocals || defs[d] <= 1 || candShape[d] < 0) { continue; }
+                            int s = inst.SrcA;
+                            if (s < 0 || s >= nLocals || addrTaken[s] || candShape[s] != candShape[d]) {
+                                candShape[d] = -2;
+                                pruned = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (int ci = 0; ci < arrCandCount; ci = ci + 1) {
+                int l = arrCands[ci];
+                if (candShape[l] >= 0) { mdShape[l] = candShape[l]; }
+            }
+        }
+
+        // Track `int d = arr.GetLength(axis)` for constant valid axes on shape-invariant multi-dim arrays.
+        int mdLenMask = MirInstFlags.MultiDimArray() | MirInstFlags.ArrayLength();
+        bool anyDimLen = false;
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            if (!reachable[b]) { continue; }
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                int dst = inst.DstLocal;
+                if (dst < 0 || dst >= nLocals || defs[dst] != 1 || addrTaken[dst]) { continue; }
+                if (inst.Op == MirOp.GetElem && (inst.Flags & mdLenMask) == mdLenMask &&
+                    inst.SrcA >= 0 && inst.SrcA < nLocals && inst.SrcB >= 0 && inst.SrcB < nLocals &&
+                    hasConstInt[inst.SrcB] && constIntVal[inst.SrcB] >= 0L && constIntVal[inst.SrcB] < 8L) {
+                    int arrRoot = BoundsCheckOptPass.CanonicalMdRoot(work, inst.SrcA, nLocals);
+                    if (arrRoot >= 0 && arrRoot < nLocals && (defs[arrRoot] <= 1 || mdShape[arrRoot] >= 0) && !addrTaken[arrRoot]) {
+                        int axis = (int)constIntVal[inst.SrcB];
+                        int arrTid = fn.Locals[arrRoot].TypeId;
+                        int typeRank = (mod != null && mod.Types != null && arrTid > 0) ? mod.Types.GetType(arrTid).Rank : 0;
+                        if (typeRank > axis || (mdShape[arrRoot] >= 0 && work.MdShapeRank[mdShape[arrRoot]] > axis)) {
+                            work.MdDimLenArr[dst] = arrRoot;
+                            work.MdDimLenAxis[dst] = axis;
+                            anyDimLen = true;
+                            if (mdShape[arrRoot] >= 0) {
+                                int dStart = work.MdShapeDimStart[mdShape[arrRoot]];
+                                long dc = work.MdShapeConstPool[dStart + axis];
+                                int dv = work.MdShapeVarPool[dStart + axis];
+                                TypeKind dvk = dv >= 0 ? localKinds[dv] : TypeKind.Error;
+                                if ((dc >= 0L && dc <= 2147483647L) ||
+                                    dvk == TypeKind.I32 || dvk == TypeKind.I16 || dvk == TypeKind.I8 ||
+                                    dvk == TypeKind.U16 || dvk == TypeKind.U8) {
+                                    work.AlwaysNonNeg[dst] = true;
+                                    work.KnownMinVal[dst] = 0L;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (anyDimLen) {
+            for (int b = 0; b < nBlocks; b = b + 1) {
+                if (!reachable[b]) { continue; }
+                MirBlock blk = fn.Blocks[b];
+                for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                    MirInst inst = blk.Insts[i];
+                    if (inst.Op != MirOp.Copy && inst.Op != MirOp.Move) { continue; }
+                    int dst = inst.DstLocal;
+                    if (dst < 0 || dst >= nLocals || defs[dst] != 1 || addrTaken[dst] ||
+                        work.MdDimLenArr[dst] >= 0 || inst.SrcA < 0 || inst.SrcA >= nLocals) {
+                        continue;
+                    }
+                    if (work.MdDimLenArr[inst.SrcA] >= 0 && localKinds[inst.SrcA] == localKinds[dst]) {
+                        work.MdDimLenArr[dst] = work.MdDimLenArr[inst.SrcA];
+                        work.MdDimLenAxis[dst] = work.MdDimLenAxis[inst.SrcA];
+                    }
+                }
+            }
+        }
+    }
+
+    private static bool TryProveMultiDimInBounds(
+        MirFunc fn,
+        int[] defs,
+        BceWorkState work,
+        int b,
+        int curStamp,
+        MirInst inst
+    ) {
+        int nLocals = fn.Locals.Count;
+        int arr = inst.SrcA;
+        int rank = inst.ArgLen;
+        if (arr < 0 || arr >= nLocals || rank <= 0 || rank > 8 || work.AddrTaken[arr]) { return false; }
+        if ((defs[arr] > 1 || work.RedefinedStamp[arr] == curStamp) && work.MdShapeId[arr] < 0) { return false; }
+        if (work.LocalKinds[arr] != TypeKind.Array) { return false; }
+
+        int arrRoot = BoundsCheckOptPass.CanonicalMdRoot(work, arr, nLocals);
+        int shapeId = work.MdShapeId[arr] >= 0 ? work.MdShapeId[arr] : work.MdShapeId[arrRoot];
+        if (shapeId >= 0 && work.MdShapeRank[shapeId] != rank) { return false; }
+        int dimStart = shapeId >= 0 ? work.MdShapeDimStart[shapeId] : -1;
+
+        for (int axis = 0; axis < rank; axis = axis + 1) {
+            int idxLoc = fn.ArgPool[inst.ArgStart + axis];
+            long dConst = dimStart >= 0 ? work.MdShapeConstPool[dimStart + axis] : -1L;
+            int dVar = dimStart >= 0 ? work.MdShapeVarPool[dimStart + axis] : -1;
+            if (!BoundsCheckOptPass.TryProveMultiDimAxis(
+                    fn, defs, work, b, curStamp, arrRoot, shapeId, axis, idxLoc, dConst, dVar)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool MatchesMultiDimBoundVar(
+        BceWorkState work,
+        int bv,
+        int arrRoot,
+        int shapeId,
+        int axis,
+        long dConst,
+        int dVar
+    ) {
+        if (dVar >= 0 && bv == dVar) { return true; }
+        if (dConst >= 0L && work.HasConstInt[bv] && work.ConstIntVal[bv] >= 0L && work.ConstIntVal[bv] <= dConst) {
+            return true;
+        }
+        int dlArr = work.MdDimLenArr[bv];
+        if (dlArr >= 0 && work.MdDimLenAxis[bv] == axis) {
+            if (dlArr == arrRoot) { return true; }
+            if (shapeId >= 0 && work.MdShapeId[dlArr] == shapeId) { return true; }
+        }
+        return false;
+    }
+
+    private static bool TryProveMultiDimAxis(
+        MirFunc fn,
+        int[] defs,
+        BceWorkState work,
+        int b,
+        int curStamp,
+        int arrRoot,
+        int shapeId,
+        int axis,
+        int idx,
+        long dConst,
+        int dVar
+    ) {
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        if (idx < 0 || idx >= nLocals || work.AddrTaken[idx] || work.RedefinedStamp[idx] == curStamp) {
+            return false;
+        }
+
+        if (dConst >= 0L) {
+            if (work.HasConstInt[idx] && work.ConstIntVal[idx] >= 0L && work.ConstIntVal[idx] < dConst) {
+                return true;
+            }
+            if (work.KnownMaxVal[idx] >= 0L && work.KnownMaxVal[idx] < dConst) {
+                return true;
+            }
+        }
+
+        bool lowerOk = work.AlwaysNonNeg[idx] || (work.HasConstInt[idx] && work.ConstIntVal[idx] >= 0L);
+        bool upperOk = false;
+        for (int g = work.GuardHead[idx]; g >= 0; g = work.GuardNext[g]) {
+            BoundsGuardFact gf = work.Guards[g];
+            if (!work.Dominates(gf.GuardedBlock, b, nBlocks)) { continue; }
+            if (BoundsCheckOptPass.IsLocalRedefinedBetween(fn, defs, work, gf.GuardedBlock, b, idx)) {
+                continue;
+            }
+            if (gf.ProvesNonNeg) { lowerOk = true; }
+            if (!upperOk) {
+                if (gf.UpperConstLen >= 0L && dConst >= 0L && gf.UpperConstLen <= dConst) {
+                    upperOk = true;
+                } else if (gf.UpperBoundVar >= 0 && gf.UpperBoundVar < nLocals &&
+                           defs[gf.UpperBoundVar] <= 1 && !work.AddrTaken[gf.UpperBoundVar] &&
+                           (gf.UpperBoundSlack == 0L || BoundsCheckOptPass.IsBoundVarNonNegAt(fn, work, gf.UpperBoundVar, gf.BranchBlock)) &&
+                           BoundsCheckOptPass.MatchesMultiDimBoundVar(work, gf.UpperBoundVar, arrRoot, shapeId, axis, dConst, dVar)) {
+                    upperOk = true;
+                }
+            }
+            if (lowerOk && upperOk) { return true; }
+        }
+
+        if (defs[idx] != 1) { return false; }
+        TypeKind idxKind = work.LocalKinds[idx];
+        if (!BoundsCheckOptPass.IsSignedWordKind(idxKind)) { return false; }
+
+        int plusBase = work.PlusStepBase[idx];
+        long plusOff = work.PlusStepConst[idx];
+        if (plusBase >= 0 && plusBase < nLocals && plusOff > 0L && plusOff <= 2147483647L &&
+            !work.AddrTaken[plusBase] && work.RedefinedStamp[plusBase] != curStamp &&
+            work.LocalKinds[plusBase] == idxKind) {
+            bool baseNonNeg = work.AlwaysNonNeg[plusBase] ||
+                              BoundsCheckOptPass.HasDominatingNonNegGuard(fn, work, plusBase, b);
+            if (baseNonNeg) {
+                for (int g = work.GuardHead[plusBase]; g >= 0; g = work.GuardNext[g]) {
+                    BoundsGuardFact gf = work.Guards[g];
+                    if (!work.Dominates(gf.GuardedBlock, b, nBlocks)) { continue; }
+                    if (BoundsCheckOptPass.IsLocalRedefinedBetween(fn, defs, work, gf.GuardedBlock, b, plusBase)) {
+                        continue;
+                    }
+                    if (gf.UpperConstLen >= 0L && dConst >= 0L && gf.UpperConstLen <= dConst - plusOff) {
+                        return true;
+                    }
+                    if (gf.UpperBoundVar >= 0 && gf.UpperBoundVar < nLocals && gf.UpperBoundSlack >= plusOff &&
+                        BoundsCheckOptPass.IsBoundVarNonNegAt(fn, work, gf.UpperBoundVar, gf.BranchBlock) &&
+                        BoundsCheckOptPass.MatchesMultiDimBoundVar(work, gf.UpperBoundVar, arrRoot, shapeId, axis, dConst, dVar)) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        int minusBase = work.MinusStepBase[idx];
+        long minusOff = work.MinusStepConst[idx];
+        if (minusBase >= 0 && minusBase < nLocals && minusOff > 0L && minusOff <= 2147483647L &&
+            !work.AddrTaken[minusBase] && work.RedefinedStamp[minusBase] != curStamp &&
+            work.LocalKinds[minusBase] == idxKind) {
+            bool baseMinOk = work.KnownMinVal[minusBase] >= minusOff ||
+                             BoundsCheckOptPass.DominatingMinConstGuard(fn, work, minusBase, b) >= minusOff;
+            if (baseMinOk) {
+                for (int g = work.GuardHead[minusBase]; g >= 0; g = work.GuardNext[g]) {
+                    BoundsGuardFact gf = work.Guards[g];
+                    if (!work.Dominates(gf.GuardedBlock, b, nBlocks)) { continue; }
+                    if (BoundsCheckOptPass.IsLocalRedefinedBetween(fn, defs, work, gf.GuardedBlock, b, minusBase)) {
+                        continue;
+                    }
+                    if (gf.UpperConstLen >= 0L && dConst >= 0L && gf.UpperConstLen - minusOff <= dConst) {
+                        return true;
+                    }
+                    if (gf.UpperBoundVar >= 0 && gf.UpperBoundVar < nLocals &&
+                        defs[gf.UpperBoundVar] <= 1 && !work.AddrTaken[gf.UpperBoundVar] &&
+                        (gf.UpperBoundSlack == 0L || BoundsCheckOptPass.IsBoundVarNonNegAt(fn, work, gf.UpperBoundVar, gf.BranchBlock)) &&
+                        BoundsCheckOptPass.MatchesMultiDimBoundVar(work, gf.UpperBoundVar, arrRoot, shapeId, axis, dConst, dVar)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+}

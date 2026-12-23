@@ -216,9 +216,13 @@ public class IteratorDesugarer {
 
     // A class/struct: its iterator methods add their classes to `siblings` (the list that
     // holds this type); nested types add theirs to this type's member list.
+    private List<int> curEnclosingExtraMembers;
+
     private void VisitTypeDecl(int typeId, List<int> siblings) {
         AstNode t = this.arena.GetNode(typeId);
         List<int> nested = new List<int>();
+        List<int> prevExtra = this.curEnclosingExtraMembers;
+        this.curEnclosingExtraMembers = nested;
         for (int i = 0; i < t.ListLen; i = i + 1) {
             int mid = this.arena.GetChild(typeId, i);
             if (mid < 0) { continue; }
@@ -230,6 +234,7 @@ public class IteratorDesugarer {
                 if (cls >= 0) { siblings.Add(cls); }
             }
         }
+        this.curEnclosingExtraMembers = prevExtra;
         this.AppendChildren(typeId, nested);
     }
 
@@ -495,6 +500,9 @@ public class IteratorDesugarer {
         ctor.Flags = AstFlags.Public();
         ctor.B = this.MakeBlock(ctorStmts);
         this.classMembers.Add(this.arena.AllocNodeWithChildren(ctor, ctorParams));
+
+        // Synthesize a direct-fusion template `__YieldInline_*` before `RewriteStmt` mutates `m.B`.
+        this.TrySynthesizeYieldInlineTemplate(methodId, encId, m, enc, elemTy);
 
         // MoveNext: `if (__state == k) goto __Rk;` dispatch + rewritten body + `return false;`.
         this.RewriteStmt(m.B);
@@ -1017,5 +1025,128 @@ public class IteratorDesugarer {
         g.A = baseId;
         g.NameId = clsNameId;
         return this.arena.AllocNodeWithChildren(g, args);
+    }
+
+    private bool CheckYieldTemplateClonable(int nodeId, HashSet<int> seenLocals, ref int yieldCount) {
+        if (nodeId < 0) { return true; }
+        AstNode n = this.arena.GetNode(nodeId);
+        AstKind k = n.Kind;
+        if (k == AstKind.GotoStmt || k == AstKind.LabelStmt || k == AstKind.TryStmt ||
+            k == AstKind.UsingStmt || k == AstKind.LockStmt || k == AstKind.FixedStmt ||
+            k == AstKind.AwaitExpr || k == AstKind.LambdaExpr || k == AstKind.QueryExpr ||
+            k == AstKind.DeferStmt) {
+            return false;
+        }
+        if (k == AstKind.VarDecl) {
+            if (n.A < 0 || n.NameId <= 0 || seenLocals.Contains(n.NameId)) { return false; }
+            seenLocals.Add(n.NameId);
+        }
+        if (k == AstKind.YieldStmt) {
+            yieldCount = yieldCount + 1;
+            if (yieldCount > 16) { return false; }
+        }
+        if (n.A >= 0 && !this.CheckYieldTemplateClonable(n.A, seenLocals, ref yieldCount)) { return false; }
+        if (n.B >= 0 && !this.CheckYieldTemplateClonable(n.B, seenLocals, ref yieldCount)) { return false; }
+        if (n.C >= 0 && !this.CheckYieldTemplateClonable(n.C, seenLocals, ref yieldCount)) { return false; }
+        if (n.D >= 0 && !this.CheckYieldTemplateClonable(n.D, seenLocals, ref yieldCount)) { return false; }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            if (!this.CheckYieldTemplateClonable(this.arena.GetChild(nodeId, i), seenLocals, ref yieldCount)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private int CloneYieldTemplateAst(int nodeId, int emitNameId) {
+        if (nodeId < 0) { return -1; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.YieldStmt) {
+            if (n.A < 0) {
+                AstNode ret = new AstNode(AstKind.ReturnStmt, n.Span);
+                ret.A = -1;
+                return this.arena.AllocNode(ret);
+            }
+            int clonedVal = this.CloneYieldTemplateAst(n.A, emitNameId);
+            int callee = this.MakeMember(this.MakeIdent(this.encNameId), emitNameId);
+            AstNode call = new AstNode(AstKind.Call, n.Span);
+            call.A = callee;
+            List<int> cArgs = new List<int>();
+            cArgs.Add(clonedVal);
+            int callId = this.arena.AllocNodeWithChildren(call, cArgs);
+            AstNode es = new AstNode(AstKind.ExprStmt, n.Span);
+            es.A = callId;
+            return this.arena.AllocNode(es);
+        }
+        AstNode copy = n;
+        if (copy.A >= 0) { copy.A = this.CloneYieldTemplateAst(copy.A, emitNameId); }
+        if (copy.B >= 0) { copy.B = this.CloneYieldTemplateAst(copy.B, emitNameId); }
+        if (copy.C >= 0) { copy.C = this.CloneYieldTemplateAst(copy.C, emitNameId); }
+        if (copy.D >= 0) { copy.D = this.CloneYieldTemplateAst(copy.D, emitNameId); }
+        if (n.ListLen > 0) {
+            List<int> kids = new List<int>(n.ListLen);
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                kids.Add(this.CloneYieldTemplateAst(this.arena.GetChild(nodeId, i), emitNameId));
+            }
+            return this.arena.AllocNodeWithChildren(copy, kids);
+        }
+        copy.ListStart = 0;
+        copy.ListLen = 0;
+        return this.arena.AllocNode(copy);
+    }
+
+    private void TrySynthesizeYieldInlineTemplate(int methodId, int encId, AstNode m, AstNode enc, int elemTy) {
+        if (this.asyncIter || this.curEnclosingExtraMembers == null || this.encNameId <= 0) { return; }
+        if (enc.A >= 0 && this.arena.GetNode(enc.A).ListLen > 0) { return; }
+        if (m.C >= 0 && this.arena.GetNode(m.C).ListLen > 0) { return; }
+        HashSet<int> seen = new HashSet<int>();
+        for (int i = 0; i < m.ListLen; i = i + 1) {
+            int pid = this.arena.GetChild(methodId, i);
+            if (pid < 0) { continue; }
+            AstNode p = this.arena.GetNode(pid);
+            if (p.Kind != AstKind.ParamDecl || p.NameId <= 0 || p.A < 0) { return; }
+            if ((p.Flags & (AstFlags.Ref() | AstFlags.Out() | AstFlags.In() | AstFlags.Params())) != 0) { return; }
+            seen.Add(p.NameId);
+        }
+        int yieldCnt = 0;
+        if (!this.CheckYieldTemplateClonable(m.B, seen, ref yieldCnt) || yieldCnt <= 0) { return; }
+
+        string tag = Convert.ToString(this.synthCounter);
+        int emitNameId = this.interner.Intern("_" + "_YieldEmit_" + tag);
+        int inlNameId = this.interner.Intern("_" + "_YieldInline_" + this.interner.Get(m.NameId) + "_" + tag);
+
+        // `private static void __YieldEmit_N(ElemTy __v) {}`
+        AstNode emitParam = new AstNode(AstKind.ParamDecl, this.span);
+        emitParam.NameId = this.interner.Intern("_" + "_v");
+        emitParam.A = this.CloneYieldTemplateAst(elemTy, emitNameId);
+        List<int> emitParams = new List<int>();
+        emitParams.Add(this.arena.AllocNode(emitParam));
+        AstNode emitMd = new AstNode(AstKind.MethodDecl, this.span);
+        emitMd.NameId = emitNameId;
+        emitMd.Flags = AstFlags.Private() | AstFlags.Static();
+        emitMd.A = this.MakePrimType(this.symVoid, TokenKind.KwVoid);
+        emitMd.B = this.MakeBlock(new List<int>());
+        int emitMethodId = this.arena.AllocNodeWithChildren(emitMd, emitParams);
+
+        // `private static void __YieldInline_F_N(params...) { clonedBody }`
+        List<int> inlParams = new List<int>();
+        for (int i = 0; i < m.ListLen; i = i + 1) {
+            int pid = this.arena.GetChild(methodId, i);
+            AstNode p = this.arena.GetNode(pid);
+            AstNode np = new AstNode(AstKind.ParamDecl, p.Span);
+            np.NameId = p.NameId;
+            np.A = this.CloneYieldTemplateAst(p.A, emitNameId);
+            inlParams.Add(this.arena.AllocNode(np));
+        }
+        int clonedBody = this.CloneYieldTemplateAst(m.B, emitNameId);
+        AstNode inlMd = new AstNode(AstKind.MethodDecl, this.span);
+        inlMd.NameId = inlNameId;
+        inlMd.Flags = AstFlags.Private() | AstFlags.Static();
+        inlMd.A = this.MakePrimType(this.symVoid, TokenKind.KwVoid);
+        inlMd.B = clonedBody;
+        int inlMethodId = this.arena.AllocNodeWithChildren(inlMd, inlParams);
+
+        this.curEnclosingExtraMembers.Add(emitMethodId);
+        this.curEnclosingExtraMembers.Add(inlMethodId);
+        this.arena.RegisterYieldTemplate(methodId, inlMethodId, emitMethodId);
     }
 }
