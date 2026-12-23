@@ -530,6 +530,7 @@ public partial class MirCodegen {
             // tw = ObjTwStack (0x80000000) | ArrTwTag (0x2A410000) | rank(1) = 0xAA410001; rc = 0xFFFFFFFF (immortal).
             nint stCnt = this.builder.BuildStore(this.ctx.ConstInt(i64Ty, (ulong)arrCount, false), rawPtr);
             this.builder.SetAlignment(stCnt, 8U);
+            if (this.tbaa != null) { this.tbaa.AttachArrLen(this.builder, stCnt); }
             nint[] off8 = new nint[1];
             off8[0] = this.ctx.ConstInt(i64Ty, 8UL, false);
             nint stHdr = this.builder.BuildStore(
@@ -707,7 +708,8 @@ public partial class MirCodegen {
                     stackOnly[d] = false;
                     continue;
                 }
-                if (inst.Op == MirOp.NewArray && this.curStackArrBufs[d] != 0) {
+                if (inst.Op == MirOp.NewArray && this.curStackArrBufs[d] != 0 &&
+                    (this.curStackArrLens[d] == 0L || !this.mir.Types.NeedsArc(this.curStackArrElemTids[d]))) {
                     continue;
                 }
                 if ((inst.Op == MirOp.NewObj || inst.Op == MirOp.MakeClosure) &&
@@ -1040,6 +1042,243 @@ public partial class MirCodegen {
                 this.curStackObjBufs[i] = bufAlloca;
             }
         }
+        this.PopulateInlineStackDtorRoots(fn, defCount, defBlk, defIdx, defOp, copyParent, entersAnyPhi, storedAsValue);
+    }
+
+    private bool ClassHierarchyHasUserDtor(int classSymId) {
+        int cur = classSymId;
+        int guard = 0;
+        while (cur > 0 && guard < 32) {
+            guard = guard + 1;
+            int len = this.mir.Symbols.GetMemberCount(cur);
+            for (int i = 0; i < len; i = i + 1) {
+                int mSid = this.mir.Symbols.GetMember(cur, i);
+                Symbol ms = this.mir.Symbols.GetSymbol(mSid);
+                if (ms.Kind == SymbolKind.Dtor && this.mir.LookupFuncBySym(mSid) >= 0) {
+                    return true;
+                }
+            }
+            cur = this.mir.Symbols.GetSymbol(cur).BaseSymId;
+        }
+        return false;
+    }
+
+    private bool CanInlineReleaseStackObj(MirInst allocInst) {
+        if (allocInst.Op != MirOp.NewObj || (allocInst.Flags & (MirInstFlags.AdtObj() | MirInstFlags.RawByteOffset() | MirInstFlags.GctxSlot())) != 0) {
+            return false;
+        }
+        if ((allocInst.Flags & MirInstFlags.GenericSpecObj()) != 0) {
+            MirGenericSpec spec = this.mir.GetGenericSpecById(allocInst.FieldIdx);
+            if (spec == null || spec.IsStruct || (allocInst.SymId > 0 && this.ClassHierarchyHasUserDtor(allocInst.SymId))) {
+                return false;
+            }
+            int arcCnt = 0;
+            for (int i = 0; i < spec.FieldOrder.Count; i = i + 1) {
+                int fSid = spec.FieldOrder[i];
+                Symbol ms = this.mir.Symbols.GetSymbol(fSid);
+                if (ms.IsStatic() || this.IsBindingTargetField(ms)) { continue; }
+                bool isWeak = (ms.Flags & AstFlags.Weak()) != 0;
+                int fTid = spec.GetFieldType(fSid);
+                if (fTid <= 0) { fTid = ms.TypeId; }
+                if (isWeak || this.FieldTypeNeedsArcOrDtor(fTid)) { arcCnt = arcCnt + 1; }
+            }
+            return arcCnt > 0 && arcCnt <= 8;
+        }
+        if (allocInst.SymId <= 0 || this.ClassHierarchyHasUserDtor(allocInst.SymId)) { return false; }
+        Symbol clsSym = this.mir.Symbols.GetSymbol(allocInst.SymId);
+        if (clsSym.Kind != SymbolKind.Class) { return false; }
+        MirGenericSpec cSpec = clsSym.TypeId > 0 ? this.mir.FindGenericSpec(clsSym.TypeId) : null;
+        if (cSpec != null) { return false; }
+        int cnt = 0;
+        int cur = allocInst.SymId;
+        int guard = 0;
+        while (cur > 0 && guard < 32) {
+            guard = guard + 1;
+            int len = this.mir.Symbols.GetMemberCount(cur);
+            for (int i = 0; i < len; i = i + 1) {
+                Symbol ms = this.mir.Symbols.GetSymbol(this.mir.Symbols.GetMember(cur, i));
+                if (!ms.HasInstanceStorage() || this.IsBindingTargetField(ms)) { continue; }
+                if ((ms.Flags & AstFlags.Weak()) != 0 || this.FieldTypeNeedsArcOrDtor(ms.TypeId)) { cnt = cnt + 1; }
+            }
+            cur = this.mir.Symbols.GetSymbol(cur).BaseSymId;
+        }
+        return cnt > 0 && cnt <= 8;
+    }
+
+    private void PopulateInlineStackDtorRoots(
+        MirFunc fn,
+        int[] defCount,
+        int[] defBlk,
+        int[] defIdx,
+        MirOp[] defOp,
+        int[] copyParent,
+        bool[] entersAnyPhi,
+        bool[] storedAsValue
+    ) {
+        int n = fn.Locals.Count;
+        if (this.curLocalInlineStackDtorRoot == null || this.curLocalInlineStackDtorRoot.Length < n) { return; }
+        bool[] addrTaken = new bool[n];
+        bool[] retained = new bool[n];
+        bool[] passedToCall = new bool[n];
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if ((inst.Op == MirOp.AddrOfLocal || inst.Op == MirOp.FieldAddr) && inst.SrcA >= 0 && inst.SrcA < n) {
+                    addrTaken[inst.SrcA] = true;
+                }
+                if (inst.Op == MirOp.Retain && inst.SrcA >= 0 && inst.SrcA < n) {
+                    retained[inst.SrcA] = true;
+                }
+                if ((inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect) && inst.ArgLen > 0) {
+                    for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                        int al = fn.ArgPool[inst.ArgStart + a];
+                        if (al >= 0 && al < n) { passedToCall[al] = true; }
+                    }
+                }
+            }
+            if (blk.Term.Kind == MirTermKind.Invoke && blk.Term.ArgLen > 0) {
+                for (int a = 0; a < blk.Term.ArgLen; a = a + 1) {
+                    int al = fn.ArgPool[blk.Term.ArgStart + a];
+                    if (al >= 0 && al < n) { passedToCall[al] = true; }
+                }
+            }
+        }
+        int[] rootOf = new int[n];
+        for (int l = 0; l < n; l = l + 1) { rootOf[l] = -1; }
+        bool anyCand = false;
+        for (int r = 0; r < n; r = r + 1) {
+            if (defCount[r] != 1 || defBlk[r] < 0 || entersAnyPhi[r] || storedAsValue[r] || addrTaken[r] || retained[r]) {
+                continue;
+            }
+            bool isArcStackArr = defOp[r] == MirOp.NewArray && r < this.curStackArrBufs.Length && this.curStackArrBufs[r] != 0 &&
+                this.curStackArrLens[r] > 0L && this.curStackArrLens[r] <= 16L &&
+                this.mir.Types.NeedsArc(this.curStackArrElemTids[r]) && !this.mir.Types.IsValueType(this.curStackArrElemTids[r]);
+            bool isInlineStackObj = !isArcStackArr && defOp[r] == MirOp.NewObj && !passedToCall[r] &&
+                r < this.curStackObjBufs.Length && this.curStackObjBufs[r] != 0 &&
+                (this.curLocalIsNoDtorStackOnly == null || !this.curLocalIsNoDtorStackOnly[r]) &&
+                this.CanInlineReleaseStackObj(fn.Blocks[defBlk[r]].Insts[defIdx[r]]);
+            if (isArcStackArr || isInlineStackObj) {
+                rootOf[r] = r;
+                anyCand = true;
+            }
+        }
+        if (!anyCand) { return; }
+        bool[] badRoot = new bool[n];
+        for (int l = 0; l < n; l = l + 1) {
+            if (rootOf[l] >= 0 || copyParent[l] < 0) { continue; }
+            int cur = l;
+            int hops = 0;
+            int found = -1;
+            while (cur >= 0 && cur < n && hops < 12) {
+                if (rootOf[cur] >= 0) { found = rootOf[cur]; break; }
+                cur = copyParent[cur];
+                hops = hops + 1;
+            }
+            if (found >= 0) {
+                bool isArrRoot = defOp[found] == MirOp.NewArray;
+                if (defCount[l] != 1 || fn.Locals[l].IsParam || fn.Locals[l].IsRef ||
+                    entersAnyPhi[l] || storedAsValue[l] || addrTaken[l] || retained[l] ||
+                    (!isArrRoot && passedToCall[l])) {
+                    badRoot[found] = true;
+                } else {
+                    rootOf[l] = found;
+                }
+            }
+        }
+        for (int l = 0; l < n; l = l + 1) {
+            int r = rootOf[l];
+            if (r >= 0 && !badRoot[r]) {
+                this.curLocalInlineStackDtorRoot[l] = r;
+            }
+        }
+    }
+
+    private void EmitInlineStackRootRelease(int rootLocal) {
+        nint i8Ty = this.ctx.Int8Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint ptrTy = this.ctx.PtrType();
+        if (rootLocal < this.curStackArrBufs.Length && this.curStackArrBufs[rootLocal] != 0) {
+            nint rawArr = this.curStackArrBufs[rootLocal];
+            long cnt = this.curStackArrLens[rootLocal];
+            int elemTid = this.curStackArrElemTids[rootLocal];
+            for (long k = 0L; k < cnt; k = k + 1L) {
+                nint[] off = new nint[1];
+                off[0] = this.ctx.ConstInt(i64Ty, (ulong)(16L + k * 8L), false);
+                nint slotPtr = this.builder.BuildInBoundsGep2(i8Ty, rawArr, off, "sarr.relp");
+                nint val = this.builder.BuildLoad2(ptrTy, slotPtr, "sarr.relv");
+                this.builder.BuildStore(this.ctx.ConstPointerNull(ptrTy), slotPtr);
+                nint doBb = this.mod.AppendBasicBlock(this.curLlvmFn, "sarr.relnn");
+                nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "sarr.reldone");
+                nint isNn = this.builder.BuildICmp(LlvmIntPredicate.Ne, val, this.ctx.ConstPointerNull(ptrTy), "sarr.isnn");
+                this.builder.BuildCondBr(isNn, doBb, doneBb);
+                this.builder.PositionAtEnd(doBb);
+                TypeKind ek = this.mir.Types.GetType(elemTid).Kind;
+                if (ek == TypeKind.String) { this.EmitStrReleaseFast(val); }
+                else if (ek == TypeKind.Array) { this.EmitArrayValueRelease(val, elemTid); }
+                else if (this.IsDelegateType(elemTid)) { this.EmitDelegateReleaseValue(val); }
+                else { this.EmitArcReleaseFast(val); }
+                this.builder.BuildBr(doneBb);
+                this.builder.PositionAtEnd(doneBb);
+            }
+            return;
+        }
+        if (rootLocal >= this.curStackObjBufs.Length || this.curStackObjBufs[rootLocal] == 0) { return; }
+        nint rawObj = this.curStackObjBufs[rootLocal];
+        nint[] off8 = new nint[1];
+        off8[0] = this.ctx.ConstInt(i64Ty, 8UL, false);
+        nint objPtr = this.builder.BuildInBoundsGep2(i8Ty, rawObj, off8, "sobj.relbase");
+        MirInst allocInst = MirInst.MakeNop(new SourceSpan(0, 0, 0));
+        for (int b = 0; b < this.curFunc.Blocks.Count; b = b + 1) {
+            List<MirInst> insts = this.curFunc.Blocks[b].Insts;
+            for (int i = 0; i < insts.Count; i = i + 1) {
+                if (insts[i].DstLocal == rootLocal && insts[i].Op == MirOp.NewObj) {
+                    allocInst = insts[i];
+                    break;
+                }
+            }
+        }
+        if ((allocInst.Flags & MirInstFlags.GenericSpecObj()) != 0) {
+            MirGenericSpec spec = this.mir.GetGenericSpecById(allocInst.FieldIdx);
+            if (spec == null) { return; }
+            for (int i = 0; i < spec.FieldOrder.Count; i = i + 1) {
+                int fSid = spec.FieldOrder[i];
+                Symbol ms = this.mir.Symbols.GetSymbol(fSid);
+                if (ms.IsStatic() || this.IsBindingTargetField(ms)) { continue; }
+                bool isWeak = (ms.Flags & AstFlags.Weak()) != 0;
+                int fTid = spec.GetFieldType(fSid);
+                if (fTid <= 0) { fTid = ms.TypeId; }
+                if (!isWeak && !this.FieldTypeNeedsArcOrDtor(fTid)) { continue; }
+                int off = spec.GetFieldOffset(fSid);
+                if (off < 0) { off = this.mapper.GetFieldByteOffset(fSid, ms.SlotIndex); }
+                nint fPtr = this.OffsetBytePtr(objPtr, off, "sobj.gfptr");
+                this.EmitFieldSlotArc(fPtr, fTid, false, isWeak);
+                if (isWeak || this.mapper.IsPointerLikeType(fTid)) {
+                    this.builder.BuildStore(this.ctx.ConstPointerNull(ptrTy), fPtr);
+                }
+            }
+            return;
+        }
+        int cur = allocInst.SymId;
+        int guard = 0;
+        while (cur > 0 && guard < 32) {
+            guard = guard + 1;
+            int len = this.mir.Symbols.GetMemberCount(cur);
+            for (int i = 0; i < len; i = i + 1) {
+                int fSid = this.mir.Symbols.GetMember(cur, i);
+                Symbol ms = this.mir.Symbols.GetSymbol(fSid);
+                if (!ms.HasInstanceStorage() || this.IsBindingTargetField(ms)) { continue; }
+                bool isWeak = (ms.Flags & AstFlags.Weak()) != 0;
+                if (!isWeak && !this.FieldTypeNeedsArcOrDtor(ms.TypeId)) { continue; }
+                int off = this.mapper.GetFieldByteOffset(fSid, ms.SlotIndex);
+                nint fPtr = this.OffsetBytePtr(objPtr, off, "sobj.fptr");
+                this.EmitFieldSlotArc(fPtr, ms.TypeId, false, isWeak);
+                if (isWeak || this.mapper.IsPointerLikeType(ms.TypeId)) {
+                    this.builder.BuildStore(this.ctx.ConstPointerNull(ptrTy), fPtr);
+                }
+            }
+            cur = this.mir.Symbols.GetSymbol(cur).BaseSymId;
+        }
     }
 
     private void EmitArcRetain(int localId) {
@@ -1105,6 +1344,11 @@ public partial class MirCodegen {
         }
         if (this.curLocalIsNoDtorStackOnly != null && localId < this.curLocalIsNoDtorStackOnly.Length &&
             this.curLocalIsNoDtorStackOnly[localId]) {
+            return;
+        }
+        if (this.curLocalInlineStackDtorRoot != null && localId < this.curLocalInlineStackDtorRoot.Length &&
+            this.curLocalInlineStackDtorRoot[localId] >= 0) {
+            this.EmitInlineStackRootRelease(this.curLocalInlineStackDtorRoot[localId]);
             return;
         }
         if (!loc.NeedsArc) { return; }

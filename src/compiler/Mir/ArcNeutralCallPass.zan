@@ -1329,8 +1329,9 @@ public class ArcNeutralCallPass {
         List<int> relBlks = new List<int>();
         List<int> relIdxs = new List<int>();
         int[] frontierIdx = null;
+        bool pruneNull = false;
         if (!ArcNeutralCallPass.TryFindRegionRelease(mod, fn, bA, retainIdx, ref fx, releaseFree, byName, work, pureAlias, hasTry, refs, preds,
-                relBlks, relIdxs, out frontierIdx)) {
+                relBlks, relIdxs, out frontierIdx, out pruneNull)) {
             return 0;
         }
         MirBlock a = fn.Blocks[bA];
@@ -1351,7 +1352,7 @@ public class ArcNeutralCallPass {
         int[] seen = work.RegionStamp;
         List<int> rwork = work.RegionWork;
         rwork.Clear();
-        ArcNeutralCallPass.PushSuccs(fn, a.Term, bA, fx, seen, stamp, rwork);
+        ArcNeutralCallPass.PushSuccs(fn, bA, a.Term, bA, fx, pruneNull, seen, stamp, rwork);
         int head = 0;
         while (head < rwork.Count) {
             int cb = rwork[head];
@@ -1366,7 +1367,7 @@ public class ArcNeutralCallPass {
                     blk.Insts[k] = mk;
                 }
             }
-            if (fRel < 0) { ArcNeutralCallPass.PushSuccs(fn, blk.Term, bA, fx, seen, stamp, rwork); }
+            if (fRel < 0) { ArcNeutralCallPass.PushSuccs(fn, cb, blk.Term, bA, fx, pruneNull, seen, stamp, rwork); }
         }
         for (int m = 0; m < relBlks.Count; m = m + 1) {
             MirBlock rb = fn.Blocks[relBlks[m]];
@@ -1477,14 +1478,107 @@ public class ArcNeutralCallPass {
         return 0;
     }
 
+    private static bool IsSingleUnaddressedDef(MirFunc fn, int localId) {
+        if (localId < 0 || localId >= fn.Locals.Count) { return false; }
+        MirLocal loc = fn.Locals[localId];
+        if (loc.IsParam || loc.IsRef || loc.AsyncFrameOffset >= 0 || loc.DropFlag >= 0) { return false; }
+        int defs = 0;
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            if (blk.Term.Kind == MirTermKind.Invoke && blk.Term.RetLocal == localId) { defs = defs + 1; }
+            List<MirInst> insts = blk.Insts;
+            for (int i = 0; i < insts.Count; i = i + 1) {
+                MirInst inst = insts[i];
+                if (inst.DstLocal == localId) { defs = defs + 1; }
+                if (inst.Op == MirOp.AddrOfLocal && inst.SrcA == localId) { return false; }
+            }
+        }
+        return defs == 1;
+    }
+
+    private static bool IsSingleConstNullLocal(MirFunc fn, int localId) {
+        if (localId < 0 || localId >= fn.Locals.Count) { return false; }
+        MirLocal loc = fn.Locals[localId];
+        if (loc.IsParam || loc.IsRef || loc.AsyncFrameOffset >= 0) { return false; }
+        int defs = 0;
+        bool isNull = false;
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            if (blk.Term.Kind == MirTermKind.Invoke && blk.Term.RetLocal == localId) { return false; }
+            List<MirInst> insts = blk.Insts;
+            for (int i = 0; i < insts.Count; i = i + 1) {
+                MirInst inst = insts[i];
+                if (inst.Op == MirOp.AddrOfLocal && inst.SrcA == localId) { return false; }
+                if (inst.DstLocal == localId) {
+                    defs = defs + 1;
+                    isNull = inst.Op == MirOp.ConstNull;
+                }
+            }
+        }
+        return defs == 1 && isNull;
+    }
+
+    private static bool TryGetNonNullBranchTarget(MirFunc fn, MirBlock srcBlk, int x, out int nonNullTarget) {
+        nonNullTarget = -1;
+        MirTerm t = srcBlk.Term;
+        if (t.Kind != MirTermKind.Branch || t.CondLocal < 0) { return false; }
+        List<MirInst> insts = srcBlk.Insts;
+        for (int i = insts.Count - 1; i >= 0; i = i - 1) {
+            MirInst inst = insts[i];
+            if (inst.DstLocal == x) { return false; }
+            if (inst.DstLocal != t.CondLocal) { continue; }
+            if (inst.Op != MirOp.Cmp || (inst.Flags & MirInstFlags.StrValueEq()) != 0 ||
+                (inst.TokenOp != TokenKind.BangEq && inst.TokenOp != TokenKind.EqEq)) {
+                return false;
+            }
+            int other = -1;
+            if (inst.SrcA == x) { other = inst.SrcB; }
+            else if (inst.SrcB == x) { other = inst.SrcA; }
+            if (other < 0 || !ArcNeutralCallPass.IsSingleConstNullLocal(fn, other)) {
+                return false;
+            }
+            nonNullTarget = inst.TokenOp == TokenKind.BangEq ? t.TargetA : t.TargetB;
+            return true;
+        }
+        return false;
+    }
+
     // The pair spans blocks (`Body bi = b[i];` before an inner loop, released after it): from the
     // retain in `bA` every path must stay inside a closed region (no way back to bA, no entry from
-    // outside, Goto/Branch only) until the one block `bD` holding `release x`, and every
-    // instruction on the way must be neutral for x. `x` is the local after any rename in bA.
+    // outside, Goto/Branch/Switch only) until the frontier blocks holding `release x`, and every
+    // instruction on the way must be neutral for x. When `pruneNull` is enabled on a single-def
+    // unaddressed `x`, a pointer-identity null-guard branch (`x != null ? nonNullBB : throwBB`) only
+    // needs to trace `nonNullBB` provided `throwBB` never re-enters the non-null region (`retain null`
+    // and `release null` are runtime no-ops).
     private static bool TryFindRegionRelease(
         MirModule mod, MirFunc fn, int bA, int retainIdx, ref int x, bool[] releaseFree, Dictionary<string, List<int>> byName,
         ArcNeutralWork work, bool[] pureAlias, bool hasTry,
-        int[] refs, List<List<int>> preds, List<int> relBlks, List<int> relIdxs, out int[] outFrontierIdx
+        int[] refs, List<List<int>> preds, List<int> relBlks, List<int> relIdxs, out int[] outFrontierIdx, out bool outPruneNull
+    ) {
+        outFrontierIdx = null;
+        outPruneNull = false;
+        int origX = x;
+        if (ArcNeutralCallPass.TryFindRegionReleaseMode(
+                mod, fn, bA, retainIdx, ref x, releaseFree, byName, work, pureAlias, hasTry, refs, preds,
+                false, relBlks, relIdxs, out outFrontierIdx)) {
+            return true;
+        }
+        x = origX;
+        relBlks.Clear();
+        relIdxs.Clear();
+        if (ArcNeutralCallPass.TryFindRegionReleaseMode(
+                mod, fn, bA, retainIdx, ref x, releaseFree, byName, work, pureAlias, hasTry, refs, preds,
+                true, relBlks, relIdxs, out outFrontierIdx)) {
+            outPruneNull = true;
+            return true;
+        }
+        return false;
+    }
+
+    private static bool TryFindRegionReleaseMode(
+        MirModule mod, MirFunc fn, int bA, int retainIdx, ref int x, bool[] releaseFree, Dictionary<string, List<int>> byName,
+        ArcNeutralWork work, bool[] pureAlias, bool hasTry,
+        int[] refs, List<List<int>> preds, bool pruneNull, List<int> relBlks, List<int> relIdxs, out int[] outFrontierIdx
     ) {
         outFrontierIdx = null;
         int nBlocks = fn.Blocks.Count;
@@ -1494,13 +1588,16 @@ public class ArcNeutralCallPass {
                 return false;
             }
         }
+        if (pruneNull && !ArcNeutralCallPass.IsSingleUnaddressedDef(fn, x)) {
+            return false;
+        }
         work.EnsureBlocks(nBlocks);
         work.RegionGen = work.RegionGen + 1;
         int stamp = work.RegionGen;
         int[] inRegion = work.RegionStamp;
         List<int> rwork = work.RegionWork;
         rwork.Clear();
-        if (!ArcNeutralCallPass.PushSuccs(fn, a.Term, bA, x, inRegion, stamp, rwork)) { return false; }
+        if (!ArcNeutralCallPass.PushSuccs(fn, bA, a.Term, bA, x, pruneNull, inRegion, stamp, rwork)) { return false; }
         int[] frontierIdx = new int[nBlocks];
         for (int b = 0; b < nBlocks; b = b + 1) { frontierIdx[b] = -1; }
         int head = 0;
@@ -1523,7 +1620,7 @@ public class ArcNeutralCallPass {
                 relIdxs.Add(rel);
                 continue;
             }
-            if (!ArcNeutralCallPass.PushSuccs(fn, blk.Term, bA, x, inRegion, stamp, rwork)) { return false; }
+            if (!ArcNeutralCallPass.PushSuccs(fn, cur, blk.Term, bA, x, pruneNull, inRegion, stamp, rwork)) { return false; }
         }
         if (relBlks.Count == 0) { return false; }
         // Single entry & closed frontier: every block in interior U frontier is entered ONLY from bA
@@ -1541,13 +1638,24 @@ public class ArcNeutralCallPass {
         return true;
     }
 
-    private static bool PushSuccs(MirFunc fn, MirTerm t, int bA, int x, int[] inRegion, int stamp, List<int> work) {
+    private static bool PushSuccs(MirFunc fn, int srcBlkIdx, MirTerm t, int bA, int x, bool pruneNull, int[] inRegion, int stamp, List<int> work) {
         int nBlocks = fn.Blocks.Count;
         if (t.Kind != MirTermKind.Goto && t.Kind != MirTermKind.Branch && t.Kind != MirTermKind.Switch) {
             return false;
         }
         if ((t.Kind == MirTermKind.Branch || t.Kind == MirTermKind.Switch) && t.CondLocal == x) {
             return false;
+        }
+        if (pruneNull && t.Kind == MirTermKind.Branch) {
+            int nnTarget = -1;
+            if (ArcNeutralCallPass.TryGetNonNullBranchTarget(fn, fn.Blocks[srcBlkIdx], x, out nnTarget)) {
+                if (nnTarget < 0 || nnTarget >= nBlocks || nnTarget == bA ||
+                    t.TargetA < 0 || t.TargetA >= nBlocks || t.TargetB < 0 || t.TargetB >= nBlocks) {
+                    return false;
+                }
+                if (inRegion[nnTarget] != stamp) { inRegion[nnTarget] = stamp; work.Add(nnTarget); }
+                return true;
+            }
         }
         int ta = t.TargetA;
         if (ta < 0 || ta >= nBlocks || ta == bA) { return false; }

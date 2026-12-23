@@ -116,7 +116,7 @@ public partial class MirLowerer {
         return fDst;
     }
 
-    private void LowerPropertyWrite(int propSymId, int recvLocal, int ownerGenericTypeId, int valLocal, int valType, SourceSpan span) {
+    private void LowerPropertyWrite(int propSymId, int recvLocal, int ownerGenericTypeId, int valLocal, int valType, SourceSpan span, bool knownZeroSlot = false) {
         Symbol ps = this.Sema.Symbols.GetSymbol(propSymId);
         bool baseRecv = this.propBaseRecv;
         this.propBaseRecv = false;
@@ -150,7 +150,7 @@ public partial class MirLowerer {
         } else {
             this.ResolveFieldAccessLayout(ownerGenericTypeId, propSymId, ref fIdx, ref fFlags);
         }
-        this.EmitArcFieldStore(baseLoc, valLocal, valType, propSymId, fIdx, fFlags, span);
+        this.EmitArcFieldStore(baseLoc, valLocal, valType, propSymId, fIdx, fFlags, span, knownZeroSlot);
     }
 
     private int LowerIndexerRead(int nodeId, int propSymId, int exprType, int receiver) {
@@ -1136,12 +1136,70 @@ public partial class MirLowerer {
         }
     }
 
+    private bool ClassChainHasNoFieldInitsOrBaseCtors(int clsSymId) {
+        int cur = clsSymId;
+        int guard = 0;
+        while (cur > 0 && guard < 32) {
+            guard = guard + 1;
+            Symbol cs = this.Sema.Symbols.GetSymbol(cur);
+            if (!cs.IsValid() || cs.Kind != SymbolKind.Class) { return false; }
+            int mCount = this.Sema.Symbols.GetMemberCount(cur);
+            for (int i = 0; i < mCount; i = i + 1) {
+                int mid = this.Sema.Symbols.GetMember(cur, i);
+                Symbol ms = this.Sema.Symbols.GetSymbol(mid);
+                if (ms.IsStatic() || ms.AstNodeId < 0) { continue; }
+                AstNode dn = this.Arena.GetNode(ms.AstNodeId);
+                if (ms.Kind == SymbolKind.Field && dn.Kind == AstKind.FieldDecl && dn.B >= 0) { return false; }
+                if (ms.Kind == SymbolKind.Property && (ms.ExtraFlags & SymExtraFlags.IsIndexer()) == 0 &&
+                    dn.Kind == AstKind.PropertyDecl && dn.D >= 0) {
+                    return false;
+                }
+            }
+            if (cs.BaseSymId > 0) {
+                if (this.Sema.Symbols.ResolveCtorOverload(cs.BaseSymId, new List<int>(), this.Sema.Types) > 0) {
+                    return false;
+                }
+            }
+            cur = cs.BaseSymId;
+        }
+        return true;
+    }
+
+    private bool TryCollectDirectStorageInitSyms(int initNodeId, SemaType objTi, int ownerGen, HashSet<int> outSyms) {
+        if (initNodeId < 0 || objTi.SymId <= 0) { return false; }
+        AstNode initList = this.Arena.GetNode(initNodeId);
+        for (int i = 0; i < initList.ListLen; i = i + 1) {
+            int itemId = this.Arena.GetChild(initNodeId, i);
+            AstNode item = this.Arena.GetNode(itemId);
+            if (item.Kind != AstKind.Assign || item.Op != TokenKind.Eq ||
+                item.A < 0 || item.B < 0 || this.Arena.GetNode(item.A).Kind != AstKind.Ident) {
+                return false;
+            }
+            AstNode rhs = this.Arena.GetNode(item.B);
+            if (rhs.Kind == AstKind.ArrayInit && rhs.Op == TokenKind.LBrace) { return false; }
+            AstNode lhs = this.Arena.GetNode(item.A);
+            int fieldSym = this.Sema.Symbols.LookupValueMember(objTi.SymId, lhs.NameId);
+            if (fieldSym <= 0) { fieldSym = this.Sema.Symbols.LookupMember(objTi.SymId, lhs.NameId); }
+            if (fieldSym <= 0) { return false; }
+            Symbol fs = this.Sema.Symbols.GetSymbol(fieldSym);
+            if (!fs.HasInstanceStorage() || this.IsWeakFieldSym(fieldSym)) { return false; }
+            if (fs.Kind == SymbolKind.Property) {
+                if ((fs.Flags & (AstFlags.Virtual() | AstFlags.Override() | AstFlags.Abstract())) != 0) { return false; }
+                int propGctx = -1;
+                if (this.ResolvePropAccessorFuncIdWithGctx(fieldSym, ownerGen, 2, out propGctx) >= 0) { return false; }
+            }
+            if (!outSyms.Add(fieldSym)) { return false; }
+        }
+        return initList.ListLen > 0;
+    }
+
     private void LowerObjectAndCollectionInit(
         int initNodeId,
         int objLocal,
         int exprType,
         SemaType objTi,
-        MirGenericSpec spec
+        MirGenericSpec spec,
+        HashSet<int> knownZeroFieldSyms = null
     ) {
         if (initNodeId < 0) { return; }
         AstNode initList = this.Arena.GetNode(initNodeId);
@@ -1173,8 +1231,9 @@ public partial class MirLowerer {
                     ? this.LowerBindingValue(fType, bindElem, item.B, item.Span)
                     : this.LowerExpr(item.B);
                 val = this.BoxIfNeeded(val, fType, item.Span);
+                bool isKnownZero = knownZeroFieldSyms != null && fieldSym > 0 && knownZeroFieldSyms.Contains(fieldSym);
                 if (fieldSym > 0 && this.Sema.Symbols.GetSymbol(fieldSym).Kind == SymbolKind.Property) {
-                    this.LowerPropertyWrite(fieldSym, objLocal, ownerGen, val, fType, item.Span);
+                    this.LowerPropertyWrite(fieldSym, objLocal, ownerGen, val, fType, item.Span, isKnownZero);
                     continue;
                 }
                 int fSlot = fieldSym > 0 ? this.Sema.Symbols.GetSymbol(fieldSym).SlotIndex : -1;
@@ -1186,7 +1245,7 @@ public partial class MirLowerer {
                         fFlags = MirInstFlags.RawByteOffset();
                     }
                 }
-                this.EmitArcFieldStore(objLocal, val, fType, fieldSym, fSlot, fFlags, item.Span);
+                this.EmitArcFieldStore(objLocal, val, fType, fieldSym, fSlot, fFlags, item.Span, isKnownZero);
             } else if (objTi.SymId > 0) {
                 List<int> addCallArgs = new List<int>();
                 List<int> addArgTypes = new List<int>();

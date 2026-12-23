@@ -1,0 +1,178 @@
+using System;
+using System.Text;
+using System.Collections.Generic;
+
+public enum Result<T, E> {
+    Ok(T),
+    Err(E)
+}
+
+public enum Option<T> {
+    Some(T),
+    None
+}
+
+public enum WireCmd {
+    Ping = 1,
+    Ack = 2,
+    Query = 3,
+    Commit = 4,
+    Heartbeat = 5,
+    Disconnect = 6
+}
+
+public interface ICalc {
+    long Compute(long x);
+}
+
+public interface IBoost {
+    long Factor();
+}
+
+public class PlainCalc : ICalc, IBoost {
+    public long k;
+    public PlainCalc(long k) { this.k = k; }
+    public long Compute(long x) { return x * this.k + 5L; }
+    public long Factor() { return 2L; }
+}
+
+public class GenericCalc<T> : ICalc, IBoost {
+    public T tag;
+    public long add;
+    public GenericCalc(T tag, long add) {
+        this.tag = tag;
+        this.add = add;
+    }
+    public long Compute(long x) { return x + this.add; }
+    public long Factor() { return 3L; }
+}
+
+public delegate void StepEvent(int v);
+
+public class Emitter {
+    public event StepEvent Step;
+    public void Trigger(int v) { Step(v); }
+    public int Subscribers() { return Step == null ? 0 : Step.Count(); }
+}
+
+public class Program {
+    private static Result<long, int> CheckedStep(long x, int d) {
+        if (d == 0) { return Result<long, int>.Err(77); }
+        return Result<long, int>.Ok(x * (long)d + 3L);
+    }
+
+    private static Result<long, int> RunChain(long seed, int d1, int d2) {
+        long a = CheckedStep(seed, d1)?;
+        long b = CheckedStep(a, d2)?;
+        return Result<long, int>.Ok(b + 10L);
+    }
+
+    private static int MutateAndTake(int[] arr) {
+        arr[0] = 999;
+        return 42;
+    }
+
+    public static void Main() {
+        // 1. Decimal inline fast path (same-scale, mixed-scale, negative, rounding to int, 96-bit slow fallback)
+        decimal d1 = 125.50m;
+        decimal d2 = 0.375m;
+        decimal dSum = d1 + d2 - 5.125m;
+        decimal dProd = dSum * 4m;
+        bool cmpOk = (dProd == 483.000m) && (d1 > d2) && (-d1 < d2) && (0.0m == -0.00m);
+        long rEven0 = (long)2.5m;
+        long rEven1 = (long)3.5m;
+        long rNeg = (long)(-3.5m);
+        decimal big = 10000000000000000m;
+        decimal big96 = big * 10000m + 7m;
+        Console.WriteLine($"D1:{dProd}:{cmpOk}:{rEven0}:{rEven1}:{rNeg}:{big96}");
+
+        // 2. Collection spread single-allocation (T[], List<T>, null/empty, mutating tail fallback)
+        int[] a1 = new int[] { 2, 3 };
+        List<int> l1 = new List<int>();
+        l1.Add(5);
+        l1.Add(6);
+        int[] emptyArr = new int[0];
+        int[] combined = [1, ..a1, 4, ..l1, ..emptyArr, 7];
+        int[] mutSrc = new int[] { 10, 20 };
+        int[] mutArr = [..mutSrc, MutateAndTake(mutSrc)];
+        Console.WriteLine($"D2:{combined.Length}:{combined[0]}:{combined[2]}:{combined[5]}:{combined[6]}:{mutArr[0]}:{mutArr[2]}");
+
+        // 3. Range slicing & zero-alloc borrowed string-slice consumers
+        string rec = "ORD|20261222|481920|-705|ACK";
+        bool eq1 = rec[0..3] == "ORD";
+        bool ne1 = rec[^3..] != "REJ";
+        bool eq2 = rec[4..12].Equals("20261222");
+        int p1 = int.Parse(rec[13..19]);
+        long p2 = 0L;
+        bool tpOk = long.TryParse(rec[20..24], out p2);
+        StringBuilder sb = new StringBuilder();
+        sb.Append(rec[0..3]);
+        sb.Append('#');
+        sb.Append(rec[^3..]);
+        int oobCaught = 0;
+        try {
+            string bad = rec[10..5];
+            Console.WriteLine(bad);
+        } catch (ArgumentOutOfRangeException) {
+            oobCaught = oobCaught + 1;
+        }
+        Console.WriteLine($"D3:{eq1}:{ne1}:{eq2}:{p1}:{tpOk}:{p2}:{sb.ToString()}:{oobCaught}");
+
+        // 4. Value-payload ADT & postfix `?` propagation
+        Result<long, int> rOk = RunChain(5L, 3, 2);
+        Result<long, int> rErr = RunChain(5L, 0, 2);
+        long okVal = rOk switch { Result<long, int>.Ok(var v) => v, Result<long, int>.Err(var e) => (long)(-e) };
+        long errVal = rErr switch { Result<long, int>.Ok(var v) => v, Result<long, int>.Err(var e) => (long)e };
+        Option<string> arcOpt = Option<string>.Some("heap-safe");
+        string sOut = arcOpt switch { Option<string>.Some(var s) => s, Option<string>.None => "" };
+        Console.WriteLine($"D4:{okVal}:{errVal}:{sOut}");
+
+        // 5. Enum.Parse / Enum.TryParse two-level length + 64-bit packed-word jump table
+        WireCmd c1 = WireCmd.Parse("Heartbeat");
+        WireCmd c2;
+        bool okAck = WireCmd.TryParse("Ack", out c2);
+        WireCmd c3;
+        bool badMiss = WireCmd.TryParse("Unknown", out c3);
+        string nullTok = null;
+        WireCmd c4;
+        bool badNull = WireCmd.TryParse(nullTok, out c4);
+        Console.WriteLine($"D5:{(int)c1}:{okAck}:{(int)c2}:{badMiss}:{(int)c3}:{badNull}");
+
+        // 6. Closed-world interface dispatch & `is` check across non-generic and generic implementors
+        ICalc[] calcs = new ICalc[] {
+            new PlainCalc(4L),
+            new GenericCalc<int>(1, 9L),
+            new GenericCalc<string>("x", 15L)
+        };
+        long iSum = 0L;
+        for (int i = 0; i < calcs.Length; i = i + 1) {
+            long v = calcs[i].Compute(10L);
+            if (calcs[i] is IBoost b) {
+                v = v * b.Factor();
+            }
+            iSum = iSum + v;
+        }
+        Console.WriteLine($"D6:{iSum}");
+
+        // 7. Multicast `event` single-subscriber fast slot + multi-subscriber promotion/collapse
+        Emitter em = new Emitter();
+        int acc = 0;
+        StepEvent h1 = (v) => { acc = acc + v; };
+        StepEvent h2 = (v) => { acc = acc + v * 10; };
+        em.Trigger(5);
+        int c0 = em.Subscribers();
+        em.Step += h1;
+        int c1Cnt = em.Subscribers();
+        em.Trigger(3);
+        em.Step += h2;
+        int c2Cnt = em.Subscribers();
+        em.Trigger(2);
+        em.Step -= h2;
+        int cCollapse = em.Subscribers();
+        em.Trigger(4);
+        em.Step -= h1;
+        int cEmpty = em.Subscribers();
+        em.Trigger(9);
+        Console.WriteLine($"D7:{c0}:{c1Cnt}:{c2Cnt}:{cCollapse}:{cEmpty}:{acc}");
+    }
+}

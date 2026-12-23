@@ -26,6 +26,13 @@ public partial class MirLowerer {
         for (int i = start; i < blk.ListLen; i = i + 1) {
             int stmtId = this.Arena.GetChild(blockNodeId, i);
             if (this.IsCurTerminated() && !this.StmtHasLabel(stmtId)) { continue; }
+            AstNode preStmt = this.Arena.GetNode(stmtId);
+            if (preStmt.Kind == AstKind.VarDecl && preStmt.B >= 0 && (preStmt.Flags & AstFlags.Const()) == 0 &&
+                i + 1 < blk.ListLen && !this.StmtHasLabel(stmtId) &&
+                this.TryLowerSingleUseVarForeachLinq(blockNodeId, i, stmtId, this.Arena.GetChild(blockNodeId, i + 1))) {
+                i = i + 1;
+                continue;
+            }
             this.LowerStmt(stmtId);
             AstNode stmt = this.Arena.GetNode(stmtId);
             if (stmt.Kind == AstKind.UsingStmt && stmt.B < 0 && i + 1 < blk.ListLen) {
@@ -34,6 +41,103 @@ public partial class MirLowerer {
                 return;
             }
         }
+    }
+
+    private bool AstReferencesSymOrHasGoto(int rootId, int targetSymId) {
+        if (rootId < 0) { return false; }
+        AstNode n = this.Arena.GetNode(rootId);
+        if (n.Kind == AstKind.GotoStmt || n.Kind == AstKind.LabelStmt) { return true; }
+        if (n.Kind == AstKind.Ident && this.Sema.GetNodeSymbol(rootId) == targetSymId) { return true; }
+        if (this.AstReferencesSymOrHasGoto(n.A, targetSymId) ||
+            this.AstReferencesSymOrHasGoto(n.B, targetSymId) ||
+            this.AstReferencesSymOrHasGoto(n.C, targetSymId) ||
+            this.AstReferencesSymOrHasGoto(n.D, targetSymId)) {
+            return true;
+        }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            if (this.AstReferencesSymOrHasGoto(this.Arena.GetChild(rootId, i), targetSymId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void CollectMutatedLocalSyms(int rootId, HashSet<int> mutated, ref bool anyMutated) {
+        if (rootId < 0) { return; }
+        AstNode n = this.Arena.GetNode(rootId);
+        if ((n.Kind == AstKind.Assign || n.Kind == AstKind.RefExpr) && n.A >= 0) {
+            int s = this.Sema.GetNodeSymbol(n.A);
+            if (s > 0) { mutated.Add(s); anyMutated = true; }
+        } else if (n.Kind == AstKind.Unary &&
+                   (n.Op == TokenKind.PlusPlus || n.Op == TokenKind.MinusMinus || n.Op == TokenKind.Amp) &&
+                   n.A >= 0) {
+            int s = this.Sema.GetNodeSymbol(n.A);
+            if (s > 0) { mutated.Add(s); anyMutated = true; }
+        }
+        this.CollectMutatedLocalSyms(n.A, mutated, ref anyMutated);
+        this.CollectMutatedLocalSyms(n.B, mutated, ref anyMutated);
+        this.CollectMutatedLocalSyms(n.C, mutated, ref anyMutated);
+        this.CollectMutatedLocalSyms(n.D, mutated, ref anyMutated);
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            this.CollectMutatedLocalSyms(this.Arena.GetChild(rootId, i), mutated, ref anyMutated);
+        }
+    }
+
+    private bool AstReadsAnySym(int rootId, HashSet<int> syms) {
+        if (rootId < 0) { return false; }
+        AstNode n = this.Arena.GetNode(rootId);
+        if (n.Kind == AstKind.Ident) {
+            int s = this.Sema.GetNodeSymbol(rootId);
+            if (s > 0 && syms.Contains(s)) { return true; }
+        }
+        if (this.AstReadsAnySym(n.A, syms) || this.AstReadsAnySym(n.B, syms) ||
+            this.AstReadsAnySym(n.C, syms) || this.AstReadsAnySym(n.D, syms)) {
+            return true;
+        }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            if (this.AstReadsAnySym(this.Arena.GetChild(rootId, i), syms)) { return true; }
+        }
+        return false;
+    }
+
+    private bool TryLowerSingleUseVarForeachLinq(int blockNodeId, int varIdx, int varStmtId, int nextStmtId) {
+        AstNode vd = this.Arena.GetNode(varStmtId);
+        AstKind initKind = this.Arena.GetNode(vd.B).Kind;
+        if (initKind != AstKind.QueryExpr && initKind != AstKind.Call) { return false; }
+        int varSym = this.Sema.GetNodeSymbol(varStmtId);
+        if (varSym <= 0 || this.IsCellCapturedSym(varSym)) { return false; }
+
+        AstNode fe = this.Arena.GetNode(nextStmtId);
+        if (fe.Kind != AstKind.ForeachStmt || (fe.Flags & AstFlags.Async()) != 0 ||
+            fe.B < 0 || fe.C < 0 || this.StmtHasLabel(nextStmtId)) {
+            return false;
+        }
+        if (this.Arena.GetNode(fe.B).Kind != AstKind.Ident || this.Sema.GetNodeSymbol(fe.B) != varSym) {
+            return false;
+        }
+        if (this.AstReferencesSymOrHasGoto(fe.C, varSym)) { return false; }
+
+        AstNode blk = this.Arena.GetNode(blockNodeId);
+        for (int j = varIdx + 2; j < blk.ListLen; j = j + 1) {
+            int tailStmt = this.Arena.GetChild(blockNodeId, j);
+            if (this.StmtHasLabel(tailStmt) || this.AstReferencesSymOrHasGoto(tailStmt, varSym)) {
+                return false;
+            }
+        }
+
+        HashSet<int> bodyMutated = new HashSet<int>();
+        bool anyMutated = false;
+        this.CollectMutatedLocalSyms(fe.C, bodyMutated, ref anyMutated);
+        if (anyMutated && this.AstReadsAnySym(vd.B, bodyMutated)) {
+            return false;
+        }
+
+        this.PushScope();
+        bool fused = initKind == AstKind.QueryExpr
+            ? this.TryLowerForeachStreamingQuery(nextStmtId, vd.B)
+            : this.TryLowerForeachMethodLinqChain(nextStmtId, vd.B);
+        this.PopScopeWithCleanup(fe.Span);
+        return fused;
     }
 
     private void LowerStmt(int nodeId) {

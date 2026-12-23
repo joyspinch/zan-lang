@@ -309,8 +309,122 @@ public partial class MirCodegen {
         return this.builder.BuildLoad2(decTy, outSlot, "dec.fv");
     }
 
+    private nint GetOrCreateDecimalPow10Global() {
+        nint g = this.mod.GetNamedGlobal("zan_dec_pow10");
+        if (g != 0) { return g; }
+        nint i64Ty = this.ctx.Int64Type();
+        nint[] vals = new nint[20];
+        ulong p = 1UL;
+        for (int i = 0; i < 20; i = i + 1) {
+            vals[i] = this.ctx.ConstInt(i64Ty, p, false);
+            if (i < 19) { p = p * 10UL; }
+        }
+        nint arrTy = this.ctx.ArrayType(i64Ty, 20UL);
+        g = this.mod.AddGlobal(arrTy, "zan_dec_pow10");
+        this.mod.SetInitializer(g, this.ctx.ConstArray(i64Ty, vals));
+        this.mod.SetGlobalConstant(g, true);
+        this.mod.SetLinkage(g, LlvmLinkage.Internal);
+        this.mod.SetUnnamedAddr(g, LlvmUnnamedAddr.Global);
+        this.mod.SetAlignment(g, 8U);
+        return g;
+    }
+
+    private nint GetU64OverflowIntrinsic(string name, out nint fnTy) {
+        nint i64Ty = this.ctx.Int64Type();
+        nint[] retFields = new nint[2];
+        retFields[0] = i64Ty;
+        retFields[1] = this.ctx.Int1Type();
+        nint retTy = this.ctx.StructType(retFields, false);
+        nint[] paramTys = new nint[2];
+        paramTys[0] = i64Ty;
+        paramTys[1] = i64Ty;
+        fnTy = this.ctx.FunctionType(retTy, paramTys, false);
+        nint fn = this.mod.GetNamedFunction(name);
+        if (fn == 0) {
+            fn = this.mod.AddFunction(name, fnTy);
+        }
+        return fn;
+    }
+
+    private nint LoadDecimalPow10(nint idx32) {
+        nint i64Ty = this.ctx.Int64Type();
+        nint powGlob = this.GetOrCreateDecimalPow10Global();
+        nint[] idxs = new nint[1];
+        idxs[0] = this.builder.BuildZExt(idx32, i64Ty, "dec.pidx");
+        nint slotPtr = this.builder.BuildInBoundsGep2(i64Ty, powGlob, idxs, "dec.pp");
+        nint val = this.builder.BuildLoad2(i64Ty, slotPtr, "dec.p10");
+        uint invKind = this.ctx.GetMDKindID("invariant.load");
+        nint emptyMd = this.ctx.MetadataAsValue(this.ctx.MDNode(new nint[0]));
+        this.builder.SetMetadata(val, invKind, emptyMd);
+        return val;
+    }
+
     private nint EmitDecimalToInt(nint val, int dstTypeId) {
         nint decTy = this.mapper.GetDecimalStructType();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        if (this.curLlvmFn != 0) {
+            nint zero32 = this.ctx.ConstInt(i32Ty, 0UL, false);
+            nint zero64 = this.ctx.ConstInt(i64Ty, 0UL, false);
+            nint one64 = this.ctx.ConstInt(i64Ty, 1UL, false);
+            nint flags = this.builder.BuildExtractValue(val, 0U, "dec.ti.f");
+            nint hi = this.builder.BuildExtractValue(val, 1U, "dec.ti.hi");
+            nint lo = this.builder.BuildExtractValue(val, 2U, "dec.ti.lo");
+            nint sc = this.builder.BuildAnd(
+                this.builder.BuildLShr(flags, this.ctx.ConstInt(i32Ty, 16UL, false), "dec.ti.s0"),
+                this.ctx.ConstInt(i32Ty, 0xFFUL, false),
+                "dec.ti.sc");
+            nint hiZero = this.builder.BuildICmp(LlvmIntPredicate.Eq, hi, zero32, "dec.ti.hz");
+            nint scOk = this.builder.BuildICmp(LlvmIntPredicate.Ule, sc, this.ctx.ConstInt(i32Ty, 19UL, false), "dec.ti.sok");
+            nint canFast = this.builder.BuildAnd(hiZero, scOk, "dec.ti.fast");
+
+            nint fastBb = this.mod.AppendBasicBlock(this.curLlvmFn, "dec.ti.f");
+            nint slowBb = this.mod.AppendBasicBlock(this.curLlvmFn, "dec.ti.s");
+            nint mergeBb = this.mod.AppendBasicBlock(this.curLlvmFn, "dec.ti.m");
+            this.builder.BuildCondBr(canFast, fastBb, slowBb);
+
+            this.builder.PositionAtEnd(fastBb);
+            nint div64 = this.LoadDecimalPow10(sc);
+            nint q64 = this.builder.BuildUDiv(lo, div64, "dec.ti.q");
+            nint r64 = this.builder.BuildSub(lo, this.builder.BuildMul(q64, div64, "dec.ti.qd"), "dec.ti.r");
+            nint half64 = this.builder.BuildLShr(div64, one64, "dec.ti.hf");
+            nint scNz = this.builder.BuildICmp(LlvmIntPredicate.Ne, sc, zero32, "dec.ti.snz");
+            nint gtHalf = this.builder.BuildICmp(LlvmIntPredicate.Ugt, r64, half64, "dec.ti.gt");
+            nint eqHalf = this.builder.BuildICmp(LlvmIntPredicate.Eq, r64, half64, "dec.ti.eq");
+            nint qOdd = this.builder.BuildICmp(LlvmIntPredicate.Ne, this.builder.BuildAnd(q64, one64, "dec.ti.qo"), zero64, "dec.ti.odd");
+            nint rnd = this.builder.BuildAnd(scNz, this.builder.BuildOr(gtHalf, this.builder.BuildAnd(eqHalf, qOdd, "dec.ti.to"), "dec.ti.ro"), "dec.ti.rnd");
+            nint qRnd = this.builder.BuildAdd(q64, this.builder.BuildZExt(rnd, i64Ty, "dec.ti.rz"), "dec.ti.qr");
+            nint isNeg = this.builder.BuildICmp(
+                LlvmIntPredicate.Ne,
+                this.builder.BuildAnd(flags, this.ctx.ConstInt(i32Ty, 0x80000000UL, false), "dec.ti.sn"),
+                zero32,
+                "dec.ti.neg");
+            nint fastRes = this.builder.BuildSelect(isNeg, this.builder.BuildSub(zero64, qRnd, "dec.ti.nq"), qRnd, "dec.ti.fr");
+            nint fastEnd = this.builder.GetInsertBlock();
+            this.builder.BuildBr(mergeBb);
+
+            this.builder.PositionAtEnd(slowBb);
+            nint sSlot = this.builder.BuildEntryAlloca(decTy, "dec.ti");
+            this.builder.BuildStore(val, sSlot);
+            nint sFnTy = 0;
+            nint sFnVal = this.rt.GetDecimalToI64(out sFnTy);
+            nint[] sArgs = new nint[1];
+            sArgs[0] = sSlot;
+            nint slowRes = this.builder.BuildCall2(sFnTy, sFnVal, sArgs, "dec.i64");
+            nint slowEnd = this.builder.GetInsertBlock();
+            this.builder.BuildBr(mergeBb);
+
+            this.builder.PositionAtEnd(mergeBb);
+            nint phi = this.builder.BuildPhi(i64Ty, "dec.ti.res");
+            nint[] pVals = new nint[2];
+            pVals[0] = fastRes;
+            pVals[1] = slowRes;
+            nint[] pBbs = new nint[2];
+            pBbs[0] = fastEnd;
+            pBbs[1] = slowEnd;
+            this.builder.AddIncoming(phi, pVals, pBbs);
+            return this.CoerceValue(phi, this.mir.Types.TypeI64, dstTypeId);
+        }
         nint slot = this.builder.BuildEntryAlloca(decTy, "dec.ti");
         this.builder.BuildStore(val, slot);
         nint fnTy = 0;
@@ -355,13 +469,195 @@ public partial class MirCodegen {
         return this.builder.BuildCall2(snTy, snFn, snArgs, "dec.str");
     }
 
+    private nint EmitDecimalSlowBinCall(string suffix, nint lhs, nint rhs) {
+        nint decTy = this.mapper.GetDecimalStructType();
+        nint aSlot = this.builder.BuildEntryAlloca(decTy, "dec.a");
+        nint bSlot = this.builder.BuildEntryAlloca(decTy, "dec.b");
+        nint outSlot = this.builder.BuildEntryAlloca(decTy, "dec.out");
+        this.builder.BuildStore(lhs, aSlot);
+        this.builder.BuildStore(rhs, bSlot);
+        nint fnTy = 0;
+        nint fnVal = this.rt.GetDecimalBinOp(suffix, out fnTy);
+        nint[] args = new nint[3];
+        args[0] = aSlot;
+        args[1] = bSlot;
+        args[2] = outSlot;
+        this.builder.BuildCall2(fnTy, fnVal, args, "");
+        return this.builder.BuildLoad2(decTy, outSlot, "dec.res");
+    }
+
     private nint EmitDecimalBinary(TokenKind op, nint lhs, nint rhs) {
+        nint decTy = this.mapper.GetDecimalStructType();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        if ((op == TokenKind.Plus || op == TokenKind.Minus) && this.curLlvmFn != 0) {
+            string addSubSuffix = op == TokenKind.Minus ? "sub" : "add";
+            nint zero32 = this.ctx.ConstInt(i32Ty, 0UL, false);
+            nint zero64 = this.ctx.ConstInt(i64Ty, 0UL, false);
+            nint signMask32 = this.ctx.ConstInt(i32Ty, 0x80000000UL, false);
+            nint c16 = this.ctx.ConstInt(i32Ty, 16UL, false);
+            nint cFF = this.ctx.ConstInt(i32Ty, 0xFFUL, false);
+
+            nint fA = this.builder.BuildExtractValue(lhs, 0U, "da.f");
+            nint hiA = this.builder.BuildExtractValue(lhs, 1U, "da.hi");
+            nint loA = this.builder.BuildExtractValue(lhs, 2U, "da.lo");
+            nint rawFB = this.builder.BuildExtractValue(rhs, 0U, "db.rf");
+            nint hiB = this.builder.BuildExtractValue(rhs, 1U, "db.hi");
+            nint loB = this.builder.BuildExtractValue(rhs, 2U, "db.lo");
+            nint fB = op == TokenKind.Minus ? this.builder.BuildXor(rawFB, signMask32, "db.f") : rawFB;
+
+            nint scA = this.builder.BuildAnd(this.builder.BuildLShr(fA, c16, "da.s0"), cFF, "da.sc");
+            nint scB = this.builder.BuildAnd(this.builder.BuildLShr(fB, c16, "db.s0"), cFF, "db.sc");
+            nint aLtB = this.builder.BuildICmp(LlvmIntPredicate.Ult, scA, scB, "d.altb");
+            nint bLtA = this.builder.BuildICmp(LlvmIntPredicate.Ult, scB, scA, "d.blta");
+            nint maxSc = this.builder.BuildSelect(aLtB, scB, scA, "d.msc");
+            nint minSc = this.builder.BuildSelect(aLtB, scA, scB, "d.nsc");
+            nint diff = this.builder.BuildSub(maxSc, minSc, "d.dsc");
+
+            nint hiZero = this.builder.BuildICmp(LlvmIntPredicate.Eq, this.builder.BuildOr(hiA, hiB, "d.hor"), zero32, "d.hz");
+            nint diffOk = this.builder.BuildICmp(LlvmIntPredicate.Ule, diff, this.ctx.ConstInt(i32Ty, 19UL, false), "d.dok");
+            nint maxScOk = this.builder.BuildICmp(LlvmIntPredicate.Ule, maxSc, this.ctx.ConstInt(i32Ty, 28UL, false), "d.mok");
+            nint safeDiff = this.builder.BuildSelect(diffOk, diff, zero32, "d.sdiff");
+            nint pow10 = this.LoadDecimalPow10(safeDiff);
+            nint toScale = this.builder.BuildSelect(aLtB, loA, this.builder.BuildSelect(bLtA, loB, zero64, "d.ts1"), "d.ts");
+
+            nint umulTy = 0;
+            nint umulFn = this.GetU64OverflowIntrinsic("llvm.umul.with.overflow.i64", out umulTy);
+            nint[] umArgs = new nint[2];
+            umArgs[0] = toScale;
+            umArgs[1] = pow10;
+            nint umPair = this.builder.BuildCall2(umulTy, umulFn, umArgs, "d.scl");
+            nint scaled = this.builder.BuildExtractValue(umPair, 0U, "d.sval");
+            nint scaleOvf = this.builder.BuildExtractValue(umPair, 1U, "d.sovf");
+            nint noScaleOvf = this.builder.BuildXor(scaleOvf, this.ctx.ConstInt(this.ctx.Int1Type(), 1UL, false), "d.nsovf");
+            nint canFast = this.builder.BuildAnd(
+                this.builder.BuildAnd(hiZero, diffOk, "d.c0"),
+                this.builder.BuildAnd(maxScOk, noScaleOvf, "d.c1"),
+                "d.cfast");
+
+            nint fastBb = this.mod.AppendBasicBlock(this.curLlvmFn, "dec.as.f");
+            nint slowBb = this.mod.AppendBasicBlock(this.curLlvmFn, "dec.as.s");
+            nint mergeBb = this.mod.AppendBasicBlock(this.curLlvmFn, "dec.as.m");
+            this.builder.BuildCondBr(canFast, fastBb, slowBb);
+
+            this.builder.PositionAtEnd(fastBb);
+            nint adjA = this.builder.BuildSelect(aLtB, scaled, loA, "d.adja");
+            nint adjB = this.builder.BuildSelect(bLtA, scaled, loB, "d.adjb");
+            nint signA = this.builder.BuildAnd(fA, signMask32, "d.sga");
+            nint signB = this.builder.BuildAnd(fB, signMask32, "d.sgb");
+            nint scBits = this.builder.BuildShl(maxSc, c16, "d.scb");
+            nint sameSign = this.builder.BuildICmp(LlvmIntPredicate.Eq, signA, signB, "d.sames");
+
+            nint uaddTy = 0;
+            nint uaddFn = this.GetU64OverflowIntrinsic("llvm.uadd.with.overflow.i64", out uaddTy);
+            nint[] uaArgs = new nint[2];
+            uaArgs[0] = adjA;
+            uaArgs[1] = adjB;
+            nint uaPair = this.builder.BuildCall2(uaddTy, uaddFn, uaArgs, "d.uadd");
+            nint sumLo = this.builder.BuildExtractValue(uaPair, 0U, "d.slo");
+            nint carry32 = this.builder.BuildZExt(this.builder.BuildExtractValue(uaPair, 1U, "d.cry"), i32Ty, "d.c32");
+
+            nint ge = this.builder.BuildICmp(LlvmIntPredicate.Uge, adjA, adjB, "d.uge");
+            nint diffLo = this.builder.BuildSelect(
+                ge,
+                this.builder.BuildSub(adjA, adjB, "d.dab"),
+                this.builder.BuildSub(adjB, adjA, "d.dba"),
+                "d.dlo");
+            nint diffSign = this.builder.BuildSelect(ge, signA, signB, "d.dsg");
+
+            nint resFlags = this.builder.BuildOr(this.builder.BuildSelect(sameSign, signA, diffSign, "d.rsg"), scBits, "d.rfl");
+            nint resHi = this.builder.BuildSelect(sameSign, carry32, zero32, "d.rhi");
+            nint resLo = this.builder.BuildSelect(sameSign, sumLo, diffLo, "d.rlo");
+            nint fastDec = this.ctx.ConstNull(decTy);
+            fastDec = this.builder.BuildInsertValue(fastDec, resFlags, 0U, "d.pk0");
+            fastDec = this.builder.BuildInsertValue(fastDec, resHi, 1U, "d.pk1");
+            fastDec = this.builder.BuildInsertValue(fastDec, resLo, 2U, "d.pk2");
+            nint fastEnd = this.builder.GetInsertBlock();
+            this.builder.BuildBr(mergeBb);
+
+            this.builder.PositionAtEnd(slowBb);
+            nint slowDec = this.EmitDecimalSlowBinCall(addSubSuffix, lhs, rhs);
+            nint slowEnd = this.builder.GetInsertBlock();
+            this.builder.BuildBr(mergeBb);
+
+            this.builder.PositionAtEnd(mergeBb);
+            nint phi = this.builder.BuildPhi(decTy, "dec.as.res");
+            nint[] pVals = new nint[2];
+            pVals[0] = fastDec;
+            pVals[1] = slowDec;
+            nint[] pBbs = new nint[2];
+            pBbs[0] = fastEnd;
+            pBbs[1] = slowEnd;
+            this.builder.AddIncoming(phi, pVals, pBbs);
+            return phi;
+        }
+        if (op == TokenKind.Star && this.curLlvmFn != 0) {
+            nint zero32 = this.ctx.ConstInt(i32Ty, 0UL, false);
+            nint signMask32 = this.ctx.ConstInt(i32Ty, 0x80000000UL, false);
+            nint c16 = this.ctx.ConstInt(i32Ty, 16UL, false);
+            nint cFF = this.ctx.ConstInt(i32Ty, 0xFFUL, false);
+
+            nint fA = this.builder.BuildExtractValue(lhs, 0U, "dm.fa");
+            nint hiA = this.builder.BuildExtractValue(lhs, 1U, "dm.hia");
+            nint loA = this.builder.BuildExtractValue(lhs, 2U, "dm.loa");
+            nint fB = this.builder.BuildExtractValue(rhs, 0U, "dm.fb");
+            nint hiB = this.builder.BuildExtractValue(rhs, 1U, "dm.hib");
+            nint loB = this.builder.BuildExtractValue(rhs, 2U, "dm.lob");
+
+            nint scA = this.builder.BuildAnd(this.builder.BuildLShr(fA, c16, "dm.sa0"), cFF, "dm.sa");
+            nint scB = this.builder.BuildAnd(this.builder.BuildLShr(fB, c16, "dm.sb0"), cFF, "dm.sb");
+            nint resSc = this.builder.BuildAdd(scA, scB, "dm.rsc");
+            nint hiZero = this.builder.BuildICmp(LlvmIntPredicate.Eq, this.builder.BuildOr(hiA, hiB, "dm.hor"), zero32, "dm.hz");
+            nint scOk = this.builder.BuildICmp(LlvmIntPredicate.Ule, resSc, this.ctx.ConstInt(i32Ty, 28UL, false), "dm.sok");
+
+            nint umulTy = 0;
+            nint umulFn = this.GetU64OverflowIntrinsic("llvm.umul.with.overflow.i64", out umulTy);
+            nint[] umArgs = new nint[2];
+            umArgs[0] = loA;
+            umArgs[1] = loB;
+            nint umPair = this.builder.BuildCall2(umulTy, umulFn, umArgs, "dm.mul");
+            nint prodLo = this.builder.BuildExtractValue(umPair, 0U, "dm.plo");
+            nint mulOvf = this.builder.BuildExtractValue(umPair, 1U, "dm.ovf");
+            nint noOvf = this.builder.BuildXor(mulOvf, this.ctx.ConstInt(this.ctx.Int1Type(), 1UL, false), "dm.novf");
+            nint canFast = this.builder.BuildAnd(this.builder.BuildAnd(hiZero, scOk, "dm.c0"), noOvf, "dm.cfast");
+
+            nint fastBb = this.mod.AppendBasicBlock(this.curLlvmFn, "dec.mul.f");
+            nint slowBb = this.mod.AppendBasicBlock(this.curLlvmFn, "dec.mul.s");
+            nint mergeBb = this.mod.AppendBasicBlock(this.curLlvmFn, "dec.mul.m");
+            this.builder.BuildCondBr(canFast, fastBb, slowBb);
+
+            this.builder.PositionAtEnd(fastBb);
+            nint resSign = this.builder.BuildAnd(this.builder.BuildXor(fA, fB, "dm.fx"), signMask32, "dm.rsg");
+            nint resFlags = this.builder.BuildOr(resSign, this.builder.BuildShl(resSc, c16, "dm.scb"), "dm.rfl");
+            nint fastDec = this.ctx.ConstNull(decTy);
+            fastDec = this.builder.BuildInsertValue(fastDec, resFlags, 0U, "dm.pk0");
+            fastDec = this.builder.BuildInsertValue(fastDec, zero32, 1U, "dm.pk1");
+            fastDec = this.builder.BuildInsertValue(fastDec, prodLo, 2U, "dm.pk2");
+            nint fastEnd = this.builder.GetInsertBlock();
+            this.builder.BuildBr(mergeBb);
+
+            this.builder.PositionAtEnd(slowBb);
+            nint slowDec = this.EmitDecimalSlowBinCall("mul", lhs, rhs);
+            nint slowEnd = this.builder.GetInsertBlock();
+            this.builder.BuildBr(mergeBb);
+
+            this.builder.PositionAtEnd(mergeBb);
+            nint phi = this.builder.BuildPhi(decTy, "dec.mul.res");
+            nint[] pVals = new nint[2];
+            pVals[0] = fastDec;
+            pVals[1] = slowDec;
+            nint[] pBbs = new nint[2];
+            pBbs[0] = fastEnd;
+            pBbs[1] = slowEnd;
+            this.builder.AddIncoming(phi, pVals, pBbs);
+            return phi;
+        }
         if ((op == TokenKind.Slash || op == TokenKind.Percent) && this.curLlvmFn != 0) {
             nint hi32 = this.builder.BuildExtractValue(rhs, 1U, "dec.rhs.hi");
             nint lo64 = this.builder.BuildExtractValue(rhs, 2U, "dec.rhs.lo");
-            nint hi64 = this.builder.BuildZExt(hi32, this.ctx.Int64Type(), "dec.rhs.hi64");
+            nint hi64 = this.builder.BuildZExt(hi32, i64Ty, "dec.rhs.hi64");
             nint mag = this.builder.BuildOr(hi64, lo64, "dec.rhs.mag");
-            nint isZero = this.builder.BuildICmp(LlvmIntPredicate.Eq, mag, this.ctx.ConstInt(this.ctx.Int64Type(), 0UL, false), "dec.rhs.z");
+            nint isZero = this.builder.BuildICmp(LlvmIntPredicate.Eq, mag, this.ctx.ConstInt(i64Ty, 0UL, false), "dec.rhs.z");
             nint zeroBb = this.mod.AppendBasicBlock(this.curLlvmFn, "dec.divz");
             nint okBb = this.mod.AppendBasicBlock(this.curLlvmFn, "dec.divok");
             this.builder.BuildCondBr(isZero, zeroBb, okBb);
@@ -382,20 +678,7 @@ public partial class MirCodegen {
             case TokenKind.Percent: suffix = "rem"; break;
             default: break;
         }
-        nint decTy = this.mapper.GetDecimalStructType();
-        nint aSlot = this.builder.BuildEntryAlloca(decTy, "dec.a");
-        nint bSlot = this.builder.BuildEntryAlloca(decTy, "dec.b");
-        nint outSlot = this.builder.BuildEntryAlloca(decTy, "dec.out");
-        this.builder.BuildStore(lhs, aSlot);
-        this.builder.BuildStore(rhs, bSlot);
-        nint fnTy = 0;
-        nint fnVal = this.rt.GetDecimalBinOp(suffix, out fnTy);
-        nint[] args = new nint[3];
-        args[0] = aSlot;
-        args[1] = bSlot;
-        args[2] = outSlot;
-        this.builder.BuildCall2(fnTy, fnVal, args, "");
-        return this.builder.BuildLoad2(decTy, outSlot, "dec.res");
+        return this.EmitDecimalSlowBinCall(suffix, lhs, rhs);
     }
 
     private nint EmitDecimalNeg(nint val) {
@@ -406,16 +689,109 @@ public partial class MirCodegen {
 
     private nint EmitDecimalCmp(TokenKind op, nint lhs, nint rhs) {
         nint decTy = this.mapper.GetDecimalStructType();
-        nint aSlot = this.builder.BuildEntryAlloca(decTy, "dec.ca");
-        nint bSlot = this.builder.BuildEntryAlloca(decTy, "dec.cb");
-        this.builder.BuildStore(lhs, aSlot);
-        this.builder.BuildStore(rhs, bSlot);
-        nint fnTy = 0;
-        nint fnVal = this.rt.GetDecimalCmp(out fnTy);
-        nint[] args = new nint[2];
-        args[0] = aSlot;
-        args[1] = bSlot;
-        nint cmp32 = this.builder.BuildCall2(fnTy, fnVal, args, "dec.cmp");
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint cmp32 = 0;
+        if (this.curLlvmFn != 0) {
+            nint zero32 = this.ctx.ConstInt(i32Ty, 0UL, false);
+            nint zero64 = this.ctx.ConstInt(i64Ty, 0UL, false);
+            nint signMask32 = this.ctx.ConstInt(i32Ty, 0x80000000UL, false);
+            nint c16 = this.ctx.ConstInt(i32Ty, 16UL, false);
+            nint cFF = this.ctx.ConstInt(i32Ty, 0xFFUL, false);
+
+            nint fA = this.builder.BuildExtractValue(lhs, 0U, "dc.fa");
+            nint hiA = this.builder.BuildExtractValue(lhs, 1U, "dc.hia");
+            nint loA = this.builder.BuildExtractValue(lhs, 2U, "dc.loa");
+            nint fB = this.builder.BuildExtractValue(rhs, 0U, "dc.fb");
+            nint hiB = this.builder.BuildExtractValue(rhs, 1U, "dc.hib");
+            nint loB = this.builder.BuildExtractValue(rhs, 2U, "dc.lob");
+
+            nint scA = this.builder.BuildAnd(this.builder.BuildLShr(fA, c16, "dc.sa0"), cFF, "dc.sa");
+            nint scB = this.builder.BuildAnd(this.builder.BuildLShr(fB, c16, "dc.sb0"), cFF, "dc.sb");
+            nint aLtB = this.builder.BuildICmp(LlvmIntPredicate.Ult, scA, scB, "dc.altb");
+            nint bLtA = this.builder.BuildICmp(LlvmIntPredicate.Ult, scB, scA, "dc.blta");
+            nint maxSc = this.builder.BuildSelect(aLtB, scB, scA, "dc.msc");
+            nint minSc = this.builder.BuildSelect(aLtB, scA, scB, "dc.nsc");
+            nint diff = this.builder.BuildSub(maxSc, minSc, "dc.dsc");
+
+            nint hiZero = this.builder.BuildICmp(LlvmIntPredicate.Eq, this.builder.BuildOr(hiA, hiB, "dc.hor"), zero32, "dc.hz");
+            nint diffOk = this.builder.BuildICmp(LlvmIntPredicate.Ule, diff, this.ctx.ConstInt(i32Ty, 19UL, false), "dc.dok");
+            nint safeDiff = this.builder.BuildSelect(diffOk, diff, zero32, "dc.sdiff");
+            nint pow10 = this.LoadDecimalPow10(safeDiff);
+            nint toScale = this.builder.BuildSelect(aLtB, loA, this.builder.BuildSelect(bLtA, loB, zero64, "dc.ts1"), "dc.ts");
+
+            nint umulTy = 0;
+            nint umulFn = this.GetU64OverflowIntrinsic("llvm.umul.with.overflow.i64", out umulTy);
+            nint[] umArgs = new nint[2];
+            umArgs[0] = toScale;
+            umArgs[1] = pow10;
+            nint umPair = this.builder.BuildCall2(umulTy, umulFn, umArgs, "dc.scl");
+            nint scaled = this.builder.BuildExtractValue(umPair, 0U, "dc.sval");
+            nint scaleOvf = this.builder.BuildExtractValue(umPair, 1U, "dc.sovf");
+            nint noOvf = this.builder.BuildXor(scaleOvf, this.ctx.ConstInt(this.ctx.Int1Type(), 1UL, false), "dc.novf");
+            nint canFast = this.builder.BuildAnd(this.builder.BuildAnd(hiZero, diffOk, "dc.c0"), noOvf, "dc.cfast");
+
+            nint fastBb = this.mod.AppendBasicBlock(this.curLlvmFn, "dec.cmp.f");
+            nint slowBb = this.mod.AppendBasicBlock(this.curLlvmFn, "dec.cmp.s");
+            nint mergeBb = this.mod.AppendBasicBlock(this.curLlvmFn, "dec.cmp.m");
+            this.builder.BuildCondBr(canFast, fastBb, slowBb);
+
+            this.builder.PositionAtEnd(fastBb);
+            nint adjA = this.builder.BuildSelect(aLtB, scaled, loA, "dc.adja");
+            nint adjB = this.builder.BuildSelect(bLtA, scaled, loB, "dc.adjb");
+            nint bothZero = this.builder.BuildICmp(LlvmIntPredicate.Eq, this.builder.BuildOr(adjA, adjB, "dc.zor"), zero64, "dc.bz");
+            nint negA = this.builder.BuildICmp(LlvmIntPredicate.Ne, this.builder.BuildAnd(fA, signMask32, "dc.sna"), zero32, "dc.na");
+            nint negB = this.builder.BuildICmp(LlvmIntPredicate.Ne, this.builder.BuildAnd(fB, signMask32, "dc.snb"), zero32, "dc.nb");
+            nint gt = this.builder.BuildZExt(this.builder.BuildICmp(LlvmIntPredicate.Ugt, adjA, adjB, "dc.gt"), i32Ty, "dc.gtz");
+            nint lt = this.builder.BuildZExt(this.builder.BuildICmp(LlvmIntPredicate.Ult, adjA, adjB, "dc.lt"), i32Ty, "dc.ltz");
+            nint magCmp = this.builder.BuildSub(gt, lt, "dc.mcmp");
+            nint sameSignCmp = this.builder.BuildSelect(negA, this.builder.BuildSub(zero32, magCmp, "dc.nmc"), magCmp, "dc.ssc");
+            nint diffSignRaw = this.builder.BuildSelect(
+                negA,
+                this.ctx.ConstInt(i32Ty, unchecked((ulong)(-1L)), true),
+                this.ctx.ConstInt(i32Ty, 1UL, false),
+                "dc.dsr");
+            nint diffSignCmp = this.builder.BuildSelect(bothZero, zero32, diffSignRaw, "dc.dsc2");
+            nint sameSign = this.builder.BuildICmp(LlvmIntPredicate.Eq, negA, negB, "dc.ss");
+            nint fastCmp = this.builder.BuildSelect(sameSign, sameSignCmp, diffSignCmp, "dc.fcmp");
+            nint fastEnd = this.builder.GetInsertBlock();
+            this.builder.BuildBr(mergeBb);
+
+            this.builder.PositionAtEnd(slowBb);
+            nint aSlot = this.builder.BuildEntryAlloca(decTy, "dec.ca");
+            nint bSlot = this.builder.BuildEntryAlloca(decTy, "dec.cb");
+            this.builder.BuildStore(lhs, aSlot);
+            this.builder.BuildStore(rhs, bSlot);
+            nint fnTy = 0;
+            nint fnVal = this.rt.GetDecimalCmp(out fnTy);
+            nint[] args = new nint[2];
+            args[0] = aSlot;
+            args[1] = bSlot;
+            nint slowCmp = this.builder.BuildCall2(fnTy, fnVal, args, "dec.cmp");
+            nint slowEnd = this.builder.GetInsertBlock();
+            this.builder.BuildBr(mergeBb);
+
+            this.builder.PositionAtEnd(mergeBb);
+            cmp32 = this.builder.BuildPhi(i32Ty, "dec.cmp.res");
+            nint[] pVals = new nint[2];
+            pVals[0] = fastCmp;
+            pVals[1] = slowCmp;
+            nint[] pBbs = new nint[2];
+            pBbs[0] = fastEnd;
+            pBbs[1] = slowEnd;
+            this.builder.AddIncoming(cmp32, pVals, pBbs);
+        } else {
+            nint aSlot = this.builder.BuildEntryAlloca(decTy, "dec.ca");
+            nint bSlot = this.builder.BuildEntryAlloca(decTy, "dec.cb");
+            this.builder.BuildStore(lhs, aSlot);
+            this.builder.BuildStore(rhs, bSlot);
+            nint fnTy = 0;
+            nint fnVal = this.rt.GetDecimalCmp(out fnTy);
+            nint[] args = new nint[2];
+            args[0] = aSlot;
+            args[1] = bSlot;
+            cmp32 = this.builder.BuildCall2(fnTy, fnVal, args, "dec.cmp");
+        }
         int pred = LlvmIntPredicate.Eq;
         switch (op) {
             case TokenKind.EqEq: pred = LlvmIntPredicate.Eq; break;
@@ -426,7 +802,7 @@ public partial class MirCodegen {
             case TokenKind.GreaterEq: pred = LlvmIntPredicate.Sge; break;
             default: break;
         }
-        return this.builder.BuildICmp(pred, cmp32, this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false), "dec.cb");
+        return this.builder.BuildICmp(pred, cmp32, this.ctx.ConstInt(i32Ty, 0UL, false), "dec.cb");
     }
 
     // ---- Char, Enum & Nullable Value-to-String Helpers ----

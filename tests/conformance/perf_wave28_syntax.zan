@@ -1,0 +1,274 @@
+using System;
+using System.Collections.Generic;
+
+enum W28CalcOutcome {
+    Ok(long primary, long secondary),
+    Clipped(long bound, int code),
+    Invalid(int err)
+}
+
+class W28Config {
+    public string Host = "";
+    public string Route = "";
+    public int Port;
+    public long TimeoutMs;
+    public int Retries { get; set; }
+}
+
+class W28Point {
+    public int X;
+    public int Y;
+
+    public W28Point(int x, int y) {
+        this.X = x;
+        this.Y = y;
+    }
+
+    public void Deconstruct(out int x, out int y) {
+        x = this.X;
+        y = this.Y;
+    }
+}
+
+class W28EvalNode {
+    public int Kind;
+    public long Left;
+    public long Right;
+    public string Tag = "";
+}
+
+class Program {
+    // Soundness 1: Stack-promoted array `.Length` TBAA non-constant coherence
+    static int TestStackArrayLengthTbaa(int seed) {
+        int[] buf = new int[64];
+        for (int i = 0; i < buf.Length; i++) {
+            buf[i] = seed + i;
+        }
+        return buf.Length * 100 + buf[0] + buf[63];
+    }
+
+    // W1: Local mutable-capturing closure inlining + T[1] cell scalarization (int/long + ARC string)
+    static string TestW1ClosureCapture(int bias) {
+        long acc = 10L;
+        string cur = "init";
+        Action<int> step = (int x) => {
+            acc = acc + (long)(x + bias) + (long)cur.Length;
+            if ((x & 1) == 0) {
+                cur = "even_" + x.ToString();
+            } else {
+                cur = "odd";
+            }
+        };
+        step(2);
+        step(3);
+        step(4);
+        return acc.ToString() + ":" + cur;
+    }
+
+    // W2: `with` direct-override skip + stack-promoted NewObj/anonymous-type ARC field release
+    static string TestW2WithAndAnon() {
+        W28Config baseCfg = new W28Config {
+            Host = "edge.zan.dev",
+            Route = "/v1/old",
+            Port = 8080,
+            TimeoutMs = 1500L,
+            Retries = 2
+        };
+        long sum = 0L;
+        string lastRoute = "";
+        for (int i = 1; i <= 4; i++) {
+            string dynRoute = "/v2/r" + i.ToString();
+            W28Config next = baseCfg with {
+                Route = dynRoute,
+                Port = 9000 + i,
+                Retries = i + 1
+            };
+            var meta = new { Tag = next.Host, Code = next.Port + next.Retries, Span = next.TimeoutMs };
+            sum = sum + (long)meta.Code + meta.Span + (long)meta.Tag.Length;
+            if (i == 4) {
+                lastRoute = next.Route;
+            }
+        }
+        return baseCfg.Route + "|" + lastRoute + "|" + sum.ToString();
+    }
+
+    // W3: Small (0..16) non-escaping ARC reference `params string[]` inline stack promotion
+    static int FoldTags(int weight, params string[] tags) {
+        int acc = weight * 10 + tags.Length;
+        for (int i = 0; i < tags.Length; i++) {
+            acc = acc + tags[i].Length * (i + 1);
+        }
+        return acc;
+    }
+
+    static int TestW3ParamsArc() {
+        int a = FoldTags(3);
+        int b = FoldTags(5, "aa", "bbb", "dyn_" + (17).ToString(), "zzzz");
+        return a + b;
+    }
+
+    // W4: Single-use `var q = from ...` over `T[]` & `List<T>` zero-allocation foreach fusion
+    static long TestW4LinqVarStream() {
+        int[] rawArr = [1, 2, 3, 4, 5, 6, 7, 8];
+        List<int> items = new List<int> { 1, 2, 3, 4, 5, 6, 7, 8 };
+        var q = from x in rawArr
+                where (x & 1) == 0
+                let sq = x * x
+                where sq > 10
+                select (long)sq + 3L;
+        long s1 = 0L;
+        foreach (var v in q) {
+            s1 = s1 + v;
+        }
+
+        var m = from x in items
+                where x >= 3 && x <= 6
+                select x * 10 + 1;
+        long s2 = 0L;
+        foreach (var u in m) {
+            s2 = s2 + (long)u;
+        }
+        return s1 * 1000L + s2;
+    }
+
+    // W5: List/slice pattern switch header hoisting + borrowed-scrutinee ARC elision + null throw
+    static long EvalListSwitch(int[] seg) {
+        return seg switch {
+            [] => 10L,
+            [var only] => (long)(only * 3),
+            [0, var second, .., var tail] => (long)(second * 5 + tail),
+            [var head, .., var tail] => (long)(head * 7 + tail * 2)
+        };
+    }
+
+    static string TestW5ListPattern() {
+        int[][] bank = [[], [9], [0, 4, 8, 11], [3, 6], [5, 1, 2, 9]];
+        long total = 0L;
+        for (int i = 0; i < bank.Length; i++) {
+            int[] seg = bank[i];
+            total = total * 100L + EvalListSwitch(seg);
+        }
+        bool threwOnNull = false;
+        try {
+            int[] nilArr = null;
+            total = total + EvalListSwitch(nilArr);
+        } catch (SwitchExpressionException) {
+            threwOnNull = true;
+        }
+        return total.ToString() + ":" + (threwOnNull ? "null_ok" : "null_bad");
+    }
+
+    // W6: Property pattern switch header/field hoisting + borrowed-scrutinee ARC elision + null throw
+    static long EvalNodeSwitch(W28EvalNode cur) {
+        return cur switch {
+            { Kind: 0, Left: > 50L, Right: var r } => r * 3L,
+            { Kind: 1, Left: var l, Right: > 20L } => l * 5L,
+            { Kind: 2, Left: var l, Right: var r } => (l - r) * 7L + (long)cur.Tag.Length,
+            { Kind: var k, Left: var l, Right: var r } => (long)k * 11L + l + r
+        };
+    }
+
+    static string TestW6PropertyPattern() {
+        W28EvalNode[] nodes = [
+            new W28EvalNode { Kind = 0, Left = 60L, Right = 7L, Tag = "a" },
+            new W28EvalNode { Kind = 0, Left = 10L, Right = 5L, Tag = "bb" },
+            new W28EvalNode { Kind = 1, Left = 8L, Right = 30L, Tag = "ccc" },
+            new W28EvalNode { Kind = 2, Left = 15L, Right = 4L, Tag = "hot" }
+        ];
+        long acc = 0L;
+        for (int i = 0; i < nodes.Length; i++) {
+            W28EvalNode cur = nodes[i];
+            acc = acc + EvalNodeSwitch(cur);
+        }
+        bool threwOnNull = false;
+        try {
+            W28EvalNode nilNode = null;
+            acc = acc + EvalNodeSwitch(nilNode);
+        } catch (SwitchExpressionException) {
+            threwOnNull = true;
+        }
+        return acc.ToString() + ":" + (threwOnNull ? "null_ok" : "null_bad");
+    }
+
+    // W7 + Soundness 2/3: ADT sret multi-hop promotion, ADT `is` pattern, inline tuple switch & `when` guard
+    [NoInline]
+    static Result<long, int> StepValidate(long raw) {
+        if (raw < 0L) {
+            return Result<long, int>.Err(400);
+        }
+        return Result<long, int>.Ok(raw * 4L + 1L);
+    }
+
+    [NoInline]
+    static Result<long, int> StepTransform(long raw, int bonus) {
+        long v = StepValidate(raw)?;
+        return Result<long, int>.Ok(v + (long)bonus);
+    }
+
+    [NoInline]
+    static W28CalcOutcome EvalPipeline(long raw, int bonus) {
+        Result<long, int> r = StepTransform(raw, bonus);
+        return r switch {
+            Result<long, int>.Err(var code) => W28CalcOutcome.Invalid(code),
+            Result<long, int>.Ok(var val) => val > 30L
+                ? W28CalcOutcome.Clipped(30L, bonus)
+                : W28CalcOutcome.Ok(val, (long)bonus * 2L)
+        };
+    }
+
+    static int ClassifyPair(int a, int b) {
+        return (a, b) switch {
+            (0, 0) => 1,
+            (0, var y) => 10 + y,
+            (var x, var y) when x == y => 100 + x,
+            (var x, var y) when (x + y) > 20 => 200 + x + y,
+            (var x, var y) => x * 3 + y
+        };
+    }
+
+    static string TestW7AdtAndTuplePatterns() {
+        long sum = 0L;
+        long[] inputs = [-5L, 3L, 9L];
+        for (int i = 0; i < inputs.Length; i++) {
+            W28CalcOutcome outc = EvalPipeline(inputs[i], i + 2);
+            long score = outc switch {
+                W28CalcOutcome.Ok(var p, var s) => p + s,
+                W28CalcOutcome.Clipped(var b, var c) => b * 10L + (long)c,
+                W28CalcOutcome.Invalid(var e) => (long)(-e)
+            };
+            sum = sum + score;
+        }
+
+        Result<long, int> okR = StepTransform(5L, 4);
+        Result<long, int> errR = StepTransform(-1L, 2);
+        long isAcc = 0L;
+        if (okR is Result<long, int>.Ok(var okVal)) {
+            isAcc = isAcc + okVal;
+        }
+        if (errR is not Result<long, int>.Ok(var _)) {
+            isAcc = isAcc + 50L;
+        }
+        if (errR is Result<long, int>.Err(var errCode)) {
+            isAcc = isAcc + (long)errCode;
+        }
+
+        int tupAcc = ClassifyPair(0, 0) + ClassifyPair(0, 7) + ClassifyPair(6, 6) + ClassifyPair(12, 11) + ClassifyPair(2, 5);
+        W28Point pt = new W28Point(8, 15);
+        int ptScore = pt switch {
+            (var px, var py) when px < py => px * 10 + py,
+            _ => 0
+        };
+        return sum.ToString() + "|" + isAcc.ToString() + "|" + tupAcc.ToString() + "|" + ptScore.ToString();
+    }
+
+    static void Main() {
+        Console.WriteLine(TestStackArrayLengthTbaa(5));
+        Console.WriteLine(TestW1ClosureCapture(10));
+        Console.WriteLine(TestW2WithAndAnon());
+        Console.WriteLine(TestW3ParamsArc());
+        Console.WriteLine(TestW4LinqVarStream());
+        Console.WriteLine(TestW5ListPattern());
+        Console.WriteLine(TestW6PropertyPattern());
+        Console.WriteLine(TestW7AdtAndTuplePatterns());
+    }
+}
