@@ -1,52 +1,55 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using Zan.Json;
 using Zan.Net.Http.Client;
 using Zan.Net.Mqtt;
-using System.Threading;
 
 namespace Zan.Mvc;
 
-// Webhook 转发投递审计日志条目。
-public class MqttWebhookLog {
-    public int timestamp;
-    public string topic;
-    public string clientId;
-    public int qos;
-    public bool success;
-    public string detail;
-
-    public MqttWebhookLog(int timestamp, string topic, string clientId, int qos, bool success, string detail) {
-        this.timestamp = timestamp;
-        this.topic = topic;
-        this.clientId = clientId;
-        this.qos = qos;
-        this.success = success;
-        this.detail = detail;
-    }
-}
-
-// MQTT 规则与外部 Webhook 异步派发服务（EMQX 风格数据集成）。
+// MQTT 规则与外部 Webhook 异步派发服务（零中间 DOM 流式直写 + O(1) 定容队列审计）。
 public class MqttWebhook {
+    class LogEntry {
+        public int timestamp;
+        public string topic;
+        public string clientId;
+        public int qos;
+        public bool success;
+        public string detail;
+
+        public LogEntry(int timestamp, string topic, string clientId, int qos, bool success, string detail) {
+            this.timestamp = timestamp;
+            this.topic = topic;
+            this.clientId = clientId;
+            this.qos = qos;
+            this.success = success;
+            this.detail = detail;
+        }
+    }
+
     public static int totalForwarded = 0;
     public static int successCount = 0;
     public static int failCount = 0;
     public static string lastStatus = "idle";
-    public static List<MqttWebhookLog> recentLogs = new List<MqttWebhookLog>();
+    static Queue<LogEntry> recentLogs = new Queue<LogEntry>();
 
-    // 安装拦截器至指定的 MqttBroker。
+    public static void Reset() {
+        MqttWebhook.totalForwarded = 0;
+        MqttWebhook.successCount = 0;
+        MqttWebhook.failCount = 0;
+        MqttWebhook.lastStatus = "idle";
+        MqttWebhook.recentLogs.Clear();
+    }
+
     public static void Install(MqttBroker broker) {
         if (broker == null) { return; }
         broker.SetMessageHook(MqttWebhook.OnMessage);
     }
 
-    // Broker 消息到达回调入口。
     public static void OnMessage(string clientId, string topic, string payload, int qos, bool retain) {
         if (!MqttCfg.webhookEnabled) { return; }
         if (MqttCfg.webhookUrl.Length == 0) { return; }
         if (!MqttBroker.TopicMatches(MqttCfg.webhookRuleTopic, topic)) { return; }
-
-        // 非阻塞异步派发，绝不卡顿 MQTT 核心事件驱动线程
         TaskScheduler.StartBackground(() => MqttWebhook.DispatchAsync(clientId, topic, payload, qos, retain));
     }
 
@@ -54,18 +57,18 @@ public class MqttWebhook {
         MqttWebhook.totalForwarded = MqttWebhook.totalForwarded + 1;
         int now = MqttBroker.Now();
 
-        // 构造 JSON 事件载荷
-        JsonValue ev = JsonValue.NewObject();
-        ev.Put("event", JsonValue.NewStr("message_publish"));
-        ev.Put("client_id", JsonValue.NewStr(clientId));
-        ev.Put("topic", JsonValue.NewStr(topic));
-        ev.Put("payload", JsonValue.NewStr(payload));
-        ev.Put("qos", JsonValue.NewInt((long)qos));
-        ev.Put("retain", JsonValue.NewBool(retain));
-        ev.Put("timestamp", JsonValue.NewInt((long)now));
-        string jsonBody = ev.ToJson();
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("event", "message_publish");
+        w.WriteProperty("client_id", clientId);
+        w.WriteProperty("topic", topic);
+        w.WriteProperty("payload", payload);
+        w.WriteProperty("qos", (long)qos);
+        w.WriteProperty("retain", retain);
+        w.WriteProperty("timestamp", (long)now);
+        w.WriteEndObject();
+        string jsonBody = w.ToJson();
 
-        // 解析 URL（支持 http://host:port/path 格式）
         string rawUrl = MqttCfg.webhookUrl;
         string host = "127.0.0.1";
         int port = 80;
@@ -117,36 +120,38 @@ public class MqttWebhook {
     }
 
     private static void RecordLog(int timestamp, string topic, string clientId, int qos, bool success, string detail) {
-        if (MqttWebhook.recentLogs.Count >= 20) {
-            MqttWebhook.recentLogs.RemoveAt(0);
+        while (MqttWebhook.recentLogs.Count() >= 20) {
+            MqttWebhook.recentLogs.Dequeue();
         }
-        MqttWebhook.recentLogs.Add(new MqttWebhookLog(timestamp, topic, clientId, qos, success, detail));
+        MqttWebhook.recentLogs.Enqueue(new LogEntry(timestamp, topic, clientId, qos, success, detail));
     }
 
-    // 导出 Webhook 运行期统计与审计日志 JSON。
     public static string StatsJson() {
-        JsonValue o = JsonValue.NewObject();
-        o.Put("enabled", JsonValue.NewBool(MqttCfg.webhookEnabled));
-        o.Put("url", JsonValue.NewStr(MqttCfg.webhookUrl));
-        o.Put("rule_topic", JsonValue.NewStr(MqttCfg.webhookRuleTopic));
-        o.Put("total_forwarded", JsonValue.NewInt((long)MqttWebhook.totalForwarded));
-        o.Put("success_count", JsonValue.NewInt((long)MqttWebhook.successCount));
-        o.Put("fail_count", JsonValue.NewInt((long)MqttWebhook.failCount));
-        o.Put("last_status", JsonValue.NewStr(MqttWebhook.lastStatus));
-
-        JsonValue logsArr = JsonValue.NewArray();
-        for (int i = MqttWebhook.recentLogs.Count - 1; i >= 0; i = i - 1) {
-            MqttWebhookLog log = MqttWebhook.recentLogs[i];
-            JsonValue lo = JsonValue.NewObject();
-            lo.Put("time", JsonValue.NewInt((long)log.timestamp));
-            lo.Put("topic", JsonValue.NewStr(log.topic));
-            lo.Put("client_id", JsonValue.NewStr(log.clientId));
-            lo.Put("qos", JsonValue.NewInt((long)log.qos));
-            lo.Put("success", JsonValue.NewBool(log.success));
-            lo.Put("detail", JsonValue.NewStr(log.detail));
-            logsArr.items.Add(lo);
+        LogEntry[] snap = MqttWebhook.recentLogs.ToArray();
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        w.WriteProperty("enabled", MqttCfg.webhookEnabled);
+        w.WriteProperty("url", MqttCfg.webhookUrl);
+        w.WriteProperty("rule_topic", MqttCfg.webhookRuleTopic);
+        w.WriteProperty("total_forwarded", (long)MqttWebhook.totalForwarded);
+        w.WriteProperty("success_count", (long)MqttWebhook.successCount);
+        w.WriteProperty("fail_count", (long)MqttWebhook.failCount);
+        w.WriteProperty("last_status", MqttWebhook.lastStatus);
+        w.WritePropertyName("recent_logs");
+        w.WriteStartArray();
+        for (int i = snap.Length - 1; i >= 0; i = i - 1) {
+            LogEntry log = snap[i];
+            w.WriteStartObject();
+            w.WriteProperty("time", (long)log.timestamp);
+            w.WriteProperty("topic", log.topic);
+            w.WriteProperty("client_id", log.clientId);
+            w.WriteProperty("qos", (long)log.qos);
+            w.WriteProperty("success", log.success);
+            w.WriteProperty("detail", log.detail);
+            w.WriteEndObject();
         }
-        o.Put("recent_logs", logsArr);
-        return o.ToJson();
+        w.WriteEndArray();
+        w.WriteEndObject();
+        return w.ToJson();
     }
 }

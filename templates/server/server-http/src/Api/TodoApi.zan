@@ -3,7 +3,7 @@ using Zan.Json;
 using Zan.Net;
 using Zan.Net.Http;
 
-/* Todo 接口：校验输入 → 调存储 → 选状态码 → 序列化 JSON。
+/* Todo 接口：零 DOM 解析输入 → 调存储 → 选状态码 → 流式输出 JSON。
  * 错误统一成 {"error":"..."}，客户端只需看状态码 + error 字段。 */
 public class TodoApi {
     const int MaxTitle = 200;
@@ -28,12 +28,11 @@ public class TodoApi {
     }
 
     public static HttpResponse Create(HttpRequest req) {
-        TodoInput? inputOpt = TodoApi.ParseInput(req);
-        if (inputOpt == null) { return TodoApi.Error(400, "Bad Request", "请求体必须是 JSON，例如 {\"title\":\"买牛奶\"}"); }
-        TodoInput input = (TodoInput)inputOpt;
-        string problem = TodoApi.CheckTitle(input);
+        string title = "";
+        bool done = false;
+        string problem = TodoApi.ParseBody(req, out title, out done);
         if (problem != "") { return TodoApi.Error(400, "Bad Request", problem); }
-        Todo t = TodoStore.Add(input.title.Trim());
+        Todo t = TodoStore.Add(title);
         HttpResponse resp = HttpResponse.Created("/api/todos/" + Convert.ToString(t.id), Json.Serialize<Todo>(t));
         resp.SetContentType("application/json");
         return resp;
@@ -43,13 +42,12 @@ public class TodoApi {
         Todo? tOpt = TodoApi.Lookup(idText);
         if (tOpt == null) { return TodoApi.Error(404, "Not Found", "待办不存在：" + idText); }
         Todo t = (Todo)tOpt;
-        TodoInput? inputOpt = TodoApi.ParseInput(req);
-        if (inputOpt == null) { return TodoApi.Error(400, "Bad Request", "请求体必须是 JSON，例如 {\"title\":\"买牛奶\"}"); }
-        TodoInput input = (TodoInput)inputOpt;
-        string problem = TodoApi.CheckTitle(input);
+        string title = "";
+        bool done = false;
+        string problem = TodoApi.ParseBody(req, out title, out done);
         if (problem != "") { return TodoApi.Error(400, "Bad Request", problem); }
-        t.title = input.title.Trim();
-        t.done = input.done;
+        t.title = title;
+        t.done = done;
         return HttpResponse.Json(Json.Serialize<Todo>(t));
     }
 
@@ -61,11 +59,11 @@ public class TodoApi {
         return HttpResponse.NoContent();
     }
 
-    /* JSON 错误响应：{"error":"..."}。 */
+    /* JSON 错误响应：{"error":"..."}（单遍 JsonWriter 流式直写，零中间 DOM）。 */
     public static HttpResponse Error(int status, string statusText, string message) {
-        JsonValue o = JsonValue.NewObject();
-        o.PutStr("error", message);
-        HttpResponse resp = HttpResponse.WithStatus(status, statusText, JsonSerializer.Serialize(o));
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject().WriteProperty("error", message).WriteEndObject();
+        HttpResponse resp = HttpResponse.WithStatus(status, statusText, w.ToJson());
         resp.SetContentType("application/json");
         return resp;
     }
@@ -76,20 +74,37 @@ public class TodoApi {
         return TodoStore.Find(id);
     }
 
-    /* 请求体解析失败（空体 / 非法 JSON）时返回 null，由 CheckTitle 报 400。 */
-    static TodoInput ParseInput(HttpRequest req) {
-        if (req.body == null || req.body.Trim() == "") { return null; }
-        try {
-            return Json.Deserialize<TodoInput>(req.body);
-        } catch (Exception e) {
-            return null;
+    /* 零 DOM 扁平读取 title / done，无需一次性请求 DTO 空壳类。 */
+    static string ParseBody(HttpRequest req, out string title, out bool done) {
+        title = "";
+        done = false;
+        if (req.body == null || req.body.Trim() == "") {
+            return "请求体必须是 JSON，例如 {\"title\":\"买牛奶\"}";
         }
-    }
-
-    static string CheckTitle(TodoInput input) {
-        if (input == null) { return "请求体必须是 JSON，例如 {\"title\":\"买牛奶\"}"; }
-        if (input.title == null || input.title.Trim() == "") { return "title 不能为空"; }
-        if (input.title.Length > MaxTitle) { return "title 不能超过 " + Convert.ToString(MaxTitle) + " 个字符"; }
+        bool validObj = false;
+        string rawTitle = "";
+        bool rawDone = false;
+        try {
+            JsonDoc.ParseScoped(req.body, (JsonDoc doc) => {
+                if (doc.KindAt(0) == 5) {
+                    validObj = true;
+                    rawTitle = doc.Str(0, "title", "");
+                    rawDone = doc.Bool(0, "done", false);
+                }
+            });
+        } catch (Exception) {
+            validObj = false;
+        }
+        if (!validObj) {
+            return "请求体必须是 JSON，例如 {\"title\":\"买牛奶\"}";
+        }
+        string trimmed = rawTitle != null ? rawTitle.Trim() : "";
+        if (trimmed == "") { return "title 不能为空"; }
+        if (trimmed.Length > MaxTitle) {
+            return "title 不能超过 " + Convert.ToString(MaxTitle) + " 个字符";
+        }
+        title = trimmed;
+        done = rawDone;
         return "";
     }
 }

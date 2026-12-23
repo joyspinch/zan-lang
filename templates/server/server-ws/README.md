@@ -22,12 +22,12 @@ zanc src/main.zan src/**/*.zan --auto-stdlib -o app
 ```
 config/app.json              端口、wwwroot、昵称/消息字节上限、历史条数、进程数（运行期读取）
 src/main.zan                 建 http Worker，挂 HTTP 与 WebSocket 回调
-src/framework/Config.zan     读 config/app.json，缺键回退默认值
-src/framework/StaticFiles.zan 静态文件（防目录穿越、按扩展名给 Content-Type）
-src/gateway/Gateway.zan      在线连接表：登记 / 移除 / 广播
-src/gateway/ClientConn.zan   一个在线客户端：连接引用 + 会话状态（昵称）
-src/worker/ChatMessage.zan   JSON 协议定义（收发消息的唯一真源）
-src/worker/ChatWorker.zan    聊天业务：改名、发言、历史回放、在线列表
+src/Framework/Config.zan     读 config/app.json，缺键回退默认值
+src/Framework/StaticFiles.zan 静态文件（防目录穿越、按扩展名给 Content-Type）
+src/Gateway/Gateway.zan      在线连接表：登记 / 移除 / 广播
+src/Gateway/ClientConn.zan   一个在线客户端：连接引用 + 会话状态（昵称）
+src/Worker/ChatMessage.zan   JSON 协议定义（收发消息的唯一真源）
+src/Worker/ChatWorker.zan    聊天业务：改名、发言、历史回放、在线列表
 wwwroot/                     浏览器端聊天页（index.html + css + js）
 ```
 
@@ -45,7 +45,7 @@ wwwroot/                     浏览器端聊天页（index.html + css + js）
 
 **Worker**（标准库）搬字节；**Gateway** 维护在线连接表并负责扇出；
 **ChatWorker** 只处理业务、从不碰 socket。要换成推送服务、协同编辑或游戏房间，
-只需替换 `src/worker/` 下的两个文件，传输层不动。
+只需替换 `src/Worker/` 下的两个文件，传输层不动。
 
 ## 多进程与多机
 
@@ -60,5 +60,5 @@ wwwroot/                     浏览器端聊天页（index.html + css + js）
 2. `Gateway.Broadcast` 改为向 Redis 发布（或本地发送 + 发布）；
 3. 每个网关收到发布的消息后，再扇出给**本进程**的连接。
 
-`System.Data.Redis` 提供异步 pub/sub 客户端。它是预留的扩展点，模板里没有接入，
+`Zan.Data.Redis` 提供异步 pub/sub 客户端。它是预留的扩展点，模板里没有接入，
 以保证零外部依赖即可编译运行。
