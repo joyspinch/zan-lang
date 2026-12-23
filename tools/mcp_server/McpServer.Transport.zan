@@ -43,9 +43,42 @@ partial class McpServer {
     }
 
 
+    static bool HostAllowed(HttpRequest req) {
+        if (!McpServer.IsLoopback(McpServer.host)) { return true; }
+        string h = req.host != "" ? req.host : req.GetHeader("Host");
+        h = McpServer.Trim(h).ToLower();
+        if (h == "") { return true; }
+        string pfx = ":" + Convert.ToString(McpServer.port);
+        if (h.Length > pfx.Length && h.Substring(h.Length - pfx.Length, pfx.Length) == pfx) {
+            h = h.Substring(0, h.Length - pfx.Length);
+        }
+        return McpServer.IsLoopback(h);
+    }
+
+    static bool IsSameLoopbackOrigin(string origin) {
+        if (origin.Length <= 7) { return false; }
+        string o = origin.ToLower();
+        if (o.Substring(0, 5) != "http:" || o.Substring(5, 2) != "//") { return false; }
+        string authority = o.Substring(7, o.Length - 7);
+        string pfx = ":" + Convert.ToString(McpServer.port);
+        if (authority.Length <= pfx.Length) { return false; }
+        if (authority.Substring(authority.Length - pfx.Length, pfx.Length) != pfx) { return false; }
+        string hostPart = authority.Substring(0, authority.Length - pfx.Length);
+        return McpServer.IsLoopback(hostPart);
+    }
+
     static async HttpResponse Handle(HttpRequest req) {
+        if (!McpServer.HostAllowed(req)) {
+            return McpServer.Fail(403, "Forbidden", "forbidden Host header",
+                "loopback MCP server rejects external Host headers");
+        }
+        string origin = McpServer.Trim(req.GetHeader("Origin"));
+        if (origin != "" && McpServer.token == "" && !McpServer.IsSameLoopbackOrigin(origin)) {
+            return McpServer.Fail(403, "Forbidden", "cross-origin request blocked",
+                "configure --token for cross-origin browser clients");
+        }
         if (req.method == "OPTIONS") {
-            return McpServer.Cors(HttpResponse.WithStatus(204, "No Content", ""));
+            return McpServer.CorsFor(origin, HttpResponse.WithStatus(204, "No Content", ""));
         }
         if (!McpServer.AuthOk(req)) {
             return McpServer.Fail(401, "Unauthorized", "unauthorized",
@@ -54,7 +87,7 @@ partial class McpServer {
 
         string p = req.path;
         if (req.method == "GET" && (p == "/health" || p == "/healthz")) {
-            return McpServer.Ok(McpServer.HealthDoc());
+            return McpServer.CorsFor(origin, HttpResponse.Json(McpServer.HealthDoc().ToJson()));
         }
         if (req.method == "GET" && p == "/api/files") {
             return McpServer.RestList(McpServer.Query(req.queryString, "path"));
@@ -81,23 +114,23 @@ partial class McpServer {
             p = p.Substring(0, p.Length - 1);
         }
         if (req.method == "POST" && (p == "/" || p == "/mcp" || p == "/rpc")) {
-            return await McpServer.Rpc(req.body, req.GetHeader("Mcp-Session-Id"));
+            return McpServer.CorsFor(origin, await McpServer.Rpc(req.body, req.GetHeader("Mcp-Session-Id")));
         }
         if (req.method == "DELETE" && (p == "/" || p == "/mcp" || p == "/rpc")) {
             string session = req.GetHeader("Mcp-Session-Id");
             if (session != "" && !McpServer.httpSessions.End(session)) {
                 return McpServer.UnknownHttpSession();
             }
-            return McpServer.Cors(HttpResponse.WithStatus(204, "No Content", ""));
+            return McpServer.CorsFor(origin, HttpResponse.WithStatus(204, "No Content", ""));
         }
         if (req.method == "GET" && (p == "/" || p == "/mcp" || p == "/rpc")) {
             if (McpServer.WantsSse(req)) {
                 HttpResponse r = HttpResponse.WithStatus(405,
                     "Method Not Allowed", "");
                 r = r.SetHeader("Allow", "POST, DELETE, OPTIONS");
-                return McpServer.Cors(r);
+                return McpServer.CorsFor(origin, r);
             }
-            return McpServer.Ok(McpServer.HealthDoc());
+            return McpServer.CorsFor(origin, HttpResponse.Json(McpServer.HealthDoc().ToJson()));
         }
         return McpServer.Fail(404, "Not Found", "no such endpoint",
             "POST / for JSON-RPC, GET /health, GET|POST /api/file,"
@@ -128,14 +161,24 @@ partial class McpServer {
         return diff == 0;
     }
 
-    static HttpResponse Cors(HttpResponse r) {
-        r = r.SetHeader("Access-Control-Allow-Origin", "*");
+    static HttpResponse CorsFor(string origin, HttpResponse r) {
+        if (McpServer.token != "") {
+            r = r.SetHeader("Access-Control-Allow-Origin", origin != "" ? origin : "*");
+            if (origin != "") { r = r.SetHeader("Vary", "Origin"); }
+        } else if (McpServer.IsSameLoopbackOrigin(origin)) {
+            r = r.SetHeader("Access-Control-Allow-Origin", origin);
+            r = r.SetHeader("Vary", "Origin");
+        }
         r = r.SetHeader("Access-Control-Allow-Headers",
             "Authorization, Content-Type, Mcp-Session-Id, Mcp-Protocol-Version");
         r = r.SetHeader("Access-Control-Allow-Methods",
             "GET, POST, DELETE, OPTIONS");
         r = r.SetHeader("Access-Control-Expose-Headers", "Mcp-Session-Id");
         return r;
+    }
+
+    static HttpResponse Cors(HttpResponse r) {
+        return McpServer.CorsFor("", r);
     }
 
     static HttpResponse Ok(JsonValue doc) {
