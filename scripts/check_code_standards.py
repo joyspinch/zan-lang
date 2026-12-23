@@ -274,22 +274,34 @@ def package_namespace_root(package: str, indexed: bool) -> str:
 
 def check_new_package_namespace_alignment(rel_path: str, lines: List[str], indexed: bool = False) -> Optional[str]:
     """Rule 8: Newly added .zan files under packages/<Pkg>/src/<Dir>/ must declare
-    a namespace matching their directory path (Models/ leaf folder may use parent ns),
-    and respect any namespace_root declared by the package."""
+    a namespace matching their directory path (Models/ leaf folder may use parent ns;
+    a dedicated <TypeName>/ folder housing `partial` slices of `<TypeName>` may use an
+    ancestor namespace), and respect any namespace_root declared by the package."""
     norm = rel_path.replace("\\", "/")
     if not norm.endswith(".zan") or not norm.startswith("packages/"):
         return None
-    m = re.match(r"^packages/([^/]+)/src/(.+)/[^/]+\.zan$", norm)
+    m = re.match(r"^packages/([^/]+)/src/(.+)/([^/]+)\.zan$", norm)
     if not m:
         return None
     pkg_name = m.group(1)
     dir_rel = m.group(2)
+    stem = m.group(3)
     dir_ns = dir_rel.replace("/", ".")
     allowed = {dir_ns}
     parts = dir_rel.split("/")
     if parts[-1] == "Models" and len(parts) >= 2:
         allowed.add(".".join(parts[:-1]))
     clean = declaration_text('\n'.join(line.rstrip('\r\n') for line in lines))
+    stem_base = stem.split(".", 1)[0]
+    if len(parts) >= 2 and parts[-1] == stem_base and re.search(
+        rf"\bpartial\s+(?:class|struct|interface|record)\s+{re.escape(stem_base)}\b",
+        clean,
+    ):
+        for k in range(1, len(parts)):
+            anc = parts[:k]
+            allowed.add(".".join(anc))
+            if anc[-1] == "Widgets":
+                allowed.add(".".join(anc[:-1] + ["Widget"]))
     match = re.search(r'(?:^|;)\s*namespace\s+([\w.]+)\s*[;{]', clean, re.M)
     decl_ns = match[1] if match else None
     if not decl_ns:
