@@ -109,7 +109,7 @@ def check_file(file_path, violations):
                         continue
 
                     # 2. Package-relative resolution
-                    if pkg_root and token.startswith('src/'):
+                    if pkg_root and token.startswith(('src/', 'tests/')):
                         pkg_target_abs = os.path.join(pkg_root, token.replace('/', os.sep))
                         if os.path.exists(pkg_target_abs):
                             continue

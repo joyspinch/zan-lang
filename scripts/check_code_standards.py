@@ -124,6 +124,7 @@ def check_stdlib_dependency(rel_path: str, line_num: int, raw_line: str, strippe
 
 # Packages explicitly allowed to reference Gui.* / Zan.Gui.* namespaces
 GUI_ALLOWED_PACKAGES = {
+    "Zan.Account.UI",
     "Zan.Industrial",
 }
 
