@@ -1,105 +1,13 @@
 using System;
 using System.Collections.Generic;
 
-/* 仪表板的数据源：一组指标 + 每个指标的最新值、上一次的值与历史窗口。
+/* 仪表板的数据源：一组指标 + 第一个指标的 O(1) 环形历史队列窗口。
  * 这里用随机游走模拟采样；接真实系统时只改 Sample() —— 换成读接口、
- * 数据库或设备，界面代码一行不用动。界面只认 Metric 的公开字段。 */
-public class Metric {
-    public string Name;
-    public string Unit;
-    // 数值统一按"十分之一"存整数（123 = 12.3），避免浮点格式化的尾巴。
-    public int Tenths;
-    public int PrevTenths;
-    // 进度条用的目标值（同为十分之一单位）。
-    public int GoalTenths;
-    // 显示几位小数（0 或 1）：台数、条数这类计数量不该带小数。
-    public int Decimals;
-    // 越大越好（吞吐、产量）还是越小越好（报警、能耗）：决定涨跌配色。
-    public bool HigherIsBetter;
-    int lo;
-    int hi;
-    int step;
-
-    // ---- 卡片视图字段：HTML 行模板里的 bind / :class 直接绑这些名字 ----
-    public string ValueText = "";
-    public string GoalText = "";
-    public string TrendText = "";
-    // :class 绑定会整串替换 class，所以这里写全。
-    public string TrendClass = "small";
-    public int Completion = 0;
-
-    public Metric(string name, string unit, int decimals, int start, int lo, int hi, int step, int goal, bool higherIsBetter) {
-        Name = name;
-        Decimals = decimals;
-        Unit = unit;
-        Tenths = start;
-        PrevTenths = start;
-        GoalTenths = goal;
-        HigherIsBetter = higherIsBetter;
-        this.lo = lo;
-        this.hi = hi;
-        this.step = step;
-    }
-
-    // 有界随机游走：每拍在 ±step 内漂移，碰边界反弹。
-    public void Walk(Random rng) {
-        PrevTenths = Tenths;
-        int next = Tenths + rng.Between(0 - step, step + 1);
-        if (next < lo) { next = lo + (lo - next); }
-        if (next > hi) { next = hi - (next - hi); }
-        Tenths = next;
-    }
-
-    // "12.3 单位" / "1,260 台"
-    public string Display() {
-        return Format(Tenths) + " " + Unit;
-    }
-
-    // 按本指标的小数位格式化一个十分之一单位的值。
-    public string Format(int tenths) {
-        if (Decimals == 1) { return MetricFeed.Fixed1(tenths); }
-        return Convert.ToString(tenths / 10);
-    }
-
-    // 相对上一拍的变化，形如 "▲ 1.2%"；没变化给 "— 0.0%"。
-    public string Trend() {
-        if (PrevTenths == 0) { return "— 0.0%"; }
-        int permille = (Tenths - PrevTenths) * 1000 / PrevTenths;
-        if (permille > 0) { return "▲ " + MetricFeed.Fixed1(permille) + "%"; }
-        if (permille < 0) { return "▼ " + MetricFeed.Fixed1(0 - permille) + "%"; }
-        return "— 0.0%";
-    }
-
-    // 本拍是向好还是向坏（持平算向好）。
-    public bool Improving() {
-        if (HigherIsBetter) { return Tenths >= PrevTenths; }
-        return Tenths <= PrevTenths;
-    }
-
-    // 把当前值投影成卡片上显示的文字与样式。
-    public void UpdateView() {
-        ValueText = Display();
-        GoalText = (HigherIsBetter ? "目标 " : "上限 ") + Format(GoalTenths) + " " + Unit;
-        TrendText = Trend();
-        // 涨跌配色看"向好/向坏"，不看数值方向：报警数下降是好事。
-        TrendClass = Improving() ? "small success" : "small error";
-        Completion = Percent();
-    }
-
-    // 相对目标的完成度 0..100。
-    public int Percent() {
-        if (GoalTenths <= 0) { return 0; }
-        int p = Tenths * 100 / GoalTenths;
-        if (p < 0) { return 0; }
-        if (p > 100) { return 100; }
-        return p;
-    }
-}
-
+ * 数据库或设备，界面代码一行不用动。 */
 public class MetricFeed {
     public List<Metric> Metrics;
-    // 第一个指标（吞吐量）的历史窗口，喂给折线图。
-    public List<int> History;
+    // 第一个指标（吞吐量）的滑动历史窗口，用 Queue<int> 环形缓冲淘汰最旧项。
+    public Queue<int> History;
     public int HistoryLimit;
     public int Samples;
     Random rng;
@@ -116,14 +24,14 @@ public class MetricFeed {
         Metrics.Add(new Metric("今日产量",   "件",    0, 51200, 48000, 99000, 900,  90000, true));
         Metrics.Add(new Metric("队列积压",   "条",    0, 2400,  0,     9000,  700,  10000, false));
         HistoryLimit = 30;
-        History = new List<int>();
+        History = new Queue<int>(HistoryLimit);
         for (int i = 0; i < HistoryLimit; i = i + 1) {
             Sample();
         }
         Samples = 0;
     }
 
-    // 采一拍：所有指标前进一步，历史窗口右移。
+    // 采一拍：所有指标前进一步，历史窗口 O(1) 右移。
     public void Sample() {
         for (int i = 0; i < Metrics.Count; i = i + 1) {
             Metrics[i].Walk(rng);
@@ -134,8 +42,8 @@ public class MetricFeed {
         for (int i = 0; i < Metrics.Count; i = i + 1) {
             Metrics[i].UpdateView();
         }
-        History.Add(Metrics[0].Tenths / 10);
-        while (History.Count > HistoryLimit) { History.RemoveAt(0); }
+        History.Enqueue(Metrics[0].Tenths / 10);
+        while (History.Count() > HistoryLimit) { History.Dequeue(); }
         Samples = Samples + 1;
     }
 
