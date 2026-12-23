@@ -51,7 +51,7 @@ src/Feature/            横切能力：Attachment（含配额计数行回填）�
                         CalendarRemind、MessageRelay、Notify(Hub)…
 src/Framework/          应用接线：Tenant（包全球化后的租户锚）、
                         WebFmt、ExcelIo、MessageRelay、Search
-src/Modules/*/Model、Dao  业务实体与数据访问封装（sys_* 平台实体在 Zan.Mvc 包）
+src/Modules/*/Model     业务实体与原子状态不变量（sys_* 平台实体在 Zan.Mvc 包）
 views/                  templates, in the module structure of the controllers
   layout.html             the site-wide page wrapper (global {{content}} layout)
   <Module>/*.html         that module's views; a module's own layout.html
@@ -764,7 +764,7 @@ List<OaDoc> docs = await db.OaDoc.Where(a => a.tenantId == tenantId)
     .OrderByDescending(a => a.id).Take(limit).ToListAsync();
 ```
 
-Keep reusable queries and business operations in the existing `EntityDao(IDbConnection)` classes. Call their methods through the same facade, for example `await db.FlowTask.ClaimTask(task.id, me.id)` or `await db.OaAttachUsage.TryAcquireQuota(tenantId, size, quota, now)`. The compiler initializes the DAO with the supplied connection. Built-in `Insert`, `Update` and `Delete` calls remain ORM builders and require an execution terminal, such as `await db.OaTodo.Insert(todo).ExecuteIdentityAsync()`. Synchronous import callbacks call existing `ByNameSync`, `CountByNameSync` and `InsertSync` methods on `db.Entity` so they use the import transaction connection.
+Standard CRUD uses `this.Entity` (`BaseRepository<T>` via `this.Repo<T>()`) in controllers and `db.Select<T>()` / `db.Insert<T>()` / `db.Update<T>()` on an explicit `IDbExecutor` (`IDbConnection` or `IZanSql`) in background jobs and synchronous import callbacks, without a separate `Modules/*/Dao/` wrapper layer. Multi-field atomic invariants live directly on the entity type (for example `await FlowTask.ClaimTask(db, task.id, me.id)` or `await OaAttachUsage.TryAcquireQuota(db, tenantId, size, quota, now)`).
 
 For a known schema, declare a `[Table]` entity and call
 `db.SyncStructure<SysUser>()` to create its table if missing. For a

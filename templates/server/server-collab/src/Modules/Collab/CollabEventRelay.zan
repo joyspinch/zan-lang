@@ -3,7 +3,6 @@ using System.Collections;
 using System.Collections.Generic;
 using Zan.Data;
 using Zan.Data.Orm;
-using Zan.Mvc.Dao.Collab;
 using Zan.Mvc.Model.Collab;
 
 namespace Zan.Mvc.Modules.Collab;
@@ -29,8 +28,7 @@ public class CollabEventRelay {
        避免首拍执行延迟导致在首拍前由在线连接触发的新事件被误当作历史跳过。 */
     static async void InitWatermark(IDbConnection db) {
         if (CollabEventRelay.lastId >= 0) { return; }
-        CollabEventDao dao = new CollabEventDao();
-        CollabEvent last = await dao.Latest();
+        CollabEvent last = await db.Select<CollabEvent>().OrderByDescending(a => a.id).FirstAsync();
         CollabEventRelay.lastId = last == null ? 0 : last.id;
     }
 
@@ -46,19 +44,24 @@ public class CollabEventRelay {
     static async void Sweep(IZanSql fsql) {
         /* 首拍 Init：水位对齐当前 MAX(id)，历史不推。 */
         if (CollabEventRelay.lastId < 0) {
-            CollabEventDao dao = new CollabEventDao();
-            CollabEvent last = await dao.Latest();
+            CollabEvent last = await fsql.Select<CollabEvent>().OrderByDescending(a => a.id).FirstAsync();
             CollabEventRelay.lastId = last == null ? 0 : last.id;
             return;
         }
-        CollabEventDao events = new CollabEventDao();
-        CollabMemberDao members = new CollabMemberDao();
-        List<CollabEvent> rows = await events.AfterId(CollabEventRelay.lastId, CollabEventRelay.BatchSize);
+        List<CollabEvent> rows = await fsql.Select<CollabEvent>()
+            .Where(a => a.id > CollabEventRelay.lastId)
+            .OrderBy(a => a.id)
+            .Take(CollabEventRelay.BatchSize)
+            .ToListAsync();
         for (int i = 0; i < rows.Count; i = i + 1) {
             CollabEvent r = rows[i];
             CollabEventRelay.lastId = r.id;
             if (r.conversationId <= 0) { continue; }
-            List<CollabMember> targets = await members.ActiveMembers(r.tenantId, r.conversationId);
+            List<CollabMember> targets = await fsql.Select<CollabMember>()
+                .Where(a => a.tenantId == r.tenantId
+                    && a.conversationId == r.conversationId
+                    && a.status == "active")
+                .ToListAsync();
             if (targets.Count == 0) { continue; }
             /* 每目标独立成形：PushTyped 会向 payload 写顶层 type，共享同一
                对象会被二次 Put 追加重复键。 */
