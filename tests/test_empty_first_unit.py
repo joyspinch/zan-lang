@@ -13,7 +13,7 @@ import tempfile
 
 
 def run_check(zanc: str, stdlib: str, files: list[str]) -> None:
-    cmd = [zanc, "--check-only", "--no-pkg-gen", "--auto-stdlib", "--stdlib-path", stdlib, *files]
+    cmd = [zanc, "--check-only", "--no-pkg-gen", "--no-packages", "--auto-stdlib", "--stdlib-path", stdlib, *files]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     if proc.returncode != 0:
         sys.stderr.write(f"FAIL (rc={proc.returncode}): {' '.join(cmd)}\n")

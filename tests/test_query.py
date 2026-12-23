@@ -60,10 +60,10 @@ def main():
 
     csrc = os.path.join(os.path.dirname(src), 'query_catch.zan')
     want = {
-        'Specific': ([], []),
-        'Base': ([], []),
+        'Specific': ([], ['ArgumentException']),
+        'Base': ([], ['ArgumentException']),
         'All': ([], []),
-        'Rethrow': (['(rethrow)'], ['FileNotFoundException']),
+        'Rethrow': (['(rethrow)'], ['ArgumentException', 'FileNotFoundException']),
         'InCatch': (['ArgumentException'], ['ArgumentException']),
         'Later': ([], []),
         'A': ([], []),
@@ -76,8 +76,11 @@ def main():
         got = ([d['type'] for d in t['direct']], sorted(e['type'] for e in t['escapes']))
         assert got == (direct, sorted(escapes)), (name, got)
     rc, hits, _ = query(a.zanc, csrc, 'Svc.Rethrow')
-    via = hits[0]['throws']['escapes'][0]['via']
-    assert via == 'Svc.Rethrow(string p) -> File.ReadAllText(string path)', via
+    esc_by_type = {e['type']: e['via'] for e in hits[0]['throws']['escapes']}
+    assert esc_by_type.get('FileNotFoundException') == 'Svc.Rethrow(string p) -> File.ReadAllText(string path)', esc_by_type
+    assert esc_by_type.get('ArgumentException') == (
+        'Svc.Rethrow(string p) -> File.ReadAllText(string path) -> File.RejectNullByte(string path)'
+    ), esc_by_type
     rc, hits, _ = query(a.zanc, csrc, 'Svc.Specific')
     assert [c['capability'] for c in hits[0]['capabilities']] == ['File'], hits[0]['capabilities']
 
@@ -85,7 +88,7 @@ def main():
     rc, hits, _ = query(a.zanc, vsrc, 'Program.Use')
     q = hits[0]
     assert 'FileStore.Load(string p)' in q['calls'], q['calls']
-    assert [e['type'] for e in q['throws']['escapes']] == ['FileNotFoundException'], q['throws']
+    assert sorted(e['type'] for e in q['throws']['escapes']) == ['ArgumentException', 'FileNotFoundException'], q['throws']
     assert q['capabilities'][0]['via'] == ('Program.Use(IStore s) -> FileStore.Load(string p)'
                                            ' -> File.ReadAllText(string path)'), q['capabilities']
     rc, hits, _ = query(a.zanc, vsrc, 'Shape.Twice')

@@ -528,6 +528,53 @@ static int run_pause(const char *dap_exe, const char *burn, const char *burn_src
     return 0;
 }
 
+#ifdef __APPLE__
+static bool file_is_executable(const char *path) {
+    return path && path[0] != '\0' && access(path, X_OK) == 0;
+}
+
+static bool has_macos_gdb_or_override(const char *dap_exe) {
+    const char *lldb_override = getenv("ZAN_LLDB_DAP");
+    if (file_is_executable(lldb_override)) return true;
+
+    const char *gdb_env = getenv("ZAN_GDB");
+    if (!gdb_env || !gdb_env[0]) gdb_env = getenv("ZAN_GDB_EXE");
+    if (gdb_env && gdb_env[0]) return file_is_executable(gdb_env);
+
+    if (dap_exe && dap_exe[0]) {
+        const char *slash = strrchr(dap_exe, '/');
+        if (slash) {
+            size_t dlen = (size_t)(slash - dap_exe);
+            char cand[1024];
+            if (dlen + 32 < sizeof(cand)) {
+                snprintf(cand, sizeof(cand), "%.*s/gdb", (int)dlen, dap_exe);
+                if (file_is_executable(cand)) return true;
+                snprintf(cand, sizeof(cand), "%.*s/debugger/bin/gdb", (int)dlen, dap_exe);
+                if (file_is_executable(cand)) return true;
+                snprintf(cand, sizeof(cand), "%.*s/debugger/gdb", (int)dlen, dap_exe);
+                if (file_is_executable(cand)) return true;
+            }
+        }
+    }
+
+    const char *path_env = getenv("PATH");
+    if (!path_env) return false;
+    const char *p = path_env;
+    while (*p) {
+        const char *colon = strchr(p, ':');
+        size_t len = colon ? (size_t)(colon - p) : strlen(p);
+        if (len > 0 && len + 16 < 1024) {
+            char cand[1024];
+            snprintf(cand, sizeof(cand), "%.*s/gdb", (int)len, p);
+            if (file_is_executable(cand)) return true;
+        }
+        if (!colon) break;
+        p = colon + 1;
+    }
+    return false;
+}
+#endif
+
 int main(int argc, char **argv) {
     if (argc < 4) {
         fprintf(stderr, "usage: %s <zan-dap> <target-exe> <source> "
@@ -535,6 +582,12 @@ int main(int argc, char **argv) {
         return 2;
     }
     const char *dap_exe = argv[1];
+#ifdef __APPLE__
+    if (!has_macos_gdb_or_override(dap_exe)) {
+        printf("SKIP: gdb not found in PATH on macOS host\n");
+        return 77;
+    }
+#endif
     char target[1024], source[1024];
     json_escape(argv[2], target, sizeof(target));
     json_escape(argv[3], source, sizeof(source));
