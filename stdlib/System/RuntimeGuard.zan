@@ -1,0 +1,329 @@
+using System;
+using System.Diagnostics;
+using System.Interop;
+
+namespace System;
+
+// 语言与运行时层统一防篡改守卫：
+// 1. 为 [Protected] 字段提供每写必换 64 位动态密钥的掩码编解码与自动回滚；
+// 2. 提供跨平台多时钟源反加速器（Windows 直读 KUSER_SHARED_DATA 内核时钟 + QPC + GetTickCount64）
+//    与反调试布防（--anti-tamper=off|warn|throttle|exit，--publish 默认启用 throttle）。
+public class RuntimeGuard {
+    public const int PolicyOff = 0;
+    public const int PolicyWarn = 1;
+    public const int PolicyThrottle = 2;
+    public const int PolicyExit = 3;
+
+    private static int s_policy = 0;
+    private static bool s_armed = false;
+    private static long s_keySeq = 1719923209L;
+    private static int s_tamperCount = 0;
+    private static int s_speedTamperCount = 0;
+    private static int s_consecSpeedTamper = 0;
+    private static bool s_debuggerDetected = false;
+    private static bool s_speedTamperActive = false;
+    private static double s_speedScale = 1.0;
+    private static string s_lastTamper = "";
+    private static int s_writeTick = 0;
+
+    private static long s_winMonoMs = 0L;
+    private static long s_winTickMs = 0L;
+    private static long s_winKernMs = 0L;
+
+    #if !WINDOWS && !WASM
+    [DllImport("crt", EntryPoint = "time")]
+    static extern long PosixTime(nint tloc);
+    #endif
+
+    // ---- 64 位 SplitMix64 混淆与动态密钥轮换 ----
+
+    [AlwaysInline]
+    public static long Mix64(long z) {
+        ulong u = unchecked((ulong)z);
+        u = (u ^ (u >> 30)) * 0xBF58476D1CE4E5B9UL;
+        u = (u ^ (u >> 27)) * 0x94D049BB133111EBUL;
+        u = u ^ (u >> 31);
+        return unchecked((long)u);
+    }
+
+    [AlwaysInline]
+    public static long NextKey(long prevKey) {
+        long seq = RuntimeGuard.s_keySeq + unchecked((long)0x9E3779B97F4A7C15UL);
+        RuntimeGuard.s_keySeq = seq;
+        long ts = Stopwatch.GetTimestamp();
+        long k = RuntimeGuard.Mix64(prevKey ^ seq ^ ts);
+        return k == 0L ? 1L : k;
+    }
+
+    [AlwaysInline]
+    public static long PadPrimary(long key, long salt) {
+        return RuntimeGuard.Mix64(key ^ salt);
+    }
+
+    [AlwaysInline]
+    public static long PadBackup(long key, long salt) {
+        return RuntimeGuard.Mix64(key ^ (~salt) ^ unchecked((long)0x517CC1B727220A95UL));
+    }
+
+    // ---- 浮点与整数字位转换转发（保证按需拉入 BitConverter） ----
+
+    [AlwaysInline]
+    public static long DoubleToBits(double value) {
+        return BitConverter.DoubleToInt64Bits(value);
+    }
+
+    [AlwaysInline]
+    public static double BitsToDouble(long bits) {
+        return BitConverter.Int64BitsToDouble(bits);
+    }
+
+    [AlwaysInline]
+    public static int FloatToBits(float value) {
+        return BitConverter.SingleToInt32Bits(value);
+    }
+
+    [AlwaysInline]
+    public static float BitsToFloat(int bits) {
+        return BitConverter.Int32BitsToSingle(bits);
+    }
+
+    // ---- [Protected] 字段核心编解码与篡改回滚 ----
+
+    [AlwaysInline]
+    public static void EncodeBits(
+        long rawBits,
+        ref long slotV,
+        ref long slotC,
+        ref long slotK,
+        ref long slotB,
+        long salt
+    ) {
+        long k = RuntimeGuard.NextKey(slotK);
+        long p1 = RuntimeGuard.PadPrimary(k, salt);
+        long p2 = RuntimeGuard.PadBackup(k, salt);
+        long masked = rawBits ^ p1;
+        slotK = k;
+        slotV = masked;
+        slotC = ~masked;
+        slotB = rawBits ^ p2;
+        int wt = RuntimeGuard.s_writeTick + 1;
+        RuntimeGuard.s_writeTick = wt;
+        if ((wt & 255) == 0 && RuntimeGuard.s_armed) {
+            RuntimeGuard.CheckSpeed();
+        }
+    }
+
+    [AlwaysInline]
+    public static long DecodeBits(
+        ref long slotV,
+        ref long slotC,
+        ref long slotK,
+        ref long slotB,
+        long salt,
+        string fieldName
+    ) {
+        long k = slotK;
+        long v = slotV;
+        long c = slotC;
+        long b = slotB;
+        long p1 = RuntimeGuard.PadPrimary(k, salt);
+        long p2 = RuntimeGuard.PadBackup(k, salt);
+        bool primaryOk = (v == ~c);
+        long fromPrimary = v ^ p1;
+        long fromBackup = b ^ p2;
+        if (primaryOk && fromPrimary == fromBackup) {
+            return fromPrimary;
+        }
+        // 检测到内存被外部改写：优先以未损坏的一侧为准回滚并立即换钥重加密
+        long recovered = primaryOk ? fromPrimary : fromBackup;
+        RuntimeGuard.EncodeBits(recovered, ref slotV, ref slotC, ref slotK, ref slotB, salt);
+        RuntimeGuard.OnFieldTamper(fieldName);
+        return recovered;
+    }
+
+    [NoInline]
+    public static void OnFieldTamper(string fieldName) {
+        RuntimeGuard.s_tamperCount = RuntimeGuard.s_tamperCount + 1;
+        RuntimeGuard.s_lastTamper = fieldName != null ? fieldName : "field";
+        int pol = RuntimeGuard.s_policy;
+        if (pol == RuntimeGuard.PolicyWarn) {
+            Console.ErrorWriteLine("[RuntimeGuard] memory tamper detected: " + RuntimeGuard.s_lastTamper);
+        } else if (pol == RuntimeGuard.PolicyExit) {
+            Environment.Exit(73);
+        }
+    }
+
+    // ---- 多时钟源反加速器与反调试布防 ----
+
+    // 读取用户态不可 Hook 的独立参考时钟（毫秒）：
+    // - Windows: 直读内核映射只读页 KUSER_SHARED_DATA.InterruptTime (0x7FFE0008, 100ns 单位)
+    // - POSIX:   读取内核墙钟 time(0) 秒级基准
+    // - WASM:    回退单调时钟
+    private static long ReadKernelMs() {
+        #if WINDOWS
+        nint baseAddr = (nint)0x7FFE0008L;
+        for (int tries = 0; tries < 8; tries = tries + 1) {
+            int hi1 = NativeMemory.ReadUnaligned<int>(baseAddr + (nint)4);
+            uint lo = NativeMemory.ReadUnaligned<uint>(baseAddr);
+            int hi2 = NativeMemory.ReadUnaligned<int>(baseAddr + (nint)8);
+            if (hi1 == hi2) {
+                long ticks100ns = (((long)hi1) << 32) | ((long)lo & 0xFFFFFFFFL);
+                return ticks100ns / 10000L;
+            }
+        }
+        return Debugger.SystemTickCount64();
+        #elif WASM
+        return Stopwatch.GetMilliseconds();
+        #else
+        return RuntimeGuard.PosixTime((nint)0) * 1000L;
+        #endif
+    }
+
+    // 在入口自动调用（--anti-tamper / --publish）或由业务显式调用。
+    public static void Arm(int policy) {
+        RuntimeGuard.s_policy = policy;
+        RuntimeGuard.s_armed = policy > RuntimeGuard.PolicyOff;
+        RuntimeGuard.s_winMonoMs = Stopwatch.GetMilliseconds();
+        RuntimeGuard.s_winTickMs = Debugger.SystemTickCount64();
+        RuntimeGuard.s_winKernMs = RuntimeGuard.ReadKernelMs();
+        RuntimeGuard.s_speedTamperActive = false;
+        RuntimeGuard.s_speedScale = 1.0;
+        RuntimeGuard.s_consecSpeedTamper = 0;
+        if (policy <= RuntimeGuard.PolicyOff) {
+            return;
+        }
+        #if !WASM
+        if (policy >= RuntimeGuard.PolicyThrottle) {
+            bool ok = Debugger.DenyAttach();
+            if (!ok) {
+                RuntimeGuard.s_debuggerDetected = true;
+                RuntimeGuard.s_tamperCount = RuntimeGuard.s_tamperCount + 1;
+                RuntimeGuard.s_lastTamper = "debugger";
+                if (policy == RuntimeGuard.PolicyExit) {
+                    Environment.Exit(73);
+                }
+            }
+        }
+        if (Debugger.IsAttached()) {
+            RuntimeGuard.s_debuggerDetected = true;
+            RuntimeGuard.s_tamperCount = RuntimeGuard.s_tamperCount + 1;
+            RuntimeGuard.s_lastTamper = "debugger";
+            if (policy == RuntimeGuard.PolicyWarn) {
+                Console.ErrorWriteLine("[RuntimeGuard] debugger attached");
+            } else if (policy == RuntimeGuard.PolicyExit) {
+                Environment.Exit(73);
+            }
+        }
+        #endif
+    }
+
+    // 采样并比对多时钟源，返回当前是否处于加速/变速篡改状态。
+    public static bool CheckSpeed() {
+        if (!RuntimeGuard.s_armed) {
+            return false;
+        }
+        long nowMono = Stopwatch.GetMilliseconds();
+        long nowTick = Debugger.SystemTickCount64();
+        long nowKern = RuntimeGuard.ReadKernelMs();
+        long dMono = nowMono - RuntimeGuard.s_winMonoMs;
+        long dTick = nowTick - RuntimeGuard.s_winTickMs;
+        long dKern = nowKern - RuntimeGuard.s_winKernMs;
+
+        #if WINDOWS
+        long minWin = 250L;
+        #else
+        long minWin = 2500L;
+        #endif
+
+        if (dMono < minWin && dKern < minWin) {
+            return RuntimeGuard.s_speedTamperActive;
+        }
+
+        // 重置采样窗口
+        RuntimeGuard.s_winMonoMs = nowMono;
+        RuntimeGuard.s_winTickMs = nowTick;
+        RuntimeGuard.s_winKernMs = nowKern;
+
+        if (dMono < 0L || dKern < 0L) {
+            return RuntimeGuard.s_speedTamperActive;
+        }
+
+        bool abnormal = false;
+        double scale = 1.0;
+
+        #if WINDOWS
+        // 1. QPC 单调钟 vs 内核 KUSER_SHARED_DATA.InterruptTime（最权威，无法被用户态 Hook）
+        if (dMono > dKern + 180L && dMono * 100L > dKern * 140L) {
+            abnormal = true;
+            scale = dKern > 10L ? ((double)dKern / (double)dMono) : 0.1;
+        } else if (dKern > dMono + 250L && dKern * 100L > dMono * 145L) {
+            // 反向减速挂或单调钟冻结
+            abnormal = true;
+            scale = 1.0;
+        }
+        // 2. QPC vs GetTickCount64 二次交叉校验
+        if (!abnormal && dTick >= 0L && dMono > dTick + 180L && dMono * 100L > dTick * 145L) {
+            abnormal = true;
+            scale = dTick > 10L ? ((double)dTick / (double)dMono) : 0.1;
+        }
+        #elif !WASM
+        // POSIX 墙钟秒级校验（仅在明显超速 1.5x+ 时触发，容忍 1s 截断误差）
+        if (dMono > dKern + 1500L && dMono * 100L > dKern * 150L) {
+            abnormal = true;
+            scale = dKern > 100L ? ((double)dKern / (double)dMono) : 0.2;
+        }
+        #endif
+
+        if (abnormal) {
+            if (scale < 0.05) { scale = 0.05; }
+            if (scale > 1.0) { scale = 1.0; }
+            RuntimeGuard.s_speedTamperActive = true;
+            RuntimeGuard.s_speedScale = scale;
+            RuntimeGuard.s_speedTamperCount = RuntimeGuard.s_speedTamperCount + 1;
+            RuntimeGuard.s_tamperCount = RuntimeGuard.s_tamperCount + 1;
+            RuntimeGuard.s_consecSpeedTamper = RuntimeGuard.s_consecSpeedTamper + 1;
+            RuntimeGuard.s_lastTamper = "speedhack";
+            if (RuntimeGuard.s_policy == RuntimeGuard.PolicyWarn) {
+                Console.ErrorWriteLine("[RuntimeGuard] clock speed tamper detected");
+            } else if (RuntimeGuard.s_policy == RuntimeGuard.PolicyExit && RuntimeGuard.s_consecSpeedTamper >= 2) {
+                Environment.Exit(73);
+            }
+        } else {
+            RuntimeGuard.s_consecSpeedTamper = 0;
+            RuntimeGuard.s_speedTamperActive = false;
+            RuntimeGuard.s_speedScale = 1.0;
+        }
+        return RuntimeGuard.s_speedTamperActive;
+    }
+
+    // 游戏主循环 / 定时器帧间隔保护：检测到加速挂时将 dt 折算回真实内核时间。
+    public static double ClampDelta(double dt) {
+        if (dt <= 0.0) { return 0.0; }
+        RuntimeGuard.CheckSpeed();
+        if (RuntimeGuard.s_speedTamperActive && RuntimeGuard.s_policy >= RuntimeGuard.PolicyThrottle) {
+            return dt * RuntimeGuard.s_speedScale;
+        }
+        return dt;
+    }
+
+    // ---- 状态查询与测试辅助 ----
+
+    public static int Policy() { return RuntimeGuard.s_policy; }
+    public static bool IsArmed() { return RuntimeGuard.s_armed; }
+    public static int TamperCount() { return RuntimeGuard.s_tamperCount; }
+    public static int SpeedTamperCount() { return RuntimeGuard.s_speedTamperCount; }
+    public static bool IsTampered() { return RuntimeGuard.s_tamperCount > 0; }
+    public static bool IsSpeedTampered() { return RuntimeGuard.s_speedTamperActive; }
+    public static bool IsDebuggerDetected() { return RuntimeGuard.s_debuggerDetected; }
+    public static string LastTamper() { return RuntimeGuard.s_lastTamper; }
+
+    public static void ResetStatsForTest() {
+        RuntimeGuard.s_tamperCount = 0;
+        RuntimeGuard.s_speedTamperCount = 0;
+        RuntimeGuard.s_consecSpeedTamper = 0;
+        RuntimeGuard.s_debuggerDetected = false;
+        RuntimeGuard.s_speedTamperActive = false;
+        RuntimeGuard.s_speedScale = 1.0;
+        RuntimeGuard.s_lastTamper = "";
+    }
+}

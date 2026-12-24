@@ -1221,164 +1221,185 @@ public partial class MirCodegen {
                 }
             }
             if (!changed) {
-                int[] phiIdxOf = new int[n];
-                bool[] inCycle = new bool[n];
-                for (int i = 0; i < n; i = i + 1) { phiIdxOf[i] = -1; }
-                if (phiDst != null) {
-                    for (int p = 0; p < phiDst.Count; p = p + 1) {
-                        int d = phiDst[p];
-                        if (d >= 0 && d < n) { phiIdxOf[d] = p; }
+                changed = MirCodegen.PromoteNullFactCycles(fn, defs, goodDefs, entryInit, invokeDef,
+                    addrTaken, copySrc, phiDst, phiArgStart, phiArgLen, nonNull);
+            }
+        }
+    }
+
+    private static bool PromoteNullFactCycles(
+        MirFunc fn,
+        int[] defs,
+        int[] goodDefs,
+        bool[] entryInit,
+        bool[] invokeDef,
+        bool[] addrTaken,
+        int[] copySrc,
+        List<int> phiDst,
+        List<int> phiArgStart,
+        List<int> phiArgLen,
+        bool[] nonNull
+    ) {
+        int n = fn.Locals.Count;
+        int[] phiIdxOf = new int[n];
+        bool[] inCycle = new bool[n];
+        for (int i = 0; i < n; i = i + 1) { phiIdxOf[i] = -1; }
+        if (phiDst != null) {
+            for (int p = 0; p < phiDst.Count; p = p + 1) {
+                int d = phiDst[p];
+                if (d >= 0 && d < n) { phiIdxOf[d] = p; }
+            }
+        }
+        int candCount = 0;
+        bool hasMultiDefCand = false;
+        for (int i = 0; i < n; i = i + 1) {
+            MirLocal locI = fn.Locals[i];
+            if (nonNull[i] || addrTaken[i] || locI.IsParam || locI.IsRef || locI.IsWeak || locI.AsyncFrameOffset >= 0 || invokeDef[i]) {
+                continue;
+            }
+            if (defs[i] == 1 && (phiIdxOf[i] >= 0 || (goodDefs[i] == 1 && copySrc[i] >= 0))) {
+                inCycle[i] = true;
+                candCount = candCount + 1;
+            } else if (defs[i] > 1 && entryInit[i] && goodDefs[i] == defs[i]) {
+                inCycle[i] = true;
+                candCount = candCount + 1;
+                hasMultiDefCand = true;
+            }
+        }
+        if (candCount < 2 && !hasMultiDefCand) {
+            return false;
+        }
+        bool pruned = true;
+        while (pruned) {
+            pruned = false;
+            for (int i = 0; i < n; i = i + 1) {
+                if (!inCycle[i] || defs[i] != 1) { continue; }
+                int p = phiIdxOf[i];
+                if (p >= 0) {
+                    int aStart = phiArgStart[p];
+                    int aLen = phiArgLen[p];
+                    for (int a = 1; a < aLen; a = a + 2) {
+                        int inLoc = fn.ArgPool[aStart + a];
+                        if (inLoc < 0 || inLoc >= n || (!nonNull[inLoc] && !inCycle[inLoc])) {
+                            inCycle[i] = false;
+                            pruned = true;
+                            break;
+                        }
+                    }
+                } else {
+                    int src = copySrc[i];
+                    if (src < 0 || src >= n || (!nonNull[src] && !inCycle[src])) {
+                        inCycle[i] = false;
+                        pruned = true;
                     }
                 }
-                int candCount = 0;
-                bool hasMultiDefCand = false;
-                for (int i = 0; i < n; i = i + 1) {
-                    MirLocal locI = fn.Locals[i];
-                    if (nonNull[i] || addrTaken[i] || locI.IsParam || locI.IsRef || locI.IsWeak || locI.AsyncFrameOffset >= 0 || invokeDef[i]) {
-                        continue;
-                    }
-                    if (defs[i] == 1 && (phiIdxOf[i] >= 0 || (goodDefs[i] == 1 && copySrc[i] >= 0))) {
-                        inCycle[i] = true;
-                        candCount = candCount + 1;
-                    } else if (defs[i] > 1 && entryInit[i] && goodDefs[i] == defs[i]) {
-                        inCycle[i] = true;
-                        candCount = candCount + 1;
-                        hasMultiDefCand = true;
-                    }
-                }
-                if (candCount >= 2 || hasMultiDefCand) {
-                    bool pruned = true;
-                    while (pruned) {
-                        pruned = false;
-                        for (int i = 0; i < n; i = i + 1) {
-                            if (!inCycle[i] || defs[i] != 1) { continue; }
-                            int p = phiIdxOf[i];
-                            if (p >= 0) {
-                                int aStart = phiArgStart[p];
-                                int aLen = phiArgLen[p];
-                                for (int a = 1; a < aLen; a = a + 2) {
-                                    int inLoc = fn.ArgPool[aStart + a];
-                                    if (inLoc < 0 || inLoc >= n || (!nonNull[inLoc] && !inCycle[inLoc])) {
-                                        inCycle[i] = false;
-                                        pruned = true;
-                                        break;
-                                    }
-                                }
-                            } else {
-                                int src = copySrc[i];
-                                if (src < 0 || src >= n || (!nonNull[src] && !inCycle[src])) {
-                                    inCycle[i] = false;
-                                    pruned = true;
-                                }
+            }
+            if (hasMultiDefCand) {
+                for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                    List<MirInst> bInsts = fn.Blocks[b].Insts;
+                    for (int k = 0; k < bInsts.Count; k = k + 1) {
+                        MirInst inst = bInsts[k];
+                        int d = inst.DstLocal;
+                        if (d < 0 || d >= n || !inCycle[d] || defs[d] <= 1) { continue; }
+                        if (inst.Op == MirOp.Copy || inst.Op == MirOp.Move) {
+                            int s = inst.SrcA;
+                            if (s < 0 || s >= n || (!nonNull[s] && !inCycle[s])) {
+                                inCycle[d] = false;
+                                pruned = true;
                             }
-                        }
-                        if (hasMultiDefCand) {
-                            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
-                                List<MirInst> bInsts = fn.Blocks[b].Insts;
-                                for (int k = 0; k < bInsts.Count; k = k + 1) {
-                                    MirInst inst = bInsts[k];
-                                    int d = inst.DstLocal;
-                                    if (d < 0 || d >= n || !inCycle[d] || defs[d] <= 1) { continue; }
-                                    if (inst.Op == MirOp.Copy || inst.Op == MirOp.Move) {
-                                        int s = inst.SrcA;
-                                        if (s < 0 || s >= n || (!nonNull[s] && !inCycle[s])) {
-                                            inCycle[d] = false;
-                                            pruned = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    bool[] hasBase = new bool[n];
-                    bool baseAdded = false;
-                    if (phiDst != null) {
-                        for (int p = 0; p < phiDst.Count; p = p + 1) {
-                            int d = phiDst[p];
-                            if (d < 0 || d >= n || !inCycle[d]) { continue; }
-                            int aStart = phiArgStart[p];
-                            int aLen = phiArgLen[p];
-                            for (int a = 1; a < aLen; a = a + 2) {
-                                int inLoc = fn.ArgPool[aStart + a];
-                                if (inLoc >= 0 && inLoc < n && nonNull[inLoc]) {
-                                    hasBase[d] = true;
-                                    baseAdded = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if (hasMultiDefCand) {
-                        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
-                            List<MirInst> bInsts = fn.Blocks[b].Insts;
-                            for (int k = 0; k < bInsts.Count; k = k + 1) {
-                                MirInst inst = bInsts[k];
-                                int d = inst.DstLocal;
-                                if (d < 0 || d >= n || !inCycle[d] || hasBase[d]) { continue; }
-                                if (inst.Op == MirOp.Copy || inst.Op == MirOp.Move) {
-                                    int s = inst.SrcA;
-                                    if (s >= 0 && s < n && nonNull[s]) {
-                                        hasBase[d] = true;
-                                        baseAdded = true;
-                                    }
-                                } else if (b == 0 && inst.Op != MirOp.Phi) {
-                                    hasBase[d] = true;
-                                    baseAdded = true;
-                                }
-                            }
-                        }
-                    }
-                    while (baseAdded) {
-                        baseAdded = false;
-                        for (int i = 0; i < n; i = i + 1) {
-                            if (!inCycle[i] || hasBase[i] || defs[i] != 1) { continue; }
-                            int p = phiIdxOf[i];
-                            if (p >= 0) {
-                                int aStart = phiArgStart[p];
-                                int aLen = phiArgLen[p];
-                                for (int a = 1; a < aLen; a = a + 2) {
-                                    int inLoc = fn.ArgPool[aStart + a];
-                                    if (inLoc >= 0 && inLoc < n && hasBase[inLoc]) {
-                                        hasBase[i] = true;
-                                        baseAdded = true;
-                                        break;
-                                    }
-                                }
-                            } else {
-                                int src = copySrc[i];
-                                if (src >= 0 && src < n && (nonNull[src] || hasBase[src])) {
-                                    hasBase[i] = true;
-                                    baseAdded = true;
-                                }
-                            }
-                        }
-                        if (hasMultiDefCand) {
-                            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
-                                List<MirInst> bInsts = fn.Blocks[b].Insts;
-                                for (int k = 0; k < bInsts.Count; k = k + 1) {
-                                    MirInst inst = bInsts[k];
-                                    int d = inst.DstLocal;
-                                    if (d < 0 || d >= n || !inCycle[d] || hasBase[d] || defs[d] <= 1) { continue; }
-                                    if (inst.Op == MirOp.Copy || inst.Op == MirOp.Move) {
-                                        int s = inst.SrcA;
-                                        if (s >= 0 && s < n && (nonNull[s] || hasBase[s])) {
-                                            hasBase[d] = true;
-                                            baseAdded = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    for (int i = 0; i < n; i = i + 1) {
-                        if (inCycle[i] && hasBase[i]) {
-                            nonNull[i] = true;
-                            changed = true;
                         }
                     }
                 }
             }
         }
+        bool[] hasBase = new bool[n];
+        bool baseAdded = false;
+        if (phiDst != null) {
+            for (int p = 0; p < phiDst.Count; p = p + 1) {
+                int d = phiDst[p];
+                if (d < 0 || d >= n || !inCycle[d]) { continue; }
+                int aStart = phiArgStart[p];
+                int aLen = phiArgLen[p];
+                for (int a = 1; a < aLen; a = a + 2) {
+                    int inLoc = fn.ArgPool[aStart + a];
+                    if (inLoc >= 0 && inLoc < n && nonNull[inLoc]) {
+                        hasBase[d] = true;
+                        baseAdded = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (hasMultiDefCand) {
+            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                List<MirInst> bInsts = fn.Blocks[b].Insts;
+                for (int k = 0; k < bInsts.Count; k = k + 1) {
+                    MirInst inst = bInsts[k];
+                    int d = inst.DstLocal;
+                    if (d < 0 || d >= n || !inCycle[d] || hasBase[d]) { continue; }
+                    if (inst.Op == MirOp.Copy || inst.Op == MirOp.Move) {
+                        int s = inst.SrcA;
+                        if (s >= 0 && s < n && nonNull[s]) {
+                            hasBase[d] = true;
+                            baseAdded = true;
+                        }
+                    } else if (b == 0 && inst.Op != MirOp.Phi) {
+                        hasBase[d] = true;
+                        baseAdded = true;
+                    }
+                }
+            }
+        }
+        while (baseAdded) {
+            baseAdded = false;
+            for (int i = 0; i < n; i = i + 1) {
+                if (!inCycle[i] || hasBase[i] || defs[i] != 1) { continue; }
+                int p = phiIdxOf[i];
+                if (p >= 0) {
+                    int aStart = phiArgStart[p];
+                    int aLen = phiArgLen[p];
+                    for (int a = 1; a < aLen; a = a + 2) {
+                        int inLoc = fn.ArgPool[aStart + a];
+                        if (inLoc >= 0 && inLoc < n && hasBase[inLoc]) {
+                            hasBase[i] = true;
+                            baseAdded = true;
+                            break;
+                        }
+                    }
+                } else {
+                    int src = copySrc[i];
+                    if (src >= 0 && src < n && (nonNull[src] || hasBase[src])) {
+                        hasBase[i] = true;
+                        baseAdded = true;
+                    }
+                }
+            }
+            if (hasMultiDefCand) {
+                for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                    List<MirInst> bInsts = fn.Blocks[b].Insts;
+                    for (int k = 0; k < bInsts.Count; k = k + 1) {
+                        MirInst inst = bInsts[k];
+                        int d = inst.DstLocal;
+                        if (d < 0 || d >= n || !inCycle[d] || hasBase[d] || defs[d] <= 1) { continue; }
+                        if (inst.Op == MirOp.Copy || inst.Op == MirOp.Move) {
+                            int s = inst.SrcA;
+                            if (s >= 0 && s < n && (nonNull[s] || hasBase[s])) {
+                                hasBase[d] = true;
+                                baseAdded = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        bool changed = false;
+        for (int i = 0; i < n; i = i + 1) {
+            if (inCycle[i] && hasBase[i]) {
+                nonNull[i] = true;
+                changed = true;
+            }
+        }
+        return changed;
     }
 
     private bool NullGuardNeeded(MirFunc fn, int recv, bool[] nonNull) {
@@ -2156,7 +2177,7 @@ public partial class MirCodegen {
         this.MarkUnlikelyTrue(this.builder.BuildCondBr(isNull, nullBb, okBb));
 
         this.builder.PositionAtEnd(nullBb);
-        bool stripRecvName = this.opts != null && this.opts.Publish && !this.opts.EmitDebugInfo && !this.opts.RuntimeChecksExplicit;
+        bool stripRecvName = this.opts != null && !this.opts.EmitDebugInfo && !this.opts.RuntimeChecksExplicit && (this.opts.Publish || this.opts.HideDiagnostics);
         string rName = stripRecvName ? "" : this.NullGuardRecvName(recv);
         if (rName.Length == 0) {
             if (clsSym <= 0) {

@@ -119,6 +119,7 @@ stdlib/
 │   ├── OperatingSystem.zan          # OS 判定辅助
 │   ├── Random.zan                   # Random numbers (non-cryptographic)
 │   ├── RandomNumberGenerator.zan    # OS CSPRNG bytes
+│   ├── RuntimeGuard.zan             # 语言层 [Protected] 零明文内存保护、反调试与多时钟源反加速器
 │   ├── RuntimeInformation.zan       # 平台架构/OS 信息
 │   ├── Stopwatch.zan                # monotonic clock + elapsed timing (QPC / clock_gettime)
 │   ├── StringView.zan               # 零拷贝字符串切片视图
@@ -311,6 +312,39 @@ and game-side math in this repository is `double`-dominant).
 | `Noise.zan` | `double` class | Seeded, reproducible: `Value2D`/`Value3D`/`Perlin2D`/`Perlin3D`/`Fbm2D`/`Ridged2D`. Values stay in `[-1, 1]`. |
 | `RandomExt.zan` | `double` class | xorshift64\* PRNG: `NextDouble`/`NextRange`/`NextInt`/`NextBool`/`NextNormal`/`NextExponential`, plus `Pick<T>`/`WeightedPick<T>`/`Shuffle<T>`/`Shuffled<T>`. Same seed ⇒ same sequence. Not cryptographically safe (use `System.RandomNumberGenerator`). |
 | `Spline.zan` | `float` class | Catmull-Rom (`Evaluate`), cubic Bezier (`EvaluateBezier`), Hermite (`EvaluateHermite`), `ApproximateLength`, `Resample` (uniform arc length). Control points are `List<Vector3>`. |
+
+### 3.2c System.RuntimeGuard 与 `[Protected]`（内存防篡改与反加速器）
+
+`stdlib/System/RuntimeGuard.zan` 提供语言/运行时级防篡改基础设施，配合编译器脱糖阶段（`ProtectedDesugarer`）与 `--publish` / `--release` 默认保护工作：
+
+1. **`[Protected]` 字段特性（`System.ProtectedAttribute`）**：
+   - 标记在类或结构体的数值/布尔字段上（支持实例字段与 `static` 字段，含字段初始值；支持类型：`int`、`uint`、`long`、`ulong`、`float`、`double`、`short`、`ushort`、`byte`、`sbyte`、`bool`）。
+   - 编译器在 AST 阶段将该字段自动改写为 4 个 `long` 隐藏槽（主密文 `V`、按位取反校验 `C = ~V`、每写必换的 64 位 SplitMix64 动态密钥 `K`、独立派生掩码备份槽 `B`）以及同名属性读写器。堆/全局内存中永不出现明文数值；外部内存修改器改写任意一侧时，下次读取自动校验、以完好侧回滚并立即换钥重加密。
+   - 注意：脱糖后原字段变为属性，不能直接按 `ref`/`out` 传递；如需禁用脱糖进行 A/B 排查，可传 `--protect-fields=off` / `--no-protect-fields`。
+
+```csharp
+using System;
+
+class PlayerWallet {
+    [Protected] public long Gold = 1000;
+    [Protected] public int Ingot = 50;
+    [Protected] public double CritRate = 0.25;
+}
+```
+
+2. **`System.RuntimeGuard` 反加速器与反调试守卫**：
+   - 策略常量：`PolicyOff (0)`、`PolicyWarn (1)`、`PolicyThrottle (2)`、`PolicyExit (3)`。
+   - `--publish` / `--release` 默认启用 `--anti-tamper=throttle`，编译器会在 `Main()` 入口自动插入 `RuntimeGuard.Arm(policy)`（并默认启用 `--obfuscate-strings` 与 `--hide-diagnostics`）；也可通过 `--anti-tamper=off|warn|throttle|exit` 或 `--no-anti-tamper` 显式覆盖。
+   - 帧循环保护：游戏主循环将每帧时间间隔 `dt` 经 `RuntimeGuard.ClampDelta(dt)` 过滤；Windows 上直接读取内核只读页 `KUSER_SHARED_DATA.InterruptTime (0x7FFE0008)` 与 `QPC`、`GetTickCount64` 三源交叉校验（POSIX 上与 `time(0)` 核对），在用户态变速齿轮/加速器 Hook 时自动将 `dt` 折算回真实内核时间（`PolicyThrottle`）或直接退出（`PolicyExit`，退出码 73）。
+   - 公开方法：`Arm(int policy)`、`CheckSpeed()`、`ClampDelta(double dt)`、`Policy()`、`IsArmed()`、`TamperCount()`、`SpeedTamperCount()`、`IsTampered()`、`IsSpeedTampered()`、`IsDebuggerDetected()`、`LastTamper()`、`ResetStatsForTest()`。
+
+```csharp
+// 在游戏帧更新中过滤 dt 并提示异常
+dt = RuntimeGuard.ClampDelta(dt);
+if (RuntimeGuard.IsSpeedTampered()) {
+    ShowToast("检测到异常加速，已自动限速");
+}
+```
 
 ### 3.3 System.Collections.List<T>
 

@@ -179,6 +179,7 @@ description: Zan 游戏开发规范——Gui 美术风格一致性、帧循环�
 ## 商业化外壳与高能效游戏架构
 
 - **玩法封装遵循扁平直达与帧热路径零搬运**：按玩法系统用 `Type.Facet.zan` 同构分片；高频帧循环（`[FrameHot]`）直接读写紧凑定长数组/强类型结构体，技能冷却、无敌帧与连击窗口优先用“单调钟 + 绝对到期戳” $O(1)$ 判过期自愈（零后台定时器协程）；**严禁**在帧循环内引入单实现接口转发、进程内动态 `EventBus`、弱类型字典查表或 `Entity → DTO` 对象拷贝链。
+- **核心数值防篡改与反加速（语言层内置）**：金币、元宝、等级、经验、材料、血量等核心标量字段直接加 `[Protected]`（`using System;`），由编译器脱糖为 4 槽动态轮换密钥掩码 + 备份自动回滚（堆内存零明文）；游戏主循环将每帧 `dt` 经 `RuntimeGuard.ClampDelta(dt)` 过滤（Windows 直读 `KUSER_SHARED_DATA.InterruptTime` 三源反加速，必要时用 `RuntimeGuard.IsSpeedTampered()` 弹提示）；发布构建使用 `--publish`（或 `--release`）即默认开启字符串混淆、`--hide-diagnostics`、`--protect-fields=attr` 与 `--anti-tamper=throttle`（详见 `docs/STDLIB.md` §3.2c 与 `docs/ZANC_CLI.md` §2.2）。
 - **外壳用基座，不各写一遍**：`Game.Foundation` 的 `GameProfile`（纪录/计数/
   开关，落用户数据目录 `ZanGames/<游戏>/`，无头用 `InMemory()`）、`SfxPresets` +
   `SfxBank.AddPresets/AddSynth/Warm`（零音频文件的程序化音效）、

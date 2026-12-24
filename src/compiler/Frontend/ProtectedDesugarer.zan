@@ -1,0 +1,457 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Compiler.Base;
+
+namespace Zan.Compiler.Frontend;
+
+// Compile-time language-layer memory protection and anti-tamper desugarer:
+// 1. Rewrites [Protected] scalar fields (int/uint/long/ulong/float/double/short/ushort/byte/sbyte/bool)
+//    into zero-plaintext rotating-key masked backing slots (_zp_v_/_zp_c_/_zp_k_/_zp_b_) with a
+//    synthesized property matching the original visibility and name.
+// 2. When --anti-tamper is active (default in --publish), injects System.RuntimeGuard.Arm(policy)
+//    at the start of Main() to arm anti-speedhack (Windows KUSER_SHARED_DATA + QPC + GetTickCount64)
+//    and anti-debug checks without boilerplate in user code.
+public class ProtectedDesugarer {
+    public static void DesugarAll(
+        AstArena arena,
+        StringInterner interner,
+        DiagEngine diag,
+        TargetSpec target,
+        SourceMap sourceMap,
+        Parser parser,
+        List<int> unitRoots,
+        bool protectFields,
+        int antiTamperPolicy
+    ) {
+        if (arena == null || interner == null || unitRoots == null || unitRoots.Count == 0) {
+            return;
+        }
+
+        bool wantFields = protectFields && (
+            interner.Contains("Protected") ||
+            interner.Contains("ProtectedAttribute") ||
+            interner.Contains("System.Protected") ||
+            interner.Contains("System.ProtectedAttribute")
+        );
+        bool wantArm = antiTamperPolicy > 0;
+        if (!wantFields && !wantArm) {
+            return;
+        }
+
+        if (!ProtectedDesugarer.HasRuntimeGuardClass(arena, interner, unitRoots)) {
+            return;
+        }
+
+        int armStmtId = -1;
+        if (wantArm) {
+            armStmtId = ProtectedDesugarer.BuildArmStmt(arena, interner, diag, target, sourceMap, parser, antiTamperPolicy);
+        }
+
+        int initialUnits = unitRoots.Count;
+        for (int u = 0; u < initialUnits; u = u + 1) {
+            ProtectedDesugarer.RewriteNode(
+                arena, interner, diag, target, sourceMap, parser,
+                unitRoots[u], wantFields, armStmtId
+            );
+        }
+    }
+
+    private static bool HasRuntimeGuardClass(AstArena arena, StringInterner interner, List<int> unitRoots) {
+        if (!interner.Contains("RuntimeGuard")) {
+            return false;
+        }
+        for (int u = 0; u < unitRoots.Count; u = u + 1) {
+            if (ProtectedDesugarer.FindRuntimeGuardInNode(arena, interner, unitRoots[u], "")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool FindRuntimeGuardInNode(AstArena arena, StringInterner interner, int nodeId, string curNs) {
+        if (nodeId < 0) { return false; }
+        AstNode n = arena.GetNode(nodeId);
+        if (n.Kind == AstKind.ClassDecl && n.NameId > 0) {
+            if (curNs == "System" && interner.Get(n.NameId) == "RuntimeGuard") {
+                return true;
+            }
+            return false;
+        }
+        if (n.Kind == AstKind.Unit || n.Kind == AstKind.Namespace) {
+            string activeNs = curNs;
+            if (n.Kind == AstKind.Namespace && n.NameId > 0) {
+                string nsPart = interner.Get(n.NameId);
+                activeNs = curNs.Length > 0 ? (curNs + "." + nsPart) : nsPart;
+            }
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                int cid = arena.GetChild(nodeId, i);
+                AstNode cn = arena.GetNode(cid);
+                if (cn.Kind == AstKind.Namespace && cn.ListLen == 0 && cn.NameId > 0) {
+                    string nsPart = interner.Get(cn.NameId);
+                    activeNs = curNs.Length > 0 ? (curNs + "." + nsPart) : nsPart;
+                    continue;
+                }
+                if (ProtectedDesugarer.FindRuntimeGuardInNode(arena, interner, cid, activeNs)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static int BuildArmStmt(
+        AstArena arena,
+        StringInterner interner,
+        DiagEngine diag,
+        TargetSpec target,
+        SourceMap sourceMap,
+        Parser parser,
+        int policy
+    ) {
+        string src = "class ZanAntiTamperStub {\n    static void _Arm() {\n        System.RuntimeGuard.Arm(" +
+            Convert.ToString(policy) + ");\n    }\n}\n";
+        int fileId = sourceMap.AddFile("<anti_tamper:arm>", src);
+        Lexer lexer = new Lexer(fileId, src, interner, diag, target);
+        List<Token> tokens = lexer.Tokenize();
+        int genUnit = parser.ParseUnit(fileId, tokens);
+        AstNode uNode = arena.GetNode(genUnit);
+        if (uNode.ListLen <= 0) { return -1; }
+        AstNode stub = arena.GetNode(arena.GetChild(genUnit, 0));
+        if (stub.ListLen <= 0) { return -1; }
+        AstNode mNode = arena.GetNode(arena.GetChild(arena.GetChild(genUnit, 0), 0));
+        if (mNode.B < 0) { return -1; }
+        AstNode blk = arena.GetNode(mNode.B);
+        if (blk.Kind != AstKind.Block || blk.ListLen <= 0) { return -1; }
+        return arena.GetChild(mNode.B, 0);
+    }
+
+    private static void RewriteNode(
+        AstArena arena,
+        StringInterner interner,
+        DiagEngine diag,
+        TargetSpec target,
+        SourceMap sourceMap,
+        Parser parser,
+        int nodeId,
+        bool wantFields,
+        int armStmtId
+    ) {
+        if (nodeId < 0) { return; }
+        AstNode n = arena.GetNode(nodeId);
+        if (n.Kind == AstKind.Unit || n.Kind == AstKind.Namespace) {
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                ProtectedDesugarer.RewriteNode(
+                    arena, interner, diag, target, sourceMap, parser,
+                    arena.GetChild(nodeId, i), wantFields, armStmtId
+                );
+            }
+            return;
+        }
+        if (n.Kind != AstKind.ClassDecl) {
+            return;
+        }
+
+        string clsName = n.NameId > 0 ? interner.Get(n.NameId) : "AnonClass";
+        if (clsName == "RuntimeGuard" || clsName == "ProtectedAttribute") {
+            return;
+        }
+
+        bool changed = false;
+        List<int> newMembers = new List<int>();
+        List<int> initPatchIds = new List<int>();
+        List<string> initHelperNames = new List<string>();
+        StringBuilder stubSb = new StringBuilder();
+        bool hasStub = false;
+
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int memId = arena.GetChild(nodeId, i);
+            AstNode mem = arena.GetNode(memId);
+
+            if (mem.Kind == AstKind.ClassDecl) {
+                ProtectedDesugarer.RewriteNode(
+                    arena, interner, diag, target, sourceMap, parser,
+                    memId, wantFields, armStmtId
+                );
+                newMembers.Add(memId);
+                continue;
+            }
+
+            if (armStmtId >= 0 && mem.Kind == AstKind.MethodDecl && mem.NameId > 0 &&
+                (mem.Flags & AstFlags.Static()) != 0 && interner.Get(mem.NameId) == "Main" &&
+                mem.B >= 0) {
+                AstNode body = arena.GetNode(mem.B);
+                if (body.Kind == AstKind.Block) {
+                    List<int> stmts = new List<int>();
+                    stmts.Add(armStmtId);
+                    for (int s = 0; s < body.ListLen; s = s + 1) {
+                        stmts.Add(arena.GetChild(mem.B, s));
+                    }
+                    ChildSlice bSlice = arena.AddChildList(stmts);
+                    body.ListStart = bSlice.Start;
+                    body.ListLen = bSlice.Length;
+                    arena.SetNode(mem.B, body);
+                }
+                newMembers.Add(memId);
+                continue;
+            }
+
+            if (wantFields && mem.Kind == AstKind.FieldDecl && mem.NameId > 0 &&
+                (mem.Flags & (AstFlags.Const() | AstFlags.Readonly())) == 0 &&
+                ProtectedDesugarer.HasProtectedAttr(arena, interner, mem.C)) {
+                string primKind = ProtectedDesugarer.ResolveSupportedType(arena, interner, mem.A);
+                if (primKind.Length > 0) {
+                    string fName = interner.Get(mem.NameId);
+                    bool isStatic = (mem.Flags & AstFlags.Static()) != 0;
+                    string vis = ProtectedDesugarer.VisibilityPrefix(mem.Flags);
+                    string owner = isStatic ? clsName : "this";
+                    string saltExpr = ProtectedDesugarer.ComputeSaltExpr(clsName, fName);
+                    string tag = clsName + "." + fName;
+                    bool hasInit = mem.B >= 0;
+
+                    if (!hasStub) {
+                        stubSb.Append("class ZanProtectedStub {\n");
+                        hasStub = true;
+                    }
+                    ProtectedDesugarer.EmitProtectedMembers(
+                        stubSb, vis, isStatic, primKind, fName, owner, saltExpr, tag, hasInit
+                    );
+                    if (hasInit) {
+                        initHelperNames.Add("_zp_init_" + fName);
+                        initPatchIds.Add(mem.B);
+                    }
+                    changed = true;
+                    continue;
+                }
+            }
+
+            newMembers.Add(memId);
+        }
+
+        if (!changed || !hasStub) {
+            return;
+        }
+
+        stubSb.Append("}\n");
+        string src = stubSb.ToString();
+        int fileId = sourceMap.AddFile("<protected:" + clsName + ">", src);
+        Lexer lexer = new Lexer(fileId, src, interner, diag, target);
+        List<Token> tokens = lexer.Tokenize();
+        int genUnit = parser.ParseUnit(fileId, tokens);
+
+        AstNode uNode = arena.GetNode(genUnit);
+        if (uNode.ListLen > 0) {
+            int stubId = arena.GetChild(genUnit, 0);
+            AstNode stub = arena.GetNode(stubId);
+            for (int i = 0; i < stub.ListLen; i = i + 1) {
+                int genMemId = arena.GetChild(stubId, i);
+                if (initPatchIds.Count > 0) {
+                    AstNode gm = arena.GetNode(genMemId);
+                    if (gm.Kind == AstKind.MethodDecl && gm.NameId > 0 && gm.B >= 0) {
+                        string gmName = interner.Get(gm.NameId);
+                        for (int p = 0; p < initHelperNames.Count; p = p + 1) {
+                            if (gmName == initHelperNames[p]) {
+                                ProtectedDesugarer.PatchInitReturn(arena, gm.B, initPatchIds[p]);
+                                break;
+                            }
+                        }
+                    }
+                }
+                newMembers.Add(genMemId);
+            }
+        }
+
+        ChildSlice slice = arena.AddChildList(newMembers);
+        n.ListStart = slice.Start;
+        n.ListLen = slice.Length;
+        arena.SetNode(nodeId, n);
+    }
+
+    private static void PatchInitReturn(AstArena arena, int blockId, int origInitExprId) {
+        AstNode blk = arena.GetNode(blockId);
+        if (blk.Kind != AstKind.Block || blk.ListLen <= 0) { return; }
+        int retId = arena.GetChild(blockId, 0);
+        AstNode ret = arena.GetNode(retId);
+        if (ret.Kind == AstKind.ReturnStmt) {
+            ret.A = origInitExprId;
+            arena.SetNode(retId, ret);
+        }
+    }
+
+    private static void EmitProtectedMembers(
+        StringBuilder sb,
+        string vis,
+        bool isStatic,
+        string primKind,
+        string fName,
+        string owner,
+        string saltExpr,
+        string tag,
+        bool hasInit
+    ) {
+        string st = isStatic ? "static " : "";
+        string defLit = ProtectedDesugarer.DefaultLiteral(primKind);
+        string vField = "_zp_v_" + fName;
+        string cField = "_zp_c_" + fName;
+        string kField = "_zp_k_" + fName;
+        string bField = "_zp_b_" + fName;
+
+        sb.Append("    private "); sb.Append(st); sb.Append("long "); sb.Append(vField); sb.Append(";\n");
+        sb.Append("    private "); sb.Append(st); sb.Append("long "); sb.Append(cField); sb.Append(";\n");
+        sb.Append("    private "); sb.Append(st); sb.Append("long "); sb.Append(kField); sb.Append(";\n");
+        sb.Append("    private "); sb.Append(st); sb.Append("long "); sb.Append(bField); sb.Append(";\n");
+
+        if (hasInit) {
+            sb.Append("    private "); sb.Append(st); sb.Append(primKind);
+            sb.Append(" _zp_init_"); sb.Append(fName); sb.Append("() {\n");
+            sb.Append("        return "); sb.Append(defLit); sb.Append(";\n");
+            sb.Append("    }\n");
+        }
+
+        sb.Append("    "); sb.Append(vis); sb.Append(" "); sb.Append(st);
+        sb.Append(primKind); sb.Append(" "); sb.Append(fName); sb.Append(" {\n");
+
+        // Getter
+        sb.Append("        get {\n");
+        sb.Append("            if ("); sb.Append(owner); sb.Append("."); sb.Append(kField);
+        sb.Append(" == 0L && "); sb.Append(owner); sb.Append("."); sb.Append(vField);
+        sb.Append(" == 0L && "); sb.Append(owner); sb.Append("."); sb.Append(cField);
+        sb.Append(" == 0L) {\n");
+        if (hasInit) {
+            sb.Append("                "); sb.Append(primKind); sb.Append(" _zp_iv = ");
+            sb.Append(owner); sb.Append("._zp_init_"); sb.Append(fName); sb.Append("();\n");
+            sb.Append("                "); sb.Append(owner); sb.Append("."); sb.Append(fName);
+            sb.Append(" = _zp_iv;\n");
+            sb.Append("                return _zp_iv;\n");
+        } else {
+            sb.Append("                return "); sb.Append(defLit); sb.Append(";\n");
+        }
+        sb.Append("            }\n");
+        sb.Append("            long _zp_raw = System.RuntimeGuard.DecodeBits(ref ");
+        sb.Append(owner); sb.Append("."); sb.Append(vField); sb.Append(", ref ");
+        sb.Append(owner); sb.Append("."); sb.Append(cField); sb.Append(", ref ");
+        sb.Append(owner); sb.Append("."); sb.Append(kField); sb.Append(", ref ");
+        sb.Append(owner); sb.Append("."); sb.Append(bField); sb.Append(", ");
+        sb.Append(saltExpr); sb.Append(", \""); sb.Append(tag); sb.Append("\");\n");
+        sb.Append("            return ");
+        ProtectedDesugarer.AppendDecodeReturn(sb, primKind, "_zp_raw");
+        sb.Append(";\n");
+        sb.Append("        }\n");
+
+        // Setter
+        sb.Append("        set {\n");
+        sb.Append("            long _zp_raw = ");
+        ProtectedDesugarer.AppendEncodeExpr(sb, primKind, "value");
+        sb.Append(";\n");
+        sb.Append("            System.RuntimeGuard.EncodeBits(_zp_raw, ref ");
+        sb.Append(owner); sb.Append("."); sb.Append(vField); sb.Append(", ref ");
+        sb.Append(owner); sb.Append("."); sb.Append(cField); sb.Append(", ref ");
+        sb.Append(owner); sb.Append("."); sb.Append(kField); sb.Append(", ref ");
+        sb.Append(owner); sb.Append("."); sb.Append(bField); sb.Append(", ");
+        sb.Append(saltExpr); sb.Append(");\n");
+        sb.Append("        }\n");
+        sb.Append("    }\n");
+    }
+
+    private static void AppendEncodeExpr(StringBuilder sb, string primKind, string valExpr) {
+        if (primKind == "double") {
+            sb.Append("System.RuntimeGuard.DoubleToBits("); sb.Append(valExpr); sb.Append(")");
+        } else if (primKind == "float") {
+            sb.Append("(long)System.RuntimeGuard.FloatToBits("); sb.Append(valExpr); sb.Append(")");
+        } else if (primKind == "long") {
+            sb.Append(valExpr);
+        } else if (primKind == "ulong") {
+            sb.Append("unchecked((long)"); sb.Append(valExpr); sb.Append(")");
+        } else if (primKind == "bool") {
+            sb.Append("("); sb.Append(valExpr); sb.Append(" ? 1L : 0L)");
+        } else {
+            sb.Append("(long)"); sb.Append(valExpr);
+        }
+    }
+
+    private static void AppendDecodeReturn(StringBuilder sb, string primKind, string rawExpr) {
+        if (primKind == "double") {
+            sb.Append("System.RuntimeGuard.BitsToDouble("); sb.Append(rawExpr); sb.Append(")");
+        } else if (primKind == "float") {
+            sb.Append("System.RuntimeGuard.BitsToFloat((int)"); sb.Append(rawExpr); sb.Append(")");
+        } else if (primKind == "long") {
+            sb.Append(rawExpr);
+        } else if (primKind == "ulong") {
+            sb.Append("unchecked((ulong)"); sb.Append(rawExpr); sb.Append(")");
+        } else if (primKind == "bool") {
+            sb.Append("("); sb.Append(rawExpr); sb.Append(" != 0L)");
+        } else {
+            sb.Append("("); sb.Append(primKind); sb.Append(")"); sb.Append(rawExpr);
+        }
+    }
+
+    private static string DefaultLiteral(string primKind) {
+        if (primKind == "double") { return "0.0"; }
+        if (primKind == "float") { return "0.0f"; }
+        if (primKind == "long") { return "0L"; }
+        if (primKind == "ulong") { return "0UL"; }
+        if (primKind == "uint") { return "0U"; }
+        if (primKind == "bool") { return "false"; }
+        if (primKind == "short") { return "(short)0"; }
+        if (primKind == "ushort") { return "(ushort)0"; }
+        if (primKind == "byte") { return "(byte)0"; }
+        if (primKind == "sbyte") { return "(sbyte)0"; }
+        return "0";
+    }
+
+    private static string ResolveSupportedType(AstArena arena, StringInterner interner, int typeNodeId) {
+        if (typeNodeId < 0) { return ""; }
+        AstNode tn = arena.GetNode(typeNodeId);
+        if (tn.Kind != AstKind.TypeNamed || tn.NameId <= 0) { return ""; }
+        string nm = interner.Get(tn.NameId);
+        if (nm == "int" || nm == "Int32" || nm == "System.Int32") { return "int"; }
+        if (nm == "uint" || nm == "UInt32" || nm == "System.UInt32") { return "uint"; }
+        if (nm == "long" || nm == "Int64" || nm == "System.Int64") { return "long"; }
+        if (nm == "ulong" || nm == "UInt64" || nm == "System.UInt64") { return "ulong"; }
+        if (nm == "float" || nm == "Single" || nm == "System.Single") { return "float"; }
+        if (nm == "double" || nm == "Double" || nm == "System.Double") { return "double"; }
+        if (nm == "short" || nm == "Int16" || nm == "System.Int16") { return "short"; }
+        if (nm == "ushort" || nm == "UInt16" || nm == "System.UInt16") { return "ushort"; }
+        if (nm == "byte" || nm == "Byte" || nm == "System.Byte") { return "byte"; }
+        if (nm == "sbyte" || nm == "SByte" || nm == "System.SByte") { return "sbyte"; }
+        if (nm == "bool" || nm == "Boolean" || nm == "System.Boolean") { return "bool"; }
+        return "";
+    }
+
+    private static string VisibilityPrefix(int flags) {
+        if ((flags & AstFlags.Public()) != 0) { return "public"; }
+        if ((flags & AstFlags.Protected()) != 0) { return "protected"; }
+        if ((flags & AstFlags.Internal()) != 0) { return "internal"; }
+        return "private";
+    }
+
+    private static string ComputeSaltExpr(string clsName, string fName) {
+        ulong h = 14695981039346656037UL;
+        for (int i = 0; i < clsName.Length; i = i + 1) {
+            h = (h ^ (ulong)(clsName[i] & 255)) * 1099511628211UL;
+        }
+        h = (h ^ 46UL) * 1099511628211UL;
+        for (int i = 0; i < fName.Length; i = i + 1) {
+            h = (h ^ (ulong)(fName[i] & 255)) * 1099511628211UL;
+        }
+        if (h == 0UL) { h = 0x5A414E50524F5431UL; }
+        return "unchecked((long)" + Convert.ToString(h) + "UL)";
+    }
+
+    private static bool HasProtectedAttr(AstArena arena, StringInterner interner, int attrListId) {
+        if (attrListId < 0) { return false; }
+        AstNode list = arena.GetNode(attrListId);
+        if (list.Kind != AstKind.NodeList) { return false; }
+        for (int i = 0; i < list.ListLen; i = i + 1) {
+            AstNode an = arena.GetNode(arena.GetChild(attrListId, i));
+            if (an.Kind == AstKind.AttrNode && an.NameId > 0) {
+                string name = interner.Get(an.NameId);
+                if (name == "Protected" || name == "ProtectedAttribute" ||
+                    name == "System.Protected" || name == "System.ProtectedAttribute") {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+}

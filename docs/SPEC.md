@@ -838,7 +838,7 @@ zanc main.zan --auto-stdlib -o lib.dll --emit-lib # shared library
 常用选项（完整见 `zanc --help`）：
 
 - `-o <output>` — 输出文件
-- `--publish` — 发布构建（`-Os`、剥离调试信息、链接原生驱动）
+- `--publish` — 发布构建（`-Os`、剥离调试信息、链接原生驱动，默认开启字符串混淆 `--obfuscate-strings`、隐藏诊断 `--hide-diagnostics`、`[Protected]` 零明文内存保护 `--protect-fields=attr` 与反篡改守卫 `--anti-tamper=throttle`，均可用 `--no-*` / `=off` 关闭）
 - `--link-mode shared|static` — 驱动链接方式
 - `--target <name>` — 交叉编译（`--list-targets` 列出）
 - `-O0..-O3/-Os/-Oz` — 优化级别

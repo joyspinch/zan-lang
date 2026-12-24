@@ -458,12 +458,13 @@ GUI 或常驻进程用 `--no-run` 只做编译诊断，或用 `--timeout` 给出
 ### 2.2 发布（Publish）
 | 参数 | 取值 / 默认 | 说明 |
 |---|---|---|
-| `--publish` | 关 | 发布档（开箱即用）：默认 `-Os`（分级 `minsize`：冷路径/析构/反射/守卫/初始化与大型函数打 `minsize`，紧凑热循环保留 `optsize`；非导出内部函数打 `unnamed_addr` 激活 `mergefunc` 零跳板折叠与链接器 `--icf=safe`；List 槽宽外提照常开启；需极致吞吐可显式 `-O2`/`-O3`，极致体积可 `-Oz`）+ 后端 codegen `-O3`、整模块优化（优化前分片默认关闭，`ZAN_SHARD=1` 显式开启并启用 shard 模块优化）、闭世界去虚化/nothrow 折叠、链接期 strip（同 `--strip-symbols`）；`--check-leaks`/`--arc-guard` 默认关（显式传入仍生效）；**over-release 网默认开**（未显式给 `--arc-guard`/`--no-arc-guard` 时）；**图标默认嵌入（与调试构建一致，`--no-icon` 可关）**；**默认启用 `--strict-null`、`--strict-sendable`、`--strict-parse`、`--strict-bounds`、`--strict-arithmetic`、`--strict-string-throws`、`--strict-throws` 和 `--strict-tasks`**（可分别用 `--no-strict-null`、`--no-strict-sendable`、`--no-strict-parse`、`--no-strict-bounds`、`--no-strict-arithmetic`、`--no-strict-string-throws`、`--no-strict-throws`、`--no-strict-tasks` 关闭） |
+| `--publish` | 关 | 发布档（开箱即用）：默认 `-Os`（分级 `minsize`：冷路径/析构/反射/守卫/初始化与大型函数打 `minsize`，紧凑热循环保留 `optsize`；非导出内部函数打 `unnamed_addr` 激活 `mergefunc` 零跳板折叠与链接器 `--icf=safe`；List 槽宽外提照常开启；需极致吞吐可显式 `-O2`/`-O3`，极致体积可 `-Oz`）+ 后端 codegen `-O3`、整模块优化（优化前分片默认关闭，`ZAN_SHARD=1` 显式开启并启用 shard 模块优化）、闭世界去虚化/nothrow 折叠、链接期 strip（同 `--strip-symbols`）；`--check-leaks`/`--arc-guard` 默认关（显式传入仍生效）；**over-release 网默认开**（未显式给 `--arc-guard`/`--no-arc-guard` 时）；**图标默认嵌入（与调试构建一致，`--no-icon` 可关）**；**默认启用防逆向与防篡改保护**（`--obfuscate-strings`、`--hide-diagnostics`、`--protect-fields=attr`、`--anti-tamper=throttle`，均可用对应 `--no-*` / `=off` 显式关闭）；**默认启用 `--strict-null`、`--strict-sendable`、`--strict-parse`、`--strict-bounds`、`--strict-arithmetic`、`--strict-string-throws`、`--strict-throws` 和 `--strict-tasks`**（可分别用 `--no-strict-*` 关闭） |
 | `--strip-symbols` | 关 | 链接期 `-s` + ICF + 链接优化；`--publish` 已隐含；单独使用时只加 strip、不改优化档 |
 | `--link-mode <shared\|static>` | shared | 发布时原生驱动链接方式：shared 拷驱动到 exe 旁，static 链进 exe |
-| `--obfuscate-strings` | 关 | XOR 混淆用户字符串字面量（非 `-g` 时顺带裁剪 stdlib 函数体）；CLI 优先于环境变量 `ZAN_OBF=1`（内部/未稳定） |
-| `--no-obfuscate-strings` | — | 强制关闭；与 `--obfuscate-strings` 同现时后写的生效；环境变量 `ZAN_NO_OBF=1` 同效（内部/未稳定） |
-| `--hide-diagnostics` | 关 | 运行时守卫报告里的 `file:line:col` 换成 `#站点号`（编译期诊断不变）（内部/未稳定） |
+| `--obfuscate-strings` / `--no-obfuscate-strings` | `--publish`/`--release` 默认开，其余关 | XOR 混淆用户字符串字面量（发布构建默认防 `strings` 扒取明文）；CLI 优先于环境变量 `ZAN_OBF=1` / `ZAN_NO_OBF=1`，同现时后写的生效 |
+| `--hide-diagnostics` / `--no-hide-diagnostics` | `--publish`/`--release` 默认开，其余关 | 剥离运行时守卫中的源码位置与接收者变量名，防止泄露源码路径与符号线索（编译期诊断不变）；`--no-hide-diagnostics` 可在发布档显式保留 |
+| `--protect-fields[=off\|attr]` / `--no-protect-fields` | 默认 `attr`（`--publish`/`--release` 开） | 启用 `[Protected]` 标量字段编译器零明文内存保护（AST 脱糖为 4 槽 SplitMix64 动态轮换密钥掩码 + 取反校验 + 独立备份槽自动回滚）；传 `--protect-fields=off` 或 `--no-protect-fields` 可关闭脱糖回退为普通字段 |
+| `--anti-tamper[=off\|warn\|throttle\|exit]` / `--no-anti-tamper` | `--publish`/`--release` 默认 `throttle`，其余 `off` | 在 `Main()` 入口自动注入 `System.RuntimeGuard.Arm(policy)`，启用反调试（`Debugger.DenyAttach`）与多时钟源反加速器（Windows 直读内核 `KUSER_SHARED_DATA.InterruptTime` + QPC + `GetTickCount64`）：`warn` 打印告警，`throttle` 自动折算加速帧间隔并静默回滚被改字段，`exit` 检测到篡改/调试器立即退出（退出码 73） |
 | `--emit-site-map <f>` | — | 落盘 `#站点号 -> file:line:col` 映射，配合 `--hide-diagnostics` 还原位置（内部/未稳定） |
 
 ### 2.3 调试（Debug）
@@ -779,7 +780,7 @@ private async void Save() {
 | `ZANC_TRACE` | 编译器内部跟踪 |
 | `ZAN_TRACE_SYNC` | 打印哪些外部符号把同步/协程运行时拉进来（排查"为什么带上了 co 调度器"） |
 | `ZAN_WARN_NARROW` | 收窄转换告警（默认静默） |
-| `ZAN_OBF` / `ZAN_NO_OBF` | `=1` 时默认开/关字符串混淆；CLI `--obfuscate-strings`/`--no-obfuscate-strings` 优先 |
+| `ZAN_OBF` / `ZAN_NO_OBF` | `=1` 时默认开/关字符串混淆（`--publish`/`--release` 默认开启，可用 `ZAN_NO_OBF=1` 或 `--no-obfuscate-strings` 关闭）；CLI `--obfuscate-strings`/`--no-obfuscate-strings` 优先 |
 | `ZAN_RT_HARD` | 非空且非 `0`：守卫失败硬退出；`=0`：强制软模式（可覆盖 `--strict-runtime`） |
 | `JAVA_HOME` | --emit-apk 签名用 JDK |
 | `ZAN_ANDROID_SIGNING_KEY` | zanc2 `--emit-apk` 原生 v2 签名的 P-256 调试私钥路径（PEM `EC PRIVATE KEY`，不存在则生成；缺省 `~/.zan/zanc2-debug-p256.pem`） |
@@ -948,9 +949,13 @@ python3 scripts/zanc2_diff_gate.py --zanc build/zanc.exe --zanc2 build/zanc2.exe
 | 参数 | 取值 / 默认 | 说明 |
 |---|---|---|
 | `-O0` \| `-O1` \| `-O2` \| `-O3` \| `-Os` \| `-Oz` | `-O2` | 优化级别（`--publish` 下默认 `-Os` + `--fast-alloc` + `-s` 剥离，`-g` 时强制 `-O0`）。`-O1`..`-O3`/`-Os`/`-Oz` 在 LLVM 管线前置 `globaldce`（`globaldce,default<O*>`），`-Os`/`-Oz` 额外运行 `global-merge-func,mergefunc,constmerge` 折叠近似/同构函数与只读常量，并为冷/错误/慢路径函数附加 `optsize`+`minsize`（`-Oz` 将 `minsize` 扩展到全模块非入口函数） |
-| `--publish` | 关 | 发布构建，默认 `-Os` + `--fast-alloc`（平衡体积、堆性能与默认运行期守卫），启用链接期死代码裁剪，并默认将纯 Zan 运行时编入符合下述条件的可执行文件；需交还 CRT 分配器或压极限 15KB 时可用 `--no-fast-alloc` |
-| `--release` | 关 | 高性能发布构建，沿用同一闭世界发布裁剪与源码运行时链路，默认 `-O2` + `--fast-alloc`（追求吞吐）。处理该旗标时关闭调试信息，后续的 `-g` 可重新开启 |
+| `--publish` | 关 | 发布构建，默认 `-Os` + `--fast-alloc` + `-s` 剥离，启用闭世界死代码裁剪与源码运行时，并默认启用防逆向/防篡改保护（`--obfuscate-strings`、`--hide-diagnostics`、`--protect-fields=attr`、`--anti-tamper=throttle`，均支持 `--no-*`/`=off` 关闭）；需交还 CRT 分配器或压极限 15KB 时可用 `--no-fast-alloc` |
+| `--release` | 关 | 高性能发布构建，沿用同一闭世界发布裁剪、源码运行时与默认发布保护（`--obfuscate-strings`、`--hide-diagnostics`、`--protect-fields=attr`、`--anti-tamper=throttle`），默认 `-O2` + `--fast-alloc`（追求吞吐）。处理该旗标时关闭调试信息，后续的 `-g` 可重新开启 |
 | `--strip`, `--strip-symbols` | 关 | 剥离链接产物调试符号 |
+| `--obfuscate-strings` / `--no-obfuscate-strings` | `--publish`/`--release` 开，其余关 | XOR 混淆用户字符串字面量，防发布产物被 `strings` 提取明文（受 `ZAN_OBF`/`ZAN_NO_OBF` 回退控制，CLI 优先） |
+| `--hide-diagnostics` / `--no-hide-diagnostics` | `--publish`/`--release` 开，其余关 | 隐藏运行时空守卫/异常诊断中的源码位置与接收者变量名 |
+| `--protect-fields[=off\|attr]` / `--no-protect-fields` | 默认 `attr` | 控制 `[Protected]` 字段零明文 4 槽加密脱糖（`off` 或 `--no-protect-fields` 回退为普通字段） |
+| `--anti-tamper[=off\|warn\|throttle\|exit]` / `--no-anti-tamper` | `--publish`/`--release` 默认 `throttle`，其余 `off` | 在 `Main()` 入口自动注入 `System.RuntimeGuard.Arm(policy)`，启用反调试与多时钟源反加速器 |
 | `-g`, `--debug` | 关 | 通过 LLVM DIBuilder 发射 DWARF / CodeView 调试信息。启用调试信息且未显式指定优化级别时使用 `-O0` |
 | `-D <SYM>`, `--define <SYM>` | 可重复 | 定义预处理器条件编译符号（支持 `-DFOO` / `-D FOO` / `--define FOO`） |
 | `--embed <path[=alias]>` | 可重复 | 将文件或目录内嵌进可执行文件 |
