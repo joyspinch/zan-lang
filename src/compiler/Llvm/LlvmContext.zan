@@ -5,7 +5,11 @@ namespace Zan.Compiler.Llvm;
 
 // Strongly-typed wrapper over LLVMContextRef with cached singleton primitive types & zero constants.
 public class LlvmContext : IDisposable {
+    private const int InitialStrCap = 256;
+
     private nint handle;
+    private nint strBuf;
+    private int strCap;
     private Dictionary<string, uint> mdKindCache;
 
     // Context-lifetime immutable LLVMTypeRef singletons (eliminates repeated FFI trampolines).
@@ -29,6 +33,11 @@ public class LlvmContext : IDisposable {
 
     private LlvmContext(nint rawHandle) {
         this.handle = rawHandle;
+        this.strBuf = NativeMemory.Alloc(InitialStrCap);
+        this.strCap = this.strBuf != 0 ? InitialStrCap : 0;
+        if (this.strBuf != 0) {
+            Marshal.WriteByte(this.strBuf, (byte)0);
+        }
         this.mdKindCache = new Dictionary<string, uint>();
         this.voidTy = LlvmLib.FnVoidTypeInContext != 0
             ? NativeMemory.Invoke<nint>(LlvmLib.FnVoidTypeInContext, rawHandle) : 0;
@@ -100,6 +109,42 @@ public class LlvmContext : IDisposable {
             NativeMemory.InvokeVoid(LlvmLib.FnContextDispose, this.handle);
             this.handle = 0;
         }
+        if (this.strBuf != 0) {
+            NativeMemory.Free(this.strBuf);
+            this.strBuf = 0;
+            this.strCap = 0;
+        }
+    }
+
+    private nint TempCStr(string s) {
+        int len = s == null ? 0 : s.Length;
+        long needed = (long)len + 1L;
+        if (needed > (long)int.MaxValue) {
+            throw new Exception("LlvmContext.TempCStr: string too long");
+        }
+        if (this.strBuf == 0 || needed > (long)this.strCap) {
+            long newCap = this.strCap > 0 ? (long)this.strCap : (long)InitialStrCap;
+            while (newCap < needed) {
+                newCap = newCap * 2L;
+            }
+            if (newCap > (long)int.MaxValue) {
+                newCap = (long)int.MaxValue;
+            }
+            int allocCap = (int)newCap;
+            nint grown = this.strBuf == 0
+                ? NativeMemory.Alloc(allocCap)
+                : NativeMemory.Realloc(this.strBuf, allocCap);
+            if (grown == 0) {
+                throw new Exception("LlvmContext.TempCStr: out of memory");
+            }
+            this.strBuf = grown;
+            this.strCap = allocCap;
+        }
+        if (len > 0) {
+            NativeMemory.PutString(this.strBuf, 0, s, len);
+        }
+        Marshal.WriteByte(this.strBuf, len, (byte)0);
+        return this.strBuf;
     }
 
     // ---- Primitive & Derived Types ----
@@ -206,12 +251,7 @@ public class LlvmContext : IDisposable {
     }
 
     public nint NamedStructType(string name) {
-        nint namePtr = LlvmLib.AllocCString(name);
-        try {
-            return NativeMemory.Invoke<nint>(LlvmLib.FnStructCreateNamed, this.handle, namePtr);
-        } finally {
-            LlvmLib.FreeCString(namePtr);
-        }
+        return NativeMemory.Invoke<nint>(LlvmLib.FnStructCreateNamed, this.handle, this.TempCStr(name));
     }
 
 
@@ -297,51 +337,41 @@ public class LlvmContext : IDisposable {
 
     public nint ConstString(string s, bool dontNullTerminate) {
         string text = s == null ? "" : s;
-        nint buf = LlvmLib.AllocCString(text);
-        try {
-            if (LlvmLib.FnConstStringInContext2 != 0) {
-                return NativeMemory.Invoke<nint>(
-                    LlvmLib.FnConstStringInContext2,
-                    this.handle,
-                    buf,
-                    (nint)text.Length,
-                    dontNullTerminate ? 1 : 0);
-            }
+        nint buf = this.TempCStr(text);
+        if (LlvmLib.FnConstStringInContext2 != 0) {
             return NativeMemory.Invoke<nint>(
-                LlvmLib.FnConstStringInContext,
+                LlvmLib.FnConstStringInContext2,
                 this.handle,
                 buf,
-                (uint)text.Length,
+                (nint)text.Length,
                 dontNullTerminate ? 1 : 0);
-        } finally {
-            LlvmLib.FreeCString(buf);
         }
+        return NativeMemory.Invoke<nint>(
+            LlvmLib.FnConstStringInContext,
+            this.handle,
+            buf,
+            (uint)text.Length,
+            dontNullTerminate ? 1 : 0);
     }
 
     /// <summary>Creates a binary constant i8 array from raw bytes (preserving embedded NUL bytes).</summary>
     public nint ConstBytes(byte[] data, bool dontNullTerminate) {
         int len = data != null ? data.Length : 0;
-        nint ptr = len > 0 ? (nint)data : LlvmLib.AllocCString("");
-        try {
-            if (LlvmLib.FnConstStringInContext2 != 0) {
-                return NativeMemory.Invoke<nint>(
-                    LlvmLib.FnConstStringInContext2,
-                    this.handle,
-                    ptr,
-                    (nint)len,
-                    dontNullTerminate ? 1 : 0);
-            }
+        nint ptr = len > 0 ? (nint)data : this.TempCStr("");
+        if (LlvmLib.FnConstStringInContext2 != 0) {
             return NativeMemory.Invoke<nint>(
-                LlvmLib.FnConstStringInContext,
+                LlvmLib.FnConstStringInContext2,
                 this.handle,
                 ptr,
-                (uint)len,
+                (nint)len,
                 dontNullTerminate ? 1 : 0);
-        } finally {
-            if (len == 0) {
-                LlvmLib.FreeCString(ptr);
-            }
         }
+        return NativeMemory.Invoke<nint>(
+            LlvmLib.FnConstStringInContext,
+            this.handle,
+            ptr,
+            (uint)len,
+            dontNullTerminate ? 1 : 0);
     }
 
     public nint ConstStruct(nint[] vals, bool packed) {
@@ -405,14 +435,9 @@ public class LlvmContext : IDisposable {
         if (this.mdKindCache.TryGetValue(name, out cached)) {
             return cached;
         }
-        nint buf = LlvmLib.AllocCString(name);
-        try {
-            uint id = NativeMemory.Invoke<uint>(LlvmLib.FnGetMDKindIDInContext, this.handle, buf, (uint)name.Length);
-            this.mdKindCache[name] = id;
-            return id;
-        } finally {
-            LlvmLib.FreeCString(buf);
-        }
+        uint id = NativeMemory.Invoke<uint>(LlvmLib.FnGetMDKindIDInContext, this.handle, this.TempCStr(name), (uint)name.Length);
+        this.mdKindCache[name] = id;
+        return id;
     }
 
     /// <summary>Creates an LLVMMetadataRef string node in this context.</summary>
@@ -421,12 +446,7 @@ public class LlvmContext : IDisposable {
             return 0;
         }
         string s = text != null ? text : "";
-        nint buf = LlvmLib.AllocCString(s);
-        try {
-            return NativeMemory.Invoke<nint>(LlvmLib.FnMDStringInContext2, this.handle, buf, (nint)s.Length);
-        } finally {
-            LlvmLib.FreeCString(buf);
-        }
+        return NativeMemory.Invoke<nint>(LlvmLib.FnMDStringInContext2, this.handle, this.TempCStr(s), (nint)s.Length);
     }
 
     /// <summary>Creates an LLVMMetadataRef tuple node in this context.</summary>
