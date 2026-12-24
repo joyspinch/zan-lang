@@ -722,79 +722,160 @@ public partial class MirLowerer {
         int apF32Sym = this.Sema.Symbols.LookupMember(sbSym, this.Interner.Intern("AppendPartF32"));
         int apF64Sym = this.Sema.Symbols.LookupMember(sbSym, this.Interner.Intern("AppendPartF64"));
         int apNlSym = this.Sema.Symbols.LookupMember(sbSym, this.Interner.Intern("AppendPartNl"));
+        int ensureSym = this.Sema.Symbols.LookupMember(sbSym, this.Interner.Intern("Ensure"));
+        int preByteSym = this.Sema.Symbols.LookupMember(sbSym, this.Interner.Intern("AppendPreByte"));
+        int preU16Sym = this.Sema.Symbols.LookupMember(sbSym, this.Interner.Intern("AppendPreU16"));
+        int preU32Sym = this.Sema.Symbols.LookupMember(sbSym, this.Interner.Intern("AppendPreU32"));
+        int preStrSym = this.Sema.Symbols.LookupMember(sbSym, this.Interner.Intern("AppendPreStr"));
+        int preSliceSym = this.Sema.Symbols.LookupMember(sbSym, this.Interner.Intern("AppendPreSlice"));
+        int chkSliceSym = this.Sema.Symbols.LookupMember(sbSym, this.Interner.Intern("AppendCheckedSlice"));
+        int preI64Sym = this.Sema.Symbols.LookupMember(sbSym, this.Interner.Intern("AppendPreI64"));
+        int preU64Sym = this.Sema.Symbols.LookupMember(sbSym, this.Interner.Intern("AppendPreU64"));
         if (apStrSym <= 0 || apCharSym <= 0 || apBoolSym <= 0 || apI64Sym <= 0 ||
             apU64Sym <= 0 || apF32Sym <= 0 || apF64Sym <= 0 || apNlSym <= 0) {
             return -1;
         }
         if (argNode.ListLen == 0 && !isLine) { return -1; }
+        bool canPreReserve = ensureSym > 0 && preByteSym > 0 && preStrSym > 0 && preI64Sym > 0 && preU64Sym > 0 &&
+            (argNode.ListLen + (isLine ? 1 : 0)) >= 2 && argNode.ListLen <= 32;
+        int strSymLe = this.GetSystemStringSym();
+        bool isLE = strSymLe > 0 && this.FindMethodByNameAndArity(strSymLe, "SliceWordEq", 3) > 0;
 
         int recvLoc = this.LowerExpr(callee.A);
         int sbType = this.GetNodeTypeSubst(nodeId);
         if (sbType <= 0) { sbType = this.curFunc.Locals[recvLoc].TypeId; }
 
+        int fixedReserve = isLine ? 1 : 0;
+        List<int> dynStrLocals = canPreReserve ? new List<int>() : null;
+        List<int> dynSliceLens = canPreReserve ? new List<int>() : null;
         List<int> partSyms = new List<int>();
         List<int> partVals = new List<int>();
+        List<int> partSliceStarts = new List<int>();
+        List<int> partSliceLens = new List<int>();
         for (int i = 0; i < argNode.ListLen; i = i + 1) {
             int childId = this.Arena.GetChild(argId, i);
             AstNode cn = this.Arena.GetNode(childId);
             if (cn.Kind == AstKind.LitString && cn.Flags == AstFlags.Const()) {
                 string txt = cn.NameId > 0 ? this.Interner.Get(cn.NameId) : "";
                 if (txt.Length > 0) {
-                    partSyms.Add(apStrSym);
-                    partVals.Add(this.LowerExpr(childId));
+                    fixedReserve = fixedReserve + txt.Length;
+                    if (canPreReserve && txt.Length == 1) {
+                        int bLoc = this.AllocTemp(this.Sema.Types.TypeU8, cn.Span);
+                        this.Emit(MirInst.MakeConstInt(bLoc, this.Sema.Types.TypeU8, (long)(txt[0] & 255), cn.Span));
+                        partSyms.Add(preByteSym);
+                        partVals.Add(bLoc);
+                        partSliceStarts.Add(-1);
+                        partSliceLens.Add(-1);
+                    } else if (canPreReserve && isLE && txt.Length == 2 && preU16Sym > 0) {
+                        int u16v = (txt[0] & 255) | ((txt[1] & 255) << 8);
+                        int wLoc = this.AllocTemp(this.Sema.Types.TypeU16, cn.Span);
+                        this.Emit(MirInst.MakeConstInt(wLoc, this.Sema.Types.TypeU16, (long)u16v, cn.Span));
+                        partSyms.Add(preU16Sym);
+                        partVals.Add(wLoc);
+                        partSliceStarts.Add(-1);
+                        partSliceLens.Add(-1);
+                    } else if (canPreReserve && isLE && txt.Length == 4 && preU32Sym > 0) {
+                        long u32v = (long)(uint)((txt[0] & 255) | ((txt[1] & 255) << 8) | ((txt[2] & 255) << 16) | ((txt[3] & 255) << 24));
+                        int dLoc = this.AllocTemp(this.Sema.Types.TypeU32, cn.Span);
+                        this.Emit(MirInst.MakeConstInt(dLoc, this.Sema.Types.TypeU32, u32v, cn.Span));
+                        partSyms.Add(preU32Sym);
+                        partVals.Add(dLoc);
+                        partSliceStarts.Add(-1);
+                        partSliceLens.Add(-1);
+                    } else {
+                        partSyms.Add(canPreReserve ? preStrSym : apStrSym);
+                        partVals.Add(this.LowerExpr(childId));
+                        partSliceStarts.Add(-1);
+                        partSliceLens.Add(-1);
+                    }
                 }
                 continue;
             }
-            int partVal = this.LowerExpr(childId);
-            int partType = partVal >= 0 ? this.curFunc.Locals[partVal].TypeId : this.GetNodeTypeSubst(childId);
+            bool hasFmt = false;
             if (i + 1 < argNode.ListLen) {
-                int nextId = this.Arena.GetChild(argId, i + 1);
-                AstNode nextNode = this.Arena.GetNode(nextId);
-                if (nextNode.Kind == AstKind.LitString && nextNode.Flags == TokenFlags.HasEscapes()) {
-                    i = i + 1;
-                    partSyms.Add(apStrSym);
-                    partVals.Add(this.FormatInterpPart(partVal, partType, nextNode.NameId, argNode.Span));
+                AstNode peekNext = this.Arena.GetNode(this.Arena.GetChild(argId, i + 1));
+                hasFmt = peekNext.Kind == AstKind.LitString && peekNext.Flags == TokenFlags.HasEscapes();
+            }
+            if (!hasFmt && (canPreReserve ? preSliceSym > 0 : chkSliceSym > 0)) {
+                int slBase = -1;
+                int slStart = -1;
+                int slLen = -1;
+                if (this.TryResolveBorrowedStringSliceWindow(childId, cn.Span, out slBase, out slStart, out slLen)) {
+                    if (canPreReserve) {
+                        dynSliceLens.Add(slLen);
+                        partSyms.Add(preSliceSym);
+                    } else {
+                        partSyms.Add(chkSliceSym);
+                    }
+                    partVals.Add(slBase);
+                    partSliceStarts.Add(slStart);
+                    partSliceLens.Add(slLen);
                     continue;
                 }
+            }
+            int partVal = this.LowerExpr(childId);
+            int partType = partVal >= 0 ? this.curFunc.Locals[partVal].TypeId : this.GetNodeTypeSubst(childId);
+            if (hasFmt) {
+                int nextId = this.Arena.GetChild(argId, i + 1);
+                AstNode nextNode = this.Arena.GetNode(nextId);
+                i = i + 1;
+                int fmtStr = this.FormatInterpPart(partVal, partType, nextNode.NameId, argNode.Span);
+                if (canPreReserve) { dynStrLocals.Add(fmtStr); }
+                partSyms.Add(canPreReserve ? preStrSym : apStrSym);
+                partVals.Add(fmtStr);
+                partSliceStarts.Add(-1);
+                partSliceLens.Add(-1);
+                continue;
             }
             int unrefTy = this.Sema.Types.UnwrapRef(partType);
             TypeKind tk = unrefTy > 0 ? this.Sema.Types.GetType(unrefTy).Kind : TypeKind.Error;
             if (tk == TypeKind.String) {
-                partSyms.Add(apStrSym);
+                if (canPreReserve) { dynStrLocals.Add(partVal); }
+                partSyms.Add(canPreReserve ? preStrSym : apStrSym);
                 partVals.Add(partVal);
             } else if (tk == TypeKind.Char) {
+                fixedReserve = fixedReserve + 4;
                 partSyms.Add(apCharSym);
                 partVals.Add(partVal);
             } else if (tk == TypeKind.Bool) {
+                fixedReserve = fixedReserve + 5;
                 partSyms.Add(apBoolSym);
                 partVals.Add(partVal);
             } else if (tk == TypeKind.I8 || tk == TypeKind.I16 || tk == TypeKind.I32 ||
                        tk == TypeKind.U8 || tk == TypeKind.U16 || tk == TypeKind.I64 || tk == TypeKind.NInt) {
+                fixedReserve = fixedReserve + 21;
                 int i64Loc = partVal;
                 if (unrefTy != this.Sema.Types.TypeI64) {
                     i64Loc = this.AllocTemp(this.Sema.Types.TypeI64, cn.Span);
                     this.Emit(MirInst.MakeCast(i64Loc, this.Sema.Types.TypeI64, partVal, cn.Span));
                 }
-                partSyms.Add(apI64Sym);
+                partSyms.Add(canPreReserve ? preI64Sym : apI64Sym);
                 partVals.Add(i64Loc);
             } else if (tk == TypeKind.U32 || tk == TypeKind.U64 || tk == TypeKind.NUInt) {
+                fixedReserve = fixedReserve + 20;
                 int u64Loc = partVal;
                 if (unrefTy != this.Sema.Types.TypeU64) {
                     u64Loc = this.AllocTemp(this.Sema.Types.TypeU64, cn.Span);
                     this.Emit(MirInst.MakeCast(u64Loc, this.Sema.Types.TypeU64, partVal, cn.Span));
                 }
-                partSyms.Add(apU64Sym);
+                partSyms.Add(canPreReserve ? preU64Sym : apU64Sym);
                 partVals.Add(u64Loc);
             } else if (tk == TypeKind.F32) {
+                fixedReserve = fixedReserve + 64;
                 partSyms.Add(apF32Sym);
                 partVals.Add(partVal);
             } else if (tk == TypeKind.F64) {
+                fixedReserve = fixedReserve + 64;
                 partSyms.Add(apF64Sym);
                 partVals.Add(partVal);
             } else {
-                partSyms.Add(apStrSym);
-                partVals.Add(this.EnsureStringLocal(partVal, partType, cn.Span));
+                int sLoc = this.EnsureStringLocal(partVal, partType, cn.Span);
+                if (canPreReserve) { dynStrLocals.Add(sLoc); }
+                partSyms.Add(canPreReserve ? preStrSym : apStrSym);
+                partVals.Add(sLoc);
             }
+            partSliceStarts.Add(-1);
+            partSliceLens.Add(-1);
         }
 
         if (partSyms.Count == 0 && !isLine) {
@@ -805,16 +886,69 @@ public partial class MirLowerer {
             emptyArgs.Add(emptyLoc);
             this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, apStrSym, emptyArgs, false, false, -1, n.Span);
         } else {
+            if (canPreReserve && (fixedReserve > 0 || dynStrLocals.Count > 0 || dynSliceLens.Count > 0)) {
+                int i32 = this.Sema.Types.TypeI32;
+                int resCapLoc = this.AllocTemp(i32, n.Span);
+                this.Emit(MirInst.MakeConstInt(resCapLoc, i32, (long)fixedReserve, n.Span));
+                for (int d = 0; d < dynStrLocals.Count; d = d + 1) {
+                    int ds = dynStrLocals[d];
+                    int nn = this.EmitIsNonNullCheck(ds, this.Sema.Types.TypeString, n.Span);
+                    int addBB = this.curFunc.AddBlock();
+                    int contBB = this.curFunc.AddBlock();
+                    this.Terminate(MirTerm.MakeBranch(nn, addBB, contBB, n.Span));
+                    this.SwitchToBlock(addBB);
+                    int dLen = this.AllocTemp(i32, n.Span);
+                    this.Emit(MirInst.MakeGetField(dLen, i32, ds, 0, -1, MirInstFlags.StringLength(), n.Span));
+                    int sumCap = this.AllocTemp(i32, n.Span);
+                    this.Emit(MirInst.MakeBinary(sumCap, i32, TokenKind.Plus, resCapLoc, dLen, MirInstFlags.None(), n.Span));
+                    this.Emit(MirInst.MakeCopy(resCapLoc, i32, sumCap, n.Span));
+                    this.Terminate(MirTerm.MakeGoto(contBB, n.Span));
+                    this.SwitchToBlock(contBB);
+                }
+                for (int sl = 0; sl < dynSliceLens.Count; sl = sl + 1) {
+                    int sumSl = this.AllocTemp(i32, n.Span);
+                    this.Emit(MirInst.MakeBinary(sumSl, i32, TokenKind.Plus, resCapLoc, dynSliceLens[sl], MirInstFlags.None(), n.Span));
+                    this.Emit(MirInst.MakeCopy(resCapLoc, i32, sumSl, n.Span));
+                }
+                List<int> ensArgs = new List<int>(2);
+                ensArgs.Add(recvLoc);
+                ensArgs.Add(resCapLoc);
+                this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, ensureSym, ensArgs, false, false, -1, n.Span);
+            }
             for (int k = 0; k < partSyms.Count; k = k + 1) {
-                List<int> cArgs = new List<int>();
-                cArgs.Add(recvLoc);
-                cArgs.Add(partVals[k]);
-                this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, partSyms[k], cArgs, false, false, -1, n.Span);
+                if (partSliceStarts[k] >= 0) {
+                    List<int> sArgs = new List<int>(4);
+                    sArgs.Add(recvLoc);
+                    sArgs.Add(partVals[k]);
+                    sArgs.Add(partSliceStarts[k]);
+                    sArgs.Add(partSliceLens[k]);
+                    if (partSyms[k] == chkSliceSym) {
+                        int ignSb = this.AllocTemp(sbType, n.Span);
+                        this.EmitCallOrInvoke(ignSb, sbType, chkSliceSym, sArgs, false, false, -1, n.Span);
+                        if (this.NeedsArcType(sbType)) { this.TrackOwnedTemp(ignSb); }
+                    } else {
+                        this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, partSyms[k], sArgs, false, false, -1, n.Span);
+                    }
+                } else {
+                    List<int> cArgs = new List<int>();
+                    cArgs.Add(recvLoc);
+                    cArgs.Add(partVals[k]);
+                    this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, partSyms[k], cArgs, false, false, -1, n.Span);
+                }
             }
             if (isLine) {
-                List<int> nlArgs = new List<int>();
-                nlArgs.Add(recvLoc);
-                this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, apNlSym, nlArgs, false, false, -1, n.Span);
+                if (canPreReserve) {
+                    int nlByte = this.AllocTemp(this.Sema.Types.TypeU8, n.Span);
+                    this.Emit(MirInst.MakeConstInt(nlByte, this.Sema.Types.TypeU8, 10L, n.Span));
+                    List<int> nlArgs = new List<int>(2);
+                    nlArgs.Add(recvLoc);
+                    nlArgs.Add(nlByte);
+                    this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, preByteSym, nlArgs, false, false, -1, n.Span);
+                } else {
+                    List<int> nlArgs = new List<int>();
+                    nlArgs.Add(recvLoc);
+                    this.EmitCallOrInvoke(-1, this.Sema.Types.TypeVoid, apNlSym, nlArgs, false, false, -1, n.Span);
+                }
             }
         }
 

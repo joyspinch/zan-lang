@@ -314,6 +314,10 @@ public partial class MirCodegen {
     private nint arrReleaseFastTy;
 
     private void EmitArrRetainFast(nint ptr) {
+        if (this.curFuncHasDynStackArr) {
+            this.EmitArrFastWithStackSkip(ptr, 0, true);
+            return;
+        }
         nint[] args = new nint[1];
         args[0] = ptr;
         nint fn = this.GetArrFastFn(true); // sets arrRetainFastTy on first use
@@ -321,11 +325,52 @@ public partial class MirCodegen {
     }
 
     private void EmitArrReleaseFast(nint ptr, nint elemRelFn) {
+        if (this.curFuncHasDynStackArr && elemRelFn == 0) {
+            this.EmitArrFastWithStackSkip(ptr, 0, false);
+            return;
+        }
         nint[] args = new nint[2];
         args[0] = ptr;
         args[1] = elemRelFn != 0 ? elemRelFn : this.ctx.ConstPointerNull(this.ctx.PtrType());
         nint fn = this.GetArrFastFn(false); // sets arrReleaseFastTy on first use
         this.builder.BuildCall2(this.arrReleaseFastTy, fn, args, "");
+    }
+
+    private void EmitArrFastWithStackSkip(nint ptr, nint elemRelFn, bool retain) {
+        nint ptrTy = this.ctx.PtrType();
+        nint i8Ty = this.ctx.Int8Type();
+        nint i64Ty = this.ctx.Int64Type();
+        nint chkBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arrf.chk");
+        nint callBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arrf.call");
+        nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "arrf.done");
+
+        nint nn = this.builder.BuildICmp(LlvmIntPredicate.Ne, ptr, this.ctx.ConstPointerNull(ptrTy), "arrf.nn");
+        this.builder.BuildCondBr(nn, chkBb, doneBb);
+
+        this.builder.PositionAtEnd(chkBb);
+        nint[] rIdx = new nint[1];
+        rIdx[0] = this.ctx.ConstInt(i64Ty, unchecked((ulong)(-8L)), true);
+        nint hdrP = this.builder.BuildInBoundsGep2(i8Ty, ptr, rIdx, "arrf.hp");
+        nint hdr = this.builder.BuildLoad2(i64Ty, hdrP, "arrf.hd");
+        this.builder.SetAlignment(hdr, 8U);
+        nint isStack = this.builder.BuildICmp(LlvmIntPredicate.Slt, hdr, this.ctx.ConstInt(i64Ty, 0UL, false), "arrf.stk");
+        this.MarkUnlikelyFalse(this.builder.BuildCondBr(isStack, doneBb, callBb));
+
+        this.builder.PositionAtEnd(callBb);
+        nint fn = this.GetArrFastFn(retain);
+        if (retain) {
+            nint[] args = new nint[1];
+            args[0] = ptr;
+            this.builder.BuildCall2(this.arrRetainFastTy, fn, args, "");
+        } else {
+            nint[] args = new nint[2];
+            args[0] = ptr;
+            args[1] = elemRelFn != 0 ? elemRelFn : this.ctx.ConstPointerNull(ptrTy);
+            this.builder.BuildCall2(this.arrReleaseFastTy, fn, args, "");
+        }
+        this.builder.BuildBr(doneBb);
+
+        this.builder.PositionAtEnd(doneBb);
     }
 
     private nint GetArrFastFn(bool retain) {

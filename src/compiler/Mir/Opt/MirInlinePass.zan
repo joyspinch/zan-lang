@@ -25,6 +25,7 @@ public class MirInlinePass {
     private bool[] calleeIsAlwaysInline;
     private bool[] calleeHasThrowTerm;
     private bool[] funcHasRefParam;
+    private bool[] funcHasArcRefParam;
     private int[] symToFidCache;
     private bool optSize;
     private bool minSize;
@@ -66,6 +67,7 @@ public class MirInlinePass {
         this.calleeIsAlwaysInline = new bool[fc];
         this.calleeHasThrowTerm = new bool[fc];
         this.funcHasRefParam = null;
+        this.funcHasArcRefParam = null;
         this.symToFidCache = new int[mod.Symbols.SymbolCount() + 1];
         this.optSize = optSize;
         this.minSize = minSize;
@@ -186,7 +188,7 @@ public class MirInlinePass {
             if (rna != null && rna.Count > 0) { return false; }
             isAlways = isAlways || ((s.ExtraFlags & SymExtraFlags.AlwaysInline()) != 0);
         }
-        int hardBlockCap = isSynthIter ? 64 : ((isAlways && !this.minSize) ? 44 : 20);
+        int hardBlockCap = isSynthIter ? 64 : ((isAlways && !this.minSize) ? 44 : 32);
         if (nb > hardBlockCap) { return false; }
         if (!isAlways && !this.allowNormalInline) { return false; }
         int normalMaxBlocks = (this.optSize || this.minSize) ? 1 : (isSynthIter ? 64 : 18);
@@ -195,7 +197,7 @@ public class MirInlinePass {
         int allocMaxEffInsts = (!this.optSize && !this.minSize) ? (isSynthIter ? 200 : 72) : normalMaxEffInsts;
         int hofMaxBlocks = (!this.optSize && !this.minSize) ? normalMaxBlocks : 1;
         int hofMaxEffInsts = (!this.optSize && !this.minSize) ? (isSynthIter ? 200 : 72) : normalMaxEffInsts;
-        int scanMaxBlocks = isAlways ? (this.minSize ? 8 : 44) : hofMaxBlocks;
+        int scanMaxBlocks = isAlways ? (this.minSize ? 8 : 44) : ((!this.optSize && !this.minSize) ? hardBlockCap : hofMaxBlocks);
         int scanMaxRawInsts = isAlways ? (this.minSize ? 96 : 360) : ((!this.optSize && !this.minSize) ? (isSynthIter ? 420 : 240) : 40);
         if (nb > scanMaxBlocks) { return false; }
 
@@ -390,7 +392,8 @@ public class MirInlinePass {
 
         bool retNeedsArc = fn.ReturnTypeId != this.mod.Types.TypeVoid && this.LocalTypeNeedsArc(fn.ReturnTypeId);
         bool isAllocFactory = noThrow && hasNewObj && retNeedsArc;
-        int effBlockCap = isAllocFactory ? allocMaxBlocks : normalMaxBlocks;
+        bool isPureAcyclicScalar = !this.optSize && !this.minSize && noThrow && !hasOwnedArcLocal && !hasHeapAlloc && !hasBackwardEdge;
+        int effBlockCap = isAllocFactory ? allocMaxBlocks : (isPureAcyclicScalar ? 32 : normalMaxBlocks);
         int effInstCap = isAllocFactory ? allocMaxEffInsts : normalMaxEffInsts;
         if (!isAlways && (nb > effBlockCap || effectiveInsts > effInstCap)) {
             if (!hasParamDelegateCall || effectiveInsts > hofMaxEffInsts) { return false; }
@@ -1445,19 +1448,24 @@ public class MirInlinePass {
         if (this.funcHasRefParam != null) { return; }
         int fc = this.mod.Funcs.Count;
         bool[] cache = new bool[fc];
+        bool[] arcCache = new bool[fc];
         for (int f = 0; f < fc; f = f + 1) {
             MirFunc fn = this.mod.Funcs[f];
             if (fn == null) { continue; }
             int lc = fn.Locals.Count;
             for (int k = 0; k < lc; k = k + 1) {
                 if (!fn.Locals[k].IsParam) { break; }
-                if (this.mod.Types.GetType(fn.Locals[k].TypeId).Kind == TypeKind.Ref) {
+                SemaType pt = this.mod.Types.GetType(fn.Locals[k].TypeId);
+                if (pt.Kind == TypeKind.Ref) {
                     cache[f] = true;
-                    break;
+                    if (pt.ElemTypeId > 0 && this.LocalTypeNeedsArc(pt.ElemTypeId)) {
+                        arcCache[f] = true;
+                    }
                 }
             }
         }
         this.funcHasRefParam = cache;
+        this.funcHasArcRefParam = arcCache;
     }
 
     private void InlineIntoFunc(MirFunc caller) {
@@ -1499,7 +1507,7 @@ public class MirInlinePass {
                 }
                 if (inst.EhCleanup != 0 && !this.calleeNoThrow[calleeFid]) {
                     this.EnsureFuncRefParamCache();
-                    if (this.calleeHasOwnedArcLocal[calleeFid] || this.funcHasRefParam[calleeFid]) {
+                    if (this.calleeHasOwnedArcLocal[calleeFid] || this.funcHasArcRefParam[calleeFid]) {
                         continue;
                     }
                 }

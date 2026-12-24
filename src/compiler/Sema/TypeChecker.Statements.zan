@@ -852,15 +852,126 @@ public partial class TypeChecker {
         loopVar.SlotIndex = this.nextLocalSlot;
         this.nextLocalSlot = this.nextLocalSlot + 1;
         int varSymId = this.Symbols.AddSymbol(loopVar);
-        this.curScope.Declare(n.NameId, varSymId);
+        if (n.D < 0) {
+            this.curScope.Declare(n.NameId, varSymId);
+        }
         this.TrackLocal(varSymId, true);
         this.RecordNode(nodeId, varType, varSymId);
+        if (n.D >= 0) {
+            int elemShapeNode = -1;
+            List<int> deconElems = this.ResolveForeachDeconElemTypes(n.B, iterType, elemType, n.D, out elemShapeNode);
+            if (deconElems != null) {
+                this.nodeTupleElemTypes[n.D] = deconElems;
+            }
+            this.CheckTupleDeconTargetList(n.D, deconElems, elemShapeNode);
+        }
 
         FlowBitset beforeNn = this.SnapshotNonNull();
         this.CheckLoopBody(n.C);
         this.IntersectNonNull(beforeNn);
         this.curScope = saved;
         return false;
+    }
+
+    private int TryGetForeachElemShapeAstNode(int iterExprId) {
+        if (iterExprId < 0) { return -1; }
+        AstNode en = this.Arena.GetNode(iterExprId);
+        if (en.Kind == AstKind.ArrayInit && en.ListLen > 0) {
+            return this.TryGetTupleAstNode(this.Arena.GetChild(iterExprId, 0));
+        }
+        if (en.Kind == AstKind.NewArray) {
+            if (en.A >= 0 && this.Arena.GetNode(en.A).Kind == AstKind.TypeTuple) { return en.A; }
+            if (en.B >= 0 && this.Arena.GetNode(en.B).Kind == AstKind.ArrayInit && this.Arena.GetNode(en.B).ListLen > 0) {
+                return this.TryGetTupleAstNode(this.Arena.GetChild(en.B, 0));
+            }
+        }
+        if (en.Kind == AstKind.NewObj && en.A >= 0) {
+            AstNode tn = this.Arena.GetNode(en.A);
+            if (tn.Kind == AstKind.TypeGeneric && tn.ListLen == 1) {
+                int arg0 = this.Arena.GetChild(en.A, 0);
+                if (this.Arena.GetNode(arg0).Kind == AstKind.TypeTuple) { return arg0; }
+            }
+        }
+        int symId = iterExprId < this.NodeSymbols.Length ? this.NodeSymbols[iterExprId] : 0;
+        if (symId > 0) {
+            Symbol s = this.Symbols.GetSymbol(symId);
+            if (s.AstNodeId >= 0) {
+                AstNode dn = this.Arena.GetNode(s.AstNodeId);
+                int tNode = (dn.Kind == AstKind.VarDecl || dn.Kind == AstKind.ParamDecl ||
+                             dn.Kind == AstKind.FieldDecl || dn.Kind == AstKind.PropertyDecl ||
+                             dn.Kind == AstKind.MethodDecl) ? dn.A : -1;
+                if (tNode >= 0) {
+                    AstNode tn = this.Arena.GetNode(tNode);
+                    if (tn.Kind == AstKind.TypeArray && tn.A >= 0 && this.Arena.GetNode(tn.A).Kind == AstKind.TypeTuple) {
+                        return tn.A;
+                    }
+                    if (tn.Kind == AstKind.TypeGeneric && tn.ListLen == 1) {
+                        int arg0 = this.Arena.GetChild(tNode, 0);
+                        if (this.Arena.GetNode(arg0).Kind == AstKind.TypeTuple) { return arg0; }
+                    }
+                }
+                if (dn.Kind == AstKind.VarDecl && dn.B >= 0 && dn.B != iterExprId) {
+                    return this.TryGetForeachElemShapeAstNode(dn.B);
+                }
+            }
+        }
+        return -1;
+    }
+
+    private List<int> ResolveForeachDeconElemTypes(int iterExprId, int iterType, int elemType, int deconListId, out int elemShapeNode) {
+        elemShapeNode = -1;
+        AstNode dList = this.Arena.GetNode(deconListId);
+        int arity = dList.ListLen;
+        int unrefIter = this.Types.UnwrapRef(iterType);
+        SemaType itTi = this.Types.GetType(unrefIter);
+        if (itTi.Kind == TypeKind.GenericInst && itTi.ArgLen == 2 && itTi.SymId > 0 &&
+            this.Interner.Get(this.Symbols.GetSymbol(itTi.SymId).NameId) == "Dictionary") {
+            List<int> kvElems = new List<int>(2);
+            kvElems.Add(this.Types.GetTypeArg(unrefIter, 0));
+            kvElems.Add(this.Types.GetTypeArg(unrefIter, 1));
+            return kvElems;
+        }
+        int shapeNode = this.TryGetForeachElemShapeAstNode(iterExprId);
+        if (shapeNode >= 0) {
+            List<int> tupElems = this.TupleShapeElemTypes(shapeNode);
+            if (tupElems != null) {
+                elemShapeNode = shapeNode;
+                return tupElems;
+            }
+        }
+        int unrefElem = this.Types.UnwrapRef(elemType);
+        if (!this.Types.IsError(unrefElem)) {
+            int ownerSym = this.ResolveNominalOwnerSym(unrefElem);
+            if (ownerSym > 0) {
+                List<int> posFields = this.Symbols.PositionalFields(ownerSym);
+                if (posFields != null && posFields.Count == arity) {
+                    List<int> fTypes = new List<int>(arity);
+                    for (int i = 0; i < arity; i = i + 1) {
+                        fTypes.Add(this.SubstOwnerTypeArgs(this.Symbols.GetSymbol(posFields[i]).TypeId, ownerSym, unrefElem));
+                    }
+                    return fTypes;
+                }
+                SemaType eti = this.Types.GetType(unrefElem);
+                List<int> tpSyms = eti.Kind == TypeKind.GenericInst ? this.Symbols.GetTypeParamList(ownerSym) : null;
+                List<int> tpArgs = eti.Kind == TypeKind.GenericInst ? this.Types.GetTypeArgs(unrefElem) : null;
+                List<int> cands = this.Symbols.LookupMembers(ownerSym, this.Interner.Intern("Deconstruct"));
+                for (int i = 0; i < cands.Count; i = i + 1) {
+                    if (this.Symbols.GetParamCount(cands[i]) == arity) {
+                        List<int> dTypes = new List<int>(arity);
+                        for (int p = 0; p < arity; p = p + 1) {
+                            Symbol ps = this.Symbols.GetSymbol(this.Symbols.GetParam(cands[i], p));
+                            int subT = this.Types.UnwrapRef(ps.TypeId);
+                            if (tpSyms != null && tpArgs != null) {
+                                subT = this.Types.SubstituteType(subT, tpSyms, tpArgs);
+                            }
+                            dTypes.Add(subT);
+                        }
+                        return dTypes;
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     private int InferIterableElementType(int iterTypeId) {
@@ -913,7 +1024,11 @@ public partial class TypeChecker {
 
     private bool CheckSwitchStmt(int nodeId) {
         AstNode n = this.Arena.GetNode(nodeId);
-        int scrutType = this.CheckExpr(n.A, this.Types.TypeError);
+        int scrutType = this.Types.UnwrapRef(this.CheckExpr(n.A, this.Types.TypeError));
+        List<int> prevTup = this.curScrutTupleElems;
+        int prevTupNode = this.curScrutTupleShapeNodeId;
+        this.curScrutTupleElems = this.TryGetTupleElementTypes(n.A);
+        this.curScrutTupleShapeNodeId = this.TryGetTupleAstNode(n.A);
 
         bool hasDefault = false;
         bool allCasesReturn = true;
@@ -957,6 +1072,8 @@ public partial class TypeChecker {
                 exitState = this.AndAssigned(exitState, this.SnapshotAssigned());
             }
         }
+        this.curScrutTupleElems = prevTup;
+        this.curScrutTupleShapeNodeId = prevTupNode;
         this.switchDepth = this.switchDepth - 1;
         bool isExhaustive = hasDefault || this.CheckSwitchExhaustiveness(nodeId, scrutType, false);
         // With a default section or exhaustive enum/bool coverage, a variable is assigned after

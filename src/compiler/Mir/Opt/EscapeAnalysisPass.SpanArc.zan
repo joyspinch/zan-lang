@@ -274,7 +274,7 @@ public partial class EscapeAnalysisPass {
                     } else if (arrLoc.IsParam && !arrLoc.IsRef && !addrTaken[sb] && defs[sb] == 0) {
                         needEntryOwnerAlive[sb] = true;
                         anyEntryOwner = true;
-                    } else if (!arrLoc.IsParam && !arrLoc.IsRef && !addrTaken[sb] && defs[sb] == 1 && defBlk[sb] == 0) {
+                    } else if (!arrLoc.IsParam && !arrLoc.IsRef && !addrTaken[sb] && defs[sb] == 1 && defBlk[sb] >= 0) {
                         needEntryOwnerAlive[sb] = true;
                         anyEntryOwner = true;
                     } else {
@@ -306,8 +306,9 @@ public partial class EscapeAnalysisPass {
             }
         }
 
-        // Ensure any local/param T[] root owner is only released in Return-terminated blocks after all Span/arr reads.
+        // Ensure every T[] root owner dominates and outlives all Span/arr/ptr reads.
         if (anyEntryOwner) {
+            bool[] needScopedDominance = null;
             for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
                 MirBlock blk = fn.Blocks[b];
                 List<MirInst> insts = blk.Insts;
@@ -335,27 +336,25 @@ public partial class EscapeAnalysisPass {
                         }
                     }
                     if (inst.Op == MirOp.Release && inst.SrcA >= 0 && inst.SrcA < n && needEntryOwnerAlive[inst.SrcA]) {
-                        if (blk.Term.Kind != MirTermKind.Return && blk.Term.Kind != MirTermKind.Throw) { return; }
+                        if (blk.Term.Kind != MirTermKind.Return && blk.Term.Kind != MirTermKind.Throw) {
+                            if (fn.Locals[inst.SrcA].IsParam) { return; }
+                            if (needScopedDominance == null) { needScopedDominance = new bool[n]; }
+                            needScopedDominance[inst.SrcA] = true;
+                        }
                         sawOwnerRelease = true;
                         continue;
                     }
-                    if (sawOwnerRelease) {
-                        int d = inst.DstLocal;
-                        int a = inst.SrcA;
-                        int sb = inst.SrcB;
-                        if ((d >= 0 && d < n && (isLocalSpan[d] || isExtractedSpanArr[d] || isTransientSpanPtr[d])) ||
-                            (a >= 0 && a < n && ((isLocalSpan[a] && inst.Op != MirOp.Release) || isExtractedSpanArr[a] || isTransientSpanPtr[a])) ||
-                            (sb >= 0 && sb < n && (isLocalSpan[sb] || isExtractedSpanArr[sb] || isTransientSpanPtr[sb]))) {
-                            return;
-                        }
-                        if (inst.Op != MirOp.Phi && inst.ArgLen > 0) {
-                            for (int k = 0; k < inst.ArgLen; k = k + 1) {
-                                int argLoc = fn.ArgPool[inst.ArgStart + k];
-                                if (argLoc >= 0 && argLoc < n && (isLocalSpan[argLoc] || isExtractedSpanArr[argLoc] || isTransientSpanPtr[argLoc])) {
-                                    return;
-                                }
-                            }
-                        }
+                    if (sawOwnerRelease && EscapeAnalysisPass.InstTouchesSpanFamily(fn, n, inst, isLocalSpan, isExtractedSpanArr, isTransientSpanPtr)) {
+                        return;
+                    }
+                }
+            }
+            for (int l = 0; l < n; l = l + 1) {
+                if (!needEntryOwnerAlive[l] || fn.Locals[l].IsParam) { continue; }
+                if (defBlk[l] != 0 || (needScopedDominance != null && needScopedDominance[l])) {
+                    if (!EscapeAnalysisPass.VerifyScopedOwnerDominatesAndOutlivesSpans(
+                        fn, n, l, defBlk[l], isLocalSpan, isExtractedSpanArr, isTransientSpanPtr)) {
+                        return;
                     }
                 }
             }
@@ -363,6 +362,118 @@ public partial class EscapeAnalysisPass {
 
         // All conditions proven: strip paired backing-array Retains and all local Span Retain/Release ops.
         EscapeAnalysisPass.ApplyBorrowedSpanArcElision(fn, n, isLocalSpan, pairedRetainBlks, pairedRetainIdxs, ref stats);
+    }
+
+    private static bool InstTouchesSpanFamily(
+        MirFunc fn,
+        int n,
+        MirInst inst,
+        bool[] isLocalSpan,
+        bool[] isExtractedSpanArr,
+        bool[] isTransientSpanPtr
+    ) {
+        if (inst.Op == MirOp.Nop || inst.Op == MirOp.ConstNull) { return false; }
+        int d = inst.DstLocal;
+        int a = inst.SrcA;
+        int sb = inst.SrcB;
+        if ((d >= 0 && d < n && (isLocalSpan[d] || isExtractedSpanArr[d] || isTransientSpanPtr[d])) ||
+            (a >= 0 && a < n && ((isLocalSpan[a] && inst.Op != MirOp.Release) || isExtractedSpanArr[a] || isTransientSpanPtr[a])) ||
+            (sb >= 0 && sb < n && (isLocalSpan[sb] || isExtractedSpanArr[sb] || isTransientSpanPtr[sb]))) {
+            return true;
+        }
+        if (inst.Op == MirOp.Phi) {
+            for (int k = 1; k < inst.ArgLen; k = k + 2) {
+                int inLoc = fn.ArgPool[inst.ArgStart + k];
+                if (inLoc >= 0 && inLoc < n && (isLocalSpan[inLoc] || isExtractedSpanArr[inLoc] || isTransientSpanPtr[inLoc])) {
+                    return true;
+                }
+            }
+        } else if (inst.ArgLen > 0) {
+            for (int k = 0; k < inst.ArgLen; k = k + 1) {
+                int argLoc = fn.ArgPool[inst.ArgStart + k];
+                if (argLoc >= 0 && argLoc < n && (isLocalSpan[argLoc] || isExtractedSpanArr[argLoc] || isTransientSpanPtr[argLoc])) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static void EnqueueTermSuccessors(MirFunc fn, MirTerm tm, bool[] visited, List<int> queue) {
+        int nb = fn.Blocks.Count;
+        if (tm.Kind == MirTermKind.Goto) {
+            if (tm.TargetA >= 0 && tm.TargetA < nb && !visited[tm.TargetA]) { visited[tm.TargetA] = true; queue.Add(tm.TargetA); }
+        } else if (tm.Kind == MirTermKind.Branch || tm.Kind == MirTermKind.Invoke || tm.Kind == MirTermKind.TryEnter) {
+            if (tm.TargetA >= 0 && tm.TargetA < nb && !visited[tm.TargetA]) { visited[tm.TargetA] = true; queue.Add(tm.TargetA); }
+            if (tm.TargetB >= 0 && tm.TargetB < nb && !visited[tm.TargetB]) { visited[tm.TargetB] = true; queue.Add(tm.TargetB); }
+        } else if (tm.Kind == MirTermKind.Switch) {
+            if (tm.TargetA >= 0 && tm.TargetA < nb && !visited[tm.TargetA]) { visited[tm.TargetA] = true; queue.Add(tm.TargetA); }
+            for (int c = 0; c < tm.CaseLen; c = c + 1) {
+                int sb = fn.SwitchCases[tm.CaseStart + c].TargetBlock;
+                if (sb >= 0 && sb < nb && !visited[sb]) { visited[sb] = true; queue.Add(sb); }
+            }
+        }
+    }
+
+    private static bool VerifyScopedOwnerDominatesAndOutlivesSpans(
+        MirFunc fn,
+        int n,
+        int ownerLoc,
+        int ownerDefBlk,
+        bool[] isLocalSpan,
+        bool[] isExtractedSpanArr,
+        bool[] isTransientSpanPtr
+    ) {
+        int nb = fn.Blocks.Count;
+        if (ownerDefBlk < 0 || ownerDefBlk >= nb) { return false; }
+        bool[] blkTouches = new bool[nb];
+        int ownerDefIdx = -1;
+        for (int b = 0; b < nb; b = b + 1) {
+            List<MirInst> insts = fn.Blocks[b].Insts;
+            for (int i = 0; i < insts.Count; i = i + 1) {
+                MirInst inst = insts[i];
+                if (b == ownerDefBlk && inst.DstLocal == ownerLoc) { ownerDefIdx = i; }
+                if (EscapeAnalysisPass.InstTouchesSpanFamily(fn, n, inst, isLocalSpan, isExtractedSpanArr, isTransientSpanPtr)) {
+                    blkTouches[b] = true;
+                    if (b == ownerDefBlk && (ownerDefIdx < 0 || i <= ownerDefIdx)) { return false; }
+                }
+            }
+        }
+        if (ownerDefIdx < 0) { return false; }
+        if (ownerDefBlk != 0) {
+            bool[] vis = new bool[nb];
+            List<int> q = new List<int>();
+            vis[0] = true;
+            q.Add(0);
+            for (int qi = 0; qi < q.Count; qi = qi + 1) {
+                int cur = q[qi];
+                if (cur == ownerDefBlk) { continue; }
+                if (blkTouches[cur]) { return false; }
+                EscapeAnalysisPass.EnqueueTermSuccessors(fn, fn.Blocks[cur].Term, vis, q);
+            }
+        }
+        for (int b = 0; b < nb; b = b + 1) {
+            List<MirInst> insts = fn.Blocks[b].Insts;
+            for (int i = 0; i < insts.Count; i = i + 1) {
+                MirInst inst = insts[i];
+                if (inst.Op != MirOp.Release || inst.SrcA != ownerLoc) { continue; }
+                for (int j = i + 1; j < insts.Count; j = j + 1) {
+                    if (EscapeAnalysisPass.InstTouchesSpanFamily(fn, n, insts[j], isLocalSpan, isExtractedSpanArr, isTransientSpanPtr)) {
+                        return false;
+                    }
+                }
+                bool[] vis = new bool[nb];
+                List<int> q = new List<int>();
+                EscapeAnalysisPass.EnqueueTermSuccessors(fn, fn.Blocks[b].Term, vis, q);
+                for (int qi = 0; qi < q.Count; qi = qi + 1) {
+                    int cur = q[qi];
+                    if (cur == ownerDefBlk) { continue; }
+                    if (blkTouches[cur]) { return false; }
+                    EscapeAnalysisPass.EnqueueTermSuccessors(fn, fn.Blocks[cur].Term, vis, q);
+                }
+            }
+        }
+        return true;
     }
 
     private static void ApplyBorrowedSpanArcElision(

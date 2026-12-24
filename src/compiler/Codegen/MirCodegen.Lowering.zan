@@ -505,8 +505,14 @@ public partial class MirCodegen {
                         }
                     }
                 }
-                if (foundLen < 0L) { return false; }
                 elemTid = inst.FieldIdx > 0 ? inst.FieldIdx : this.mir.Types.TypeI32;
+                if (foundLen < 0L) {
+                    if (this.mir.Types.NeedsArc(elemTid)) { return false; }
+                    int elemSz = this.mapper.GetTypeSizeBytes(elemTid);
+                    if (elemSz <= 0 || elemSz > 16) { return false; }
+                    count = -(256L / (long)elemSz);
+                    return true;
+                }
                 count = foundLen;
                 return true;
             }
@@ -526,6 +532,87 @@ public partial class MirCodegen {
             long arrCount = this.curStackArrLens[inst.DstLocal];
             nint i64Ty = this.ctx.Int64Type();
             nint i8Ty = this.ctx.Int8Type();
+            if (arrCount < 0L) {
+                long maxCap = -arrCount;
+                int dynLenTid = this.curFunc.Locals[inst.SrcA].TypeId;
+                nint dynLenVal = this.CoerceValue(this.LoadLocal(inst.SrcA), dynLenTid, this.mir.Types.TypeI64);
+                nint dynSafeLen = this.EmitArrayDimension(inst, dynLenVal);
+                nint fits = this.builder.BuildICmp(
+                    LlvmIntPredicate.Ule,
+                    dynSafeLen,
+                    this.ctx.ConstInt(i64Ty, (ulong)maxCap, false),
+                    "sarr.fits"
+                );
+                nint stackBb = this.mod.AppendBasicBlock(this.curLlvmFn, "sarr.stk");
+                nint heapBb = this.mod.AppendBasicBlock(this.curLlvmFn, "sarr.heap");
+                nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "sarr.done");
+                this.MarkUnlikelyFalse(this.builder.BuildCondBr(fits, stackBb, heapBb));
+
+                this.builder.PositionAtEnd(stackBb);
+                nint stDynCnt = this.builder.BuildStore(dynSafeLen, rawPtr);
+                this.builder.SetAlignment(stDynCnt, 8U);
+                if (this.tbaa != null) { this.tbaa.AttachArrLen(this.builder, stDynCnt); }
+                nint[] dOff8 = new nint[1];
+                dOff8[0] = this.ctx.ConstInt(i64Ty, 8UL, false);
+                nint stDynHdr = this.builder.BuildStore(
+                    this.ctx.ConstInt(i64Ty, 0xAA410001FFFFFFFFUL, false),
+                    this.builder.BuildInBoundsGep2(i8Ty, rawPtr, dOff8, "sarr.dhp")
+                );
+                this.builder.SetAlignment(stDynHdr, 8U);
+                nint[] dOff16 = new nint[1];
+                dOff16[0] = this.ctx.ConstInt(i64Ty, 16UL, false);
+                nint sPtr = this.builder.BuildInBoundsGep2(i8Ty, rawPtr, dOff16, "sarr.dptr");
+                long maxPayloadBytes = maxCap * (long)elemSize;
+                if (maxPayloadBytes > 0L) {
+                    this.builder.BuildMemSet(
+                        sPtr,
+                        this.ctx.ConstInt(i8Ty, 0UL, false),
+                        this.ctx.ConstInt(i64Ty, (ulong)maxPayloadBytes, false),
+                        16U
+                    );
+                }
+                nint stkEndBb = this.builder.GetInsertBlock();
+                this.builder.BuildBr(doneBb);
+
+                this.builder.PositionAtEnd(heapBb);
+                nint fbFnTy = 0;
+                nint fbFnVal = this.rt.GetArrNew(out fbFnTy);
+                nint[] fbArgs = new nint[3];
+                fbArgs[0] = dynSafeLen;
+                fbArgs[1] = this.ctx.ConstInt(i64Ty, (ulong)elemSize, false);
+                fbArgs[2] = this.ctx.ConstInt(i64Ty, 0UL, false);
+                nint hPtr = this.builder.BuildCall2(fbFnTy, fbFnVal, fbArgs, "newarr.fb");
+                this.mod.AddValueAttr(hPtr, 0U, "nonnull", 0UL, true);
+                nint heapEndBb = this.builder.GetInsertBlock();
+                this.builder.BuildBr(doneBb);
+
+                this.builder.PositionAtEnd(doneBb);
+                nint resPtr = this.builder.BuildPhi(this.ctx.PtrType(), "sarr.res");
+                nint[] pVals = new nint[2];
+                nint[] pBbs = new nint[2];
+                pVals[0] = sPtr;
+                pBbs[0] = stkEndBb;
+                pVals[1] = hPtr;
+                pBbs[1] = heapEndBb;
+                this.builder.AddIncoming(resPtr, pVals, pBbs);
+                if (this.opts != null && this.opts.OptLevel >= 2 && this.tbaa != null && this.tbaa.IsEnabled) {
+                    nint[] offNeg16 = new nint[1];
+                    offNeg16[0] = this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFF0UL, true);
+                    nint lenPtr = this.builder.BuildInBoundsGep2(i8Ty, resPtr, offNeg16, "sarr.lp");
+                    nint hdrLen = this.builder.BuildLoad2(i64Ty, lenPtr, "sarr.len");
+                    this.tbaa.AttachArrLen(this.builder, hdrLen);
+                    nint eqLen = this.builder.BuildICmp(LlvmIntPredicate.Eq, hdrLen, dynSafeLen, "sarr.leq");
+                    nint assumeTy = 0;
+                    nint assumeFn = this.mod.GetIntrinsic("llvm.assume", new nint[0], out assumeTy);
+                    if (assumeFn != 0 && assumeTy != 0) {
+                        nint[] aArgs = new nint[1];
+                        aArgs[0] = eqLen;
+                        this.builder.BuildCall2(assumeTy, assumeFn, aArgs, "");
+                    }
+                }
+                this.StoreLocalRaw(inst.DstLocal, resPtr, inst.TypeId);
+                return;
+            }
             // Canonical 16B unified array header at arr - 16: [-16] i64 count, [-8] u64 (tw << 32 | rc).
             // tw = ObjTwStack (0x80000000) | ArrTwTag (0x2A410000) | rank(1) = 0xAA410001; rc = 0xFFFFFFFF (immortal).
             nint stCnt = this.builder.BuildStore(this.ctx.ConstInt(i64Ty, (ulong)arrCount, false), rawPtr);
@@ -655,7 +742,8 @@ public partial class MirCodegen {
             if (argLocal < 0 || argLocal >= this.curStackArrBufs.Length || this.curStackArrBufs[argLocal] == 0) {
                 return false;
             }
-            if (this.curStackArrLens[argLocal] > 0L && this.mir.Types.NeedsArc(this.curStackArrElemTids[argLocal])) {
+            if (this.curStackArrLens[argLocal] < 0L ||
+                (this.curStackArrLens[argLocal] > 0L && this.mir.Types.NeedsArc(this.curStackArrElemTids[argLocal]))) {
                 return false;
             }
             if (fn.Locals[argLocal].IsParam || fn.Locals[argLocal].IsRef) { return false; }
@@ -766,6 +854,7 @@ public partial class MirCodegen {
                     continue;
                 }
                 if (inst.Op == MirOp.NewArray && this.curStackArrBufs[d] != 0 &&
+                    this.curStackArrLens[d] >= 0L &&
                     (this.curStackArrLens[d] == 0L || !this.mir.Types.NeedsArc(this.curStackArrElemTids[d]))) {
                     continue;
                 }
