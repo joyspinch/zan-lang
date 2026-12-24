@@ -12,7 +12,7 @@ using Zan.Gui.Testing;
  *   - {{NAME}}.html：顶栏 / 侧栏 / 三个页面的骨架与样式，全部 flex + 令牌，没有绝对坐标；
  *     指标卡用 flex-wrap 折行，窗口变窄自动从一行四张变成两行两张。
  *   - 本类：导航切页（切 panel 的 Visible）、侧栏收起 / 展开、
- *     把数据驱动的服务表格构建好后挂进设计稿里的占位槽 TableSlot。
+ *     在占位槽 TableSlot 中常驻挂载一张 Table，并通过 SetVirtualRows 池化复用可见行。
  *   - ServiceStore（ServiceStore.zan）是数据源，接真实系统只改它。 */
 [HtmlView("{{NAME}}.html")]
 partial class {{NAME}} : Form {
@@ -22,6 +22,8 @@ partial class {{NAME}} : Form {
     // 主窗引用：处理器里用 ui.Ctl("Id") 取设计稿里的控件。
     static Form ui;
     static ServiceStore store;
+    static Table serviceTable;
+    static List<ServiceInfo> visibleServices;
     static bool sidebarCollapsed;
     static string filter;
     static List<string> events;
@@ -31,9 +33,22 @@ partial class {{NAME}} : Form {
         Zan.Gui.Testing.UiDriver.Enable(form.GetApp());
         ui = form;
         store = new ServiceStore();
+        serviceTable = null;
+        visibleServices = new List<ServiceInfo>(store.Services.Count);
         sidebarCollapsed = false;
         filter = "";
         events = new List<string>();
+        form.OnExit(() => {
+            if (serviceTable != null) { serviceTable.SetVirtualRows(0, 36, null, null); }
+            serviceTable = null;
+            if (visibleServices != null) { visibleServices.Clear(); }
+            visibleServices = null;
+            if (events != null) { events.Clear(); }
+            events = null;
+            store = null;
+            filter = "";
+            ui = null;
+        });
         Log("监控台启动，已巡检 " + Convert.ToString(store.Services.Count) + " 个服务");
         RefreshViews();
     }
@@ -83,6 +98,7 @@ partial class {{NAME}} : Form {
 
     static void OnSearch() {
         filter = ((Input)ui.Ctl("SearchInput")).GetText().Trim();
+        if (serviceTable != null) { serviceTable.SetVirtualScrollTop(0); }
         BuildTable();
         if (filter != "") { ShowPage("Services"); }
     }
@@ -99,46 +115,82 @@ partial class {{NAME}} : Form {
         BuildTable();
     }
 
-    // 构建服务表格并挂进占位槽：每次整表重建（几十行以内足够快）；
-    // 上千行的数据换成 Zan.Gui.DataTable 的 DataGrid（虚拟化、排序、筛选）。
+    static void EnsureServiceTable(Control slot) {
+        if (serviceTable != null && serviceTable.parent == slot) { return; }
+        slot.RemoveAll();
+        serviceTable = new Table();
+        serviceTable.name = "services-table";
+        serviceTable.GrowFill = true;
+        serviceTable.AddClass("flex-1");
+
+        TableRow head = new TableRow(true);
+        head.AddCell("服务");
+        head.AddCell("状态", 120);
+        head.AddCell("延迟", 120);
+        head.AddCell("实例", 80);
+        serviceTable.AddRow(head);
+        slot.Add(serviceTable);
+    }
+
+    // 常驻单张 Table，表头固定，表体通过 SetVirtualRows + RowRecycleAt 原地重绑可见行；
+    // 若需列头交互排序、多条件筛选弹层或行内编辑，可换用 Zan.Gui.DataTable 的 DataGrid。
     static void BuildTable() {
         Control slot = ui.Ctl("TableSlot");
-        if (slot == null) { return; }
-        slot.RemoveAll();
-        Table table = new Table();
-        table.AddRow(Row(true, "服务", "状态", "延迟", "实例"));
-        int shown = 0;
+        if (slot == null || store == null) { return; }
+        EnsureServiceTable(slot);
+        if (visibleServices == null) {
+            visibleServices = new List<ServiceInfo>(store.Services.Count);
+        } else {
+            visibleServices.Clear();
+        }
+        string needle = filter != null ? filter.ToLower() : "";
         for (int i = 0; i < store.Services.Count; i = i + 1) {
             ServiceInfo s = store.Services[i];
-            if (filter != "" && s.Name.IndexOf(filter) < 0) { continue; }
-            TableRow row = Row(false, s.Name, s.Up ? "● 在线" : "● 异常",
-                s.Up ? Convert.ToString(s.LatencyMs) + " ms" : "—", Convert.ToString(s.Instances));
-            row.SetStriped(shown % 2 == 1);
-            table.AddRow(row);
-            shown = shown + 1;
+            if (needle != "" && s.Name.IndexOf(needle, 0) < 0) { continue; }
+            visibleServices.Add(s);
         }
-        slot.Add(table);
+        serviceTable.SetVirtualRows(visibleServices.Count, 36, BuildServiceRow, RecycleServiceRow);
+
+        int shown = visibleServices.Count;
         string summary = "共 " + Convert.ToString(store.Services.Count) + " 个服务";
         if (filter != "") { summary = summary + "，筛选「" + filter + "」命中 " + Convert.ToString(shown) + " 个"; }
         ((Label)ui.Ctl("ServiceCount")).Text = summary;
         ui.GetApp().RequestRedraw();
     }
 
-    // 一行：首列吃满剩余宽度，其余列定宽，表头与数据行列宽一致。
-    static TableRow Row(bool header, string name, string state, string latency, string instances) {
-        TableRow row = new TableRow(header);
-        TableCell first = new TableCell(name);
-        first.SetProp("style", "flex-grow: 1; min-width: 0;");
-        row.AddCell(first);
-        TableCell status = new TableCell(state);
-        if (!header && status.textLabel != null) {
-            status.textLabel.AddClass(state.IndexOf("在线") >= 0 ? "success" : "error");
+    static void ApplyServiceRow(TableRow row, ServiceInfo s, int index) {
+        row.SetStriped(index % 2 == 1);
+        ((TableCell)row.ChildAt(0)).SetText(s.Name);
+        TableCell statusCell = (TableCell)row.ChildAt(1);
+        statusCell.SetText(s.Up ? "● 在线" : "● 异常");
+        if (statusCell.textLabel != null) {
+            statusCell.textLabel.SwitchClass("success", s.Up);
+            statusCell.textLabel.SwitchClass("error", !s.Up);
         }
-        status.SetWidth(120);
-        row.AddCell(status);
-        row.AddCell(latency, 120);
-        row.AddCell(instances, 80);
+        ((TableCell)row.ChildAt(2)).SetText(s.Up ? (Convert.ToString(s.LatencyMs) + " ms") : "—");
+        ((TableCell)row.ChildAt(3)).SetText(Convert.ToString(s.Instances));
+    }
+
+    static Control BuildServiceRow(int index) {
+        if (visibleServices == null || index < 0 || index >= visibleServices.Count) { return null; }
+        ServiceInfo s = visibleServices[index];
+        TableRow row = new TableRow(false);
+        row.AddCell(s.Name);
+        row.AddCell(s.Up ? "● 在线" : "● 异常", 120);
+        row.AddCell(s.Up ? (Convert.ToString(s.LatencyMs) + " ms") : "—", 120);
+        row.AddCell(Convert.ToString(s.Instances), 80);
+        ApplyServiceRow(row, s, index);
         return row;
+    }
+
+    static Control RecycleServiceRow(Control recycled, int index) {
+        if (visibleServices == null || index < 0 || index >= visibleServices.Count) { return null; }
+        if (recycled is TableRow && recycled.ChildCount() == 4) {
+            TableRow row = (TableRow)recycled;
+            ApplyServiceRow(row, visibleServices[index], index);
+            return row;
+        }
+        return BuildServiceRow(index);
     }
 
     // 最近事件：新的在最上面，只留三条。
