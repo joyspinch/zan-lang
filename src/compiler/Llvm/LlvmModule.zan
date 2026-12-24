@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace Zan.Compiler.Llvm;
 
@@ -6,10 +7,18 @@ namespace Zan.Compiler.Llvm;
 public class LlvmModule : IDisposable {
     private nint handle;
     private LlvmContext context;
+    private Dictionary<string, uint> enumAttrKindCache;
+    private Dictionary<string, nint> valuelessEnumAttrCache;
+    private Dictionary<string, nint> stringAttrCache;
+    private Dictionary<string, uint> intrinsicIdCache;
 
     private LlvmModule(LlvmContext ctx, nint rawHandle) {
         this.context = ctx;
         this.handle = rawHandle;
+        this.enumAttrKindCache = new Dictionary<string, uint>();
+        this.valuelessEnumAttrCache = new Dictionary<string, nint>();
+        this.stringAttrCache = new Dictionary<string, nint>();
+        this.intrinsicIdCache = new Dictionary<string, uint>();
     }
 
     public nint Handle {
@@ -44,6 +53,10 @@ public class LlvmModule : IDisposable {
     }
 
     public void Dispose() {
+        this.enumAttrKindCache.Clear();
+        this.valuelessEnumAttrCache.Clear();
+        this.stringAttrCache.Clear();
+        this.intrinsicIdCache.Clear();
         if (this.handle != 0) {
             NativeMemory.InvokeVoid(LlvmLib.FnDisposeModule, this.handle);
             this.handle = 0;
@@ -129,67 +142,120 @@ public class LlvmModule : IDisposable {
         NativeMemory.InvokeVoid(LlvmLib.FnSetDLLStorageClass, val, 2);
     }
 
-    /// <summary>Adds a value-less enum attribute (e.g. "optsize") to a function; no-op when unsupported.</summary>
-    public void AddFunctionAttr(nint fn, string name) {
-        if (fn == 0 || LlvmLib.FnGetEnumAttributeKindForName == 0 ||
-            LlvmLib.FnCreateEnumAttribute == 0 || LlvmLib.FnAddAttributeAtIndex == 0) {
-            return;
+    private uint GetEnumAttrKind(string name) {
+        if (name == null || name.Length == 0 || LlvmLib.FnGetEnumAttributeKindForName == 0) {
+            return 0U;
+        }
+        uint cached = 0U;
+        if (this.enumAttrKindCache.TryGetValue(name, out cached)) {
+            return cached;
         }
         nint namePtr = LlvmLib.AllocCString(name);
         try {
             uint kind = NativeMemory.Invoke<uint>(LlvmLib.FnGetEnumAttributeKindForName, namePtr, (ulong)name.Length);
-            if (kind == 0U) { return; }
-            nint attr = NativeMemory.Invoke<nint>(LlvmLib.FnCreateEnumAttribute, this.context.Handle, kind, 0UL);
-            // LLVMAttributeFunctionIndex == ~0U
-            NativeMemory.InvokeVoid(LlvmLib.FnAddAttributeAtIndex, fn, 4294967295U, attr);
+            this.enumAttrKindCache[name] = kind;
+            return kind;
         } finally {
             LlvmLib.FreeCString(namePtr);
         }
     }
 
-    /// <summary>Adds an integer-valued enum attribute (e.g. "memory" with its effect bits) to a function.</summary>
-    public void AddFunctionAttrValue(nint fn, string name, ulong value) {
-        if (fn == 0 || LlvmLib.FnGetEnumAttributeKindForName == 0 ||
-            LlvmLib.FnCreateEnumAttribute == 0 || LlvmLib.FnAddAttributeAtIndex == 0) {
+    private nint GetValuelessEnumAttr(string name) {
+        if (name == null || name.Length == 0 || LlvmLib.FnCreateEnumAttribute == 0) {
+            return 0;
+        }
+        nint cached = 0;
+        if (this.valuelessEnumAttrCache.TryGetValue(name, out cached)) {
+            return cached;
+        }
+        uint kind = this.GetEnumAttrKind(name);
+        if (kind == 0U) {
+            this.valuelessEnumAttrCache[name] = 0;
+            return 0;
+        }
+        nint attr = NativeMemory.Invoke<nint>(LlvmLib.FnCreateEnumAttribute, this.context.Handle, kind, 0UL);
+        this.valuelessEnumAttrCache[name] = attr;
+        return attr;
+    }
+
+    /// <summary>Adds a value-less enum attribute (e.g. "optsize") to a function; no-op when unsupported.</summary>
+    public void AddFunctionAttr(nint fn, string name) {
+        if (fn == 0 || LlvmLib.FnAddAttributeAtIndex == 0) {
             return;
         }
-        nint namePtr = LlvmLib.AllocCString(name);
-        try {
-            uint kind = NativeMemory.Invoke<uint>(LlvmLib.FnGetEnumAttributeKindForName, namePtr, (ulong)name.Length);
-            if (kind == 0U) { return; }
-            nint attr = NativeMemory.Invoke<nint>(LlvmLib.FnCreateEnumAttribute, this.context.Handle, kind, value);
+        nint attr = this.GetValuelessEnumAttr(name);
+        if (attr == 0) { return; }
+        // LLVMAttributeFunctionIndex == ~0U
+        NativeMemory.InvokeVoid(LlvmLib.FnAddAttributeAtIndex, fn, 4294967295U, attr);
+    }
+
+    /// <summary>Adds an integer-valued enum attribute (e.g. "memory" with its effect bits) to a function.</summary>
+    public void AddFunctionAttrValue(nint fn, string name, ulong value) {
+        if (value == 0UL) {
+            this.AddFunctionAttr(fn, name);
+            return;
+        }
+        if (fn == 0 || LlvmLib.FnCreateEnumAttribute == 0 || LlvmLib.FnAddAttributeAtIndex == 0) {
+            return;
+        }
+        uint kind = this.GetEnumAttrKind(name);
+        if (kind == 0U) { return; }
+        nint attr = NativeMemory.Invoke<nint>(LlvmLib.FnCreateEnumAttribute, this.context.Handle, kind, value);
+        NativeMemory.InvokeVoid(LlvmLib.FnAddAttributeAtIndex, fn, 4294967295U, attr);
+    }
+
+    /// <summary>Adds a cached string attribute (e.g. "target-cpu") to a function.</summary>
+    public void AddFunctionStringAttr(nint fn, string key, string val) {
+        if (fn == 0 || key == null || val == null ||
+            LlvmLib.FnCreateStringAttribute == 0 || LlvmLib.FnAddAttributeAtIndex == 0) {
+            return;
+        }
+        string cacheKey = key + "\0" + val;
+        nint attr = 0;
+        if (!this.stringAttrCache.TryGetValue(cacheKey, out attr)) {
+            nint kp = LlvmLib.AllocCString(key);
+            nint vp = LlvmLib.AllocCString(val);
+            try {
+                attr = NativeMemory.Invoke<nint>(
+                    LlvmLib.FnCreateStringAttribute,
+                    this.context.Handle,
+                    kp,
+                    (uint)key.Length,
+                    vp,
+                    (uint)val.Length);
+            } finally {
+                LlvmLib.FreeCString(kp);
+                LlvmLib.FreeCString(vp);
+            }
+            this.stringAttrCache[cacheKey] = attr;
+        }
+        if (attr != 0) {
             NativeMemory.InvokeVoid(LlvmLib.FnAddAttributeAtIndex, fn, 4294967295U, attr);
-        } finally {
-            LlvmLib.FreeCString(namePtr);
         }
     }
 
     // C ABI 参数属性（sret/byval 带类型，align 带数值）。idx：1 起为参数，0 为返回值，~0U 为函数。
     // target 为函数定义/声明（onCall=false）或调用指令（onCall=true）。
     public bool AddTypeAttr(nint target, uint idx, string name, nint ty, bool onCall) {
-        if (target == 0 || LlvmLib.FnGetEnumAttributeKindForName == 0 || LlvmLib.FnCreateTypeAttribute == 0) { return false; }
-        nint namePtr = LlvmLib.AllocCString(name);
-        try {
-            uint kind = NativeMemory.Invoke<uint>(LlvmLib.FnGetEnumAttributeKindForName, namePtr, (ulong)name.Length);
-            if (kind == 0U) { return false; }
-            nint attr = NativeMemory.Invoke<nint>(LlvmLib.FnCreateTypeAttribute, this.context.Handle, kind, ty);
-            return this.AttachAttr(target, idx, attr, onCall);
-        } finally {
-            LlvmLib.FreeCString(namePtr);
-        }
+        if (target == 0 || LlvmLib.FnCreateTypeAttribute == 0) { return false; }
+        uint kind = this.GetEnumAttrKind(name);
+        if (kind == 0U) { return false; }
+        nint attr = NativeMemory.Invoke<nint>(LlvmLib.FnCreateTypeAttribute, this.context.Handle, kind, ty);
+        return this.AttachAttr(target, idx, attr, onCall);
     }
 
     public bool AddValueAttr(nint target, uint idx, string name, ulong value, bool onCall) {
-        if (target == 0 || LlvmLib.FnGetEnumAttributeKindForName == 0 || LlvmLib.FnCreateEnumAttribute == 0) { return false; }
-        nint namePtr = LlvmLib.AllocCString(name);
-        try {
-            uint kind = NativeMemory.Invoke<uint>(LlvmLib.FnGetEnumAttributeKindForName, namePtr, (ulong)name.Length);
+        if (target == 0 || LlvmLib.FnCreateEnumAttribute == 0) { return false; }
+        nint attr = 0;
+        if (value == 0UL) {
+            attr = this.GetValuelessEnumAttr(name);
+        } else {
+            uint kind = this.GetEnumAttrKind(name);
             if (kind == 0U) { return false; }
-            nint attr = NativeMemory.Invoke<nint>(LlvmLib.FnCreateEnumAttribute, this.context.Handle, kind, value);
-            return this.AttachAttr(target, idx, attr, onCall);
-        } finally {
-            LlvmLib.FreeCString(namePtr);
+            attr = NativeMemory.Invoke<nint>(LlvmLib.FnCreateEnumAttribute, this.context.Handle, kind, value);
         }
+        if (attr == 0) { return false; }
+        return this.AttachAttr(target, idx, attr, onCall);
     }
 
     public bool AddEnumAttr(nint target, uint idx, string name, bool onCall) {
@@ -350,11 +416,13 @@ public class LlvmModule : IDisposable {
         NativeMemory.InvokeVoid(LlvmLib.FnSetSubprogram, fn, spMd);
     }
 
-    /// <summary>Returns true when the named LLVM intrinsic requires overload type parameters.</summary>
-    public bool IsIntrinsicOverloaded(string name) {
-        if (LlvmLib.FnLookupIntrinsicID == 0 || LlvmLib.FnIntrinsicIsOverloaded == 0 ||
-            name == null || name.Length == 0) {
-            return false;
+    private uint LookupIntrinsicId(string name) {
+        if (LlvmLib.FnLookupIntrinsicID == 0 || name == null || name.Length == 0) {
+            return 0U;
+        }
+        uint cached = 0U;
+        if (this.intrinsicIdCache.TryGetValue(name, out cached)) {
+            return cached;
         }
         nint namePtr = LlvmLib.AllocCString(name);
         uint id = 0U;
@@ -363,6 +431,16 @@ public class LlvmModule : IDisposable {
         } finally {
             LlvmLib.FreeCString(namePtr);
         }
+        this.intrinsicIdCache[name] = id;
+        return id;
+    }
+
+    /// <summary>Returns true when the named LLVM intrinsic requires overload type parameters.</summary>
+    public bool IsIntrinsicOverloaded(string name) {
+        if (LlvmLib.FnIntrinsicIsOverloaded == 0) {
+            return false;
+        }
+        uint id = this.LookupIntrinsicId(name);
         if (id == 0U) {
             return false;
         }
@@ -372,17 +450,10 @@ public class LlvmModule : IDisposable {
     /// <summary>Looks up and declares an LLVM intrinsic function by canonical name (e.g. "llvm.ctpop").</summary>
     public nint GetIntrinsic(string name, nint[] overloadTys, out nint fnTy) {
         fnTy = 0;
-        if (LlvmLib.FnLookupIntrinsicID == 0 || LlvmLib.FnGetIntrinsicDeclaration == 0 ||
-            LlvmLib.FnIntrinsicGetType == 0 || name == null || name.Length == 0) {
+        if (LlvmLib.FnGetIntrinsicDeclaration == 0 || LlvmLib.FnIntrinsicGetType == 0) {
             return 0;
         }
-        nint namePtr = LlvmLib.AllocCString(name);
-        uint id = 0U;
-        try {
-            id = NativeMemory.Invoke<uint>(LlvmLib.FnLookupIntrinsicID, namePtr, (nint)name.Length);
-        } finally {
-            LlvmLib.FreeCString(namePtr);
-        }
+        uint id = this.LookupIntrinsicId(name);
         if (id == 0U) {
             return 0;
         }
