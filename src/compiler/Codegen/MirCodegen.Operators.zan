@@ -343,14 +343,11 @@ public partial class MirCodegen {
 
     // The slow path may itself emit branches, so take its actual exit block.
     private nint MergeValue(nint done, nint start, nint fast, nint slow) {
-        nint[] values = new nint[2];
-        nint[] blocks = new nint[2];
-        values[0] = fast; values[1] = slow;
-        blocks[0] = start; blocks[1] = this.builder.GetInsertBlock();
+        nint slowBb = this.builder.GetInsertBlock();
         this.builder.BuildBr(done);
         this.builder.PositionAtEnd(done);
         nint result = this.builder.BuildPhi(this.ctx.TypeOf(fast), "merge.result");
-        this.builder.AddIncoming(result, values, blocks);
+        this.builder.AddIncoming(result, fast, start, slow, slowBb);
         return result;
     }
 
@@ -438,15 +435,8 @@ public partial class MirCodegen {
 
         this.builder.PositionAtEnd(doneBb);
         nint phi = this.builder.BuildPhi(i1Ty, "cseq.phi");
-        nint[] vals = new nint[3];
-        nint[] bbs = new nint[3];
-        vals[0] = this.ctx.ConstInt(i1Ty, 0UL, false);
-        bbs[0] = fromBb;
-        vals[1] = this.ctx.ConstInt(i1Ty, 0UL, false);
-        bbs[1] = lenFromBb;
-        vals[2] = bytesEq;
-        bbs[2] = cmpFromBb;
-        this.builder.AddIncoming(phi, vals, bbs);
+        nint zero1 = this.ctx.ConstInt(i1Ty, 0UL, false);
+        this.builder.AddIncoming(phi, zero1, fromBb, zero1, lenFromBb, bytesEq, cmpFromBb);
         outEq1 = phi;
         return true;
     }
@@ -561,13 +551,9 @@ public partial class MirCodegen {
         nint lp = this.builder.BuildInBoundsGep2(elemTy, lhs, indices, "aeq.lp");
         nint rp = this.builder.BuildInBoundsGep2(elemTy, rhs, indices, "aeq.rp");
         nint eq = this.EmitCmpPtr(TokenKind.EqEq, 0, lp, ti.ElemTypeId, rp, ti.ElemTypeId);
-        nint[] values = new nint[2];
-        nint[] blocks = new nint[2];
-        values[0] = this.ctx.ConstInt(i32, 0UL, false);
-        values[1] = this.builder.BuildAdd(index, this.ctx.ConstInt(i32, 1UL, false), "aeq.next");
-        blocks[0] = start; blocks[1] = this.builder.GetInsertBlock();
-        this.builder.AddIncoming(index, values, blocks);
-        nint more = this.builder.BuildICmp(LlvmIntPredicate.Ult, values[1], this.ctx.ConstInt(i32, (ulong)ti.Rank, false), "aeq.more");
+        nint nextIdx = this.builder.BuildAdd(index, this.ctx.ConstInt(i32, 1UL, false), "aeq.next");
+        this.builder.AddIncoming(index, this.ctx.ConstInt(i32, 0UL, false), start, nextIdx, this.builder.GetInsertBlock());
+        nint more = this.builder.BuildICmp(LlvmIntPredicate.Ult, nextIdx, this.ctx.ConstInt(i32, (ulong)ti.Rank, false), "aeq.more");
         this.builder.BuildCondBr(this.builder.BuildAnd(eq, more, "aeq.again"), loop, done);
         this.builder.PositionAtEnd(done);
         return eq;
@@ -639,14 +625,13 @@ public partial class MirCodegen {
         nint val = this.builder.BuildLoad2(this.mapper.MapType(tid), slot, "h.val");
         this.builder.SetAlignment(val, 1U);
         if (ti.Kind == TypeKind.String || ti.Kind == TypeKind.Decimal) {
-            nint fnTy = 0;
-            nint[] args = new nint[1];
             if (ti.Kind == TypeKind.Decimal) {
+                nint fnTy = 0;
                 // A packed field may not meet the decimal runtime's alignment.
-                args[0] = this.builder.BuildEntryAlloca(this.mapper.GetDecimalStructType(), "h.dec");
-                this.builder.BuildStore(val, args[0]);
+                nint decSlot = this.builder.BuildEntryAlloca(this.mapper.GetDecimalStructType(), "h.dec");
+                this.builder.BuildStore(val, decSlot);
                 nint fn = this.rt.GetDecimalHash(out fnTy);
-                return this.builder.BuildCall2(fnTy, fn, args, "h.decimal");
+                return this.builder.BuildCall2(fnTy, fn, decSlot, "h.decimal");
             }
             return this.EmitStrHashCall(val, "h.str");
         }
@@ -671,16 +656,11 @@ public partial class MirCodegen {
         nint hash = this.builder.BuildPhi(this.ctx.Int64Type(), "hash.acc");
         nint ptr = this.builder.BuildInBoundsGep2(this.mapper.MapType(ti.ElemTypeId), slot, index, "hash.elem");
         nint nextHash = this.CombineHash(hash, this.EmitValueHash(ptr, ti.ElemTypeId));
-        nint[] blocks = new nint[2];
-        blocks[0] = start; blocks[1] = this.builder.GetInsertBlock();
-        nint[] values = new nint[2];
-        values[0] = this.ctx.ConstInt(this.ctx.Int64Type(), 14695981039346656037UL, false);
-        values[1] = nextHash;
-        this.builder.AddIncoming(hash, values, blocks);
-        values[0] = this.ctx.ConstNull(i32);
-        values[1] = this.builder.BuildAdd(index, this.ctx.ConstInt(i32, 1UL, false), "hash.next");
-        this.builder.AddIncoming(index, values, blocks);
-        nint more = this.builder.BuildICmp(LlvmIntPredicate.Ult, values[1], this.ctx.ConstInt(i32, (ulong)ti.Rank, false), "hash.more");
+        nint backBb = this.builder.GetInsertBlock();
+        this.builder.AddIncoming(hash, this.ctx.ConstInt(this.ctx.Int64Type(), 14695981039346656037UL, false), start, nextHash, backBb);
+        nint nextIdx = this.builder.BuildAdd(index, this.ctx.ConstInt(i32, 1UL, false), "hash.next");
+        this.builder.AddIncoming(index, this.ctx.ConstNull(i32), start, nextIdx, backBb);
+        nint more = this.builder.BuildICmp(LlvmIntPredicate.Ult, nextIdx, this.ctx.ConstInt(i32, (ulong)ti.Rank, false), "hash.more");
         this.builder.BuildCondBr(more, loop, done);
         this.builder.PositionAtEnd(done);
         return nextHash;
