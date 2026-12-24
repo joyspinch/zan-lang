@@ -59,7 +59,7 @@ AI 工作循环已收敛为：**改代码 → `zan-check` → 应用 fix-it**；
 | S11 | 类型图强环检查 | 已落地，见 `docs/SPEC.md` §6.4：`W2111`/`W2209` 拦截用户具体类强引用环（含集合/数组）并附 `weak` fix-it；动态环（委托/接口/`object`）留给 S12/S13 |
 | S12 | 事件订阅弱捕获 | 已落地，见 `docs/SPEC.md` §6.4：`+=` 目标以 `this` 为根时 lambda 弱捕获 `this` |
 | S13 | debug 环诊断 | 已落地，见 `docs/ZANC_CLI.md` §1.5：`--check-leaks` 试探删除残留对象并打印孤儿环路径；`Environment.Exit` 仅计孤儿环 |
-| S14 | 结构化崩溃报告 | 已落地：`stdlib/System/Diagnostics/CrashReporter.zan`、`src/runtime/Core/CoreEh.zan`、`src/runtime/crash/rt_crash_posix.zan` 与 `rt_crash_win_{io,guard}.zan` 支持 `ZAN_CRASH_JSON=<路径>`（零堆分配输出 `zan-crash-v1` JSON，含 `sched_seed` 与 `recent_input_frames`） |
+| S14 | 结构化崩溃报告 | 已落地：`stdlib/System/Diagnostics/CrashReporter.zan`、`src/runtime/Core/CoreEh.zan`、`src/runtime/crash/CrashRt.Posix.zan` 与 `CrashRt.Win{Io,Guard}.zan` 支持 `ZAN_CRASH_JSON=<路径>`（零堆分配输出 `zan-crash-v1` JSON，含 `sched_seed` 与 `recent_input_frames`） |
 | S15 | 资源未释放告警 | 已落地：`DisposableLeakPass`（`W2203` + fix-it）检测未入 `using`/未释放且未转移所有权的局部 `IDisposable` |
 
 ## 4. 高并发（S16–S19）

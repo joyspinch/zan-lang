@@ -118,8 +118,8 @@
 [+112..]   spilled locals 仅跨 await 挂起点存活的局部变量
 ```
 
-- **唯一挂起态 ABI**：`src/compiler/` 后端在协程实际挂起时**必须直接发射此标准帧布局**，并与 `src/runtime/io/rt_io_sched.zan`、`src/runtime/sched/RtTimerTask.zan` 无缝链接（彻底废除旧自举 20-word 扁平数组及模块内联单线程 64B 私有调度器）。
-- **热路径零分配契约（满足 HTTP 零分配红线）**：上述 128B+ 帧仅在协程**真正挂起**时才需堆/池驻留；编译器须支持**同步完成快速路径**（对标 `ValueTask`：首个未就绪 `await` 前走栈上直返、不分配帧），并允许对非多态子帧做**父帧内联**或复用 **TLS + Slab 帧池**（`rt_io_sched.zan`），禁止多层热路径 `async` 每次调用无条件通用 `malloc`。
+- **唯一挂起态 ABI**：`src/compiler/` 后端在协程实际挂起时**必须直接发射此标准帧布局**，并与 `src/runtime/io/IoSched.zan`、`src/runtime/sched/RtTimerTask.zan` 无缝链接（彻底废除旧自举 20-word 扁平数组及模块内联单线程 64B 私有调度器）。
+- **热路径零分配契约（满足 HTTP 零分配红线）**：上述 128B+ 帧仅在协程**真正挂起**时才需堆/池驻留；编译器须支持**同步完成快速路径**（对标 `ValueTask`：首个未就绪 `await` 前走栈上直返、不分配帧），并允许对非多态子帧做**父帧内联**或复用 **TLS + Slab 帧池**（`IoSched.zan`），禁止多层热路径 `async` 每次调用无条件通用 `malloc`。
 
 ### 5.2 异常处理 ABI（`swifterror` / 隐式错误返回通道）
 

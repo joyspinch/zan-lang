@@ -992,7 +992,7 @@ build/zanc.exe --target android-arm64 --precompile-runtime build/pure-zan-rt/and
 build/zanc.exe app.zan --auto-stdlib --target android-arm64 --runtime-dir build/pure-zan-rt/android-arm64 -o build/app
 ```
 
-Windows、Linux 和 macOS 的 `--publish` 或 `--release` 可执行文件默认编入纯 Zan 运行时，与 `-g` 同用时也适用。`--no-prelude` 或有效的 `ZAN_RUNTIME_OBJ` 覆盖保留原有默认路径。普通开发构建（含单独使用 `-g`）可显式传 `--runtime-from-source`。`--check-only`、`-c`、`--emit obj/ll/bc/dll` 和显式 `--runtime-obj` 优先采用原有路径，移动端共享库的规则见下文。WASI 可执行文件，以及缺少预编译核心运行时的 APK、IPA、HAP 和 Android、OHOS 程序，仍按目标规则编入源码，即使给了 `--no-runtime-from-source`。WASI 使用 Core、timer、crash、`rt_sync_wasm`、`rt_co`、file、decimal、inflate 的单线程子集与 `toolchain/wasm32` 的 `crt1.o`、wasi-libc，生成 `_start` 入口，可通过 Node.js WASI 或 `toolchain/wasm32/web` 宿主运行。
+Windows、Linux 和 macOS 的 `--publish` 或 `--release` 可执行文件默认编入纯 Zan 运行时，与 `-g` 同用时也适用。`--no-prelude` 或有效的 `ZAN_RUNTIME_OBJ` 覆盖保留原有默认路径。普通开发构建（含单独使用 `-g`）可显式传 `--runtime-from-source`。`--check-only`、`-c`、`--emit obj/ll/bc/dll` 和显式 `--runtime-obj` 优先采用原有路径，移动端共享库的规则见下文。WASI 可执行文件，以及缺少预编译核心运行时的 APK、IPA、HAP 和 Android、OHOS 程序，仍按目标规则编入源码，即使给了 `--no-runtime-from-source`。WASI 使用 Core、timer、crash、`RtSyncWasm`、`CoRuntime`、file、decimal、inflate 的单线程子集与 `toolchain/wasm32` 的 `crt1.o`、wasi-libc，生成 `_start` 入口，可通过 Node.js WASI 或 `toolchain/wasm32/web` 宿主运行。
 
 独立原生驱动可以用 `--emit-lib --runtime-from-source --no-fast-alloc -o libfoo.a`。每个归档私有化运行时与析构表，避免跨模块误解对象类型编号。模块边界使用 C ABI，由创建资源的模块负责释放。该模式要求运行时源码可用且没有类型遮蔽。省略 `--runtime-from-source` 时静态库仍由宿主提供运行时。
 

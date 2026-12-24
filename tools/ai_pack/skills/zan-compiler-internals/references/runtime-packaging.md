@@ -195,7 +195,7 @@ Chromium 隐身模式会拒绝安装，验收安装条件需要临时普通配�
 - **async 走多 worker work-stealing 调度器，不是内联私有调度器**：
   `src/compiler/Codegen/AsyncCodegen.zan` 发射 `"ZCOF"` 挂起帧
   （`OffSelfStep = 64` 是**帧内字段偏移**，不是调度器体积），
-  直连 `src/runtime/io/rt_io_sched.zan` 的多 worker work-stealing 调度器
+  直连 `src/runtime/io/IoSched.zan` 的多 worker work-stealing 调度器
   （`zan_co_sched_init` / `zan_co_sched_run_until` / `zan_co_sched_run` / `zan_co_ready`）；
   延时经 `zan_co_delay` → `IoPlat.TimerDelay` → `src/runtime/sched/RtTimerCore.zan`
   的分层时间轮。

@@ -1,0 +1,1165 @@
+// IoReactor.zan: Sharded Win64 IOCP & Linux epoll async I/O reactor,
+// lifecycle, wait/recv/recv_to/accept/poll/pump/close_notify, and single-thread
+// zan_co_sync_sleep. 100% pure Zan, zero assembly.
+
+namespace Zan.Runtime.Io;
+
+public static partial class IoReactor {
+    internal static int s_ioCount = 0;
+    internal static int s_started = 0;
+    internal static int s_broken = 0;
+    internal static int s_shardsLive = 0;
+
+#if ZAN_CO_DRIVER
+    internal static int s_shards = 1;
+    internal static int s_syncInline = 0;
+#endif
+
+    internal static int ShardCount() {
+#if ZAN_CO_DRIVER
+        int n = Atomic.Load(ref s_shards, MemoryOrder.Acquire);
+        return n < 1 ? 1 : n;
+#else
+        return 1;
+#endif
+    }
+
+#if WINDOWS
+    // ---- Win64 IOCP Backend ----
+    const int OP_READY = 0;
+    const int OP_RECV = 1;
+    const int OP_ACCEPT = 2;
+
+    // IoOp layout (128 bytes; OVERLAPPED at offset 0 so CONTAINING_RECORD == lpOverlapped)
+    const long OP_SOCK = 32L;
+    const long OP_INTEREST = 40L;
+    const long OP_KIND = 44L;
+    const long OP_RTO = 48L;
+    const long OP_SHARD = 52L;
+
+    // OP_RTO atomic handoff states (decouples WsaRecv / WinCancelIoEx from rsh SRW lock
+    // and prevents CompleteOp/OpFree from recycling op while CancelIoEx is in flight).
+    const int RTO_NONE = 0;
+    const int RTO_LINKED = 1;
+    const int RTO_TIMED_OUT = 2;
+    const int RTO_CANCELLING = 3;
+    const int RTO_PENDING_LINK = 4;
+    const int RTO_COMPLETED_EARLY = 5;
+    const int RTO_DONE = 6;
+    const long OP_CO = 56L;
+    const long OP_STEP = 64L;
+    const long OP_OUTN = 72L;
+    const long OP_ACCEPTED = 80L;
+    const long OP_ACCEPT_BUF = 88L;
+    const long OP_RTO_DUE = 96L;
+    const long OP_RTO_PREV = 104L;
+    const long OP_RTO_NEXT = 112L;
+    const ulong OP_SIZE = 128UL;
+
+    // Per-shard RTO state (64 bytes): SRWLOCK@0, Head@8, Count@16
+    const long RTO_SHARD_SRW = 0L;
+    const long RTO_SHARD_HEAD = 8L;
+    const long RTO_SHARD_CNT = 16L;
+    const long RTO_SHARD_DUE = 24L;
+    const ulong RTO_SHARD_SIZE = 64UL;
+
+    const uint ASSOC_CACHE_SIZE = 4096U;
+    const uint ASSOC_CACHE_MASK = 4095U;
+
+    internal static nint s_iocp = (nint)0;
+    static nint s_rtoShards = (nint)0;
+    static int s_rtoActive = 0;
+    static ulong s_initSrw = 0UL;
+    static nint s_assocCache = (nint)0;
+    static nint s_readCache = (nint)0;
+    static nint s_cachedAcceptEx = (nint)0;
+
+    static ulong s_opPoolSrw = 0UL;
+    static nint s_opPoolHead = (nint)0;
+
+#if ZAN_CO_DRIVER
+    static int s_syncFast = -1;
+    static nint s_shardHandles = (nint)0; // nint[256]
+    static nint s_shardCnts = (nint)0;    // 256 * 64 bytes (cache-line padded int)
+
+    static int SyncFastOn() {
+        int v = Atomic.Load(ref s_syncFast, MemoryOrder.Acquire);
+        if (v < 0) {
+            int cfg = IoPlat.AsyncCfgSyncFast();
+            if (cfg >= 0) {
+                v = cfg;
+            } else {
+                nint e = IoPlat.CGetEnv((nint)"ZAN_IO_SYNCFAST");
+                if (e != (nint)0 && NativeMemory.AsRef<byte>(e) != 0) {
+                    v = NativeMemory.AsRef<byte>(e) != 48 ? 1 : 0; // '0'
+                } else {
+                    v = 1;
+                }
+            }
+            Atomic.Store(ref s_syncFast, v, MemoryOrder.Release);
+        }
+        return v;
+    }
+
+    internal static nint IoShard(int i) {
+        int n = ShardCount();
+        if (i <= 0 || i >= n || s_shardHandles == (nint)0) return s_iocp;
+        nint h = NativeMemory.AsRef<nint>((s_shardHandles) + (nint)((long)i * 8L));
+        return h != (nint)0 ? h : s_iocp;
+    }
+
+    static int ShardIdxOf(ulong s) {
+        int n = ShardCount();
+        return IoPlat.ShardHash(s, n);
+    }
+
+    static nint ShardOf(ulong s) {
+        return IoShard(ShardIdxOf(s));
+    }
+
+    internal static void ShardsStart(int n) {
+        int cfg = IoPlat.AsyncCfgIoShards();
+        if (cfg > 0 && cfg < n) n = cfg;
+        nint e = IoPlat.CGetEnv((nint)"ZAN_IO_SHARDS");
+        if (e != (nint)0 && NativeMemory.AsRef<byte>(e) != 0) {
+            int v = IoPlat.CAtoi(e);
+            if (v > 0 && v < n) n = v;
+        }
+        if (n > IoConst.ZAN_IO_MAXSHARD) n = IoConst.ZAN_IO_MAXSHARD;
+        if (s_shardHandles == (nint)0) {
+            s_shardHandles = IoPlat.CCalloc((ulong)IoConst.ZAN_IO_MAXSHARD, 8UL);
+        }
+        if (s_shardCnts == (nint)0) {
+            s_shardCnts = IoPlat.CCalloc((ulong)IoConst.ZAN_IO_MAXSHARD, 64UL);
+        }
+        if (s_shardHandles != (nint)0) {
+            for (int i = 1; i < n; i++) {
+                nint h = NativeMemory.AsRef<nint>((s_shardHandles) + (nint)((long)i * 8L));
+                if (h == (nint)0) {
+                    h = IoPlat.WinCreateIoCompletionPort((nint)(-1L), (nint)0, 0UL, 0U);
+                    NativeMemory.AsRef<nint>((s_shardHandles) + (nint)((long)i * 8L)) = h;
+                }
+                if (h == (nint)0) {
+                    n = i;
+                    break;
+                }
+            }
+        } else {
+            n = 1;
+        }
+        Atomic.Store(ref s_shards, n < 1 ? 1 : n, MemoryOrder.Release);
+    }
+
+    internal static void ShardsStop() {
+        Atomic.Store(ref s_shards, 1, MemoryOrder.Release);
+        if (s_shardHandles != (nint)0) {
+            for (int i = 1; i < IoConst.ZAN_IO_MAXSHARD; i++) {
+                nint h = NativeMemory.AsRef<nint>((s_shardHandles) + (nint)((long)i * 8L));
+                if (h != (nint)0) {
+                    IoPlat.WinCloseHandle(h);
+                    NativeMemory.AsRef<nint>((s_shardHandles) + (nint)((long)i * 8L)) = (nint)0;
+                }
+            }
+        }
+    }
+
+    internal static void CntIncShard(int sh) {
+        if (s_shardCnts != (nint)0 && sh >= 0 && sh < IoConst.ZAN_IO_MAXSHARD) {
+            Atomic.FetchAddAt<int>(s_shardCnts + (nint)((long)sh * 64L), 1, MemoryOrder.AcqRel);
+        } else {
+            Atomic.FetchAdd(ref s_ioCount, 1, MemoryOrder.AcqRel);
+        }
+    }
+
+    internal static void CntDecShard(int sh) {
+        if (s_shardCnts != (nint)0 && sh >= 0 && sh < IoConst.ZAN_IO_MAXSHARD) {
+            Atomic.FetchAddAt<int>(s_shardCnts + (nint)((long)sh * 64L), -1, MemoryOrder.AcqRel);
+        } else {
+            Atomic.FetchAdd(ref s_ioCount, -1, MemoryOrder.AcqRel);
+        }
+    }
+
+    internal static bool HasPendingShards() {
+        if (s_shardCnts == (nint)0) return Atomic.Load(ref s_ioCount, MemoryOrder.Acquire) > 0;
+        int n = ShardCount();
+        for (int i = 0; i < n; i++) {
+            if (Atomic.LoadAt<int>(s_shardCnts + (nint)((long)i * 64L), MemoryOrder.Relaxed) > 0)
+                return true;
+        }
+        return false;
+    }
+
+    internal static void OpPoolFlushTls() {
+        nint tls = IoPlat.GetTls(false);
+        if (tls == (nint)0) return;
+        int cnt = NativeMemory.AsRef<int>((tls) + (nint)(IoConst.TLS_OP_CNT));
+        if (cnt <= 0) return;
+        IoPlat.WinAcquireSrw(NativeMemory.AddressOf(ref s_opPoolSrw));
+        for (int i = 0; i < cnt; i++) {
+            nint op = NativeMemory.AsRef<nint>((tls) + (nint)(IoConst.TLS_OP_ITEMS + (long)i * 8L));
+            if (op != (nint)0) {
+                NativeMemory.AsRef<nint>(op) = s_opPoolHead;
+                s_opPoolHead = op;
+            }
+        }
+        IoPlat.WinReleaseSrw(NativeMemory.AddressOf(ref s_opPoolSrw));
+        NativeMemory.AsRef<int>((tls) + (nint)(IoConst.TLS_OP_CNT)) = 0;
+    }
+
+    internal static nint OpAlloc() {
+        nint op = (nint)0;
+        nint tls = IoPlat.GetTls(true);
+        if (tls != (nint)0) {
+            int cnt = NativeMemory.AsRef<int>((tls) + (nint)(IoConst.TLS_OP_CNT));
+            if (cnt > 0) {
+                cnt--;
+                NativeMemory.AsRef<int>((tls) + (nint)(IoConst.TLS_OP_CNT)) = cnt;
+                op = NativeMemory.AsRef<nint>((tls) + (nint)(IoConst.TLS_OP_ITEMS + (long)cnt * 8L));
+            }
+        }
+        if (op == (nint)0) {
+            IoPlat.WinAcquireSrw(NativeMemory.AddressOf(ref s_opPoolSrw));
+            op = s_opPoolHead;
+            if (op != (nint)0) s_opPoolHead = NativeMemory.AsRef<nint>(op);
+            IoPlat.WinReleaseSrw(NativeMemory.AddressOf(ref s_opPoolSrw));
+        }
+        if (op != (nint)0) {
+            IoPlat.CMemset(op, 0, OP_SIZE);
+        } else {
+            op = IoPlat.CCalloc(1UL, OP_SIZE);
+        }
+        return op;
+    }
+
+    internal static void OpFree(nint op) {
+        if (op == (nint)0) return;
+        nint tls = IoPlat.GetTls(false);
+        if (tls != (nint)0) {
+            int cnt = NativeMemory.AsRef<int>((tls) + (nint)(IoConst.TLS_OP_CNT));
+            if (cnt < IoConst.ZAN_OP_TLS_CAP) {
+                NativeMemory.AsRef<nint>((tls) + (nint)(IoConst.TLS_OP_ITEMS + (long)cnt * 8L)) = op;
+                NativeMemory.AsRef<int>((tls) + (nint)(IoConst.TLS_OP_CNT)) = cnt + 1;
+                return;
+            }
+        }
+        IoPlat.WinAcquireSrw(NativeMemory.AddressOf(ref s_opPoolSrw));
+        NativeMemory.AsRef<nint>(op) = s_opPoolHead;
+        s_opPoolHead = op;
+        IoPlat.WinReleaseSrw(NativeMemory.AddressOf(ref s_opPoolSrw));
+    }
+
+#else
+    internal static void CntIncShard(int sh) { _ = sh; s_ioCount++; }
+    internal static void CntDecShard(int sh) { _ = sh; s_ioCount--; }
+
+    internal static nint OpAlloc() {
+        nint op = s_opPoolHead;
+        if (op != (nint)0) {
+            s_opPoolHead = NativeMemory.AsRef<nint>(op);
+            IoPlat.CMemset(op, 0, OP_SIZE);
+        } else {
+            op = IoPlat.CCalloc(1UL, OP_SIZE);
+        }
+        return op;
+    }
+
+    internal static void OpFree(nint op) {
+        if (op == (nint)0) return;
+        NativeMemory.AsRef<nint>(op) = s_opPoolHead;
+        s_opPoolHead = op;
+    }
+#endif
+
+    internal static void PostDnsWakeAll() {
+        ulong dnsKey = 0xFFFFFFFFFFFFFFFEUL; // (ULONG_PTR)-2
+#if ZAN_CO_DRIVER
+        int n = ShardCount();
+        for (int i = 0; i < n; i++) {
+            if (IoPlat.WinPostQueuedCompletionStatus(IoShard(i), 0U, dnsKey, (nint)0) == 0) {
+                Atomic.Store(ref IoDns.s_wakeLost, 1, MemoryOrder.Release);
+            }
+        }
+#else
+        if (s_iocp != (nint)0) {
+            if (IoPlat.WinPostQueuedCompletionStatus(s_iocp, 0U, dnsKey, (nint)0) == 0) {
+                Atomic.Store(ref IoDns.s_wakeLost, 1, MemoryOrder.Release);
+            }
+        }
+#endif
+    }
+
+    static uint AssocIdx(ulong s) {
+        return (uint)((s >> 2) ^ (s >> 14)) & ASSOC_CACHE_MASK;
+    }
+
+    // Low 32 bits hold the exact handle, then two kind bits and a generation.
+    // Close advances the generation even for an empty slot so a pending query
+    // cannot publish stale information after a handle has been recycled.
+    const int READ_STREAM = 1;
+    const int READ_DATAGRAM = 2;
+    const int READ_LISTENER = 3;
+    const ulong READ_EPOCH = 0xFFFFFFFC00000000UL;
+
+    static int ReadKind(ulong s) {
+        nint slot = (nint)0;
+        ulong seen = 0UL;
+        if (s_readCache != (nint)0 && s > 0UL && s <= 0xFFFFFFFFUL) {
+            slot = s_readCache + (nint)((long)AssocIdx(s) * 8L);
+            seen = Atomic.LoadAt<ulong>(slot, MemoryOrder.Acquire);
+            if ((seen & 0xFFFFFFFFUL) == s) return (int)((seen >> 32) & 3UL);
+        }
+        int type = 0;
+        int len = 4;
+        if (IoPlat.SockGetOpt(s, IoConst.SOL_SOCKET, IoConst.SO_TYPE,
+                NativeMemory.AddressOf(ref type), NativeMemory.AddressOf(ref len)) != 0) return 0;
+        int kind = 0;
+        if (type == IoConst.SOCK_DGRAM) kind = READ_DATAGRAM;
+        if (type == IoConst.SOCK_STREAM) {
+            // A newly created stream can still become a listener. Cache only
+            // established connections and sockets already in listen state.
+            IoBuf128 peer = new IoBuf128();
+            len = 128;
+            if (IoPlat.SockGetPeerName(s, NativeMemory.AddressOf(ref peer), NativeMemory.AddressOf(ref len)) == 0) {
+                kind = READ_STREAM;
+            } else {
+                int listening = 0;
+                len = 4;
+                if (IoPlat.SockGetOpt(s, IoConst.SOL_SOCKET, IoConst.SO_ACCEPTCONN,
+                        NativeMemory.AddressOf(ref listening), NativeMemory.AddressOf(ref len)) == 0 &&
+                        listening != 0) kind = READ_LISTENER;
+            }
+        }
+        if (slot != (nint)0 && kind != 0) {
+            ulong entry = (seen & READ_EPOCH) | ((ulong)kind << 32) | s;
+            Atomic.CompareExchangeAt<ulong>(slot, seen, entry, MemoryOrder.Release, MemoryOrder.Relaxed);
+        }
+        return kind;
+    }
+
+    static void AssocInvalidate(ulong s) {
+        if (s_readCache != (nint)0 && s > 0UL && s <= 0xFFFFFFFFUL) {
+            nint key = s_readCache + (nint)((long)AssocIdx(s) * 8L);
+            while (true) {
+                ulong old = Atomic.LoadAt<ulong>(key, MemoryOrder.Relaxed);
+                ulong next = (old + (1UL << 34)) & READ_EPOCH;
+                if (Atomic.CompareExchangeAt<ulong>(key, old, next, MemoryOrder.Release, MemoryOrder.Relaxed) == old) break;
+            }
+        }
+        if (s == 0UL || s == 0xFFFFFFFFFFFFFFFFUL || s_assocCache == (nint)0) return;
+        uint idx = AssocIdx(s);
+        nint slot = s_assocCache + (nint)((long)idx * 8L);
+        Atomic.CompareExchangeAt<ulong>(slot, s, 0UL, MemoryOrder.Release, MemoryOrder.Relaxed);
+    }
+
+    static int EnsureAssoc(ulong s) {
+        if (s != 0UL && s != 0xFFFFFFFFFFFFFFFFUL && s_assocCache != (nint)0) {
+            uint idx = AssocIdx(s);
+            nint slot = s_assocCache + (nint)((long)idx * 8L);
+            if (Atomic.LoadAt<ulong>(slot, MemoryOrder.Acquire) == s) {
+#if ZAN_CO_DRIVER
+                return SyncFastOn();
+#else
+                return 0;
+#endif
+            }
+        }
+#if ZAN_CO_DRIVER
+        nint port = ShardOf(s);
+#else
+        nint port = s_iocp;
+#endif
+        nint assoc = IoPlat.WinCreateIoCompletionPort((nint)s, port, s, 0U);
+        if (assoc == (nint)0) {
+            if (IoPlat.WinGetLastError() != IoConst.ERROR_INVALID_PARAMETER) return 0;
+        }
+#if ZAN_CO_DRIVER
+        if (SyncFastOn() == 0) {
+            if (s != 0UL && s != 0xFFFFFFFFFFFFFFFFUL && s_assocCache != (nint)0) {
+                Atomic.StoreAt<ulong>(s_assocCache + (nint)((long)AssocIdx(s) * 8L), s, MemoryOrder.Release);
+            }
+            return 0;
+        }
+        if (IoPlat.WinSetFileCompletionNotificationModes((nint)s, IoConst.FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) != 0 ||
+            IoPlat.WinGetLastError() == IoConst.ERROR_INVALID_PARAMETER) {
+            if (s != 0UL && s != 0xFFFFFFFFFFFFFFFFUL && s_assocCache != (nint)0) {
+                Atomic.StoreAt<ulong>(s_assocCache + (nint)((long)AssocIdx(s) * 8L), s, MemoryOrder.Release);
+            }
+            return 1;
+        }
+        return 0;
+#else
+        if (s != 0UL && s != 0xFFFFFFFFFFFFFFFFUL && s_assocCache != (nint)0) {
+            Atomic.StoreAt<ulong>(s_assocCache + (nint)((long)AssocIdx(s) * 8L), s, MemoryOrder.Release);
+        }
+        return 0;
+#endif
+    }
+
+    static nint RtoShardAt(int sh) {
+        int idx = (sh >= 0 && sh < IoConst.ZAN_IO_MAXSHARD) ? sh : 0;
+        return s_rtoShards + (nint)((long)idx * (long)RTO_SHARD_SIZE);
+    }
+
+    static void RtoLinkLocked(nint rsh, nint op) {
+        nint head = NativeMemory.AsRef<nint>((rsh) + (nint)(RTO_SHARD_HEAD));
+        NativeMemory.AsRef<nint>((op) + (nint)(OP_RTO_PREV)) = (nint)0;
+        NativeMemory.AsRef<nint>((op) + (nint)(OP_RTO_NEXT)) = head;
+        if (head != (nint)0) {
+            NativeMemory.AsRef<nint>((head) + (nint)(OP_RTO_PREV)) = op;
+        }
+        NativeMemory.AsRef<nint>((rsh) + (nint)(RTO_SHARD_HEAD)) = op;
+        long due = NativeMemory.AsRef<long>(op + (nint)OP_RTO_DUE);
+        long prior = Atomic.LoadAt<long>(rsh + (nint)RTO_SHARD_DUE, MemoryOrder.Relaxed);
+        if (head == (nint)0 || due < prior) {
+            Atomic.StoreAt<long>(rsh + (nint)RTO_SHARD_DUE, due, MemoryOrder.Release);
+        }
+        int cnt = NativeMemory.AsRef<int>((rsh) + (nint)(RTO_SHARD_CNT)) + 1;
+        Atomic.StoreAt<int>(rsh + (nint)RTO_SHARD_CNT, cnt, MemoryOrder.Release);
+        Atomic.FetchAdd(ref s_rtoActive, 1, MemoryOrder.AcqRel);
+    }
+
+    static void RtoUnlinkLocked(nint rsh, nint op) {
+        nint prev = NativeMemory.AsRef<nint>((op) + (nint)(OP_RTO_PREV));
+        nint next = NativeMemory.AsRef<nint>((op) + (nint)(OP_RTO_NEXT));
+        if (prev != (nint)0) {
+            NativeMemory.AsRef<nint>((prev) + (nint)(OP_RTO_NEXT)) = next;
+        } else {
+            NativeMemory.AsRef<nint>((rsh) + (nint)(RTO_SHARD_HEAD)) = next;
+        }
+        if (next != (nint)0) {
+            NativeMemory.AsRef<nint>((next) + (nint)(OP_RTO_PREV)) = prev;
+        }
+        NativeMemory.AsRef<nint>((op) + (nint)(OP_RTO_PREV)) = (nint)0;
+        NativeMemory.AsRef<nint>((op) + (nint)(OP_RTO_NEXT)) = (nint)0;
+        int cnt = NativeMemory.AsRef<int>((rsh) + (nint)(RTO_SHARD_CNT)) - 1;
+        Atomic.StoreAt<int>(rsh + (nint)RTO_SHARD_CNT, cnt, MemoryOrder.Release);
+        Atomic.FetchAdd(ref s_rtoActive, -1, MemoryOrder.AcqRel);
+    }
+
+    internal static long RtoWaitMs(long callerMs) {
+        if (Atomic.Load(ref s_rtoActive, MemoryOrder.Acquire) <= 0 || s_rtoShards == (nint)0) {
+            return callerMs;
+        }
+        long now = IoPlat.NowMs();
+        long nearest = -1L;
+        int n = ShardCount();
+        for (int i = 0; i < n; i++) {
+            nint rsh = RtoShardAt(i);
+            if (Atomic.LoadAt<int>(rsh + (nint)RTO_SHARD_CNT, MemoryOrder.Acquire) <= 0) continue;
+            // An unlink can leave an early lower bound. Refresh on that wake,
+            // keeping the completion path O(1) without delaying any deadline.
+            long due = Atomic.LoadAt<long>(rsh + (nint)RTO_SHARD_DUE, MemoryOrder.Acquire);
+            if (nearest < 0L || due < nearest) nearest = due;
+        }
+        if (nearest < 0L) return callerMs;
+        long wait = nearest <= now ? 0L : (now < 0L && nearest > 0x7FFFFFFFFFFFFFFFL + now ? 0x7FFFFFFFFFFFFFFFL : nearest - now);
+        if (callerMs < 0L) return wait;
+        return wait < callerMs ? wait : callerMs;
+    }
+
+    internal static int RtoTimeoutScan() {
+        if (Atomic.Load(ref s_rtoActive, MemoryOrder.Acquire) <= 0 || s_rtoShards == (nint)0) {
+            return 0;
+        }
+        long now = IoPlat.NowMs();
+        int n = ShardCount();
+        // Stack batch of up to 32 (op, sock) pairs (32 * 16 = 512 bytes) so WinCancelIoEx
+        // is ALWAYS invoked outside the shard SRW lock, while RTO_CANCELLING pins op
+        // against premature CompleteOp/OpFree UAF until CancelIoEx returns.
+        IoBuf512 batch = new IoBuf512();
+        nint bp = NativeMemory.AddressOf(ref batch);
+        for (int i = 0; i < n; i++) {
+            nint rsh = RtoShardAt(i);
+            if (Atomic.LoadAt<int>(rsh + (nint)RTO_SHARD_CNT, MemoryOrder.Acquire) <= 0) continue;
+            if (Atomic.LoadAt<long>(rsh + (nint)RTO_SHARD_DUE, MemoryOrder.Acquire) > now) continue;
+            for (;;) {
+                int count = 0;
+                long nearest = -1L;
+                IoPlat.WinAcquireSrw(rsh);
+                nint cur = NativeMemory.AsRef<nint>((rsh) + (nint)(RTO_SHARD_HEAD));
+                while (cur != (nint)0 && count < 32) {
+                    nint next = NativeMemory.AsRef<nint>((cur) + (nint)(OP_RTO_NEXT));
+                    long due = NativeMemory.AsRef<long>(cur + (nint)OP_RTO_DUE);
+                    if (due <= now) {
+                        RtoUnlinkLocked(rsh, cur);
+                        Atomic.StoreAt<int>(cur + (nint)OP_RTO, RTO_CANCELLING, MemoryOrder.Release);
+                        ulong sock = NativeMemory.AsRef<ulong>((cur) + (nint)(OP_SOCK));
+                        NativeMemory.AsRef<nint>(bp + (nint)((long)count * 16L)) = cur;
+                        NativeMemory.AsRef<ulong>(bp + (nint)((long)count * 16L + 8L)) = sock;
+                        count++;
+                    } else if (nearest < 0L || due < nearest) {
+                        nearest = due;
+                    }
+                    cur = next;
+                }
+                if (cur == (nint)0 && nearest >= 0L) {
+                    Atomic.StoreAt<long>(rsh + (nint)RTO_SHARD_DUE, nearest, MemoryOrder.Release);
+                }
+                IoPlat.WinReleaseSrw(rsh);
+                if (count == 0) break;
+                for (int k = 0; k < count; k++) {
+                    nint op = NativeMemory.AsRef<nint>(bp + (nint)((long)k * 16L));
+                    ulong sock = NativeMemory.AsRef<ulong>(bp + (nint)((long)k * 16L + 8L));
+                    IoPlat.WinCancelIoEx((nint)sock, op);
+                    Atomic.StoreAt<int>(op + (nint)OP_RTO, RTO_TIMED_OUT, MemoryOrder.Release);
+                }
+                if (count < 32) break;
+            }
+        }
+        return 0;
+    }
+
+    internal static void CompleteOp(nint op, uint transferred, ulong status) {
+        int kind = NativeMemory.AsRef<int>((op) + (nint)(OP_KIND));
+        if (kind == OP_ACCEPT) {
+            ulong accepted = NativeMemory.AsRef<ulong>((op) + (nint)(OP_ACCEPTED));
+            ulong listener = NativeMemory.AsRef<ulong>((op) + (nint)(OP_SOCK));
+            long result = -1L;
+            if (status == 0UL &&
+                IoPlat.SockSetOpt(accepted, IoConst.SOL_SOCKET, IoConst.SO_UPDATE_ACCEPT_CONTEXT,
+                                  NativeMemory.AddressOf(ref listener), 8) == 0) {
+                uint mode = 1U;
+                IoPlat.WsaIoctlSocket(accepted, IoConst.FIONBIO, NativeMemory.AddressOf(ref mode));
+                result = (long)accepted;
+            } else {
+                IoPlat.WsaCloseSocket(accepted);
+            }
+            nint outN = NativeMemory.AsRef<nint>((op) + (nint)(OP_OUTN));
+            if (outN != (nint)0) NativeMemory.AsRef<long>(outN) = result;
+            nint abuf = NativeMemory.AsRef<nint>((op) + (nint)(OP_ACCEPT_BUF));
+            if (abuf != (nint)0) IoPlat.CFree(abuf);
+            return;
+        }
+        bool timedOut = false;
+        int rv = Atomic.LoadAt<int>(op + (nint)OP_RTO, MemoryOrder.Acquire);
+        if (rv != RTO_NONE && s_rtoShards != (nint)0) {
+            if (rv == RTO_TIMED_OUT) {
+                timedOut = !(status == 0UL && transferred > 0U);
+            } else if (rv == RTO_CANCELLING) {
+                while (Atomic.LoadAt<int>(op + (nint)OP_RTO, MemoryOrder.Acquire) == RTO_CANCELLING) {
+                    IoPlat.YieldCpu();
+                }
+                timedOut = !(status == 0UL && transferred > 0U);
+            } else {
+                int sh = (int)NativeMemory.AsRef<short>((op) + (nint)(OP_SHARD));
+                nint rsh = RtoShardAt(sh);
+                IoPlat.WinAcquireSrw(rsh);
+                rv = Atomic.LoadAt<int>(op + (nint)OP_RTO, MemoryOrder.Acquire);
+                if (rv == RTO_LINKED) {
+                    RtoUnlinkLocked(rsh, op);
+                    Atomic.StoreAt<int>(op + (nint)OP_RTO, RTO_NONE, MemoryOrder.Release);
+                    IoPlat.WinReleaseSrw(rsh);
+                } else if (rv == RTO_PENDING_LINK) {
+                    Atomic.StoreAt<int>(op + (nint)OP_RTO, RTO_COMPLETED_EARLY, MemoryOrder.Release);
+                    IoPlat.WinReleaseSrw(rsh);
+                    while (Atomic.LoadAt<int>(op + (nint)OP_RTO, MemoryOrder.Acquire) == RTO_COMPLETED_EARLY) {
+                        IoPlat.YieldCpu();
+                    }
+                } else if (rv == RTO_CANCELLING) {
+                    IoPlat.WinReleaseSrw(rsh);
+                    while (Atomic.LoadAt<int>(op + (nint)OP_RTO, MemoryOrder.Acquire) == RTO_CANCELLING) {
+                        IoPlat.YieldCpu();
+                    }
+                    timedOut = !(status == 0UL && transferred > 0U);
+                } else if (rv == RTO_TIMED_OUT) {
+                    IoPlat.WinReleaseSrw(rsh);
+                    timedOut = !(status == 0UL && transferred > 0U);
+                } else {
+                    IoPlat.WinReleaseSrw(rsh);
+                }
+            }
+        }
+        nint outPtr = NativeMemory.AsRef<nint>((op) + (nint)(OP_OUTN));
+        if (outPtr != (nint)0) {
+            NativeMemory.AsRef<long>(outPtr) = timedOut ? -1L : (long)transferred;
+        }
+    }
+
+    [Export("zan_io_init")]
+    public static void IoInit() {
+        if (Atomic.Load(ref s_started, MemoryOrder.Acquire) != 0) return;
+        IoPlat.WinAcquireSrw(NativeMemory.AddressOf(ref s_initSrw));
+        if (Atomic.Load(ref s_started, MemoryOrder.Acquire) != 0) {
+            IoPlat.WinReleaseSrw(NativeMemory.AddressOf(ref s_initSrw));
+            return;
+        }
+        IoPlat.CrashInstall();
+        Atomic.Store(ref s_ioCount, 0, MemoryOrder.Release);
+        s_broken = 0;
+        IoBuf512 wsa = new IoBuf512();
+        IoPlat.WsaStartup(0x0202, NativeMemory.AddressOf(ref wsa));
+        s_iocp = IoPlat.WinCreateIoCompletionPort((nint)(-1L), (nint)0, 0UL, 0U);
+        if (s_iocp == (nint)0) s_broken = 1;
+        if (s_rtoShards == (nint)0) {
+            s_rtoShards = IoPlat.CCalloc((ulong)IoConst.ZAN_IO_MAXSHARD, RTO_SHARD_SIZE);
+        } else {
+            IoPlat.CMemset(s_rtoShards, 0, (ulong)IoConst.ZAN_IO_MAXSHARD * RTO_SHARD_SIZE);
+        }
+        Atomic.Store(ref s_rtoActive, 0, MemoryOrder.Release);
+        if (s_assocCache == (nint)0) {
+            s_assocCache = IoPlat.CCalloc((ulong)ASSOC_CACHE_SIZE, 8UL);
+        }
+        if (s_readCache == (nint)0) s_readCache = IoPlat.CCalloc((ulong)ASSOC_CACHE_SIZE, 8UL);
+#if ZAN_CO_DRIVER
+        if (s_shardHandles == (nint)0) {
+            s_shardHandles = IoPlat.CCalloc((ulong)IoConst.ZAN_IO_MAXSHARD, 8UL);
+        }
+        if (s_shardCnts == (nint)0) {
+            s_shardCnts = IoPlat.CCalloc((ulong)IoConst.ZAN_IO_MAXSHARD, 64UL);
+        } else {
+            IoPlat.CMemset(s_shardCnts, 0, (ulong)IoConst.ZAN_IO_MAXSHARD * 64UL);
+        }
+#endif
+        Atomic.Store(ref s_started, 1, MemoryOrder.Release);
+        IoPlat.WinReleaseSrw(NativeMemory.AddressOf(ref s_initSrw));
+    }
+
+    [Export("zan_io_shutdown")]
+    public static void IoShutdown() {
+#if ZAN_CO_DRIVER
+        OpPoolFlushTls();
+        ShardsStop();
+        if (s_shardCnts != (nint)0) {
+            IoPlat.CMemset(s_shardCnts, 0, (ulong)IoConst.ZAN_IO_MAXSHARD * 64UL);
+        }
+#endif
+        if (s_assocCache != (nint)0) {
+            IoPlat.CMemset(s_assocCache, 0, (ulong)ASSOC_CACHE_SIZE * 8UL);
+        }
+        if (s_readCache != (nint)0) IoPlat.CMemset(s_readCache, 0, (ulong)ASSOC_CACHE_SIZE * 8UL);
+        if (s_iocp != (nint)0) {
+            IoPlat.WinCloseHandle(s_iocp);
+            s_iocp = (nint)0;
+        }
+        Atomic.Store(ref s_ioCount, 0, MemoryOrder.Release);
+        IoDns.ShutdownCleanup();
+        if (s_rtoShards != (nint)0) {
+            IoPlat.CMemset(s_rtoShards, 0, (ulong)IoConst.ZAN_IO_MAXSHARD * RTO_SHARD_SIZE);
+        }
+        Atomic.Store(ref s_rtoActive, 0, MemoryOrder.Release);
+        IoPlat.WinAcquireSrw(NativeMemory.AddressOf(ref s_opPoolSrw));
+        nint op = s_opPoolHead;
+        s_opPoolHead = (nint)0;
+        IoPlat.WinReleaseSrw(NativeMemory.AddressOf(ref s_opPoolSrw));
+        while (op != (nint)0) {
+            nint nx = NativeMemory.AsRef<nint>(op);
+            IoPlat.CFree(op);
+            op = nx;
+        }
+        IoPlat.WsaCleanup();
+#if ZAN_CO_DRIVER
+        int req = Atomic.Exchange(ref IoPlat.s_socketCleanupRequested, 0, MemoryOrder.AcqRel);
+        while (req > 0) {
+            IoPlat.WsaCleanup();
+            req--;
+        }
+#endif
+        Atomic.Store(ref s_started, 0, MemoryOrder.Release);
+    }
+
+    [Export("zan_io_wait_co")]
+    public static void WaitCo(nint fd, int interest, nint frame, nint step) {
+        IoInit();
+        if (s_broken != 0) {
+            if (step != (nint)0) IoPlat.WakeCo(frame, step);
+            return;
+        }
+        ulong s = (ulong)fd;
+        int kind = interest == IoConst.ZAN_IO_READ ? ReadKind(s) : 0;
+#if ZAN_CO_DRIVER
+        if (step != (nint)0 && kind == READ_LISTENER) {
+            IoSched.CoDelay(1L, frame, step);
+            return;
+        }
+#endif
+        int skip = EnsureAssoc(s);
+        nint op = OpAlloc();
+        if (op == (nint)0) {
+            if (step != (nint)0) IoPlat.WakeCo(frame, step);
+            return;
+        }
+        NativeMemory.AsRef<ulong>((op) + (nint)(OP_SOCK)) = s;
+        NativeMemory.AsRef<int>((op) + (nint)(OP_INTEREST)) = interest;
+        NativeMemory.AsRef<int>((op) + (nint)(OP_KIND)) = OP_READY;
+        NativeMemory.AsRef<nint>((op) + (nint)(OP_CO)) = frame;
+        NativeMemory.AsRef<nint>((op) + (nint)(OP_STEP)) = step;
+#if ZAN_CO_DRIVER
+        int sh = ShardIdxOf(s);
+#else
+        int sh = 0;
+#endif
+        NativeMemory.AsRef<short>((op) + (nint)(OP_SHARD)) = (short)sh;
+        CntIncShard(sh);
+
+        IoBuf16 wsaBuf = new IoBuf16(); // { len = 0, buf = 0 }
+        nint bp = NativeMemory.AddressOf(ref wsaBuf);
+        int r = 0;
+        if (interest == IoConst.ZAN_IO_READ) {
+            uint flags = kind == READ_DATAGRAM ? (uint)IoConst.MSG_PEEK : 0U;
+            r = IoPlat.WsaRecv(s, bp, 1U, (nint)0, NativeMemory.AddressOf(ref flags), op, (nint)0);
+        } else {
+            r = IoPlat.WsaSend(s, bp, 1U, (nint)0, 0U, op, (nint)0);
+        }
+        if (r == 0) {
+#if ZAN_CO_DRIVER
+            if (skip != 0) {
+                OpFree(op);
+                Atomic.FetchAdd(ref s_syncInline, 1, MemoryOrder.Relaxed);
+                if (step != (nint)0) IoPlat.WakeCo(frame, step);
+                CntDecShard(sh);
+            }
+#else
+            _ = skip;
+#endif
+            return;
+        }
+        if (IoPlat.WsaGetLastError() == IoConst.WSA_IO_PENDING) return;
+#if ZAN_CO_DRIVER
+        nint port = IoShard(sh);
+#else
+        nint port = s_iocp;
+#endif
+        if (IoPlat.WinPostQueuedCompletionStatus(port, 0U, s, op) == 0) {
+            if (step != (nint)0) IoPlat.WakeCo(frame, step);
+            OpFree(op);
+            CntDecShard(sh);
+        }
+    }
+
+    [Export("zan_io_recv_co")]
+    public static void RecvCo(nint fd, nint buf, int len, nint frame, nint step, nint outN) {
+        IoInit();
+        if (s_broken != 0 || buf == (nint)0 || len <= 0 || len > 0x7FFFFFF0) {
+            if (outN != (nint)0) NativeMemory.AsRef<long>(outN) = 0L;
+            if (step != (nint)0) IoPlat.WakeCo(frame, step);
+            return;
+        }
+        ulong s = (ulong)fd;
+        int skip = EnsureAssoc(s);
+        nint op = OpAlloc();
+        if (op == (nint)0) {
+            if (outN != (nint)0) NativeMemory.AsRef<long>(outN) = 0L;
+            if (step != (nint)0) IoPlat.WakeCo(frame, step);
+            return;
+        }
+        NativeMemory.AsRef<ulong>((op) + (nint)(OP_SOCK)) = s;
+        NativeMemory.AsRef<int>((op) + (nint)(OP_INTEREST)) = IoConst.ZAN_IO_READ;
+        NativeMemory.AsRef<int>((op) + (nint)(OP_KIND)) = OP_RECV;
+        NativeMemory.AsRef<nint>((op) + (nint)(OP_CO)) = frame;
+        NativeMemory.AsRef<nint>((op) + (nint)(OP_STEP)) = step;
+        NativeMemory.AsRef<nint>((op) + (nint)(OP_OUTN)) = outN;
+#if ZAN_CO_DRIVER
+        int sh = ShardIdxOf(s);
+#else
+        int sh = 0;
+#endif
+        NativeMemory.AsRef<short>((op) + (nint)(OP_SHARD)) = (short)sh;
+        CntIncShard(sh);
+
+        IoBuf16 wsaBuf = new IoBuf16();
+        nint bp = NativeMemory.AddressOf(ref wsaBuf);
+        NativeMemory.AsRef<uint>(bp) = (uint)len;
+        NativeMemory.AsRef<nint>((bp) + (nint)(8L)) = buf;
+        uint flags = 0U;
+        uint got = 0U;
+        int r = IoPlat.WsaRecv(s, bp, 1U, NativeMemory.AddressOf(ref got),
+                               NativeMemory.AddressOf(ref flags), op, (nint)0);
+        if (r == 0) {
+#if ZAN_CO_DRIVER
+            if (skip != 0) {
+                if (outN != (nint)0) NativeMemory.AsRef<long>(outN) = (long)got;
+                OpFree(op);
+                Atomic.FetchAdd(ref s_syncInline, 1, MemoryOrder.Relaxed);
+                if (step != (nint)0) IoPlat.WakeCo(frame, step);
+                CntDecShard(sh);
+            }
+#else
+            _ = skip;
+#endif
+            return;
+        }
+        if (IoPlat.WsaGetLastError() == IoConst.WSA_IO_PENDING) return;
+        if (outN != (nint)0) NativeMemory.AsRef<long>(outN) = 0L;
+#if ZAN_CO_DRIVER
+        nint port = IoShard(sh);
+#else
+        nint port = s_iocp;
+#endif
+        if (IoPlat.WinPostQueuedCompletionStatus(port, 0U, s, op) == 0) {
+            if (step != (nint)0) IoPlat.WakeCo(frame, step);
+            OpFree(op);
+            CntDecShard(sh);
+        }
+    }
+
+    [Export("zan_io_recv_to_co")]
+    public static void RecvToCo(nint fd, nint buf, int len, long timeoutMs, nint frame, nint step, nint outN) {
+        IoInit();
+        if (s_broken != 0 || buf == (nint)0 || len <= 0 || len > 0x7FFFFFF0) {
+            if (outN != (nint)0) NativeMemory.AsRef<long>(outN) = 0L;
+            if (step != (nint)0) IoPlat.WakeCo(frame, step);
+            return;
+        }
+        ulong s = (ulong)fd;
+        int skip = EnsureAssoc(s);
+        nint op = OpAlloc();
+        if (op == (nint)0) {
+            if (outN != (nint)0) NativeMemory.AsRef<long>(outN) = 0L;
+            if (step != (nint)0) IoPlat.WakeCo(frame, step);
+            return;
+        }
+        NativeMemory.AsRef<ulong>((op) + (nint)(OP_SOCK)) = s;
+        NativeMemory.AsRef<int>((op) + (nint)(OP_INTEREST)) = IoConst.ZAN_IO_READ;
+        NativeMemory.AsRef<int>((op) + (nint)(OP_KIND)) = OP_RECV;
+        Atomic.StoreAt<int>(op + (nint)OP_RTO, (s_rtoShards != (nint)0) ? RTO_PENDING_LINK : RTO_NONE, MemoryOrder.Release);
+        long now = IoPlat.NowMs();
+        long add = timeoutMs > 0L ? timeoutMs : 0L;
+        long due = (now > 0L && add > 0x7FFFFFFFFFFFFFFFL - now) ? 0x7FFFFFFFFFFFFFFFL : (now + add);
+        NativeMemory.AsRef<long>((op) + (nint)(OP_RTO_DUE)) = due;
+        NativeMemory.AsRef<nint>((op) + (nint)(OP_CO)) = frame;
+        NativeMemory.AsRef<nint>((op) + (nint)(OP_STEP)) = step;
+        NativeMemory.AsRef<nint>((op) + (nint)(OP_OUTN)) = outN;
+#if ZAN_CO_DRIVER
+        int sh = ShardIdxOf(s);
+#else
+        int sh = 0;
+#endif
+        NativeMemory.AsRef<short>((op) + (nint)(OP_SHARD)) = (short)sh;
+        CntIncShard(sh);
+
+        IoBuf16 wsaBuf = new IoBuf16();
+        nint bp = NativeMemory.AddressOf(ref wsaBuf);
+        NativeMemory.AsRef<uint>(bp) = (uint)len;
+        NativeMemory.AsRef<nint>((bp) + (nint)(8L)) = buf;
+        uint flags = 0U;
+        uint got = 0U;
+
+        // Invoke WSARecv outside the RTO SRW lock; link into shard RTO list only if
+        // async completion is pending (and hand off cleanly if CompleteOp raced ahead).
+        nint rsh = (s_rtoShards != (nint)0) ? RtoShardAt(sh) : (nint)0;
+        int r = IoPlat.WsaRecv(s, bp, 1U, NativeMemory.AddressOf(ref got),
+                               NativeMemory.AddressOf(ref flags), op, (nint)0);
+        if (r == 0) {
+#if ZAN_CO_DRIVER
+            if (skip != 0) {
+                if (outN != (nint)0) NativeMemory.AsRef<long>(outN) = (long)got;
+                OpFree(op);
+                Atomic.FetchAdd(ref s_syncInline, 1, MemoryOrder.Relaxed);
+                if (step != (nint)0) IoPlat.WakeCo(frame, step);
+                CntDecShard(sh);
+                return;
+            }
+#else
+            _ = skip;
+#endif
+            if (rsh != (nint)0) {
+                IoPlat.WinAcquireSrw(rsh);
+                if (Atomic.LoadAt<int>(op + (nint)OP_RTO, MemoryOrder.Acquire) == RTO_PENDING_LINK) {
+                    Atomic.StoreAt<int>(op + (nint)OP_RTO, RTO_LINKED, MemoryOrder.Release);
+                    RtoLinkLocked(rsh, op);
+                } else {
+                    Atomic.StoreAt<int>(op + (nint)OP_RTO, RTO_DONE, MemoryOrder.Release);
+                }
+                IoPlat.WinReleaseSrw(rsh);
+            }
+            return;
+        }
+        if (IoPlat.WsaGetLastError() == IoConst.WSA_IO_PENDING) {
+            if (rsh != (nint)0) {
+                IoPlat.WinAcquireSrw(rsh);
+                if (Atomic.LoadAt<int>(op + (nint)OP_RTO, MemoryOrder.Acquire) == RTO_PENDING_LINK) {
+                    Atomic.StoreAt<int>(op + (nint)OP_RTO, RTO_LINKED, MemoryOrder.Release);
+                    RtoLinkLocked(rsh, op);
+                } else {
+                    Atomic.StoreAt<int>(op + (nint)OP_RTO, RTO_DONE, MemoryOrder.Release);
+                }
+                IoPlat.WinReleaseSrw(rsh);
+            }
+            return;
+        }
+        Atomic.StoreAt<int>(op + (nint)OP_RTO, RTO_NONE, MemoryOrder.Release);
+        if (outN != (nint)0) NativeMemory.AsRef<long>(outN) = 0L;
+#if ZAN_CO_DRIVER
+        nint port = IoShard(sh);
+#else
+        nint port = s_iocp;
+#endif
+        if (IoPlat.WinPostQueuedCompletionStatus(port, 0U, s, op) == 0) {
+            OpFree(op);
+            if (step != (nint)0) IoPlat.WakeCo(frame, step);
+            CntDecShard(sh);
+        }
+    }
+
+    [Export("zan_io_accept_co")]
+    public static void AcceptCo(nint fd, nint frame, nint step, nint outFd) {
+        IoInit();
+        if (s_broken != 0) {
+            if (outFd != (nint)0) NativeMemory.AsRef<nint>(outFd) = (nint)(-1L);
+            if (step != (nint)0) IoPlat.WakeCo(frame, step);
+            return;
+        }
+        ulong listener = (ulong)fd;
+        int skip = EnsureAssoc(listener);
+
+        nint acceptEx = Atomic.Load(ref s_cachedAcceptEx, MemoryOrder.Acquire);
+        uint got = 0U;
+        if (acceptEx == (nint)0) {
+            IoBuf16 guid = new IoBuf16();
+            nint gp = NativeMemory.AddressOf(ref guid);
+            // WSAID_ACCEPTEX: {0xb5367df1, 0xcbac, 0x11cf, {0x95,0xca,0x00,0x80,0x5f,0x48,0xa1,0x92}}
+            NativeMemory.AsRef<uint>(gp) = 0xB5367DF1U;
+            NativeMemory.AsRef<ushort>((gp) + (nint)(4L)) = 0xCBAC;
+            NativeMemory.AsRef<ushort>((gp) + (nint)(6L)) = 0x11CF;
+            NativeMemory.AsRef<byte>((gp) + (nint)(8L)) = 0x95;
+            NativeMemory.AsRef<byte>((gp) + (nint)(9L)) = 0xCA;
+            NativeMemory.AsRef<byte>((gp) + (nint)(10L)) = 0x00;
+            NativeMemory.AsRef<byte>((gp) + (nint)(11L)) = 0x80;
+            NativeMemory.AsRef<byte>((gp) + (nint)(12L)) = 0x5F;
+            NativeMemory.AsRef<byte>((gp) + (nint)(13L)) = 0x48;
+            NativeMemory.AsRef<byte>((gp) + (nint)(14L)) = 0xA1;
+            NativeMemory.AsRef<byte>((gp) + (nint)(15L)) = 0x92;
+            if (IoPlat.WsaIoctl(listener, IoConst.SIO_GET_EXTENSION_FUNCTION_POINTER,
+                                gp, 16U, NativeMemory.AddressOf(ref acceptEx), 8U,
+                                NativeMemory.AddressOf(ref got), (nint)0, (nint)0) == -1 ||
+                acceptEx == (nint)0) {
+                if (outFd != (nint)0) NativeMemory.AsRef<nint>(outFd) = (nint)(-1L);
+                if (step != (nint)0) IoPlat.WakeCo(frame, step);
+                return;
+            }
+            Atomic.Store(ref s_cachedAcceptEx, acceptEx, MemoryOrder.Release);
+        }
+
+        IoBuf128 lss = new IoBuf128();
+        int llen = 128;
+        int fam = IoConst.AF_INET;
+        if (IoPlat.SockGetSockName(listener, NativeMemory.AddressOf(ref lss), NativeMemory.AddressOf(ref llen)) == 0 &&
+            (int)NativeMemory.AsRef<ushort>(NativeMemory.AddressOf(ref lss)) == IoConst.AF_INET6) {
+            fam = IoConst.AF_INET6;
+        }
+
+        ulong accepted = IoPlat.WsaSocketW(fam, IoConst.SOCK_STREAM, IoConst.IPPROTO_TCP,
+                                           (nint)0, 0U, IoConst.WSA_FLAG_OVERLAPPED);
+        if (accepted == 0xFFFFFFFFFFFFFFFFUL) {
+            if (outFd != (nint)0) NativeMemory.AsRef<nint>(outFd) = (nint)(-1L);
+            if (step != (nint)0) IoPlat.WakeCo(frame, step);
+            return;
+        }
+
+        uint addrLen = (uint)(fam == IoConst.AF_INET6 ? 28 : 16) + 16U;
+        nint op = OpAlloc();
+        if (op == (nint)0) {
+            IoPlat.WsaCloseSocket(accepted);
+            if (outFd != (nint)0) NativeMemory.AsRef<nint>(outFd) = (nint)(-1L);
+            if (step != (nint)0) IoPlat.WakeCo(frame, step);
+            return;
+        }
+        nint abuf = IoPlat.CCalloc(1UL, (ulong)(addrLen * 2U));
+        if (abuf == (nint)0) {
+            IoPlat.WsaCloseSocket(accepted);
+            OpFree(op);
+            if (outFd != (nint)0) NativeMemory.AsRef<nint>(outFd) = (nint)(-1L);
+            if (step != (nint)0) IoPlat.WakeCo(frame, step);
+            return;
+        }
+        NativeMemory.AsRef<ulong>((op) + (nint)(OP_SOCK)) = listener;
+        NativeMemory.AsRef<int>((op) + (nint)(OP_KIND)) = OP_ACCEPT;
+        NativeMemory.AsRef<nint>((op) + (nint)(OP_CO)) = frame;
+        NativeMemory.AsRef<nint>((op) + (nint)(OP_STEP)) = step;
+        NativeMemory.AsRef<nint>((op) + (nint)(OP_OUTN)) = outFd;
+        NativeMemory.AsRef<ulong>((op) + (nint)(OP_ACCEPTED)) = accepted;
+        NativeMemory.AsRef<nint>((op) + (nint)(OP_ACCEPT_BUF)) = abuf;
+#if ZAN_CO_DRIVER
+        int sh = ShardIdxOf(listener);
+#else
+        int sh = 0;
+#endif
+        NativeMemory.AsRef<short>((op) + (nint)(OP_SHARD)) = (short)sh;
+        CntIncShard(sh);
+
+        got = 0U;
+        int ok = NativeMemory.InvokeWithCC<int>("c", acceptEx, listener, accepted, abuf,
+                                                0U, addrLen, addrLen, NativeMemory.AddressOf(ref got), op);
+#if ZAN_CO_DRIVER
+        if (ok != 0 && skip != 0) {
+            CompleteOp(op, got, 0UL);
+            OpFree(op);
+            Atomic.FetchAdd(ref s_syncInline, 1, MemoryOrder.Relaxed);
+            if (step != (nint)0) IoPlat.WakeCo(frame, step);
+            CntDecShard(sh);
+            return;
+        }
+#else
+        _ = skip;
+#endif
+        if (ok != 0 || IoPlat.WsaGetLastError() == IoConst.WSA_IO_PENDING) return;
+
+        IoPlat.WsaCloseSocket(accepted);
+        IoPlat.CFree(abuf);
+        OpFree(op);
+        if (outFd != (nint)0) NativeMemory.AsRef<nint>(outFd) = (nint)(-1L);
+        if (step != (nint)0) IoPlat.WakeCo(frame, step);
+        CntDecShard(sh);
+    }
+
+#if ZAN_CO_DRIVER
+    static int PollAny(nint entries, uint cap, nint removedOut, uint to) {
+        int n = ShardCount();
+        if (n <= 1) {
+            return IoPlat.WinGetQueuedCompletionStatusEx(s_iocp, entries, cap, removedOut, to, 0);
+        }
+        uint slice = (to == IoConst.INFINITE_WAIT || to > 2U) ? 2U : to;
+        for (;;) {
+            for (int i = 0; i < n; i++) {
+                if (IoPlat.WinGetQueuedCompletionStatusEx(IoShard(i), entries, cap, removedOut, slice, 0) != 0)
+                    return 1;
+            }
+            if (to == IoConst.INFINITE_WAIT) continue;
+            uint stepMs = slice * (uint)n;
+            if (to <= stepMs) return 0;
+            to -= stepMs;
+        }
+    }
+#endif
+
+    [Export("zan_io_poll")]
+    public static int IoPoll(long timeoutMs) {
+#if ZAN_CO_DRIVER
+        if (!HasPendingShards() && Atomic.Load(ref IoDns.s_inflight, MemoryOrder.Acquire) == 0)
+            return 0;
+#else
+        if (s_ioCount == 0 && Atomic.Load(ref IoDns.s_inflight, MemoryOrder.Acquire) == 0)
+            return 0;
+#endif
+        RtoTimeoutScan();
+        IoBuf2048 entries = new IoBuf2048(); // 64 * 32 bytes
+        nint ep = NativeMemory.AddressOf(ref entries);
+        uint removed = 0U;
+        long wait = RtoWaitMs(IoDns.WaitMs(timeoutMs));
+        if (wait > 0x7FFFFFFFL) wait = 0x7FFFFFFFL;
+        uint to = wait < 0L ? IoConst.INFINITE_WAIT : (uint)wait;
+        if (Atomic.Load(ref IoDns.s_wakeLost, MemoryOrder.Acquire) != 0 &&
+            Atomic.Exchange(ref IoDns.s_wakeLost, 0, MemoryOrder.AcqRel) != 0) {
+            int wd = IoDns.Drain();
+            if (wd != 0) return wd;
+        }
+#if ZAN_CO_DRIVER
+        int ok = PollAny(ep, 64U, NativeMemory.AddressOf(ref removed), to);
+#else
+        int ok = IoPlat.WinGetQueuedCompletionStatusEx(s_iocp, ep, 64U, NativeMemory.AddressOf(ref removed), to, 0);
+#endif
+        if (ok == 0) {
+            int w = IoDns.TimeoutScan();
+            if (w != 0) return w;
+            int wr = RtoTimeoutScan();
+            if (wr != 0) return wr;
+            return IoDns.Drain();
+        }
+        int woke = 0;
+#if ZAN_CO_DRIVER
+        IoBuf1024 readyBatch = new IoBuf1024(); // 64 * 16 bytes
+        nint rbp = NativeMemory.AddressOf(ref readyBatch);
+        ulong readyCount = 0UL;
+#endif
+        IoBuf128 compShards = new IoBuf128(); // 64 * 2 bytes
+        nint csp = NativeMemory.AddressOf(ref compShards);
+        int compCount = 0;
+        for (uint i = 0U; i < removed; i++) {
+            long off = (long)i * 32L;
+            nint lpOv = NativeMemory.AsRef<nint>((ep) + (nint)(off + 8L));
+            if (lpOv == (nint)0) {
+                woke += IoDns.Drain();
+                continue;
+            }
+            nint op = lpOv;
+            nint co = NativeMemory.AsRef<nint>((op) + (nint)(OP_CO));
+            nint step = NativeMemory.AsRef<nint>((op) + (nint)(OP_STEP));
+            short opShard = NativeMemory.AsRef<short>((op) + (nint)(OP_SHARD));
+            ulong internalSt = NativeMemory.AsRef<ulong>((ep) + (nint)(off + 16L));
+            uint xfer = NativeMemory.AsRef<uint>((ep) + (nint)(off + 24L));
+            CompleteOp(op, xfer, internalSt);
+            OpFree(op);
+            NativeMemory.AsRef<short>((csp) + (nint)((long)compCount * 2L)) = opShard;
+            compCount++;
+#if ZAN_CO_DRIVER
+            if (step != (nint)0 && co != (nint)0) {
+                NativeMemory.AsRef<nint>((rbp) + (nint)((long)readyCount * 16L)) = co;
+                NativeMemory.AsRef<nint>((rbp) + (nint)((long)readyCount * 16L + 8L)) = step;
+                readyCount++;
+            }
+#else
+            if (step != (nint)0 && co != (nint)0) {
+                IoPlat.WakeCo(co, step);
+            }
+#endif
+            woke++;
+        }
+#if ZAN_CO_DRIVER
+        if (readyCount > 0UL) {
+            IoSched.CoReadyBatch(rbp, readyCount);
+        }
+#endif
+        for (int k = 0; k < compCount; k++) {
+            CntDecShard((int)NativeMemory.AsRef<short>((csp) + (nint)((long)k * 2L)));
+        }
+        return woke;
+    }
+
+    [Export("zan_io_close_notify")]
+    public static void CloseNotify(nint fd) {
+        if ((long)fd > 0L) {
+            AssocInvalidate((ulong)fd);
+            IoPlat.WinCancelIoEx(fd, (nint)0);
+        }
+    }
+
+    [Export("zan_io_has_pending")]
+    public static int HasPending() {
+#if ZAN_CO_DRIVER
+        return (HasPendingShards() || Atomic.Load(ref IoDns.s_inflight, MemoryOrder.Acquire) > 0) ? 1 : 0;
+#else
+        return (s_ioCount > 0 || Atomic.Load(ref IoDns.s_inflight, MemoryOrder.Acquire) > 0) ? 1 : 0;
+#endif
+    }
+
+#endif
+
+    // ---- Shared pump / sync sleep ----
+    [Export("zan_io_pump_timeout")]
+    public static int IoPumpTimeout(long timeoutMs) {
+#if !WINDOWS
+        ResetFastBudget();
+#endif
+        if (HasPending() != 0) return IoPoll(timeoutMs);
+        if (timeoutMs <= 0L) return 0;
+        IoPlat.SleepMs(timeoutMs);
+        return 0;
+    }
+
+    [Export("zan_io_pump")]
+    public static int IoPump() {
+        return IoPumpTimeout(-1L);
+    }
+
+#if !ZAN_CO_DRIVER
+    [Export("zan_co_sync_sleep")]
+    public static void CoSyncSleep(long ms) {
+        if (ms <= 0L) return;
+        long now = IoPlat.CoPreciseUs();
+        long deltaUs = ms > 9223372036854775L ? 0x7FFFFFFFFFFFFFFFL : ms * 1000L;
+        long deadline = (now > 0L && deltaUs > 0x7FFFFFFFFFFFFFFFL - now) ? 0x7FFFFFFFFFFFFFFFL : (now + deltaUs);
+        for (;;) {
+            IoPlat.TimerDispatchDueWait();
+            long cur = IoPlat.CoPreciseUs();
+            if (cur >= deadline) return;
+            long remainUs = (cur < 0L && deadline > 0x7FFFFFFFFFFFFFFFL + cur) ? 0x7FFFFFFFFFFFFFFFL : (deadline - cur);
+            long nextMs = IoPlat.TimerNextTimeout();
+            long sliceMs = (remainUs / 1000L) + ((remainUs % 1000L) != 0L ? 1L : 0L);
+            if (nextMs >= 0L && nextMs < sliceMs) sliceMs = nextMs;
+            if (sliceMs <= 0L) sliceMs = 1L;
+            if (sliceMs > 0x7FFFFFFFL) sliceMs = 0x7FFFFFFFL;
+            IoPumpTimeout(sliceMs);
+        }
+    }
+#endif
+}

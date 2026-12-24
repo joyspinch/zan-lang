@@ -246,66 +246,70 @@ endif()
 option(ZAN_PURE_ZAN_RUNTIME "Build migrated runtime objects in pure Zan via zanc -c" ON)
 
 set(ZAN_RT_IO_ZAN_SRCS
-    ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_plat.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_addr.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_gate.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_dns.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_reactor.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_reactor_posix.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_sched.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/io/rt_io_sched_worker.zan)
+    ${CMAKE_SOURCE_DIR}/src/runtime/io/IoConst.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/io/IoPlat.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/io/IoAddr.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/io/IoGate.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/io/IoDns.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/io/IoReactor.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/io/IoReactor.Posix.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/io/IoSched.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/io/IoSched.Worker.zan)
 
-set(ZAN_RT_TIMER_ABI_SRC
-    ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_abi.zan)
+set(ZAN_RT_TIMER_ABI_SRCS
+    ${CMAKE_SOURCE_DIR}/src/runtime/timer/RtAbi.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/timer/RtPlat.Extern.zan)
 set(ZAN_RT_TIMER_BRIDGE_SRC
-    ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_plat_bridge.zan)
+    ${CMAKE_SOURCE_DIR}/src/runtime/timer/RtPlat.Bridge.zan)
 set(ZAN_RT_TIMER_DIAG_BRIDGE_SRC
     ${CMAKE_SOURCE_DIR}/src/runtime/diag/RtTimerDiag.Bridge.zan)
 set(ZAN_RT_TIMER_BASE_ZAN_SRCS
-    ${ZAN_RT_TIMER_ABI_SRC}
-    ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_plat.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_defer.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_misc.zan)
+    ${ZAN_RT_TIMER_ABI_SRCS}
+    ${CMAKE_SOURCE_DIR}/src/runtime/timer/RtPlat.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/timer/RtTimerDefer.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/timer/RtTimerMisc.zan)
 set(ZAN_RT_TIMER_DIAG_ZAN_SRCS
-    ${ZAN_RT_TIMER_ABI_SRC}
+    ${ZAN_RT_TIMER_ABI_SRCS}
     ${ZAN_RT_TIMER_BRIDGE_SRC}
     ${CMAKE_SOURCE_DIR}/src/runtime/diag/RtTimerDiag.zan)
 set(ZAN_RT_TIMER_SCHED_ZAN_SRCS
-    ${ZAN_RT_TIMER_ABI_SRC}
+    ${ZAN_RT_TIMER_ABI_SRCS}
     ${ZAN_RT_TIMER_BRIDGE_SRC}
     ${ZAN_RT_TIMER_DIAG_BRIDGE_SRC}
     ${CMAKE_SOURCE_DIR}/src/runtime/sched/RtTimerCore.zan
     ${CMAKE_SOURCE_DIR}/src/runtime/sched/RtTimerCo.zan
     ${CMAKE_SOURCE_DIR}/src/runtime/sched/RtTimerTask.zan)
 set(ZAN_RT_TIMER_GC_ZAN_SRCS
-    ${ZAN_RT_TIMER_ABI_SRC}
+    ${ZAN_RT_TIMER_ABI_SRCS}
     ${ZAN_RT_TIMER_BRIDGE_SRC}
     ${ZAN_RT_TIMER_DIAG_BRIDGE_SRC}
     ${CMAKE_SOURCE_DIR}/src/runtime/diag/RtTimerGc.zan
     ${CMAKE_SOURCE_DIR}/src/runtime/diag/RtTimerGc.Collect.zan
     ${CMAKE_SOURCE_DIR}/src/runtime/diag/RtTimerLeak.zan)
 set(ZAN_RT_TIMER_DBL_ZAN_SRC
-    ${CMAKE_SOURCE_DIR}/src/runtime/timer/rt_timer_dbl.zan)
+    ${CMAKE_SOURCE_DIR}/src/runtime/timer/RtTimerDbl.zan)
 set(ZAN_RT_CRASH_ZAN_SRCS
-    ${CMAKE_SOURCE_DIR}/src/runtime/crash/rt_crash_win_io.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/crash/rt_crash_win_guard.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/crash/rt_crash_posix.zan)
+    ${CMAKE_SOURCE_DIR}/src/runtime/crash/CrashRt.WinIo.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/crash/CrashRt.WinGuard.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/crash/CrashRt.Posix.zan)
 set(ZAN_RT_MEM_ZAN_SRCS
-    ${CMAKE_SOURCE_DIR}/src/runtime/mem/rt_mem_slab.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/mem/rt_mem_alloc.zan)
+    ${CMAKE_SOURCE_DIR}/src/runtime/mem/ZanMemRuntime.Slab.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/mem/ZanMemRuntime.zan)
 set(ZAN_RT_SYNC_ZAN_SRCS
-    ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_plat.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_time.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_shm.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_thread.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_table.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_table_life.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_table_ops.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_net_sandbox.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/sync/rt_sync_proc.zan)
+    ${CMAKE_SOURCE_DIR}/src/runtime/sync/SyncAbi.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/sync/SyncPlat.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/sync/RtSyncTime.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/sync/RtSyncShm.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/sync/RtSyncThread.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/sync/RtSyncTable.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/sync/RtSyncTable.Life.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/sync/RtSyncTableOps.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/sync/RtSyncNet.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/sync/RtSyncProc.Sandbox.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/sync/RtSyncProc.zan)
 set(ZAN_RT_FILE_ZAN_SRCS
-    ${CMAKE_SOURCE_DIR}/src/runtime/file/rt_file_plat.zan
-    ${CMAKE_SOURCE_DIR}/src/runtime/file/rt_file_api.zan)
+    ${CMAKE_SOURCE_DIR}/src/runtime/file/ZanFileRuntime.Plat.zan
+    ${CMAKE_SOURCE_DIR}/src/runtime/file/ZanFileRuntime.zan)
 
 set(ZAN_RT_IO_OBJ "${CMAKE_BINARY_DIR}/zanrt_io${CMAKE_C_OUTPUT_EXTENSION}")
 set(ZAN_RT_TIMER_OBJ "${CMAKE_BINARY_DIR}/zanrt_timer${CMAKE_C_OUTPUT_EXTENSION}")

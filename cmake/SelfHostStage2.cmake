@@ -50,14 +50,40 @@ if(ZAN_BOOTSTRAP_SEED)
       message(FATAL_ERROR "Use a bootstrap seed outside the current build's compiler outputs")
     endif()
   endforeach()
-  set(_seed_core "${CMAKE_BINARY_DIR}/zanc2_seed_core${CMAKE_C_OUTPUT_EXTENSION}")
-  add_custom_command(OUTPUT "${_seed_core}"
-    COMMAND "${_zanc2_seed}" ${_zanc2_rt_core_srcs} -c -O2 -o "${_seed_core}"
-    DEPENDS "${_zanc2_seed}" ${_zanc2_rt_core_srcs}
-    VERBATIM)
-  set(_bootstrap_compiler "${_zanc2_seed}")
-  set(_bootstrap_flags --runtime-obj "${_seed_core}")
-  set(_bootstrap_deps "${_zanc2_seed}" "${_seed_core}")
+  file(STRINGS "${_zanc2_seed}" _legacy_seed_rt REGEX "rt_timer_abi\.zan" LIMIT_COUNT 1)
+  if(_legacy_seed_rt)
+    set(_seed_rt_dir "${CMAKE_BINARY_DIR}/zanc2_seed_rt")
+    set(_seed_rt_manifest "${_seed_rt_dir}/zan-runtime.sha256")
+    file(GLOB_RECURSE _seed_all_rt_srcs CONFIGURE_DEPENDS
+      "${CMAKE_SOURCE_DIR}/src/runtime/*.zan"
+      "${CMAKE_SOURCE_DIR}/src/accel/*.zan")
+    find_program(_seed_llvm_ar NAMES llvm-ar HINTS "${LLVM_TOOLS_BINARY_DIR}")
+    if(NOT _seed_llvm_ar)
+      set(_seed_llvm_ar "${CMAKE_AR}")
+    endif()
+    add_custom_command(OUTPUT "${_seed_rt_manifest}"
+      COMMAND ${CMAKE_COMMAND}
+              "-DZANC_SEED=${_zanc2_seed}"
+              "-DSOURCE_DIR=${CMAKE_SOURCE_DIR}"
+              "-DOUT_DIR=${_seed_rt_dir}"
+              "-DAR_TOOL=${_seed_llvm_ar}"
+              -P "${CMAKE_SOURCE_DIR}/cmake/BuildSeedRuntime.cmake"
+      DEPENDS "${_zanc2_seed}" "${CMAKE_SOURCE_DIR}/cmake/BuildSeedRuntime.cmake" ${_seed_all_rt_srcs}
+      COMMENT "Building verified Stage-0 seed runtime bundle (zanc2_seed_rt)"
+      VERBATIM)
+    set(_bootstrap_compiler "${_zanc2_seed}")
+    set(_bootstrap_flags --runtime-dir "${_seed_rt_dir}")
+    set(_bootstrap_deps "${_zanc2_seed}" "${_seed_rt_manifest}")
+  else()
+    set(_seed_core "${CMAKE_BINARY_DIR}/zanc2_seed_core${CMAKE_C_OUTPUT_EXTENSION}")
+    add_custom_command(OUTPUT "${_seed_core}"
+      COMMAND "${_zanc2_seed}" ${_zanc2_rt_core_srcs} -c -O2 -o "${_seed_core}"
+      DEPENDS "${_zanc2_seed}" ${_zanc2_rt_core_srcs}
+      VERBATIM)
+    set(_bootstrap_compiler "${_zanc2_seed}")
+    set(_bootstrap_flags --runtime-obj "${_seed_core}")
+    set(_bootstrap_deps "${_zanc2_seed}" "${_seed_core}")
+  endif()
 endif()
 set(_zanc2_stdlib --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" --no-packages)
 # Never link over an executable an application build might be running.
@@ -264,26 +290,26 @@ if(ZAN_CTEST_STAGE2_RUNTIME AND ZAN_PURE_ZAN_CTEST_LINK)
 
   add_custom_command(OUTPUT "${_zanc2_rt_decimal}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${_zanc2_rt_dir}"
-    COMMAND "${_zanc2_stage2_exe}" -c -Os --no-runtime-checks "${CMAKE_SOURCE_DIR}/src/runtime/rt_decimal.zan" -o "${_zanc2_rt_decimal}"
-    DEPENDS ${_zanc2_s2_tgt} "${_zanc2_stage2_exe}" "${CMAKE_SOURCE_DIR}/src/runtime/rt_decimal.zan"
+    COMMAND "${_zanc2_stage2_exe}" -c -Os --no-runtime-checks "${CMAKE_SOURCE_DIR}/src/runtime/ZanDecimalRuntime.zan" -o "${_zanc2_rt_decimal}"
+    DEPENDS ${_zanc2_s2_tgt} "${_zanc2_stage2_exe}" "${CMAKE_SOURCE_DIR}/src/runtime/ZanDecimalRuntime.zan"
     COMMENT "Building Stage-2 pure-Zan decimal runtime (stage2_rt_test/zanrt_decimal)")
 
   add_custom_command(OUTPUT "${_zanc2_rt_embed}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${_zanc2_rt_dir}"
-    COMMAND "${_zanc2_stage2_exe}" -c -O2 --no-runtime-checks "${CMAKE_SOURCE_DIR}/src/runtime/zan_embed_api.zan" -o "${_zanc2_rt_embed}"
-    DEPENDS ${_zanc2_s2_tgt} "${_zanc2_stage2_exe}" "${CMAKE_SOURCE_DIR}/src/runtime/zan_embed_api.zan"
+    COMMAND "${_zanc2_stage2_exe}" -c -O2 --no-runtime-checks "${CMAKE_SOURCE_DIR}/src/runtime/ZanEmbedRuntime.zan" -o "${_zanc2_rt_embed}"
+    DEPENDS ${_zanc2_s2_tgt} "${_zanc2_stage2_exe}" "${CMAKE_SOURCE_DIR}/src/runtime/ZanEmbedRuntime.zan"
     COMMENT "Building Stage-2 pure-Zan embed API runtime (stage2_rt_test/zan_embed_api)")
 
   add_custom_command(OUTPUT "${_zanc2_rt_inflate}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${_zanc2_rt_dir}"
-    COMMAND "${_zanc2_stage2_exe}" -c -O2 --no-runtime-checks "${CMAKE_SOURCE_DIR}/src/runtime/zan_inflate.zan" -o "${_zanc2_rt_inflate}"
-    DEPENDS ${_zanc2_s2_tgt} "${_zanc2_stage2_exe}" "${CMAKE_SOURCE_DIR}/src/runtime/zan_inflate.zan"
+    COMMAND "${_zanc2_stage2_exe}" -c -O2 --no-runtime-checks "${CMAKE_SOURCE_DIR}/src/runtime/ZanInflate.zan" -o "${_zanc2_rt_inflate}"
+    DEPENDS ${_zanc2_s2_tgt} "${_zanc2_stage2_exe}" "${CMAKE_SOURCE_DIR}/src/runtime/ZanInflate.zan"
     COMMENT "Building Stage-2 pure-Zan inflate runtime (stage2_rt_test/zan_inflate)")
 
   add_custom_command(OUTPUT "${_zanc2_rt_co}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${_zanc2_rt_dir}"
-    COMMAND "${_zanc2_stage2_exe}" -c -O2 --no-runtime-checks "${CMAKE_SOURCE_DIR}/src/runtime/rt_co.zan" -o "${_zanc2_rt_co}"
-    DEPENDS ${_zanc2_s2_tgt} "${_zanc2_stage2_exe}" "${CMAKE_SOURCE_DIR}/src/runtime/rt_co.zan"
+    COMMAND "${_zanc2_stage2_exe}" -c -O2 --no-runtime-checks "${CMAKE_SOURCE_DIR}/src/runtime/CoRuntime.zan" -o "${_zanc2_rt_co}"
+    DEPENDS ${_zanc2_s2_tgt} "${_zanc2_stage2_exe}" "${CMAKE_SOURCE_DIR}/src/runtime/CoRuntime.zan"
     COMMENT "Building Stage-2 pure-Zan stackless coroutine driver (stage2_rt_test/zanrt_co)")
 
   file(GLOB _zanc2_rt_crypto_srcs CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/accel/*.zan")
