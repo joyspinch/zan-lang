@@ -28,8 +28,10 @@ public class MirInlinePass {
     private ulong[] calleeReadOnlyParamMask;
     private bool[] funcHasRefParam;
     private bool[] funcHasArcRefParam;
+    private ulong[] funcRefParamMask;
+    private bool[] funcHasHighRefParam;
     private int[] symToFidCache;
-    private byte[] symNoThrowIntrinsicCache;
+    private int[] symNoThrowIntrinsicCache;
     private bool optSize;
     private bool minSize;
     private bool allowNormalInline;
@@ -84,8 +86,10 @@ public class MirInlinePass {
         this.calleeReadOnlyParamMask = new ulong[fc];
         this.funcHasRefParam = null;
         this.funcHasArcRefParam = null;
+        this.funcRefParamMask = null;
+        this.funcHasHighRefParam = null;
         this.symToFidCache = new int[mod.Symbols.SymbolCount() + 1];
-        this.symNoThrowIntrinsicCache = new byte[mod.Symbols.SymbolCount() + 1];
+        this.symNoThrowIntrinsicCache = new int[mod.Symbols.SymbolCount() + 1];
         this.optSize = optSize;
         this.minSize = minSize;
         this.allowNormalInline = allowNormalInline;
@@ -121,13 +125,69 @@ public class MirInlinePass {
         this.scratchCases = new List<MirSwitchCase>();
     }
 
+    private MirInlinePass(MirInlinePass shared) {
+        this.mod = shared.mod;
+        this.inlineEligible = shared.inlineEligible;
+        this.calleeInstCount = shared.calleeInstCount;
+        this.calleeParamCount = shared.calleeParamCount;
+        this.calleeNeedsNonNullRecv = shared.calleeNeedsNonNullRecv;
+        this.calleeRetNeedsArc = shared.calleeRetNeedsArc;
+        this.calleeNoThrow = shared.calleeNoThrow;
+        this.calleeHasOwnedArcLocal = shared.calleeHasOwnedArcLocal;
+        this.calleeRequiresClosureArg = shared.calleeRequiresClosureArg;
+        this.calleeHasHeapAlloc = shared.calleeHasHeapAlloc;
+        this.calleeIsAlwaysInline = shared.calleeIsAlwaysInline;
+        this.calleeHasThrowTerm = shared.calleeHasThrowTerm;
+        this.calleeIsSynthIter = shared.calleeIsSynthIter;
+        this.calleeReadOnlyParamMask = shared.calleeReadOnlyParamMask;
+        this.funcHasRefParam = shared.funcHasRefParam;
+        this.funcHasArcRefParam = shared.funcHasArcRefParam;
+        this.funcRefParamMask = shared.funcRefParamMask;
+        this.funcHasHighRefParam = shared.funcHasHighRefParam;
+        this.symToFidCache = shared.symToFidCache;
+        this.symNoThrowIntrinsicCache = shared.symNoThrowIntrinsicCache;
+        this.optSize = shared.optSize;
+        this.minSize = shared.minSize;
+        this.allowNormalInline = shared.allowNormalInline;
+        this.maxPerCaller = shared.maxPerCaller;
+        this.scratchAddrTaken = new bool[64];
+        this.scratchGoodDefs = new int[64];
+        this.scratchTotalDefs = new int[64];
+        this.scratchNonNullDefs = new int[64];
+        this.scratchCopySrc = new int[64];
+        this.scratchCopyLocals = new int[64];
+        this.scratchNonNull = new bool[64];
+        this.scratchConstNull = new bool[64];
+        this.scratchPredCount = new int[32];
+        this.scratchBlkNonNullLocal = new int[32];
+        this.scratchBlkNonNullCount = 0;
+        this.scratchCalleeNonNull = new bool[64];
+        this.scratchCalleeDefCounts = new int[64];
+        this.scratchKnownNullGen = new int[64];
+        this.knownNullCurGen = 0;
+        this.scratchEntryNullState = new byte[64];
+        this.scratchBalancedBorrow = new bool[64];
+        this.scratchVacuousEh = new bool[64];
+        this.scratchCalleePredCount = new int[32];
+        this.scratchProvenIsSrc = new int[32];
+        this.scratchProvenIsTid = new int[32];
+        this.scratchIsClosure = new bool[64];
+        this.scratchDirectClosureFid = new int[64];
+        this.scratchLocalMap = new int[64];
+        this.scratchBlockMap = new int[16];
+        this.scratchDirectParam = new bool[16];
+        this.scratchSpliceTail = new List<MirInst>();
+        this.scratchArgs = new List<int>();
+        this.scratchCases = new List<MirSwitchCase>();
+    }
+
     private int LookupFidCached(int symId) {
         if (symId <= 0) { return -1; }
         if (symId < this.symToFidCache.Length) {
-            int cached = this.symToFidCache[symId];
+            int cached = Atomic.Load<int>(ref this.symToFidCache[symId], MemoryOrder.Relaxed);
             if (cached != 0) { return cached > 0 ? cached - 1 : -1; }
             int fid = this.mod.LookupFuncBySym(symId);
-            this.symToFidCache[symId] = fid >= 0 ? (fid + 1) : -1;
+            Atomic.Store<int>(ref this.symToFidCache[symId], fid >= 0 ? (fid + 1) : -1, MemoryOrder.Relaxed);
             return fid;
         }
         return this.mod.LookupFuncBySym(symId);
@@ -148,15 +208,100 @@ public class MirInlinePass {
 
     private void Execute() {
         int fc = this.mod.Funcs.Count;
-        int eligibleCount = 0;
-        for (int f = 0; f < fc; f = f + 1) {
-            bool ok = this.CheckCalleeEligible(f);
-            this.inlineEligible[f] = ok;
-            if (ok) { eligibleCount = eligibleCount + 1; }
+        this.EnsureFuncRefParamCache();
+        int giantEnd = 0;
+        int totalActive = 0;
+        int[] order = MirCfgUtil.BuildLptFuncOrder(this.mod, out giantEnd, out totalActive);
+        if (totalActive < 64) {
+            int eligibleCount = 0;
+            for (int f = 0; f < fc; f = f + 1) {
+                bool ok = this.CheckCalleeEligible(f);
+                this.inlineEligible[f] = ok;
+                if (ok) { eligibleCount = eligibleCount + 1; }
+            }
+            bool[] newlyEligibleMask = null;
+            int newlyEligible = 0;
+            for (int f = 0; f < fc; f = f + 1) {
+                MirFunc fn = this.mod.Funcs[f];
+                if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+                bool fnChanged = this.DevirtStatelessClosuresInFunc(fn);
+                if (!this.optSize && !this.minSize && this.allowNormalInline) {
+                    if (this.InlineLocalCapturingClosuresInFunc(fn)) { fnChanged = true; }
+                }
+                if (eligibleCount > 0) {
+                    if (this.InlineIntoFunc(fn)) { fnChanged = true; }
+                    if (fnChanged && !this.inlineEligible[f] && this.CheckCalleeEligible(f)) {
+                        this.inlineEligible[f] = true;
+                        if (newlyEligibleMask == null) { newlyEligibleMask = new bool[fc]; }
+                        newlyEligibleMask[f] = true;
+                        eligibleCount = eligibleCount + 1;
+                        newlyEligible = newlyEligible + 1;
+                    }
+                }
+                if (!this.optSize && !this.minSize && this.allowNormalInline) {
+                    this.ScalarizeSingleElemArraysInFunc(fn);
+                }
+            }
+            if (newlyEligible > 0) {
+                for (int f = 0; f < fc; f = f + 1) {
+                    MirFunc fn = this.mod.Funcs[f];
+                    if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+                    if (!this.FuncCallsAnyCallee(fn, newlyEligibleMask)) { continue; }
+                    bool didInline = this.InlineIntoFunc(fn);
+                    if (didInline && !this.optSize && !this.minSize && this.allowNormalInline) {
+                        this.ScalarizeSingleElemArraysInFunc(fn);
+                    }
+                }
+            }
+            return;
         }
+
+        int nWorkers = MirCfgUtil.ParallelWorkerCount();
+        // Phase 1: Parallel LPT callee eligibility analysis (each worker writes disjoint fid slots).
+        int[] eligCursor = new int[1];
+        Parallel.ForRange(0, nWorkers, (int wStart, int wEnd) => {
+            if (Atomic.Load<int>(ref eligCursor[0], MemoryOrder.Relaxed) >= totalActive) { return; }
+            MirInlinePass w = new MirInlinePass(this);
+            while (true) {
+                int cur = Atomic.Load<int>(ref eligCursor[0], MemoryOrder.Relaxed);
+                if (cur >= totalActive) { break; }
+                int grain = cur < giantEnd ? 1 : 16;
+                int idx = Atomic.FetchAdd<int>(ref eligCursor[0], grain, MemoryOrder.Relaxed);
+                if (idx >= totalActive) { break; }
+                int lim = idx + grain;
+                if (lim > totalActive) { lim = totalActive; }
+                for (int k = idx; k < lim; k = k + 1) {
+                    int f = order[k];
+                    w.inlineEligible[f] = w.CheckCalleeEligible(f);
+                }
+            }
+        });
+        int eligibleCount = 0;
+        bool[] isSeqFunc = new bool[fc];
+        for (int f = 0; f < fc; f = f + 1) {
+            if (this.inlineEligible[f]) {
+                eligibleCount = eligibleCount + 1;
+                isSeqFunc[f] = true;
+            }
+            if (this.funcHasHighRefParam[f]) {
+                isSeqFunc[f] = true;
+            }
+        }
+        if (this.mod.Closures != null) {
+            int nClos = this.mod.Closures.Count;
+            for (int c = 0; c < nClos; c = c + 1) {
+                MirClosureInfo ci = this.mod.Closures[c];
+                if (ci.WrapperFuncId >= 0 && ci.WrapperFuncId < fc) { isSeqFunc[ci.WrapperFuncId] = true; }
+                if (ci.DirectFuncId >= 0 && ci.DirectFuncId < fc) { isSeqFunc[ci.DirectFuncId] = true; }
+            }
+        }
+
+        // Phase 2A: Sequential inlining for eligible callees, closure targets, and high-ref-param funcs.
+        // Once done, all callees and closure wrappers are frozen read-only for parallel callers.
         bool[] newlyEligibleMask = null;
         int newlyEligible = 0;
         for (int f = 0; f < fc; f = f + 1) {
+            if (!isSeqFunc[f]) { continue; }
             MirFunc fn = this.mod.Funcs[f];
             if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
             bool fnChanged = this.DevirtStatelessClosuresInFunc(fn);
@@ -177,8 +322,73 @@ public class MirInlinePass {
                 this.ScalarizeSingleElemArraysInFunc(fn);
             }
         }
-        if (newlyEligible > 0) {
+
+        // Phase 2B: Parallel LPT inlining for all remaining non-callee callers.
+        int[] parOrder = new int[totalActive];
+        int parCount = 0;
+        int parGiantEnd = 0;
+        for (int k = 0; k < totalActive; k = k + 1) {
+            int f = order[k];
+            if (!isSeqFunc[f]) {
+                parOrder[parCount] = f;
+                parCount = parCount + 1;
+                if (k < giantEnd) { parGiantEnd = parCount; }
+            }
+        }
+        bool[] parChanged = new bool[fc];
+        if (parCount > 0) {
+            int[] parCursor = new int[1];
+            int curEligibleCount = eligibleCount;
+            Parallel.ForRange(0, nWorkers, (int wStart, int wEnd) => {
+                if (Atomic.Load<int>(ref parCursor[0], MemoryOrder.Relaxed) >= parCount) { return; }
+                MirInlinePass w = new MirInlinePass(this);
+                bool allowClosureAndScalar = !w.optSize && !w.minSize && w.allowNormalInline;
+                while (true) {
+                    int cur = Atomic.Load<int>(ref parCursor[0], MemoryOrder.Relaxed);
+                    if (cur >= parCount) { break; }
+                    int grain = cur < parGiantEnd ? 1 : 16;
+                    int idx = Atomic.FetchAdd<int>(ref parCursor[0], grain, MemoryOrder.Relaxed);
+                    if (idx >= parCount) { break; }
+                    int lim = idx + grain;
+                    if (lim > parCount) { lim = parCount; }
+                    for (int k = idx; k < lim; k = k + 1) {
+                        int f = parOrder[k];
+                        MirFunc fn = w.mod.Funcs[f];
+                        bool fnChanged = w.DevirtStatelessClosuresInFunc(fn);
+                        if (allowClosureAndScalar) {
+                            if (w.InlineLocalCapturingClosuresInFunc(fn)) { fnChanged = true; }
+                        }
+                        if (curEligibleCount > 0) {
+                            if (w.InlineIntoFunc(fn)) { fnChanged = true; }
+                        }
+                        if (fnChanged) { parChanged[f] = true; }
+                        if (allowClosureAndScalar) {
+                            w.ScalarizeSingleElemArraysInFunc(fn);
+                        }
+                    }
+                }
+            });
+        }
+        if (eligibleCount > 0) {
             for (int f = 0; f < fc; f = f + 1) {
+                if (parChanged[f] && !this.inlineEligible[f] && this.CheckCalleeEligible(f)) {
+                    this.inlineEligible[f] = true;
+                    if (newlyEligibleMask == null) { newlyEligibleMask = new bool[fc]; }
+                    newlyEligibleMask[f] = true;
+                    eligibleCount = eligibleCount + 1;
+                    newlyEligible = newlyEligible + 1;
+                }
+            }
+        }
+
+        // Pass 2: Inline newly-eligible callees (same phase split: sequential callees, parallel callers).
+        if (newlyEligible > 0) {
+            bool[] isSeqFunc2 = new bool[fc];
+            for (int f = 0; f < fc; f = f + 1) {
+                isSeqFunc2[f] = isSeqFunc[f] || this.inlineEligible[f];
+            }
+            for (int f = 0; f < fc; f = f + 1) {
+                if (!isSeqFunc2[f]) { continue; }
                 MirFunc fn = this.mod.Funcs[f];
                 if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
                 if (!this.FuncCallsAnyCallee(fn, newlyEligibleMask)) { continue; }
@@ -186,6 +396,43 @@ public class MirInlinePass {
                 if (didInline && !this.optSize && !this.minSize && this.allowNormalInline) {
                     this.ScalarizeSingleElemArraysInFunc(fn);
                 }
+            }
+            int[] parOrder2 = new int[totalActive];
+            int parCount2 = 0;
+            int parGiantEnd2 = 0;
+            for (int k = 0; k < totalActive; k = k + 1) {
+                int f = order[k];
+                if (!isSeqFunc2[f]) {
+                    parOrder2[parCount2] = f;
+                    parCount2 = parCount2 + 1;
+                    if (k < giantEnd) { parGiantEnd2 = parCount2; }
+                }
+            }
+            if (parCount2 > 0) {
+                int[] parCursor2 = new int[1];
+                Parallel.ForRange(0, nWorkers, (int wStart, int wEnd) => {
+                    if (Atomic.Load<int>(ref parCursor2[0], MemoryOrder.Relaxed) >= parCount2) { return; }
+                    MirInlinePass w = new MirInlinePass(this);
+                    bool allowScalar = !w.optSize && !w.minSize && w.allowNormalInline;
+                    while (true) {
+                        int cur = Atomic.Load<int>(ref parCursor2[0], MemoryOrder.Relaxed);
+                        if (cur >= parCount2) { break; }
+                        int grain = cur < parGiantEnd2 ? 1 : 16;
+                        int idx = Atomic.FetchAdd<int>(ref parCursor2[0], grain, MemoryOrder.Relaxed);
+                        if (idx >= parCount2) { break; }
+                        int lim = idx + grain;
+                        if (lim > parCount2) { lim = parCount2; }
+                        for (int k = idx; k < lim; k = k + 1) {
+                            int f = parOrder2[k];
+                            MirFunc fn = w.mod.Funcs[f];
+                            if (!w.FuncCallsAnyCallee(fn, newlyEligibleMask)) { continue; }
+                            bool didInline = w.InlineIntoFunc(fn);
+                            if (didInline && allowScalar) {
+                                w.ScalarizeSingleElemArraysInFunc(fn);
+                            }
+                        }
+                    }
+                });
             }
         }
     }
@@ -1577,23 +1824,34 @@ public class MirInlinePass {
         int fc = this.mod.Funcs.Count;
         bool[] cache = new bool[fc];
         bool[] arcCache = new bool[fc];
+        ulong[] maskCache = new ulong[fc];
+        bool[] highCache = new bool[fc];
         for (int f = 0; f < fc; f = f + 1) {
             MirFunc fn = this.mod.Funcs[f];
             if (fn == null) { continue; }
             int lc = fn.Locals.Count;
+            ulong mask = 0UL;
             for (int k = 0; k < lc; k = k + 1) {
                 if (!fn.Locals[k].IsParam) { break; }
                 SemaType pt = this.mod.Types.GetType(fn.Locals[k].TypeId);
                 if (pt.Kind == TypeKind.Ref) {
                     cache[f] = true;
+                    if (k < 64) {
+                        mask = mask | (1UL << k);
+                    } else {
+                        highCache[f] = true;
+                    }
                     if (pt.ElemTypeId > 0 && this.LocalTypeNeedsArc(pt.ElemTypeId)) {
                         arcCache[f] = true;
                     }
                 }
             }
+            maskCache[f] = mask;
         }
         this.funcHasRefParam = cache;
         this.funcHasArcRefParam = arcCache;
+        this.funcRefParamMask = maskCache;
+        this.funcHasHighRefParam = highCache;
     }
 
     private bool InlineIntoFunc(MirFunc caller) {
@@ -1859,12 +2117,24 @@ public class MirInlinePass {
                         ? (dfid ? inst.SymId : this.LookupFidCached(inst.SymId))
                         : ((dfid && inst.FieldIdx >= 0) ? inst.FieldIdx : this.LookupFidCached(inst.SymId));
                     if (cf >= 0 && cf < this.funcHasRefParam.Length && this.funcHasRefParam[cf]) {
-                        MirFunc cfFn = this.mod.Funcs[cf];
-                        for (int k = 0; k < inst.ArgLen && k < cfFn.Locals.Count; k = k + 1) {
-                            if (!cfFn.Locals[k].IsParam) { break; }
-                            if (this.mod.Types.GetType(cfFn.Locals[k].TypeId).Kind == TypeKind.Ref) {
-                                int a = argPool[inst.ArgStart + k];
-                                if (a >= 0 && a < n) { addrTaken[a] = true; }
+                        ulong rmask = this.funcRefParamMask[cf];
+                        if (rmask != 0UL) {
+                            int lowLim = inst.ArgLen < 64 ? inst.ArgLen : 64;
+                            for (int k = 0; k < lowLim; k = k + 1) {
+                                if ((rmask & (1UL << k)) != 0UL) {
+                                    int a = argPool[inst.ArgStart + k];
+                                    if (a >= 0 && a < n) { addrTaken[a] = true; }
+                                }
+                            }
+                        }
+                        if (this.funcHasHighRefParam[cf] && inst.ArgLen > 64) {
+                            MirFunc cfFn = this.mod.Funcs[cf];
+                            for (int k = 64; k < inst.ArgLen && k < cfFn.Locals.Count; k = k + 1) {
+                                if (!cfFn.Locals[k].IsParam) { break; }
+                                if (this.mod.Types.GetType(cfFn.Locals[k].TypeId).Kind == TypeKind.Ref) {
+                                    int a = argPool[inst.ArgStart + k];
+                                    if (a >= 0 && a < n) { addrTaken[a] = true; }
+                                }
                             }
                         }
                     }
@@ -2154,8 +2424,8 @@ public class MirInlinePass {
         }
         if (symId <= 0) { return false; }
         if (symId < this.symNoThrowIntrinsicCache.Length) {
-            byte cached = this.symNoThrowIntrinsicCache[symId];
-            if (cached != (byte)0) { return cached == (byte)2; }
+            int cached = Atomic.Load<int>(ref this.symNoThrowIntrinsicCache[symId], MemoryOrder.Relaxed);
+            if (cached != 0) { return cached == 2; }
         }
         IntrinsicKind ik = IntrinsicCatalog.ResolveSymbol(this.mod.Symbols, this.mod.Interner, symId);
         bool isSafe = false;
@@ -2188,7 +2458,7 @@ public class MirInlinePass {
             }
         }
         if (symId < this.symNoThrowIntrinsicCache.Length) {
-            this.symNoThrowIntrinsicCache[symId] = isSafe ? (byte)2 : (byte)1;
+            Atomic.Store<int>(ref this.symNoThrowIntrinsicCache[symId], isSafe ? 2 : 1, MemoryOrder.Relaxed);
         }
         return isSafe;
     }

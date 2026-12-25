@@ -427,60 +427,77 @@ public partial class ConstFoldAndDcePass {
             }
         }
         if (activeCount >= 64) {
-            int[] acc = new int[3];
-            Parallel.ForRange(0, nFuncs, (int start, int end) => {
-                DomGvnState ws = ConstFoldAndDcePass.CreateWorkerState(ctx, runGvn, mod.Types);
-                int chunkFolded = 0;
-                int chunkPruned = 0;
-                int chunkDead = 0;
-                for (int i = start; i < end; i = i + 1) {
-                    if (onlyFuncs != null && (i >= onlyFuncs.Length || !onlyFuncs[i])) { continue; }
-                    MirFunc fn = mod.Funcs[i];
-                    if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
-                    bool cfgChanged = false;
-                    int pureExprCount = 0;
-                    int copyCount = 0;
-                    bool hasPhi = false;
-                    chunkFolded = chunkFolded + ConstFoldAndDcePass.FoldFunc(
-                        mod, fn, ctx.TypeIsRef, ctx.TypeIsFloat, ctx.FnRefParamMask, ctx.SymRefParamMask, ws, runGvn,
-                        out cfgChanged, out pureExprCount, out copyCount, out hasPhi);
-                    int pruned = ConstFoldAndDcePass.PruneUnreachableBlocks(fn, cfgChanged, ws);
-                    chunkPruned = chunkPruned + pruned;
-                    int threaded = 0;
-                    if (hasPhi && fn.Blocks.Count > 1) {
-                        bool threadCfg = false;
-                        threaded = ConstFoldAndDcePass.ThreadBooleanPhisAndMergeGotos(
-                            fn, mod.Types, ws, ref threadCfg, ref copyCount, ref hasPhi);
-                        chunkFolded = chunkFolded + threaded;
-                        if (threadCfg) {
-                            int pruned2 = ConstFoldAndDcePass.PruneUnreachableBlocks(fn, true, ws);
-                            pruned = pruned + pruned2;
-                            chunkPruned = chunkPruned + pruned2;
+            int giantEnd = 0;
+            int totalActive = 0;
+            int[] order = MirCfgUtil.BuildLptFuncOrder(mod, out giantEnd, out totalActive);
+            if (totalActive >= 64) {
+                int nWorkers = MirCfgUtil.ParallelWorkerCount();
+                int[] cursor = new int[1];
+                int[] acc = new int[3];
+                Parallel.ForRange(0, nWorkers, (int wStart, int wEnd) => {
+                    if (Atomic.Load<int>(ref cursor[0], MemoryOrder.Relaxed) >= totalActive) { return; }
+                    DomGvnState ws = ConstFoldAndDcePass.CreateWorkerState(ctx, runGvn, mod.Types);
+                    int chunkFolded = 0;
+                    int chunkPruned = 0;
+                    int chunkDead = 0;
+                    while (true) {
+                        int cur = Atomic.Load<int>(ref cursor[0], MemoryOrder.Relaxed);
+                        if (cur >= totalActive) { break; }
+                        int grain = cur < giantEnd ? 1 : 16;
+                        int idx = Atomic.FetchAdd<int>(ref cursor[0], grain, MemoryOrder.Relaxed);
+                        if (idx >= totalActive) { break; }
+                        int lim = idx + grain;
+                        if (lim > totalActive) { lim = totalActive; }
+                        for (int k = idx; k < lim; k = k + 1) {
+                            int i = order[k];
+                            if (onlyFuncs != null && (i >= onlyFuncs.Length || !onlyFuncs[i])) { continue; }
+                            MirFunc fn = mod.Funcs[i];
+                            bool cfgChanged = false;
+                            int pureExprCount = 0;
+                            int copyCount = 0;
+                            bool hasPhi = false;
+                            chunkFolded = chunkFolded + ConstFoldAndDcePass.FoldFunc(
+                                mod, fn, ctx.TypeIsRef, ctx.TypeIsFloat, ctx.FnRefParamMask, ctx.SymRefParamMask, ws, runGvn,
+                                out cfgChanged, out pureExprCount, out copyCount, out hasPhi);
+                            int pruned = ConstFoldAndDcePass.PruneUnreachableBlocks(fn, cfgChanged, ws);
+                            chunkPruned = chunkPruned + pruned;
+                            int threaded = 0;
+                            if (hasPhi && fn.Blocks.Count > 1) {
+                                bool threadCfg = false;
+                                threaded = ConstFoldAndDcePass.ThreadBooleanPhisAndMergeGotos(
+                                    fn, mod.Types, ws, ref threadCfg, ref copyCount, ref hasPhi);
+                                chunkFolded = chunkFolded + threaded;
+                                if (threadCfg) {
+                                    int pruned2 = ConstFoldAndDcePass.PruneUnreachableBlocks(fn, true, ws);
+                                    pruned = pruned + pruned2;
+                                    chunkPruned = chunkPruned + pruned2;
+                                }
+                            }
+                            if ((pruned > 0 || threaded > 0) && hasPhi) {
+                                copyCount = copyCount + 1;
+                            }
+                            if (runGvn && fn.Locals.Count > 1 && (pureExprCount >= 2 || copyCount > 0)) {
+                                chunkFolded = chunkFolded + ConstFoldAndDcePass.EliminateRedundantDominatedValues(
+                                    fn, pruned > 0 || threaded > 0, ws.DefCount, ws.AddrTaken, pureExprCount, hasPhi, ctx.TypeIsScalarGvn, ws);
+                            }
+                            chunkDead = chunkDead + ConstFoldAndDcePass.EliminateDeadInsts(fn, mod.Types, ctx.TypeIsFloat, ws);
                         }
                     }
-                    if ((pruned > 0 || threaded > 0) && hasPhi) {
-                        copyCount = copyCount + 1;
+                    if (chunkFolded != 0) {
+                        Atomic.FetchAdd<int>(ref acc[0], chunkFolded, MemoryOrder.Relaxed);
                     }
-                    if (runGvn && fn.Locals.Count > 1 && (pureExprCount >= 2 || copyCount > 0)) {
-                        chunkFolded = chunkFolded + ConstFoldAndDcePass.EliminateRedundantDominatedValues(
-                            fn, pruned > 0 || threaded > 0, ws.DefCount, ws.AddrTaken, pureExprCount, hasPhi, ctx.TypeIsScalarGvn, ws);
+                    if (chunkPruned != 0) {
+                        Atomic.FetchAdd<int>(ref acc[1], chunkPruned, MemoryOrder.Relaxed);
                     }
-                    chunkDead = chunkDead + ConstFoldAndDcePass.EliminateDeadInsts(fn, mod.Types, ctx.TypeIsFloat, ws);
-                }
-                if (chunkFolded != 0) {
-                    Atomic.FetchAdd<int>(ref acc[0], chunkFolded, MemoryOrder.Relaxed);
-                }
-                if (chunkPruned != 0) {
-                    Atomic.FetchAdd<int>(ref acc[1], chunkPruned, MemoryOrder.Relaxed);
-                }
-                if (chunkDead != 0) {
-                    Atomic.FetchAdd<int>(ref acc[2], chunkDead, MemoryOrder.Relaxed);
-                }
-            });
-            stats.ConstsFolded = acc[0];
-            stats.BlocksPruned = acc[1];
-            stats.DeadInstsRemoved = acc[2];
-            return stats;
+                    if (chunkDead != 0) {
+                        Atomic.FetchAdd<int>(ref acc[2], chunkDead, MemoryOrder.Relaxed);
+                    }
+                });
+                stats.ConstsFolded = acc[0];
+                stats.BlocksPruned = acc[1];
+                stats.DeadInstsRemoved = acc[2];
+                return stats;
+            }
         }
         for (int i = 0; i < nFuncs; i = i + 1) {
             if (onlyFuncs != null && (i >= onlyFuncs.Length || !onlyFuncs[i])) { continue; }
@@ -538,22 +555,39 @@ public partial class ConstFoldAndDcePass {
             }
         }
         if (activeCount >= 64) {
-            int[] acc = new int[1];
-            Parallel.ForRange(0, nFuncs, (int start, int end) => {
-                DomGvnState ws = new DomGvnState(false);
-                int chunkDead = 0;
-                for (int i = start; i < end; i = i + 1) {
-                    if (onlyFuncs != null && (i >= onlyFuncs.Length || !onlyFuncs[i])) { continue; }
-                    MirFunc fn = mod.Funcs[i];
-                    if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
-                    chunkDead = chunkDead + ConstFoldAndDcePass.EliminateDeadInsts(fn, mod.Types, ctx.TypeIsFloat, ws);
-                }
-                if (chunkDead != 0) {
-                    Atomic.FetchAdd<int>(ref acc[0], chunkDead, MemoryOrder.Relaxed);
-                }
-            });
-            stats.DeadInstsRemoved = acc[0];
-            return stats;
+            int giantEnd = 0;
+            int totalActive = 0;
+            int[] order = MirCfgUtil.BuildLptFuncOrder(mod, out giantEnd, out totalActive);
+            if (totalActive >= 64) {
+                int nWorkers = MirCfgUtil.ParallelWorkerCount();
+                int[] cursor = new int[1];
+                int[] acc = new int[1];
+                Parallel.ForRange(0, nWorkers, (int wStart, int wEnd) => {
+                    if (Atomic.Load<int>(ref cursor[0], MemoryOrder.Relaxed) >= totalActive) { return; }
+                    DomGvnState ws = new DomGvnState(false);
+                    int chunkDead = 0;
+                    while (true) {
+                        int cur = Atomic.Load<int>(ref cursor[0], MemoryOrder.Relaxed);
+                        if (cur >= totalActive) { break; }
+                        int grain = cur < giantEnd ? 1 : 16;
+                        int idx = Atomic.FetchAdd<int>(ref cursor[0], grain, MemoryOrder.Relaxed);
+                        if (idx >= totalActive) { break; }
+                        int lim = idx + grain;
+                        if (lim > totalActive) { lim = totalActive; }
+                        for (int k = idx; k < lim; k = k + 1) {
+                            int i = order[k];
+                            if (onlyFuncs != null && (i >= onlyFuncs.Length || !onlyFuncs[i])) { continue; }
+                            MirFunc fn = mod.Funcs[i];
+                            chunkDead = chunkDead + ConstFoldAndDcePass.EliminateDeadInsts(fn, mod.Types, ctx.TypeIsFloat, ws);
+                        }
+                    }
+                    if (chunkDead != 0) {
+                        Atomic.FetchAdd<int>(ref acc[0], chunkDead, MemoryOrder.Relaxed);
+                    }
+                });
+                stats.DeadInstsRemoved = acc[0];
+                return stats;
+            }
         }
         for (int i = 0; i < nFuncs; i = i + 1) {
             if (onlyFuncs != null && (i >= onlyFuncs.Length || !onlyFuncs[i])) { continue; }

@@ -338,18 +338,31 @@ public class MirSsaPass {
         }
         bool[] fnHasCall = null;
         int[] fnEffects = MirSsaPass.ComputeModuleEffects(mod, symToFid, out fnHasCall);
-        if (nFuncs >= 64) {
-            Parallel.ForRange(0, nFuncs, (int start, int end) => {
+        int giantEnd = 0;
+        int totalActive = 0;
+        int[] order = MirCfgUtil.BuildLptFuncOrder(mod, out giantEnd, out totalActive);
+        if (totalActive >= 64) {
+            int nWorkers = MirCfgUtil.ParallelWorkerCount();
+            int[] cursor = new int[1];
+            Parallel.ForRange(0, nWorkers, (int wStart, int wEnd) => {
+                if (Atomic.Load<int>(ref cursor[0], MemoryOrder.Relaxed) >= totalActive) { return; }
                 SsaWorkState ws = new SsaWorkState();
                 ws.SymToFid = symToFid;
-                for (int f = start; f < end; f = f + 1) {
-                    MirFunc fn = mod.Funcs[f];
-                    if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) {
-                        continue;
+                while (true) {
+                    int cur = Atomic.Load<int>(ref cursor[0], MemoryOrder.Relaxed);
+                    if (cur >= totalActive) { break; }
+                    int grain = cur < giantEnd ? 1 : 16;
+                    int idx = Atomic.FetchAdd<int>(ref cursor[0], grain, MemoryOrder.Relaxed);
+                    if (idx >= totalActive) { break; }
+                    int lim = idx + grain;
+                    if (lim > totalActive) { lim = totalActive; }
+                    for (int k = idx; k < lim; k = k + 1) {
+                        int f = order[k];
+                        MirFunc fn = mod.Funcs[f];
+                        MirSsaPass.ProcessFunc(
+                            mod, fn, fnEffects, fnHasCall[f],
+                            typeIsStruct, typeIsRef, fnRefParamMask, emitDebugInfo, ws);
                     }
-                    MirSsaPass.ProcessFunc(
-                        mod, fn, fnEffects, fnHasCall[f],
-                        typeIsStruct, typeIsRef, fnRefParamMask, emitDebugInfo, ws);
                 }
             });
         } else {
