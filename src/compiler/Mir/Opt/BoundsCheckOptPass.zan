@@ -134,6 +134,10 @@ internal class BceWorkState {
     public long[] LocalVarSlackVal;
     public int[] DirtyLocals;
     public int[] DirtyStamp;
+    public int[] SpanLenSetCnt;
+    public int[] SpanLenSetBlk;
+    public int[] SpanLenSetVal;
+    public int[] NewObjBlk;
 
     // Block-scoped flat CFG, dominator tree, Euler tour, BFS redef check, per-block checked lists.
     public int BlockCap;
@@ -269,6 +273,10 @@ internal class BceWorkState {
             this.LocalVarSlackVal = new long[cap];
             this.DirtyLocals = new int[cap];
             this.DirtyStamp = new int[cap];
+            this.SpanLenSetCnt = new int[cap];
+            this.SpanLenSetBlk = new int[cap];
+            this.SpanLenSetVal = new int[cap];
+            this.NewObjBlk = new int[cap];
             this.CurRedefStamp = 0;
             this.CurDirtyStamp = 0;
         }
@@ -669,39 +677,59 @@ public partial class BoundsCheckOptPass {
         ulong[] symRefParamMask = symCap > 0 ? new ulong[symCap] : null;
 
         if (nFuncs >= 64) {
-            int[] acc = new int[2];
-            Parallel.ForRange(0, nFuncs, (int start, int end) => {
-                BceWorkState work = new BceWorkState();
-                work.TypeIsSpan = typeIsSpan;
-                work.TypeIsListClass = typeIsListClass;
-                MirOptStats localStats = MirOptStats.Zero();
-                for (int f = start; f < end; f = f + 1) {
-                    MirFunc fn = mod.Funcs[f];
-                    if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 || fn.Locals.Count == 0) {
-                        continue;
+            int giantEnd = 0;
+            int nActive = 0;
+            int[] lptOrder = MirCfgUtil.BuildLptFuncOrder(mod, out giantEnd, out nActive);
+            int nWorkers = MirCfgUtil.ParallelWorkerCount();
+            if (nWorkers > nActive) { nWorkers = nActive; }
+            if (nActive > 0 && nWorkers > 1) {
+                int[] acc = new int[2];
+                int[] cursor = new int[1];
+                int lptGiant = giantEnd;
+                Parallel.ForRange(0, nWorkers, (int wStart, int wEnd) => {
+                    if (Atomic.Load<int>(ref cursor[0], MemoryOrder.Relaxed) >= nActive) { return; }
+                    BceWorkState work = new BceWorkState();
+                    work.TypeIsSpan = typeIsSpan;
+                    work.TypeIsListClass = typeIsListClass;
+                    MirOptStats localStats = MirOptStats.Zero();
+                    while (true) {
+                        int cur = Atomic.Load<int>(ref cursor[0], MemoryOrder.Relaxed);
+                        if (cur >= nActive) { break; }
+                        int grain = cur < lptGiant ? 1 : 16;
+                        int lo = Atomic.FetchAdd<int>(ref cursor[0], grain, MemoryOrder.Relaxed);
+                        if (lo >= nActive) { break; }
+                        int hi = lo + grain;
+                        if (hi > nActive) { hi = nActive; }
+                        for (int k = lo; k < hi; k = k + 1) {
+                            int f = lptOrder[k];
+                            MirFunc fn = mod.Funcs[f];
+                            if (fn.Locals.Count == 0) { continue; }
+                            bool fnFoldDirty = false;
+                            bool fnDceDirty = false;
+                            BoundsCheckOptPass.OptimizeFunc(
+                                mod, fn, typeKinds, typeIsRef, fnRefParamMask, symRefParamMask, work, ref localStats,
+                                out fnFoldDirty, out fnDceDirty);
+                            if (fnFoldDirty && foldDirtyFuncs != null && f < foldDirtyFuncs.Length) {
+                                foldDirtyFuncs[f] = true;
+                            }
+                            if (fnDceDirty && dceDirtyFuncs != null && f < dceDirtyFuncs.Length) {
+                                dceDirtyFuncs[f] = true;
+                            }
+                        }
                     }
-                    bool fnFoldDirty = false;
-                    bool fnDceDirty = false;
-                    BoundsCheckOptPass.OptimizeFunc(
-                        mod, fn, typeKinds, typeIsRef, fnRefParamMask, symRefParamMask, work, ref localStats,
-                        out fnFoldDirty, out fnDceDirty);
-                    if (fnFoldDirty && foldDirtyFuncs != null && f < foldDirtyFuncs.Length) {
-                        foldDirtyFuncs[f] = true;
+                    if (localStats.BoundsChecksEmitted != 0) {
+                        Atomic.FetchAdd<int>(ref acc[0], localStats.BoundsChecksEmitted, MemoryOrder.Relaxed);
                     }
-                    if (fnDceDirty && dceDirtyFuncs != null && f < dceDirtyFuncs.Length) {
-                        dceDirtyFuncs[f] = true;
+                    if (localStats.BoundsChecksEliminated != 0) {
+                        Atomic.FetchAdd<int>(ref acc[1], localStats.BoundsChecksEliminated, MemoryOrder.Relaxed);
                     }
-                }
-                if (localStats.BoundsChecksEmitted != 0) {
-                    Atomic.FetchAdd<int>(ref acc[0], localStats.BoundsChecksEmitted, MemoryOrder.Relaxed);
-                }
-                if (localStats.BoundsChecksEliminated != 0) {
-                    Atomic.FetchAdd<int>(ref acc[1], localStats.BoundsChecksEliminated, MemoryOrder.Relaxed);
-                }
-            });
-            stats.BoundsChecksEmitted = acc[0];
-            stats.BoundsChecksEliminated = acc[1];
-        } else {
+                });
+                stats.BoundsChecksEmitted = acc[0];
+                stats.BoundsChecksEliminated = acc[1];
+                return stats;
+            }
+        }
+        {
             BceWorkState work = new BceWorkState();
             work.TypeIsSpan = typeIsSpan;
             work.TypeIsListClass = typeIsListClass;
@@ -835,6 +863,7 @@ public partial class BoundsCheckOptPass {
         bool hasBranch = false;
         bool hasStringSetElem = false;
         bool hasRawStringCast = false;
+        bool hasSpanSetField = false;
         for (int b = 0; b < nBlocks; b = b + 1) {
             MirBlock blk = fn.Blocks[b];
             bool isReach = reachable[b];
@@ -858,6 +887,7 @@ public partial class BoundsCheckOptPass {
                     int sTid = fn.Locals[inst.SrcA].TypeId;
                     if (work.TypeIsSpan != null && sTid > 0 && sTid < work.TypeIsSpan.Length && work.TypeIsSpan[sTid]) {
                         addrTaken[inst.SrcA] = true;
+                        if (isReach) { hasSpanSetField = true; }
                     }
                 }
                 if (!isReach) { continue; }
@@ -910,8 +940,10 @@ public partial class BoundsCheckOptPass {
         long[] newArrLen = work.NewArrLen;
         int[] arrLenOf = work.ArrLenOf;
 
-        MirCfgUtil.CollectValueFactsWithAddrTaken(
-            mod, fn, reachable, defs, addrTaken, hasConstInt, constIntVal, newArrLen, arrLenOf);
+        MirCfgUtil.CollectValueFactsFast(
+            mod, fn, reachable, defs, addrTaken, hasConstInt, constIntVal, newArrLen, arrLenOf,
+            work.TypeIsSpan, hasSpanSetField, spanCandidates > 0,
+            work.SpanLenSetCnt, work.SpanLenSetBlk, work.SpanLenSetVal, work.NewObjBlk);
 
         if (hasMultiDimAccess) {
             BoundsCheckOptPass.CollectMultiDimShapes(mod, fn, reachable, defs, work);

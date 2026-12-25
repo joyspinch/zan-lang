@@ -281,18 +281,52 @@ public class MirCfgUtil {
         int[] spanLenSetBlk = new int[nLocals];
         int[] spanLenSetVal = new int[nLocals];
         int[] newObjBlk = new int[nLocals];
-        for (int l = 0; l < nLocals; l = l + 1) { newObjBlk[l] = -1; spanLenSetBlk[l] = -1; spanLenSetVal[l] = -1; }
-        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
-            if (!reachable[b]) { continue; }
-            List<MirInst> bInsts = fn.Blocks[b].Insts;
-            for (int i = 0; i < bInsts.Count; i = i + 1) {
-                MirInst si = bInsts[i];
-                if (si.Op == MirOp.NewObj && si.DstLocal >= 0 && si.DstLocal < nLocals && defs[si.DstLocal] == 1) {
-                    newObjBlk[si.DstLocal] = b;
-                } else if (MirCfgUtil.IsSpanLenSetField(mod, fn, si) && si.SrcA >= 0 && si.SrcA < nLocals) {
-                    spanLenSetCnt[si.SrcA] = spanLenSetCnt[si.SrcA] + 1;
-                    spanLenSetBlk[si.SrcA] = b;
-                    spanLenSetVal[si.SrcA] = si.SrcB;
+        MirCfgUtil.CollectValueFactsFast(
+            mod, fn, reachable, defs, addrTaken, hasConstInt, constIntVal, newArrLen, arrLenOf,
+            null, true, true, spanLenSetCnt, spanLenSetBlk, spanLenSetVal, newObjBlk);
+    }
+
+    internal static void CollectValueFactsFast(
+        MirModule mod,
+        MirFunc fn,
+        bool[] reachable,
+        int[] defs,
+        bool[] addrTaken,
+        bool[] hasConstInt,
+        long[] constIntVal,
+        long[] newArrLen,
+        int[] arrLenOf,
+        bool[] typeIsSpan,
+        bool checkSpanSetField,
+        bool checkSpanGetField,
+        int[] spanLenSetCnt,
+        int[] spanLenSetBlk,
+        int[] spanLenSetVal,
+        int[] newObjBlk
+    ) {
+        int nLocals = fn.Locals.Count;
+        bool anySpanLenSet = false;
+        if (checkSpanSetField) {
+            for (int l = 0; l < nLocals; l = l + 1) {
+                spanLenSetCnt[l] = 0;
+                newObjBlk[l] = -1;
+                spanLenSetBlk[l] = -1;
+                spanLenSetVal[l] = -1;
+            }
+            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                if (!reachable[b]) { continue; }
+                List<MirInst> bInsts = fn.Blocks[b].Insts;
+                for (int i = 0; i < bInsts.Count; i = i + 1) {
+                    MirInst si = bInsts[i];
+                    if (si.Op == MirOp.NewObj && si.DstLocal >= 0 && si.DstLocal < nLocals && defs[si.DstLocal] == 1) {
+                        newObjBlk[si.DstLocal] = b;
+                    } else if (si.Op == MirOp.SetField && si.SrcA >= 0 && si.SrcA < nLocals &&
+                               MirCfgUtil.IsSpanLenSetFieldFast(mod, fn, si, typeIsSpan)) {
+                        spanLenSetCnt[si.SrcA] = spanLenSetCnt[si.SrcA] + 1;
+                        spanLenSetBlk[si.SrcA] = b;
+                        spanLenSetVal[si.SrcA] = si.SrcB;
+                        anySpanLenSet = true;
+                    }
                 }
             }
         }
@@ -365,7 +399,7 @@ public class MirCfgUtil {
                     } else if (inst.Op == MirOp.GetField &&
                                (((inst.Flags & (MirInstFlags.ArrayLength() | MirInstFlags.StringLength())) != 0 &&
                                  (inst.Flags & MirInstFlags.MultiDimArray()) == 0) ||
-                                MirCfgUtil.IsSpanLenGetField(mod, fn, inst)) &&
+                                (checkSpanGetField && MirCfgUtil.IsSpanLenGetFieldFast(mod, fn, inst, typeIsSpan))) &&
                                inst.SrcA >= 0 && inst.SrcA < nLocals && defs[inst.SrcA] <= 1 && !addrTaken[inst.SrcA]) {
                         if (arrLenOf[dst] < 0) {
                             arrLenOf[dst] = inst.SrcA;
@@ -386,19 +420,49 @@ public class MirCfgUtil {
                     }
                 }
             }
-            for (int s = 0; s < nLocals; s = s + 1) {
-                if (newArrLen[s] < 0L && defs[s] == 1 && !addrTaken[s] &&
-                    spanLenSetCnt[s] == 1 && newObjBlk[s] >= 0 && spanLenSetBlk[s] == newObjBlk[s]) {
-                    int vl = spanLenSetVal[s];
-                    if (vl >= 0 && vl < nLocals && !addrTaken[vl] && hasConstInt[vl] && constIntVal[vl] >= 0L &&
-                        MirCfgUtil.LocalIntValueFits(mod, fn, vl, constIntVal[vl])) {
-                        newArrLen[s] = constIntVal[vl];
-                        changed = true;
+            if (anySpanLenSet) {
+                for (int s = 0; s < nLocals; s = s + 1) {
+                    if (newArrLen[s] < 0L && defs[s] == 1 && !addrTaken[s] &&
+                        spanLenSetCnt[s] == 1 && newObjBlk[s] >= 0 && spanLenSetBlk[s] == newObjBlk[s]) {
+                        int vl = spanLenSetVal[s];
+                        if (vl >= 0 && vl < nLocals && !addrTaken[vl] && hasConstInt[vl] && constIntVal[vl] >= 0L &&
+                            MirCfgUtil.LocalIntValueFits(mod, fn, vl, constIntVal[vl])) {
+                            newArrLen[s] = constIntVal[vl];
+                            changed = true;
+                        }
                     }
                 }
             }
             if (!changed) { break; }
         }
+    }
+
+    private static bool IsSpanLenGetFieldFast(MirModule mod, MirFunc fn, MirInst inst, bool[] typeIsSpan) {
+        if (typeIsSpan != null) {
+            if (inst.Op != MirOp.GetField || inst.SrcA < 0 || inst.SrcA >= fn.Locals.Count || inst.SymId <= 0) {
+                return false;
+            }
+            int tid = fn.Locals[inst.SrcA].TypeId;
+            if (tid <= 0 || tid >= typeIsSpan.Length || !typeIsSpan[tid]) { return false; }
+            if (mod == null || mod.Symbols == null || mod.Interner == null) { return false; }
+            int nameId = mod.Symbols.GetSymbol(inst.SymId).NameId;
+            return nameId > 0 && mod.Interner.Get(nameId) == "len";
+        }
+        return MirCfgUtil.IsSpanLenGetField(mod, fn, inst);
+    }
+
+    private static bool IsSpanLenSetFieldFast(MirModule mod, MirFunc fn, MirInst inst, bool[] typeIsSpan) {
+        if (typeIsSpan != null) {
+            if (inst.Op != MirOp.SetField || inst.SrcA < 0 || inst.SrcA >= fn.Locals.Count || inst.SymId <= 0) {
+                return false;
+            }
+            int tid = fn.Locals[inst.SrcA].TypeId;
+            if (tid <= 0 || tid >= typeIsSpan.Length || !typeIsSpan[tid]) { return false; }
+            if (mod == null || mod.Symbols == null || mod.Interner == null) { return false; }
+            int nameId = mod.Symbols.GetSymbol(inst.SymId).NameId;
+            return nameId > 0 && mod.Interner.Get(nameId) == "len";
+        }
+        return MirCfgUtil.IsSpanLenSetField(mod, fn, inst);
     }
 
     public static bool IsSpanLenGetField(MirModule mod, MirFunc fn, MirInst inst) {
