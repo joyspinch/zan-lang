@@ -429,13 +429,14 @@ public partial class StaticBoundsPass {
 
         BoundsModCache cache = BoundsModCache.Create(mod);
         BoundsWorkState ws = new BoundsWorkState();
+        MirBoundsLattice reuseLat = new MirBoundsLattice();
         for (int f = 0; f < mod.Funcs.Count; f = f + 1) {
             MirFunc fn = mod.Funcs[f];
             if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 || fn.Locals.Count == 0) {
                 continue;
             }
             if (!StaticBoundsPass.HasAccess(mod, fn, cache)) { continue; }
-            StaticBoundsPass.AnalyzeFunc(mod, fn, cache, ws, diag, strict, ref stats);
+            StaticBoundsPass.AnalyzeFunc(mod, fn, cache, ws, reuseLat, diag, strict, ref stats);
         }
         return stats;
     }
@@ -535,16 +536,16 @@ public partial class StaticBoundsPass {
     }
 
     private static void AnalyzeFunc(
-        MirModule mod, MirFunc fn, BoundsModCache cache, BoundsWorkState ws,
+        MirModule mod, MirFunc fn, BoundsModCache cache, BoundsWorkState ws, MirBoundsLattice reuseLat,
         DiagEngine diag, bool strict, ref MirOptStats stats
     ) {
         int nBlocks = fn.Blocks.Count;
         int nLocals = fn.Locals.Count;
         ws.EnsureBlockCapacity(nBlocks);
         ws.EnsureLocalCapacity(nLocals);
-        bool[] reachable = ws.ComputeReachability(fn);
+        bool[] reachable = ws.BuildFlatCfgAndRpo(fn);
 
-        // Single fused pass computing definition counts, single-def locations,
+        // Single fused pass computing definition counts, single-def locations, ConstInt seeds,
         // address-taken/escaped flags, per-block access presence, and branch/cmp presence.
         int[] defs = ws.Defs;
         bool[] addrTaken = ws.AddrTaken;
@@ -581,6 +582,8 @@ public partial class StaticBoundsPass {
         bool anyLenCandidate = false;
         bool hasBranch = false;
         bool hasCmp = false;
+        bool anyConstInt = false;
+        bool hasCopyOrCast = false;
         for (int b = 0; b < nBlocks; b = b + 1) {
             blockHasAccess[b] = false;
             blockHasLenCandidate[b] = false;
@@ -591,6 +594,7 @@ public partial class StaticBoundsPass {
             bool blkSawSpanOff = false;
             for (int i = 0; i < blk.Insts.Count; i = i + 1) {
                 MirInst inst = blk.Insts[i];
+                MirOp iop = inst.Op;
                 int d = inst.DstLocal;
                 if (d >= 0 && d < nLocals) {
                     int prev = defs[d];
@@ -598,12 +602,18 @@ public partial class StaticBoundsPass {
                     if (prev == 0 && isReach) {
                         defBlk[d] = b;
                         defPos[d] = i;
+                        if (iop == MirOp.ConstInt) {
+                            hasConstInt[d] = true;
+                            constIntVal[d] = inst.IntVal;
+                            anyConstInt = true;
+                        } else if (iop == MirOp.Copy || iop == MirOp.Move || iop == MirOp.Cast) {
+                            hasCopyOrCast = true;
+                        }
                     } else if (prev >= 1) {
                         defBlk[d] = -1;
                         defPos[d] = -1;
                     }
                 }
-                MirOp iop = inst.Op;
                 if (iop == MirOp.AddrOfLocal) {
                     if (inst.SrcA >= 0 && inst.SrcA < nLocals) {
                         addrTaken[inst.SrcA] = true;
@@ -675,9 +685,10 @@ public partial class StaticBoundsPass {
             return;
         }
 
-        MirCfgUtil.CollectConstIntFacts(mod, fn, reachable, defs, addrTaken, hasConstInt, constIntVal);
-
         for (int l = 0; l < nLocals; l = l + 1) {
+            if (hasConstInt[l] && (defs[l] != 1 || addrTaken[l])) {
+                hasConstInt[l] = false;
+            }
             if (defs[l] == 1 && !escaped[l]) {
                 trusted[l] = true;
             }
@@ -691,29 +702,28 @@ public partial class StaticBoundsPass {
                 }
             }
         }
+        if (anyConstInt && hasCopyOrCast) {
+            MirCfgUtil.CollectConstIntFacts(mod, fn, reachable, defs, addrTaken, hasConstInt, constIntVal);
+        }
 
         // Canonical local map for immutable-length containers (Array / String), including
         // parameters (defs == 0) and single-def locals (defs == 1) that never escape.
         bool hasAnyBaseLen = anyLenCandidate &&
             StaticBoundsPass.CollectImmutableLenFacts(mod, fn, cache, reachable, defs, escaped, defBlk, defPos, lenOf);
 
-        // Build CFG predecessors and dominator tree only when branches/multi-block CFG exist.
-        MirTermKind t0 = fn.Blocks[0].Term.Kind;
-        bool singleAcyclic = nBlocks == 1 &&
-            (t0 == MirTermKind.Return || t0 == MirTermKind.Throw || t0 == MirTermKind.Unreachable);
-        List<List<int>> preds = singleAcyclic ? null : MirCfgUtil.BuildPreds(fn, reachable);
+        // Compute dominator tree over flat CSR predecessors only when branches exist.
         int[] idom = null;
         List<OobBranchFact> branchFacts = ws.BranchFacts;
         List<OobLoopFact> loopFacts = ws.LoopFacts;
         branchFacts.Clear();
         loopFacts.Clear();
         if (hasBranch) {
-            idom = MirCfgUtil.ComputeIdom(nBlocks, reachable, preds);
+            idom = ws.ComputeFlatIdom(nBlocks);
             StaticBoundsPass.CollectOobBranchFacts(
-                mod, fn, cache, ws, reachable, preds, hasConstInt, constIntVal, defBlk, defPos, lenOf,
+                mod, fn, cache, ws, reachable, ws.PredCount, hasConstInt, constIntVal, defBlk, defPos, lenOf,
                 blockHasLenCandidate, hasAnyBaseLen, branchFacts);
             StaticBoundsPass.CollectOobLoopFacts(
-                mod, fn, cache, ws, reachable, preds, idom, addrTaken, hasConstInt, constIntVal, defBlk, defPos, lenOf,
+                mod, fn, cache, ws, reachable, ws.PredCount, idom, addrTaken, hasConstInt, constIntVal, defBlk, defPos, lenOf,
                 blockHasLenCandidate, hasAnyBaseLen, loopFacts);
         }
         bool[] idxHasBranchFact = null;
@@ -735,7 +745,7 @@ public partial class StaticBoundsPass {
             }
         }
         MirBoundsLattice lattice = MirBoundsLattice.Build(
-            mod, fn, cache, ws, reachable, preds, blockHasAccess, hasCmp,
+            mod, fn, cache, ws, reuseLat, reachable, blockHasAccess, hasCmp,
             defs, addrTaken, hasConstInt, constIntVal, defBlk, defPos, lenOf);
 
         int activeBbCount = 0;
@@ -748,10 +758,14 @@ public partial class StaticBoundsPass {
             StaticBoundsPass.ResetBbLens(bbLenOf, bbLenKind, activeBbLocals, inActiveBb, ref activeBbCount);
             OobState latState = null;
             if (lattice != null) {
-                latState = lattice.VerifyScratch;
-                latState.CopyFrom(lattice.InStates[b]);
+                if (lattice.UniformEntryOnly) {
+                    latState = lattice.EntryState;
+                } else {
+                    latState = lattice.VerifyScratch;
+                    latState.CopyFrom(lattice.InStates[b]);
+                }
             }
-            bool stepLattice = lattice != null && latState != null && lattice.BlockTouchesTrack[b];
+            bool stepLattice = lattice != null && !lattice.UniformEntryOnly && latState != null && lattice.BlockTouchesTrack[b];
             MirBlock blk = fn.Blocks[b];
             for (int i = 0; i < blk.Insts.Count; i = i + 1) {
                 MirInst inst = blk.Insts[i];
