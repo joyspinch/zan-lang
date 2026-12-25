@@ -196,3 +196,56 @@ gate_check_retired_c_trees() {
     fi
     return 0
 }
+
+gate_check_standards_sync() {
+    # 2026-12-25：规范唯一真源（docs/standards/ + .agents/skills/）防漂移门禁。
+    if ! git diff --cached --name-only 2>/dev/null |
+         grep -Eq '^(docs/standards/|\.agents/skills/|tools/ai_pack/skills/)'; then
+        return 0
+    fi
+    _gss_py=""
+    if command -v python3 >/dev/null 2>&1; then
+        _gss_py="python3"
+    elif command -v python >/dev/null 2>&1; then
+        _gss_py="python"
+    fi
+    [ -z "$_gss_py" ] && return 0
+    _gss_top="$(git rev-parse --show-toplevel 2>/dev/null)" || return 0
+    _gss_script="$_gss_top/scripts/sync_standards.py"
+    [ ! -f "$_gss_script" ] && return 0
+    "$_gss_py" -I -B "$_gss_script" --check >&2 || return 1
+    return 0
+}
+
+gate_check_src_density() {
+    # 2026-12-25：CONSTITUTION.md §1.2 目录密度门禁（src/ 下任一目录逻辑类型数 <= 15）。
+    if ! git diff --cached --name-only --diff-filter=ACMR 2>/dev/null |
+         grep -Eq '^src/.*\.zan$'; then
+        return 0
+    fi
+    _gsd_py=""
+    if command -v python3 >/dev/null 2>&1; then
+        _gsd_py="python3"
+    elif command -v python >/dev/null 2>&1; then
+        _gsd_py="python"
+    fi
+    [ -z "$_gsd_py" ] && return 0
+    _gsd_top="$(git rev-parse --show-toplevel 2>/dev/null)" || return 0
+    "$_gsd_py" -I -B - "$_gsd_top" <<'PYEOF'
+import os, sys
+root = os.path.join(sys.argv[1], "src")
+bad = []
+for dp, _, fns in os.walk(root):
+    zans = [f for f in fns if f.endswith(".zan")]
+    if not zans:
+        continue
+    logical = {f.split(".")[0] for f in zans}
+    if len(logical) > 15:
+        bad.append((os.path.relpath(dp, sys.argv[1]), len(logical)))
+if bad:
+    sys.stderr.write("[gate] BLOCKED: src/ directory exceeds CONSTITUTION.md <=15 logical-type cap:\n")
+    for d, c in sorted(bad):
+        sys.stderr.write(f"  - {d} ({c} logical types)\n")
+    sys.exit(1)
+PYEOF
+}

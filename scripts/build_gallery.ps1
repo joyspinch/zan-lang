@@ -6,7 +6,7 @@ Push-Location $root
 try {
     # 入口在前。包、图标和内置皮肤由 zanc 根据 using 和 zan.pkg 解析。
     $src = 'examples/gui_gallery/src'
-    $sources = @("$src/GuiGallery.zan") + @(Get-ChildItem $src -File -Filter '*.zan' |
+    $sources = @("$src/GuiGallery.zan") + @(Get-ChildItem $src -Recurse -File -Filter '*.zan' |
         Where-Object Name -ne 'GuiGallery.zan' | ForEach-Object FullName)
     $output = if ($Publish) { 'dist/GuiGallery.exe' } else { 'build/GuiGalleryDev.exe' }
     $flags = @('--auto-stdlib', '--subsystem', 'windows', '--link-mode', 'static', '--icon', 'assets/zan.ico')
