@@ -164,18 +164,52 @@ public partial class EscapeAnalysisPass {
         List<bool[]> paramSummaries = EscapeAnalysisPass.ComputeAllParamEscapeSummaries(mod, ws, closureCallSafe);
         List<bool[]> closureCapSummaries = EscapeAnalysisPass.ComputeClosureCaptureEscapeSummaries(mod, ws, paramSummaries, closureCallSafe);
 
-        for (int f = 0; f < mod.Funcs.Count; f = f + 1) {
+        int nFuncs = mod.Funcs.Count;
+        // Run borrowed Span ARC elision sequentially first since IsBorrowedSpanSafeCalleeParam
+        // inspects callee MIR bodies; functions without local Span locals exit in O(Locals.Count).
+        for (int f = 0; f < nFuncs; f = f + 1) {
             MirFunc fn = mod.Funcs[f];
             if (fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
             int prevRet = stats.RetainsElided;
             int prevRel = stats.ReleasesElided;
             EscapeAnalysisPass.ElideBorrowedSpanArc(mod, fn, paramSummaries, ref stats);
-            int promoted = EscapeAnalysisPass.AnalyzeFunc(mod, fn, paramSummaries, closureCapSummaries, ws, closureCallSafe, true);
-            stats.StackPromoted = stats.StackPromoted + promoted;
-            int elidedStackArc = DeadEhElisionPass.ElideBorrowedStackObjFieldArc(mod, fn);
-            if ((stats.RetainsElided != prevRet || stats.ReleasesElided != prevRel || promoted > 0 || elidedStackArc > 0) &&
+            if ((stats.RetainsElided != prevRet || stats.ReleasesElided != prevRel) &&
                 modifiedFuncs != null && f < modifiedFuncs.Length) {
                 modifiedFuncs[f] = true;
+            }
+        }
+        if (nFuncs >= 64) {
+            int[] acc = new int[1];
+            Parallel.ForRange(0, nFuncs, (int start, int end) => {
+                EscapeWorkState localWs = new EscapeWorkState();
+                int chunkPromoted = 0;
+                for (int f = start; f < end; f = f + 1) {
+                    MirFunc fn = mod.Funcs[f];
+                    if (fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+                    int promoted = EscapeAnalysisPass.AnalyzeFunc(mod, fn, paramSummaries, closureCapSummaries, localWs, closureCallSafe, true);
+                    chunkPromoted = chunkPromoted + promoted;
+                    int elidedStackArc = DeadEhElisionPass.ElideBorrowedStackObjFieldArc(mod, fn);
+                    if ((promoted > 0 || elidedStackArc > 0) &&
+                        modifiedFuncs != null && f < modifiedFuncs.Length) {
+                        modifiedFuncs[f] = true;
+                    }
+                }
+                if (chunkPromoted != 0) {
+                    Atomic.FetchAdd<int>(ref acc[0], chunkPromoted, MemoryOrder.Relaxed);
+                }
+            });
+            stats.StackPromoted = stats.StackPromoted + acc[0];
+        } else {
+            for (int f = 0; f < nFuncs; f = f + 1) {
+                MirFunc fn = mod.Funcs[f];
+                if (fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+                int promoted = EscapeAnalysisPass.AnalyzeFunc(mod, fn, paramSummaries, closureCapSummaries, ws, closureCallSafe, true);
+                stats.StackPromoted = stats.StackPromoted + promoted;
+                int elidedStackArc = DeadEhElisionPass.ElideBorrowedStackObjFieldArc(mod, fn);
+                if ((promoted > 0 || elidedStackArc > 0) &&
+                    modifiedFuncs != null && f < modifiedFuncs.Length) {
+                    modifiedFuncs[f] = true;
+                }
             }
         }
 
@@ -392,33 +426,117 @@ public partial class EscapeAnalysisPass {
         List<int> depCalleePool = new List<int>();
         List<int> depParamPool = new List<int>();
 
-        List<int> fnCandParams = new List<int>();
-        List<int> batchBits = new List<int>();
-        List<int> batchCallees = new List<int>();
-        List<int> batchCalleeParams = new List<int>();
-
-        for (int f = 0; f < nFuncs; f = f + 1) {
-            MirFunc fn = mod.Funcs[f];
-            if (fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
-            bool[] escapes = summaries[f];
-            fnCandParams.Clear();
-            for (int p = 0; p < escapes.Length; p = p + 1) {
-                if (escapes[p]) { continue; }
-                if (p < fn.Locals.Count && EscapeAnalysisPass.IsPureScalarNonPtrParam(mod, fn.Locals[p])) {
-                    continue;
+        if (nFuncs >= 64) {
+            bool[][] pass0Esc = new bool[nFuncs][];
+            List<int>[] chunkCandFuncs = new List<int>[nFuncs];
+            List<int>[] chunkCandParams = new List<int>[nFuncs];
+            List<int>[] chunkDepStarts = new List<int>[nFuncs];
+            List<int>[] chunkDepLens = new List<int>[nFuncs];
+            List<int>[] chunkDepCalleePool = new List<int>[nFuncs];
+            List<int>[] chunkDepParamPool = new List<int>[nFuncs];
+            Parallel.ForRange(0, nFuncs, (int start, int end) => {
+                EscapeWorkState localWs = new EscapeWorkState();
+                List<int> fnCandParams = new List<int>();
+                List<int> batchBits = new List<int>();
+                List<int> batchCallees = new List<int>();
+                List<int> batchCalleeParams = new List<int>();
+                List<int> cFuncs = new List<int>();
+                List<int> cParams = new List<int>();
+                List<int> cStarts = new List<int>();
+                List<int> cLens = new List<int>();
+                List<int> cCallees = new List<int>();
+                List<int> cCParams = new List<int>();
+                for (int f = start; f < end; f = f + 1) {
+                    MirFunc fn = mod.Funcs[f];
+                    if (fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+                    bool[] origEsc = summaries[f];
+                    fnCandParams.Clear();
+                    for (int p = 0; p < origEsc.Length; p = p + 1) {
+                        if (origEsc[p]) { continue; }
+                        if (p < fn.Locals.Count && EscapeAnalysisPass.IsPureScalarNonPtrParam(mod, fn.Locals[p])) {
+                            continue;
+                        }
+                        fnCandParams.Add(p);
+                    }
+                    if (fnCandParams.Count == 0) { continue; }
+                    bool[] localEsc = new bool[origEsc.Length];
+                    for (int bStart = 0; bStart < fnCandParams.Count; bStart = bStart + 64) {
+                        int bLen = fnCandParams.Count - bStart;
+                        if (bLen > 64) { bLen = 64; }
+                        EscapeAnalysisPass.ProcessParamSummaryBatch(
+                            mod, fn, f, localEsc, fnCandParams, bStart, bLen, summaries, localWs, closureCallSafe,
+                            batchBits, batchCallees, batchCalleeParams,
+                            cFuncs, cParams, cStarts, cLens, cCallees, cCParams
+                        );
+                    }
+                    pass0Esc[f] = localEsc;
                 }
-                fnCandParams.Add(p);
+                if (cFuncs.Count > 0) {
+                    chunkCandFuncs[start] = cFuncs;
+                    chunkCandParams[start] = cParams;
+                    chunkDepStarts[start] = cStarts;
+                    chunkDepLens[start] = cLens;
+                    chunkDepCalleePool[start] = cCallees;
+                    chunkDepParamPool[start] = cCParams;
+                }
+            });
+            for (int f = 0; f < nFuncs; f = f + 1) {
+                bool[] le = pass0Esc[f];
+                if (le != null) {
+                    bool[] dst = summaries[f];
+                    for (int p = 0; p < le.Length; p = p + 1) {
+                        if (le[p]) { dst[p] = true; }
+                    }
+                }
+                List<int> cf = chunkCandFuncs[f];
+                if (cf != null) {
+                    List<int> cp = chunkCandParams[f];
+                    List<int> cs = chunkDepStarts[f];
+                    List<int> cl = chunkDepLens[f];
+                    List<int> cCal = chunkDepCalleePool[f];
+                    List<int> cCP = chunkDepParamPool[f];
+                    int basePool = depCalleePool.Count;
+                    for (int k = 0; k < cCal.Count; k = k + 1) {
+                        depCalleePool.Add(cCal[k]);
+                        depParamPool.Add(cCP[k]);
+                    }
+                    for (int i = 0; i < cf.Count; i = i + 1) {
+                        candFuncs.Add(cf[i]);
+                        candParams.Add(cp[i]);
+                        depStarts.Add(basePool + cs[i]);
+                        depLens.Add(cl[i]);
+                    }
+                }
             }
-            if (fnCandParams.Count == 0) { continue; }
+        } else {
+            List<int> fnCandParams = new List<int>();
+            List<int> batchBits = new List<int>();
+            List<int> batchCallees = new List<int>();
+            List<int> batchCalleeParams = new List<int>();
 
-            for (int bStart = 0; bStart < fnCandParams.Count; bStart = bStart + 64) {
-                int bLen = fnCandParams.Count - bStart;
-                if (bLen > 64) { bLen = 64; }
-                EscapeAnalysisPass.ProcessParamSummaryBatch(
-                    mod, fn, f, escapes, fnCandParams, bStart, bLen, summaries, ws, closureCallSafe,
-                    batchBits, batchCallees, batchCalleeParams,
-                    candFuncs, candParams, depStarts, depLens, depCalleePool, depParamPool
-                );
+            for (int f = 0; f < nFuncs; f = f + 1) {
+                MirFunc fn = mod.Funcs[f];
+                if (fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+                bool[] escapes = summaries[f];
+                fnCandParams.Clear();
+                for (int p = 0; p < escapes.Length; p = p + 1) {
+                    if (escapes[p]) { continue; }
+                    if (p < fn.Locals.Count && EscapeAnalysisPass.IsPureScalarNonPtrParam(mod, fn.Locals[p])) {
+                        continue;
+                    }
+                    fnCandParams.Add(p);
+                }
+                if (fnCandParams.Count == 0) { continue; }
+
+                for (int bStart = 0; bStart < fnCandParams.Count; bStart = bStart + 64) {
+                    int bLen = fnCandParams.Count - bStart;
+                    if (bLen > 64) { bLen = 64; }
+                    EscapeAnalysisPass.ProcessParamSummaryBatch(
+                        mod, fn, f, escapes, fnCandParams, bStart, bLen, summaries, ws, closureCallSafe,
+                        batchBits, batchCallees, batchCalleeParams,
+                        candFuncs, candParams, depStarts, depLens, depCalleePool, depParamPool
+                    );
+                }
             }
         }
 

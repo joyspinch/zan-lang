@@ -13,27 +13,24 @@ internal class BoundsModCache {
     public const int SpanFieldOffset = 4;
 
     public bool CanClassify;
-    public byte[] FuncTags;
-    public byte[] SpanFieldTags;
+    public int[] FuncTags;
+    public int[] SpanFieldTags;
 
     public static BoundsModCache Create(MirModule mod) {
         BoundsModCache c = new BoundsModCache();
         c.CanClassify = mod != null && mod.Symbols != null && mod.Interner != null;
-        c.FuncTags = null;
-        c.SpanFieldTags = null;
+        c.FuncTags = c.CanClassify ? new int[mod.Funcs.Count] : null;
+        c.SpanFieldTags = c.CanClassify ? new int[mod.Symbols.SymbolCount()] : null;
         return c;
     }
 
     public void ClassifyCall(MirModule mod, MirInst inst, out int containerKind, out int opKind) {
         containerKind = StaticBoundsPass.ContainerNone;
         opKind = StaticBoundsPass.ContainerOpNone;
-        if (!this.CanClassify || (inst.Flags & MirInstFlags.DirectFuncId()) == 0) { return; }
-        if (this.FuncTags == null) {
-            this.FuncTags = new byte[mod.Funcs.Count];
-        }
+        if (!this.CanClassify || this.FuncTags == null || (inst.Flags & MirInstFlags.DirectFuncId()) == 0) { return; }
         int fid = inst.SymId;
         if (fid < 0 || fid >= this.FuncTags.Length) { return; }
-        int tag = (int)this.FuncTags[fid];
+        int tag = Atomic.Load<int>(ref this.FuncTags[fid], MemoryOrder.Relaxed);
         if ((tag & 128) == 0) {
             int ck = StaticBoundsPass.ContainerNone;
             int rop = StaticBoundsPass.ContainerOpNone;
@@ -61,7 +58,7 @@ internal class BoundsModCache {
                 }
             }
             tag = 128 | (ck << 2) | rop;
-            this.FuncTags[fid] = (byte)tag;
+            Atomic.Store<int>(ref this.FuncTags[fid], tag, MemoryOrder.Relaxed);
         }
         int body = tag & 127;
         if (body == 0) { return; }
@@ -77,16 +74,12 @@ internal class BoundsModCache {
     }
 
     public bool IsSpanField(MirModule mod, MirInst inst, int wantTag) {
-        if (inst.Op != MirOp.GetField || !this.CanClassify) { return false; }
+        if (inst.Op != MirOp.GetField || !this.CanClassify || this.SpanFieldTags == null) { return false; }
         int symId = inst.SymId;
-        if (symId <= 0) { return false; }
-        if (this.SpanFieldTags == null) {
-            this.SpanFieldTags = new byte[mod.Symbols.SymbolCount()];
-        }
-        if (symId >= this.SpanFieldTags.Length) {
+        if (symId <= 0 || symId >= this.SpanFieldTags.Length) {
             return false;
         }
-        int tag = (int)this.SpanFieldTags[symId];
+        int tag = Atomic.Load<int>(ref this.SpanFieldTags[symId], MemoryOrder.Relaxed);
         if (tag == 0) {
             tag = 1;
             Symbol fs = mod.Symbols.GetSymbol(symId);
@@ -102,7 +95,7 @@ internal class BoundsModCache {
                     }
                 }
             }
-            this.SpanFieldTags[symId] = (byte)tag;
+            Atomic.Store<int>(ref this.SpanFieldTags[symId], tag, MemoryOrder.Relaxed);
         }
         return tag == wantTag;
     }
@@ -427,16 +420,54 @@ public partial class StaticBoundsPass {
         MirOptStats stats = MirOptStats.Zero();
         if (mod == null || diag == null) { return stats; }
 
+        int nFuncs = mod.Funcs.Count;
         BoundsModCache cache = BoundsModCache.Create(mod);
-        BoundsWorkState ws = new BoundsWorkState();
-        MirBoundsLattice reuseLat = new MirBoundsLattice();
-        for (int f = 0; f < mod.Funcs.Count; f = f + 1) {
-            MirFunc fn = mod.Funcs[f];
-            if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 || fn.Locals.Count == 0) {
-                continue;
+        if (nFuncs >= 64) {
+            DiagEngine[] chunkDiags = new DiagEngine[nFuncs];
+            SourceMap sm = diag.GetSourceMap();
+            int[] acc = new int[1];
+            Parallel.ForRange(0, nFuncs, (int start, int end) => {
+                BoundsWorkState ws = new BoundsWorkState();
+                MirBoundsLattice reuseLat = new MirBoundsLattice();
+                DiagEngine localDiag = new DiagEngine(2147483647);
+                localDiag.SetSourceMap(sm);
+                MirOptStats chunkStats = MirOptStats.Zero();
+                for (int f = start; f < end; f = f + 1) {
+                    MirFunc fn = mod.Funcs[f];
+                    if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 || fn.Locals.Count == 0) {
+                        continue;
+                    }
+                    if (!StaticBoundsPass.HasAccess(mod, fn, cache)) { continue; }
+                    StaticBoundsPass.AnalyzeFunc(mod, fn, cache, ws, reuseLat, localDiag, strict, ref chunkStats);
+                }
+                if (localDiag.Count() > 0) {
+                    chunkDiags[start] = localDiag;
+                }
+                if (chunkStats.StaticBoundsReported != 0) {
+                    Atomic.FetchAdd<int>(ref acc[0], chunkStats.StaticBoundsReported, MemoryOrder.Relaxed);
+                }
+            });
+            stats.StaticBoundsReported = acc[0];
+            for (int i = 0; i < nFuncs; i = i + 1) {
+                DiagEngine ld = chunkDiags[i];
+                if (ld == null) { continue; }
+                int cnt = ld.Count();
+                for (int k = 0; k < cnt; k = k + 1) {
+                    Diagnostic d = ld.Get(k);
+                    diag.ReportRich(d.Severity, d.Code, d.Category, d.Message, d.Location, d.FixHint, d.Fixits, d.RelatedSpans);
+                }
             }
-            if (!StaticBoundsPass.HasAccess(mod, fn, cache)) { continue; }
-            StaticBoundsPass.AnalyzeFunc(mod, fn, cache, ws, reuseLat, diag, strict, ref stats);
+        } else {
+            BoundsWorkState ws = new BoundsWorkState();
+            MirBoundsLattice reuseLat = new MirBoundsLattice();
+            for (int f = 0; f < nFuncs; f = f + 1) {
+                MirFunc fn = mod.Funcs[f];
+                if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 || fn.Locals.Count == 0) {
+                    continue;
+                }
+                if (!StaticBoundsPass.HasAccess(mod, fn, cache)) { continue; }
+                StaticBoundsPass.AnalyzeFunc(mod, fn, cache, ws, reuseLat, diag, strict, ref stats);
+            }
         }
         return stats;
     }

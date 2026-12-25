@@ -29,11 +29,9 @@ namespace Zan.Compiler.Mir;
 internal class ArcNeutralWork {
     public int[] SymToFid;
     public int[] SymTag;
-    public byte[] DirectRfCache;
-    public byte[] VCallRfCache;
+    public int[] DirectRfCache;
+    public int[] VCallRfCache;
     public byte[] ReflectMutCache;
-    public List<int>[] VCallImpls;
-    public bool[] VCallImplsResolved;
     public bool[] PureAlias;
     public int[] Refs;
     public int[] RegionStamp;
@@ -59,11 +57,9 @@ internal class ArcNeutralWork {
         this.SymToFid = new int[symCap];
         for (int i = 0; i < symCap; i = i + 1) { this.SymToFid[i] = -2; }
         this.SymTag = new int[symCap];
-        this.DirectRfCache = new byte[symCap];
-        this.VCallRfCache = new byte[symCap];
+        this.DirectRfCache = new int[symCap];
+        this.VCallRfCache = new int[symCap];
         this.ReflectMutCache = new byte[symCap];
-        this.VCallImpls = new List<int>[symCap];
-        this.VCallImplsResolved = new bool[symCap];
         this.PureAlias = new bool[0];
         this.Refs = new int[0];
         this.RegionStamp = new int[0];
@@ -84,6 +80,16 @@ internal class ArcNeutralWork {
         this.RelBlks = new List<int>();
         this.RelIdxs = new List<int>();
         this.ClosedWorldClosures = false;
+    }
+
+    public static ArcNeutralWork ForkShared(ArcNeutralWork shared) {
+        ArcNeutralWork w = new ArcNeutralWork(0);
+        w.SymToFid = shared.SymToFid;
+        w.SymTag = shared.SymTag;
+        w.DirectRfCache = shared.DirectRfCache;
+        w.VCallRfCache = shared.VCallRfCache;
+        w.ClosedWorldClosures = shared.ClosedWorldClosures;
+        return w;
     }
 
     public void EnsureLocals(int nLocals) {
@@ -124,10 +130,10 @@ internal class ArcNeutralWork {
     public int LookupFid(MirModule mod, int sym) {
         if (sym <= 0) { return -1; }
         if (sym < this.SymToFid.Length) {
-            int cached = this.SymToFid[sym];
+            int cached = Atomic.Load<int>(ref this.SymToFid[sym], MemoryOrder.Relaxed);
             if (cached != -2) { return cached; }
             int fid = mod.LookupFuncBySym(sym);
-            this.SymToFid[sym] = fid;
+            Atomic.Store<int>(ref this.SymToFid[sym], fid, MemoryOrder.Relaxed);
             return fid;
         }
         return mod.LookupFuncBySym(sym);
@@ -163,18 +169,50 @@ public class ArcNeutralCallPass {
         work.ClosedWorldClosures = ArcNeutralCallPass.CanResolveClosuresClosedWorld(mod, work);
         bool[] releaseFree = ArcNeutralCallPass.ComputeReleaseFree(mod, byName, work);
         bool anyNewRfCand = false;
-        for (int f = 0; f < nFuncs; f = f + 1) {
-            MirFunc fn = mod.Funcs[f];
-            if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
-            MirOptStats fnStats = ArcNeutralCallPass.OptimizeFunc(mod, fn, f, releaseFree, byName, work);
-            if ((fnStats.RetainsElided > 0 || fnStats.ReleasesElided > 0) &&
-                modifiedFuncs != null && f < modifiedFuncs.Length) {
-                modifiedFuncs[f] = true;
+        if (nFuncs >= 64) {
+            int[] accRet = new int[1];
+            int[] accRel = new int[1];
+            int[] anyNewRf = new int[1];
+            Parallel.ForRange(0, nFuncs, (int start, int end) => {
+                ArcNeutralWork cw = ArcNeutralWork.ForkShared(work);
+                int chunkRet = 0;
+                int chunkRel = 0;
+                bool chunkNewRf = false;
+                for (int f = start; f < end; f = f + 1) {
+                    MirFunc fn = mod.Funcs[f];
+                    if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+                    MirOptStats fnStats = ArcNeutralCallPass.OptimizeFunc(mod, fn, f, releaseFree, byName, cw);
+                    if ((fnStats.RetainsElided > 0 || fnStats.ReleasesElided > 0) &&
+                        modifiedFuncs != null && f < modifiedFuncs.Length) {
+                        modifiedFuncs[f] = true;
+                    }
+                    if ((f >= releaseFree.Length || !releaseFree[f]) && fnStats.ReleasesElided > 0) {
+                        chunkNewRf = true;
+                    }
+                    chunkRet = chunkRet + fnStats.RetainsElided;
+                    chunkRel = chunkRel + fnStats.ReleasesElided;
+                }
+                if (chunkRet != 0) { Atomic.FetchAdd<int>(ref accRet[0], chunkRet, MemoryOrder.Relaxed); }
+                if (chunkRel != 0) { Atomic.FetchAdd<int>(ref accRel[0], chunkRel, MemoryOrder.Relaxed); }
+                if (chunkNewRf) { Atomic.Store<int>(ref anyNewRf[0], 1, MemoryOrder.Relaxed); }
+            });
+            stats.RetainsElided = stats.RetainsElided + accRet[0];
+            stats.ReleasesElided = stats.ReleasesElided + accRel[0];
+            anyNewRfCand = anyNewRf[0] != 0;
+        } else {
+            for (int f = 0; f < nFuncs; f = f + 1) {
+                MirFunc fn = mod.Funcs[f];
+                if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+                MirOptStats fnStats = ArcNeutralCallPass.OptimizeFunc(mod, fn, f, releaseFree, byName, work);
+                if ((fnStats.RetainsElided > 0 || fnStats.ReleasesElided > 0) &&
+                    modifiedFuncs != null && f < modifiedFuncs.Length) {
+                    modifiedFuncs[f] = true;
+                }
+                if ((f >= releaseFree.Length || !releaseFree[f]) && fnStats.ReleasesElided > 0) {
+                    anyNewRfCand = true;
+                }
+                stats = MirOptStats.Add(stats, fnStats);
             }
-            if ((f >= releaseFree.Length || !releaseFree[f]) && fnStats.ReleasesElided > 0) {
-                anyNewRfCand = true;
-            }
-            stats = MirOptStats.Add(stats, fnStats);
         }
         if (anyNewRfCand) {
             for (int i = 0; i < work.DirectRfCache.Length; i = i + 1) {
@@ -191,16 +229,42 @@ public class ArcNeutralCallPass {
                 }
             }
             if (anyPromoted) {
-                for (int f = 0; f < nFuncs; f = f + 1) {
-                    MirFunc fn = mod.Funcs[f];
-                    if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
-                    if (!promotedMask[f] && !ArcNeutralCallPass.FuncCallsAnyPromoted(mod, fn, promotedMask, byName, work)) { continue; }
-                    MirOptStats fnStats2 = ArcNeutralCallPass.OptimizeFunc(mod, fn, f, releaseFree2, byName, work);
-                    if ((fnStats2.RetainsElided > 0 || fnStats2.ReleasesElided > 0) &&
-                        modifiedFuncs != null && f < modifiedFuncs.Length) {
-                        modifiedFuncs[f] = true;
+                if (nFuncs >= 64) {
+                    int[] accRet2 = new int[1];
+                    int[] accRel2 = new int[1];
+                    Parallel.ForRange(0, nFuncs, (int start, int end) => {
+                        ArcNeutralWork cw = ArcNeutralWork.ForkShared(work);
+                        int chunkRet = 0;
+                        int chunkRel = 0;
+                        for (int f = start; f < end; f = f + 1) {
+                            MirFunc fn = mod.Funcs[f];
+                            if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+                            if (!promotedMask[f] && !ArcNeutralCallPass.FuncCallsAnyPromoted(mod, fn, promotedMask, byName, cw)) { continue; }
+                            MirOptStats fnStats2 = ArcNeutralCallPass.OptimizeFunc(mod, fn, f, releaseFree2, byName, cw);
+                            if ((fnStats2.RetainsElided > 0 || fnStats2.ReleasesElided > 0) &&
+                                modifiedFuncs != null && f < modifiedFuncs.Length) {
+                                modifiedFuncs[f] = true;
+                            }
+                            chunkRet = chunkRet + fnStats2.RetainsElided;
+                            chunkRel = chunkRel + fnStats2.ReleasesElided;
+                        }
+                        if (chunkRet != 0) { Atomic.FetchAdd<int>(ref accRet2[0], chunkRet, MemoryOrder.Relaxed); }
+                        if (chunkRel != 0) { Atomic.FetchAdd<int>(ref accRel2[0], chunkRel, MemoryOrder.Relaxed); }
+                    });
+                    stats.RetainsElided = stats.RetainsElided + accRet2[0];
+                    stats.ReleasesElided = stats.ReleasesElided + accRel2[0];
+                } else {
+                    for (int f = 0; f < nFuncs; f = f + 1) {
+                        MirFunc fn = mod.Funcs[f];
+                        if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+                        if (!promotedMask[f] && !ArcNeutralCallPass.FuncCallsAnyPromoted(mod, fn, promotedMask, byName, work)) { continue; }
+                        MirOptStats fnStats2 = ArcNeutralCallPass.OptimizeFunc(mod, fn, f, releaseFree2, byName, work);
+                        if ((fnStats2.RetainsElided > 0 || fnStats2.ReleasesElided > 0) &&
+                            modifiedFuncs != null && f < modifiedFuncs.Length) {
+                            modifiedFuncs[f] = true;
+                        }
+                        stats = MirOptStats.Add(stats, fnStats2);
                     }
-                    stats = MirOptStats.Add(stats, fnStats2);
                 }
             }
         }
@@ -209,18 +273,11 @@ public class ArcNeutralCallPass {
 
     private static List<int> ResolveVCallImpls(MirModule mod, int sym, Dictionary<string, List<int>> byName, ArcNeutralWork work) {
         if (sym <= 0 || mod.Symbols == null || mod.Interner == null) { return null; }
-        if (sym < work.VCallImplsResolved.Length && work.VCallImplsResolved[sym]) {
-            return work.VCallImpls[sym];
-        }
         List<int> impls = null;
         Symbol ms = mod.Symbols.GetSymbol(sym);
         if (ms.IsValid() && ms.NameId > 0) {
             string name = ArcNeutralCallPass.SimpleName(mod.Interner.Get(ms.NameId));
             if (name.Length > 0) { byName.TryGetValue(name, out impls); }
-        }
-        if (sym < work.VCallImplsResolved.Length) {
-            work.VCallImpls[sym] = impls;
-            work.VCallImplsResolved[sym] = true;
         }
         return impls;
     }
@@ -426,7 +483,7 @@ public class ArcNeutralCallPass {
 
     private static int GetSymIntrinsicTag(MirModule mod, int sym, int[] symTag) {
         if (sym <= 0 || symTag == null || sym >= symTag.Length) { return 1; }
-        int cached = symTag[sym];
+        int cached = Atomic.Load<int>(ref symTag[sym], MemoryOrder.Relaxed);
         if (cached != 0) { return cached; }
         int tag = 1;
         if (mod.Symbols != null && mod.Interner != null) {
@@ -464,7 +521,7 @@ public class ArcNeutralCallPass {
                 tag = 5;
             }
         }
-        symTag[sym] = tag;
+        Atomic.Store<int>(ref symTag[sym], tag, MemoryOrder.Relaxed);
         return tag;
     }
 
@@ -476,17 +533,36 @@ public class ArcNeutralCallPass {
         bool[] hasCalls = new bool[n];
         bool[] hasRelOrCleanup = new bool[n];
 
-        for (int f = 0; f < n; f = f + 1) {
-            MirFunc fn = mod.Funcs[f];
-            if (fn == null || fn.IsPruned || fn.IsAsync) { continue; }
-            if (fn.IsExtern) {
-                ok[f] = ArcNeutralCallPass.IsReleaseFreeExtern(mod, fn, work);
-            } else if (fn.Blocks.Count > 0) {
-                bool fc = false;
-                bool fr = false;
-                ok[f] = ArcNeutralCallPass.BodyIsLocallyReleaseFree(mod, fn, work, out fc, out fr);
-                hasCalls[f] = fc;
-                hasRelOrCleanup[f] = fr;
+        if (n >= 64) {
+            Parallel.ForRange(0, n, (int start, int end) => {
+                ArcNeutralWork cw = ArcNeutralWork.ForkShared(work);
+                for (int f = start; f < end; f = f + 1) {
+                    MirFunc fn = mod.Funcs[f];
+                    if (fn == null || fn.IsPruned || fn.IsAsync) { continue; }
+                    if (fn.IsExtern) {
+                        ok[f] = ArcNeutralCallPass.IsReleaseFreeExtern(mod, fn, cw);
+                    } else if (fn.Blocks.Count > 0) {
+                        bool fc = false;
+                        bool fr = false;
+                        ok[f] = ArcNeutralCallPass.BodyIsLocallyReleaseFree(mod, fn, cw, out fc, out fr);
+                        hasCalls[f] = fc;
+                        hasRelOrCleanup[f] = fr;
+                    }
+                }
+            });
+        } else {
+            for (int f = 0; f < n; f = f + 1) {
+                MirFunc fn = mod.Funcs[f];
+                if (fn == null || fn.IsPruned || fn.IsAsync) { continue; }
+                if (fn.IsExtern) {
+                    ok[f] = ArcNeutralCallPass.IsReleaseFreeExtern(mod, fn, work);
+                } else if (fn.Blocks.Count > 0) {
+                    bool fc = false;
+                    bool fr = false;
+                    ok[f] = ArcNeutralCallPass.BodyIsLocallyReleaseFree(mod, fn, work, out fc, out fr);
+                    hasCalls[f] = fc;
+                    hasRelOrCleanup[f] = fr;
+                }
             }
         }
         // Optimistic fixpoint: a function stays release-free while every callee does
@@ -496,24 +572,62 @@ public class ArcNeutralCallPass {
         bool changed = true;
         int pass = 0;
         int maxPass = n + 2;
-        while (changed && pass < maxPass) {
-            changed = false;
-            for (int f = 0; f < n; f = f + 1) {
-                if (!ok[f]) { continue; }
-                MirFunc fn = mod.Funcs[f];
-                if (fn.IsExtern) { continue; }
-                if (pass > 0 && !hasCalls[f]) { continue; }
-                if (hasCalls[f] && !ArcNeutralCallPass.CalleesReleaseFree(mod, fn, ok, byName, work)) {
-                    ok[f] = false;
+        if (n >= 64) {
+            bool[] fail = new bool[n];
+            int[] anyFail = new int[1];
+            while (changed && pass < maxPass) {
+                changed = false;
+                anyFail[0] = 0;
+                int curPass = pass;
+                Parallel.ForRange(0, n, (int start, int end) => {
+                    ArcNeutralWork cw = ArcNeutralWork.ForkShared(work);
+                    bool localFail = false;
+                    for (int f = start; f < end; f = f + 1) {
+                        fail[f] = false;
+                        if (!ok[f]) { continue; }
+                        MirFunc fn = mod.Funcs[f];
+                        if (fn.IsExtern) { continue; }
+                        if (curPass > 0 && !hasCalls[f]) { continue; }
+                        if (hasCalls[f] && !ArcNeutralCallPass.CalleesReleaseFree(mod, fn, ok, byName, cw)) {
+                            fail[f] = true;
+                            localFail = true;
+                            continue;
+                        }
+                        if (curPass == 0 && hasRelOrCleanup[f] && !ArcNeutralCallPass.ReleasesArePaired(mod, fn, ok, byName, cw)) {
+                            fail[f] = true;
+                            localFail = true;
+                        }
+                    }
+                    if (localFail) { Atomic.Store<int>(ref anyFail[0], 1, MemoryOrder.Relaxed); }
+                });
+                if (anyFail[0] != 0) {
+                    for (int f = 0; f < n; f = f + 1) {
+                        if (fail[f]) { ok[f] = false; }
+                    }
                     changed = true;
-                    continue;
                 }
-                if (pass == 0 && hasRelOrCleanup[f] && !ArcNeutralCallPass.ReleasesArePaired(mod, fn, ok, byName, work)) {
-                    ok[f] = false;
-                    changed = true;
-                }
+                pass = pass + 1;
             }
-            pass = pass + 1;
+        } else {
+            while (changed && pass < maxPass) {
+                changed = false;
+                for (int f = 0; f < n; f = f + 1) {
+                    if (!ok[f]) { continue; }
+                    MirFunc fn = mod.Funcs[f];
+                    if (fn.IsExtern) { continue; }
+                    if (pass > 0 && !hasCalls[f]) { continue; }
+                    if (hasCalls[f] && !ArcNeutralCallPass.CalleesReleaseFree(mod, fn, ok, byName, work)) {
+                        ok[f] = false;
+                        changed = true;
+                        continue;
+                    }
+                    if (pass == 0 && hasRelOrCleanup[f] && !ArcNeutralCallPass.ReleasesArePaired(mod, fn, ok, byName, work)) {
+                        ok[f] = false;
+                        changed = true;
+                    }
+                }
+                pass = pass + 1;
+            }
         }
         ArcNeutralCallPass.MarkIsolatedCannotDecrement(mod, ok, work);
         return ok;
@@ -1025,30 +1139,30 @@ public class ArcNeutralCallPass {
             } else if (inst.SymId > 0) {
                 sym = inst.SymId;
                 if (isFinal && sym < work.DirectRfCache.Length) {
-                    byte c = work.DirectRfCache[sym];
-                    if (c == (byte)2) { return true; }
-                    if (c == (byte)1) { return false; }
-                    if (c == (byte)3) { return ArcNeutralCallPass.ScalarOnlyCall(mod, fn, inst); }
-                    if (c == (byte)4) { return ArcNeutralCallPass.NonArcArrSetCall(mod, fn, inst); }
+                    int c = Atomic.Load<int>(ref work.DirectRfCache[sym], MemoryOrder.Relaxed);
+                    if (c == 2) { return true; }
+                    if (c == 1) { return false; }
+                    if (c == 3) { return ArcNeutralCallPass.ScalarOnlyCall(mod, fn, inst); }
+                    if (c == 4) { return ArcNeutralCallPass.NonArcArrSetCall(mod, fn, inst); }
                     fid = work.LookupFid(mod, sym);
                     if (fid >= 0 && fid < ok.Length && ok[fid]) {
-                        work.DirectRfCache[sym] = (byte)2;
+                        Atomic.Store<int>(ref work.DirectRfCache[sym], 2, MemoryOrder.Relaxed);
                         return true;
                     }
                     int tagC = ArcNeutralCallPass.GetSymIntrinsicTag(mod, sym, work.SymTag);
                     if (tagC == 2 || tagC == 5) {
-                        work.DirectRfCache[sym] = (byte)2;
+                        Atomic.Store<int>(ref work.DirectRfCache[sym], 2, MemoryOrder.Relaxed);
                         return true;
                     }
                     if (tagC == 3) {
-                        work.DirectRfCache[sym] = (byte)3;
+                        Atomic.Store<int>(ref work.DirectRfCache[sym], 3, MemoryOrder.Relaxed);
                         return ArcNeutralCallPass.ScalarOnlyCall(mod, fn, inst);
                     }
                     if (tagC == 4) {
-                        work.DirectRfCache[sym] = (byte)4;
+                        Atomic.Store<int>(ref work.DirectRfCache[sym], 4, MemoryOrder.Relaxed);
                         return ArcNeutralCallPass.NonArcArrSetCall(mod, fn, inst);
                     }
-                    work.DirectRfCache[sym] = (byte)1;
+                    Atomic.Store<int>(ref work.DirectRfCache[sym], 1, MemoryOrder.Relaxed);
                     return false;
                 }
                 fid = work.LookupFid(mod, sym);
@@ -1071,22 +1185,22 @@ public class ArcNeutralCallPass {
         }
         if (inst.Op != MirOp.CallVirtual || inst.SymId <= 0 || mod.Symbols == null || mod.Interner == null) { return false; }
         if (isFinal && inst.SymId < work.VCallRfCache.Length) {
-            byte vc = work.VCallRfCache[inst.SymId];
-            if (vc == (byte)2) { return true; }
-            if (vc == (byte)1) { return false; }
+            int vc = Atomic.Load<int>(ref work.VCallRfCache[inst.SymId], MemoryOrder.Relaxed);
+            if (vc == 2) { return true; }
+            if (vc == 1) { return false; }
         }
         List<int> impls = ArcNeutralCallPass.ResolveVCallImpls(mod, inst.SymId, byName, work);
         if (impls == null || impls.Count == 0) {
-            if (isFinal && inst.SymId < work.VCallRfCache.Length) { work.VCallRfCache[inst.SymId] = (byte)1; }
+            if (isFinal && inst.SymId < work.VCallRfCache.Length) { Atomic.Store<int>(ref work.VCallRfCache[inst.SymId], 1, MemoryOrder.Relaxed); }
             return false;
         }
         for (int k = 0; k < impls.Count; k = k + 1) {
             if (!ok[impls[k]]) {
-                if (isFinal && inst.SymId < work.VCallRfCache.Length) { work.VCallRfCache[inst.SymId] = (byte)1; }
+                if (isFinal && inst.SymId < work.VCallRfCache.Length) { Atomic.Store<int>(ref work.VCallRfCache[inst.SymId], 1, MemoryOrder.Relaxed); }
                 return false;
             }
         }
-        if (isFinal && inst.SymId < work.VCallRfCache.Length) { work.VCallRfCache[inst.SymId] = (byte)2; }
+        if (isFinal && inst.SymId < work.VCallRfCache.Length) { Atomic.Store<int>(ref work.VCallRfCache[inst.SymId], 2, MemoryOrder.Relaxed); }
         return true;
     }
 
