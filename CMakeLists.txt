@@ -414,6 +414,8 @@ file(GLOB_RECURSE _zan_pm_srcs CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/src/compiler/Base/*.zan"
     "${CMAKE_SOURCE_DIR}/src/compiler/Packaging/Crypto/*.zan"
 )
+list(APPEND _zan_pm_srcs "${CMAKE_SOURCE_DIR}/src/compiler/Packaging/Crc32.zan")
+list(APPEND _zan_pm_srcs "${CMAKE_SOURCE_DIR}/src/compiler/Packaging/DeflateEncoder.zan")
 list(SORT _zan_pm_srcs)
 set(_zan_pm_exe "${CMAKE_BINARY_DIR}/zan-pm${CMAKE_EXECUTABLE_SUFFIX}")
 add_custom_command(OUTPUT "${_zan_pm_exe}"

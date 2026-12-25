@@ -1239,7 +1239,7 @@ foreach(_src ${_conf_srcs})
     # pin this case to --publish so the hook baseline is verified for real.
     set(_extra_args "--publish;--no-check-leaks;--no-arc-guard")
   elseif(_name STREQUAL "common_json_ownership")
-    file(GLOB _common_json_files "${CMAKE_SOURCE_DIR}/src/common/*.zan")
+    file(GLOB_RECURSE _common_json_files "${CMAKE_SOURCE_DIR}/src/common/*.zan")
     set(_extra_args "${_common_json_files};--auto-stdlib;--no-packages;--check-leaks")
   elseif(_name STREQUAL "dap_mi_values")
     set(_mi_dir "${CMAKE_SOURCE_DIR}/src/dap")

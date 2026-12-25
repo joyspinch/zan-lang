@@ -108,7 +108,7 @@ set_tests_properties(compiler_driver_liveness PROPERTIES TIMEOUT 180)
 
 
 # Exercise the solver with local manifests and both supported encodings.
-file(GLOB _solver_common CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/common/*.zan")
+file(GLOB_RECURSE _solver_common CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/common/*.zan")
 file(GLOB _solver_packaging CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/packaging/*.zan")
 list(SORT _solver_packaging)
 add_test(NAME unit_package_dep_solver
