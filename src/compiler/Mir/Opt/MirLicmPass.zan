@@ -167,24 +167,81 @@ internal class LicmWorkState {
 /// `IsInst`, `SizeOf`, and `KnownSafeDivisor` divisions) into a dedicated loop preheader.
 /// </summary>
 public class MirLicmPass {
+    private const ulong RefMaskOverflowBit = 1UL << 62;
+    private const byte TfScalarNumBool = 1;
+    private const byte TfScalarIntChar = 2;
+    private const byte TfBool = 4;
+    private const byte TfFloat = 8;
+    private const byte TfPtrOrNull = 16;
+    private const byte Tf1DArray = 32;
+    private const byte TfString = 64;
+
     public static MirOptStats Run(MirModule mod) {
         MirOptStats stats = MirOptStats.Zero();
         if (mod == null || mod.Funcs == null) {
             return stats;
         }
 
+        int typeCap = mod.Types != null ? mod.Types.TypeCount() : 0;
+        byte[] typeFlags = new byte[typeCap];
+        bool[] typeIsRef = new bool[typeCap];
+        for (int t = 1; t < typeCap; t = t + 1) {
+            SemaType st = mod.Types.GetType(t);
+            TypeKind k = st.Kind;
+            if (k == TypeKind.Ref) {
+                typeIsRef[t] = true;
+            } else if (k == TypeKind.Bool) {
+                typeFlags[t] = (byte)(MirLicmPass.TfScalarNumBool | MirLicmPass.TfBool);
+            } else if (k == TypeKind.F32 || k == TypeKind.F64) {
+                typeFlags[t] = (byte)(MirLicmPass.TfScalarNumBool | MirLicmPass.TfFloat);
+            } else if (MirLicmPass.IsScalarIntOrCharKind(k)) {
+                typeFlags[t] = (byte)(MirLicmPass.TfScalarNumBool | MirLicmPass.TfScalarIntChar);
+            } else if (k == TypeKind.Ptr || k == TypeKind.Null) {
+                typeFlags[t] = MirLicmPass.TfPtrOrNull;
+            } else if (k == TypeKind.Array && st.Rank <= 1) {
+                typeFlags[t] = MirLicmPass.Tf1DArray;
+            } else if (k == TypeKind.String) {
+                typeFlags[t] = MirLicmPass.TfString;
+            }
+        }
+
+        int nFuncs = mod.Funcs.Count;
+        ulong[] fnRefParamMask = new ulong[nFuncs];
+        for (int f = 0; f < nFuncs; f = f + 1) {
+            MirFunc fn = mod.Funcs[f];
+            if (fn == null || fn.Locals == null) { continue; }
+            ulong mask = 0UL;
+            int pi = 0;
+            for (int l = 0; l < fn.Locals.Count; l = l + 1) {
+                MirLocal loc = fn.Locals[l];
+                if (!loc.IsParam) { continue; }
+                int tid = loc.TypeId;
+                if (tid > 0 && tid < typeCap && typeIsRef[tid]) {
+                    mask = pi < 62 ? (mask | (1UL << pi)) : (mask | MirLicmPass.RefMaskOverflowBit);
+                }
+                pi = pi + 1;
+            }
+            fnRefParamMask[f] = mask;
+        }
+
+        int symCap = mod.Symbols != null ? mod.Symbols.SymbolCount() : 0;
+        ulong[] symRefParamMask = symCap > 0 ? new ulong[symCap] : null;
+
         LicmWorkState ws = new LicmWorkState();
-        for (int f = 0; f < mod.Funcs.Count; f = f + 1) {
+        for (int f = 0; f < nFuncs; f = f + 1) {
             MirFunc fn = mod.Funcs[f];
             if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count <= 1 || fn.Locals.Count == 0) {
                 continue;
             }
-            MirLicmPass.OptimizeFunc(mod, fn, ws);
+            MirLicmPass.OptimizeFunc(mod, fn, typeFlags, typeIsRef, fnRefParamMask, symRefParamMask, ws);
         }
         return stats;
     }
 
-    private static void OptimizeFunc(MirModule mod, MirFunc fn, LicmWorkState ws) {
+    private static void OptimizeFunc(
+        MirModule mod, MirFunc fn, byte[] typeFlags, bool[] typeIsRef,
+        ulong[] fnRefParamMask, ulong[] symRefParamMask, LicmWorkState ws
+    ) {
         int nBlocks = fn.Blocks.Count;
         if (nBlocks > 4096) { return; }
 
@@ -205,7 +262,7 @@ public class MirLicmPass {
 
         int nLocals = fn.Locals.Count;
         ws.EnsureLocalCapacity(nLocals);
-        MirLicmPass.ScanLocalDefsAndAddrTaken(mod, fn, nBlocks, nLocals, ws);
+        MirLicmPass.ScanLocalDefsAndAddrTaken(mod, fn, nBlocks, nLocals, typeIsRef, fnRefParamMask, symRefParamMask, ws);
 
         for (int li = 0; li < loops.Count; li = li + 1) {
             // Recompute CFG dominance if an earlier inner loop synthesized a new preheader block.
@@ -218,9 +275,9 @@ public class MirLicmPass {
                 MirLicmPass.ComputeFlatIdom(nBlocks, poCount, ws);
                 nLocals = fn.Locals.Count;
                 ws.EnsureLocalCapacity(nLocals);
-                MirLicmPass.ScanLocalDefsAndAddrTaken(mod, fn, nBlocks, nLocals, ws);
+                MirLicmPass.ScanLocalDefsAndAddrTaken(mod, fn, nBlocks, nLocals, typeIsRef, fnRefParamMask, symRefParamMask, ws);
             }
-            MirLicmPass.HoistLoop(mod, fn, loops[li], nBlocks, nLocals, ws);
+            MirLicmPass.HoistLoop(fn, loops[li], nBlocks, nLocals, typeFlags, ws);
         }
     }
 
@@ -496,6 +553,9 @@ public class MirLicmPass {
         MirFunc fn,
         int nBlocks,
         int nLocals,
+        bool[] typeIsRef,
+        ulong[] fnRefParamMask,
+        ulong[] symRefParamMask,
         LicmWorkState ws
     ) {
         List<MirBlock> blocks = fn.Blocks;
@@ -530,7 +590,9 @@ public class MirLicmPass {
                 if (op == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < nLocals) {
                     addrTaken[inst.SrcA] = true;
                 } else if (inst.ArgLen > 0 && (op == MirOp.Call || op == MirOp.CallVirtual || op == MirOp.CallIndirect)) {
-                    ConstFoldAndDcePass.MarkRefCallArgs(mod, fn, op, inst.SymId, inst.Flags, inst.SrcA, inst.ArgStart, inst.ArgLen, addrTaken);
+                    ConstFoldAndDcePass.MarkRefCallArgsFast(
+                        mod, fn, op, inst.SymId, inst.Flags, inst.SrcA, inst.ArgStart, inst.ArgLen,
+                        typeIsRef, fnRefParamMask, symRefParamMask, addrTaken);
                 }
             }
             if (blk.Term.Kind == MirTermKind.Invoke) {
@@ -543,7 +605,9 @@ public class MirLicmPass {
                     }
                 }
                 if (blk.Term.ArgLen > 0) {
-                    ConstFoldAndDcePass.MarkRefCallArgs(mod, fn, MirOp.Call, blk.Term.CallSymId, blk.Term.Flags, -1, blk.Term.ArgStart, blk.Term.ArgLen, addrTaken);
+                    ConstFoldAndDcePass.MarkRefCallArgsFast(
+                        mod, fn, MirOp.Call, blk.Term.CallSymId, blk.Term.Flags, -1, blk.Term.ArgStart, blk.Term.ArgLen,
+                        typeIsRef, fnRefParamMask, symRefParamMask, addrTaken);
                 }
             }
         }
@@ -683,11 +747,11 @@ public class MirLicmPass {
     }
 
     private static void HoistLoop(
-        MirModule mod,
         MirFunc fn,
         MirNaturalLoop loop,
         int nBlocks,
         int nLocals,
+        byte[] typeFlags,
         LicmWorkState ws
     ) {
         bool[] reachable = ws.Reachable;
@@ -800,7 +864,14 @@ public class MirLicmPass {
                 int instCount = blk.Insts.Count;
                 for (int i = 0; i < instCount; i = i + 1) {
                     MirInst inst = blk.Insts[i];
-                    if (inst.Op == MirOp.Nop || inst.Op == MirOp.Phi) { continue; }
+                    MirOp iop = inst.Op;
+                    if (iop == MirOp.Nop || iop == MirOp.Phi || iop == MirOp.Call ||
+                        iop == MirOp.CallVirtual || iop == MirOp.CallIndirect ||
+                        iop == MirOp.Store || iop == MirOp.SetField || iop == MirOp.SetElem ||
+                        iop == MirOp.Retain || iop == MirOp.Release || iop == MirOp.BoundsCheck ||
+                        iop == MirOp.Load || iop == MirOp.GetElem || iop == MirOp.Move) {
+                        continue;
+                    }
                     int dst = inst.DstLocal;
                     if (dst < 0 || dst >= nLocals || invLocalStamp[dst] == invStamp || defCount[dst] != 1 || addrTaken[dst]) {
                         continue;
@@ -810,7 +881,7 @@ public class MirLicmPass {
                         dstLoc.AsyncFrameOffset >= 0 || dstLoc.DropFlag >= 0) {
                         continue;
                     }
-                    if (!MirLicmPass.IsHoistablePureInst(mod, fn, inst)) {
+                    if (!MirLicmPass.IsHoistablePureInst(fn, inst, typeFlags)) {
                         continue;
                     }
                     if (!MirLicmPass.OperandsInvariant(inst, invLocalStamp, nLocals, invStamp)) {
@@ -974,55 +1045,50 @@ public class MirLicmPass {
                k == TypeKind.NInt || k == TypeKind.NUInt;
     }
 
-    private static bool IsHoistablePureInst(MirModule mod, MirFunc fn, MirInst inst) {
-        if (mod == null || mod.Types == null || inst.EhCleanup != 0) { return false; }
+    private static bool IsHoistablePureInst(MirFunc fn, MirInst inst, byte[] typeFlags) {
+        if (inst.EhCleanup != 0) { return false; }
         if ((inst.Flags & (MirInstFlags.Checked() | MirInstFlags.SoftBoundsCheck())) != 0) {
             return false;
         }
-        TypeInterner types = mod.Types;
-        if (inst.TypeId <= 0 || inst.TypeId >= types.TypeCount()) { return false; }
-        TypeKind dstKind = types.GetType(inst.TypeId).Kind;
+        int typeCap = typeFlags.Length;
+        if (inst.TypeId <= 0 || inst.TypeId >= typeCap) { return false; }
+        byte df = typeFlags[inst.TypeId];
 
         switch (inst.Op) {
             case MirOp.ConstInt:
             case MirOp.ConstFloat:
             case MirOp.ConstBool:
-                return MirLicmPass.IsScalarNumericOrBoolKind(dstKind);
+                return (df & MirLicmPass.TfScalarNumBool) != (byte)0;
 
             case MirOp.SizeOf:
-                return MirLicmPass.IsScalarIntOrCharKind(dstKind);
+                return (df & MirLicmPass.TfScalarIntChar) != (byte)0;
 
             case MirOp.GctxSlot:
                 return inst.SrcA < 0 || (inst.SrcA < fn.Locals.Count && inst.FieldIdx >= 0);
 
-            case MirOp.Copy: {
-                if (inst.SrcA < 0 || inst.SrcA >= fn.Locals.Count) { return false; }
-                TypeKind srcKind = types.GetType(fn.Locals[inst.SrcA].TypeId).Kind;
-                return MirLicmPass.IsScalarNumericOrBoolKind(dstKind) &&
-                       MirLicmPass.IsScalarNumericOrBoolKind(srcKind);
-            }
-
+            case MirOp.Copy:
             case MirOp.Unary: {
-                if (inst.SrcA < 0 || inst.SrcA >= fn.Locals.Count) { return false; }
-                TypeKind srcKind = types.GetType(fn.Locals[inst.SrcA].TypeId).Kind;
-                return MirLicmPass.IsScalarNumericOrBoolKind(dstKind) &&
-                       MirLicmPass.IsScalarNumericOrBoolKind(srcKind);
+                if ((df & MirLicmPass.TfScalarNumBool) == (byte)0 ||
+                    inst.SrcA < 0 || inst.SrcA >= fn.Locals.Count) { return false; }
+                int stid = fn.Locals[inst.SrcA].TypeId;
+                return stid > 0 && stid < typeCap && (typeFlags[stid] & MirLicmPass.TfScalarNumBool) != (byte)0;
             }
 
             case MirOp.Binary: {
-                if (inst.SrcA < 0 || inst.SrcA >= fn.Locals.Count ||
+                if ((df & MirLicmPass.TfScalarNumBool) == (byte)0 ||
+                    inst.SrcA < 0 || inst.SrcA >= fn.Locals.Count ||
                     inst.SrcB < 0 || inst.SrcB >= fn.Locals.Count) {
                     return false;
                 }
-                TypeKind lk = types.GetType(fn.Locals[inst.SrcA].TypeId).Kind;
-                TypeKind rk = types.GetType(fn.Locals[inst.SrcB].TypeId).Kind;
-                if (!MirLicmPass.IsScalarNumericOrBoolKind(dstKind) ||
-                    !MirLicmPass.IsScalarNumericOrBoolKind(lk) ||
-                    !MirLicmPass.IsScalarNumericOrBoolKind(rk)) {
+                int ltid = fn.Locals[inst.SrcA].TypeId;
+                int rtid = fn.Locals[inst.SrcB].TypeId;
+                if (ltid <= 0 || ltid >= typeCap || rtid <= 0 || rtid >= typeCap ||
+                    (typeFlags[ltid] & MirLicmPass.TfScalarNumBool) == (byte)0 ||
+                    (typeFlags[rtid] & MirLicmPass.TfScalarNumBool) == (byte)0) {
                     return false;
                 }
                 if (inst.TokenOp == TokenKind.Slash || inst.TokenOp == TokenKind.Percent) {
-                    if (dstKind == TypeKind.F32 || dstKind == TypeKind.F64) {
+                    if ((df & MirLicmPass.TfFloat) != (byte)0) {
                         return true;
                     }
                     // Integer division/modulo is hoistable only when proven trap-free & non-throwing.
@@ -1033,46 +1099,50 @@ public class MirLicmPass {
 
             case MirOp.Cmp: {
                 if ((inst.Flags & MirInstFlags.StrValueEq()) != 0) { return false; }
-                if (dstKind != TypeKind.Bool ||
+                if ((df & MirLicmPass.TfBool) == (byte)0 ||
                     inst.SrcA < 0 || inst.SrcA >= fn.Locals.Count ||
                     inst.SrcB < 0 || inst.SrcB >= fn.Locals.Count) {
                     return false;
                 }
-                TypeKind lk = types.GetType(fn.Locals[inst.SrcA].TypeId).Kind;
-                TypeKind rk = types.GetType(fn.Locals[inst.SrcB].TypeId).Kind;
-                bool lOk = MirLicmPass.IsScalarNumericOrBoolKind(lk) || lk == TypeKind.Ptr || lk == TypeKind.Null;
-                bool rOk = MirLicmPass.IsScalarNumericOrBoolKind(rk) || rk == TypeKind.Ptr || rk == TypeKind.Null;
-                return lOk && rOk;
+                int ltid = fn.Locals[inst.SrcA].TypeId;
+                int rtid = fn.Locals[inst.SrcB].TypeId;
+                byte cmpOk = (byte)(MirLicmPass.TfScalarNumBool | MirLicmPass.TfPtrOrNull);
+                return ltid > 0 && ltid < typeCap && rtid > 0 && rtid < typeCap &&
+                       (typeFlags[ltid] & cmpOk) != (byte)0 &&
+                       (typeFlags[rtid] & cmpOk) != (byte)0;
             }
 
             case MirOp.Cast: {
                 if ((inst.Flags & MirInstFlags.GctxSlot()) != 0) { return false; }
                 if (inst.SrcA < 0 || inst.SrcA >= fn.Locals.Count) { return false; }
-                TypeKind sk = types.GetType(fn.Locals[inst.SrcA].TypeId).Kind;
+                int stid = fn.Locals[inst.SrcA].TypeId;
+                if (stid <= 0 || stid >= typeCap) { return false; }
+                byte sf = typeFlags[stid];
                 // Exclude float-to-int (throws OverflowException inside try-blocks) and ref/box casts.
-                if ((MirLicmPass.IsScalarIntOrCharKind(sk) || sk == TypeKind.Bool) &&
-                    (MirLicmPass.IsScalarIntOrCharKind(dstKind) || dstKind == TypeKind.F32 || dstKind == TypeKind.F64)) {
+                if ((sf & (MirLicmPass.TfScalarIntChar | MirLicmPass.TfBool)) != (byte)0 &&
+                    (df & (MirLicmPass.TfScalarIntChar | MirLicmPass.TfFloat)) != (byte)0) {
                     return true;
                 }
-                return (sk == TypeKind.F32 || sk == TypeKind.F64) &&
-                       (dstKind == TypeKind.F32 || dstKind == TypeKind.F64);
+                return (sf & MirLicmPass.TfFloat) != (byte)0 && (df & MirLicmPass.TfFloat) != (byte)0;
             }
 
             case MirOp.IsInst:
-                return dstKind == TypeKind.Bool && inst.SrcA >= 0 && inst.SrcA < fn.Locals.Count;
+                return (df & MirLicmPass.TfBool) != (byte)0 && inst.SrcA >= 0 && inst.SrcA < fn.Locals.Count;
 
             case MirOp.GetField: {
-                if (!MirLicmPass.IsScalarIntOrCharKind(dstKind) ||
+                if ((df & MirLicmPass.TfScalarIntChar) == (byte)0 ||
                     inst.SrcA < 0 || inst.SrcA >= fn.Locals.Count) {
                     return false;
                 }
-                SemaType recvTi = types.GetType(fn.Locals[inst.SrcA].TypeId);
+                int rtid = fn.Locals[inst.SrcA].TypeId;
+                if (rtid <= 0 || rtid >= typeCap) { return false; }
+                byte rf = typeFlags[rtid];
                 if ((inst.Flags & MirInstFlags.ArrayLength()) != 0 &&
                     (inst.Flags & MirInstFlags.MultiDimArray()) == 0) {
-                    return recvTi.Kind == TypeKind.Array && recvTi.Rank <= 1;
+                    return (rf & MirLicmPass.Tf1DArray) != (byte)0;
                 }
                 if ((inst.Flags & MirInstFlags.StringLength()) != 0) {
-                    return recvTi.Kind == TypeKind.String;
+                    return (rf & MirLicmPass.TfString) != (byte)0;
                 }
                 return false;
             }

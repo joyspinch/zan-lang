@@ -58,6 +58,10 @@ internal class SsaWorkState {
     public ulong[] UseBits1;
     public ulong[] DefBits1;
     public ulong[] LiveInBits1;
+    public ulong[] UseBitsN;
+    public ulong[] DefBitsN;
+    public ulong[] LiveInBitsN;
+    public ulong[] WorkBitsN;
 
     public int[] PhiStamp;
     public int[] WorkStamp;
@@ -84,6 +88,7 @@ internal class SsaWorkState {
     public int[] TrailPrev;
     public List<int> PhiArgs;
     public ulong[] SymRefParamMask;
+    public int[] SymToFid;
 
     public SsaWorkState() {
         this.EnsureLocalCapacity(128);
@@ -102,6 +107,26 @@ internal class SsaWorkState {
         this.PhiPool = new List<PhiPlacement>();
         this.PhiPoolUsed = 0;
         this.SymRefParamMask = null;
+        this.SymToFid = null;
+        this.UseBitsN = null;
+        this.DefBitsN = null;
+        this.LiveInBitsN = null;
+        this.WorkBitsN = null;
+    }
+
+    public void EnsureMultiWordCapacity(int totalWords, int stride) {
+        if (this.UseBitsN == null || this.UseBitsN.Length < totalWords) {
+            int cap = this.UseBitsN != null ? this.UseBitsN.Length * 2 : 256;
+            if (cap < totalWords) { cap = totalWords; }
+            this.UseBitsN = new ulong[cap];
+            this.DefBitsN = new ulong[cap];
+            this.LiveInBitsN = new ulong[cap];
+        }
+        if (this.WorkBitsN == null || this.WorkBitsN.Length < stride) {
+            int scap = this.WorkBitsN != null ? this.WorkBitsN.Length * 2 : 8;
+            if (scap < stride) { scap = stride; }
+            this.WorkBitsN = new ulong[scap];
+        }
     }
 
     public PhiPlacement AllocPhi(int blockId, int candIdx, int origLocal) {
@@ -306,9 +331,13 @@ public class MirSsaPass {
             fnRefParamMask[f] = mask;
         }
 
-        bool[] fnHasCall = null;
-        int[] fnEffects = MirSsaPass.ComputeModuleEffects(mod, out fnHasCall);
         SsaWorkState ws = new SsaWorkState();
+        if (mod.Symbols != null) {
+            int symCap = mod.Symbols.SymbolCount();
+            if (symCap > 0) { ws.SymToFid = new int[symCap]; }
+        }
+        bool[] fnHasCall = null;
+        int[] fnEffects = MirSsaPass.ComputeModuleEffects(mod, ws.SymToFid, out fnHasCall);
         for (int f = 0; f < nFuncs; f = f + 1) {
             MirFunc fn = mod.Funcs[f];
             if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) {
@@ -321,7 +350,18 @@ public class MirSsaPass {
         return stats;
     }
 
-    private static int[] ComputeModuleEffects(MirModule mod, out bool[] fnHasCall) {
+    private static int LookupFuncCached(MirModule mod, int[] symToFid, int symId) {
+        if (symToFid != null && symId > 0 && symId < symToFid.Length) {
+            int cached = symToFid[symId];
+            if (cached != 0) { return cached - 2; }
+            int fid = mod.LookupFuncBySym(symId);
+            symToFid[symId] = fid >= 0 ? (fid + 2) : 1;
+            return fid;
+        }
+        return mod.LookupFuncBySym(symId);
+    }
+
+    private static int[] ComputeModuleEffects(MirModule mod, int[] symToFid, out bool[] fnHasCall) {
         int n = mod.Funcs.Count;
         int[] eff = new int[n];
         fnHasCall = new bool[n];
@@ -349,7 +389,7 @@ public class MirSsaPass {
                     if (inst.Op == MirOp.Call) {
                         sawCall = true;
                         int cfid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0
-                            ? inst.SymId : mod.LookupFuncBySym(inst.SymId);
+                            ? inst.SymId : MirSsaPass.LookupFuncCached(mod, symToFid, inst.SymId);
                         if (cfid >= 0 && cfid < n) {
                             localEff = localEff | eff[cfid];
                             if (cfid != f && seenStamp[cfid] != stamp) {
@@ -373,7 +413,7 @@ public class MirSsaPass {
                 } else if (blk.Term.Kind == MirTermKind.Invoke) {
                     localEff = localEff | MirEffectFlags.MayThrow();
                     int cfid = (blk.Term.Flags & MirInstFlags.DirectFuncId()) != 0
-                        ? blk.Term.CallSymId : mod.LookupFuncBySym(blk.Term.CallSymId);
+                        ? blk.Term.CallSymId : MirSsaPass.LookupFuncCached(mod, symToFid, blk.Term.CallSymId);
                     if (cfid >= 0 && cfid < n) {
                         localEff = localEff | eff[cfid];
                         if (cfid != f && seenStamp[cfid] != stamp) {
@@ -489,9 +529,9 @@ public class MirSsaPass {
         }
     }
 
-    private static int CallInstEffect(MirModule mod, MirInst inst, int[] fnEffects) {
+    private static int CallInstEffect(MirModule mod, MirInst inst, int[] fnEffects, int[] symToFid) {
         int cfid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0
-            ? inst.SymId : mod.LookupFuncBySym(inst.SymId);
+            ? inst.SymId : MirSsaPass.LookupFuncCached(mod, symToFid, inst.SymId);
         if (cfid >= 0 && fnEffects != null && cfid < fnEffects.Length) {
             return fnEffects[cfid];
         }
@@ -793,7 +833,7 @@ public class MirSsaPass {
                 MirInst inst = blk.Insts[i];
                 MirOp iop = inst.Op;
                 if (hasCall && iop == MirOp.Call) {
-                    int ce = MirSsaPass.CallInstEffect(mod, inst, fnEffects);
+                    int ce = MirSsaPass.CallInstEffect(mod, inst, fnEffects, ws.SymToFid);
                     if (inst.Effects != ce) {
                         inst.Effects = ce;
                         blk.Insts[i] = inst;
@@ -974,32 +1014,43 @@ public class MirSsaPass {
             fn, 0, nLocals, reachable, candIdx, curVer, ws.TrailCand, ws.TrailPrev, ref trailTop,
             phisByBlock, ws.DomHead, ws.DomNext);
 
-        // Prepend emitted MirOp.Phi instructions at top of each join block & reset reusable lists.
+        // Prepend emitted MirOp.Phi instructions in-place at top of each join block & reset reusable lists.
         List<int> phiArgs = ws.PhiArgs;
         for (int di = 0; di < ws.PhiDirtyCount; di = di + 1) {
             int b = ws.PhiDirtyBlocks[di];
             List<PhiPlacement> bps = phisByBlock[b];
             if (bps == null || bps.Count == 0) { continue; }
-            MirBlock blk = fn.Blocks[b];
-            List<MirInst> nextInsts = new List<MirInst>(bps.Count + blk.Insts.Count);
+            int validPhis = 0;
             for (int p = 0; p < bps.Count; p = p + 1) {
                 PhiPlacement pp = bps[p];
-                if (pp.DstLocal < 0 || pp.PredBlocks.Count == 0) { continue; }
-                MirLocal origLoc = fn.Locals[pp.OrigLocal];
-                phiArgs.Clear();
-                for (int pi = 0; pi < pp.PredBlocks.Count; pi = pi + 1) {
-                    phiArgs.Add(pp.PredBlocks[pi]);
-                    phiArgs.Add(pp.PredLocals[pi]);
+                if (pp.DstLocal >= 0 && pp.PredBlocks.Count > 0) { validPhis = validPhis + 1; }
+            }
+            if (validPhis > 0) {
+                MirBlock blk = fn.Blocks[b];
+                List<MirInst> insts = blk.Insts;
+                int oldCount = insts.Count;
+                MirInst pad = MirInst.MakeNop(SourceSpan.Invalid());
+                for (int p = 0; p < validPhis; p = p + 1) { insts.Add(pad); }
+                for (int i = oldCount - 1; i >= 0; i = i - 1) {
+                    insts[i + validPhis] = insts[i];
                 }
-                int argStart = fn.AppendArgs(phiArgs);
-                MirInst phiInst = MirInst.MakePhi(pp.DstLocal, origLoc.TypeId, argStart, phiArgs.Count, origLoc.Span);
-                phiInst.Effects = MirEffectFlags.None();
-                nextInsts.Add(phiInst);
+                int wp = 0;
+                for (int p = 0; p < bps.Count; p = p + 1) {
+                    PhiPlacement pp = bps[p];
+                    if (pp.DstLocal < 0 || pp.PredBlocks.Count == 0) { continue; }
+                    MirLocal origLoc = fn.Locals[pp.OrigLocal];
+                    phiArgs.Clear();
+                    for (int pi = 0; pi < pp.PredBlocks.Count; pi = pi + 1) {
+                        phiArgs.Add(pp.PredBlocks[pi]);
+                        phiArgs.Add(pp.PredLocals[pi]);
+                    }
+                    int argStart = fn.AppendArgs(phiArgs);
+                    MirInst phiInst = MirInst.MakePhi(pp.DstLocal, origLoc.TypeId, argStart, phiArgs.Count, origLoc.Span);
+                    phiInst.Effects = MirEffectFlags.None();
+                    insts[wp] = phiInst;
+                    wp = wp + 1;
+                }
             }
-            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
-                nextInsts.Add(blk.Insts[i]);
-            }
-            blk.Insts = nextInsts;
             bps.Clear();
         }
     }
@@ -1059,7 +1110,7 @@ public class MirSsaPass {
         if (argLen <= 0 || argStart < 0 || mod == null) { return; }
         int typeCap = typeIsRef.Length;
         if (op == MirOp.Call) {
-            int calleeFid = (flags & MirInstFlags.DirectFuncId()) != 0 ? symId : mod.LookupFuncBySym(symId);
+            int calleeFid = (flags & MirInstFlags.DirectFuncId()) != 0 ? symId : MirSsaPass.LookupFuncCached(mod, ws.SymToFid, symId);
             if (calleeFid >= 0 && calleeFid < fnRefParamMask.Length) {
                 ulong mask = fnRefParamMask[calleeFid];
                 if (mask == 0UL) { return; }
@@ -1306,9 +1357,15 @@ public class MirSsaPass {
         int m, SsaWorkState ws, out int totalCandDefs
     ) {
         int totalWords = nBlocks * stride;
-        ulong[] useBits = new ulong[totalWords];
-        ulong[] defBits = new ulong[totalWords];
-        ulong[] liveInBits = new ulong[totalWords];
+        ws.EnsureMultiWordCapacity(totalWords, stride);
+        ulong[] useBits = ws.UseBitsN;
+        ulong[] defBits = ws.DefBitsN;
+        ulong[] liveInBits = ws.LiveInBitsN;
+        for (int w = 0; w < totalWords; w = w + 1) {
+            useBits[w] = 0UL;
+            defBits[w] = 0UL;
+            liveInBits[w] = 0UL;
+        }
         for (int k = 0; k < m; k = k + 1) {
             ws.DefHead[k] = -1;
             ws.DefLastBlk[k] = -1;
@@ -1362,7 +1419,7 @@ public class MirSsaPass {
             }
         }
 
-        ulong[] work = new ulong[stride];
+        ulong[] work = ws.WorkBitsN;
         bool changed = true;
         int guard = 0;
         while (changed && guard < 64) {
@@ -1591,16 +1648,12 @@ public class MirSsaPass {
         if (succBlk < 0 || succBlk >= phisByBlock.Length) { return; }
         List<PhiPlacement> bps = phisByBlock[succBlk];
         if (bps == null || bps.Count == 0) { return; }
+        List<int> firstPreds = bps[0].PredBlocks;
+        for (int j = 0; j < firstPreds.Count; j = j + 1) {
+            if (firstPreds[j] == predBlk) { return; }
+        }
         for (int i = 0; i < bps.Count; i = i + 1) {
             PhiPlacement pp = bps[i];
-            bool dup = false;
-            for (int j = 0; j < pp.PredBlocks.Count; j = j + 1) {
-                if (pp.PredBlocks[j] == predBlk) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (dup) { continue; }
             pp.PredBlocks.Add(predBlk);
             pp.PredLocals.Add(curVer[pp.CandIdx]);
         }
