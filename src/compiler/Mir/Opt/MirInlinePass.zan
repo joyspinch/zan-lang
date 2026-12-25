@@ -24,9 +24,12 @@ public class MirInlinePass {
     private bool[] calleeHasHeapAlloc;
     private bool[] calleeIsAlwaysInline;
     private bool[] calleeHasThrowTerm;
+    private bool[] calleeIsSynthIter;
+    private ulong[] calleeReadOnlyParamMask;
     private bool[] funcHasRefParam;
     private bool[] funcHasArcRefParam;
     private int[] symToFidCache;
+    private byte[] symNoThrowIntrinsicCache;
     private bool optSize;
     private bool minSize;
     private bool allowNormalInline;
@@ -47,6 +50,9 @@ public class MirInlinePass {
     private bool[] scratchCalleeNonNull;
     private int[] scratchCalleeDefCounts;
     private bool[] scratchKnownNullNow;
+    private byte[] scratchEntryNullState;
+    private bool[] scratchBalancedBorrow;
+    private bool[] scratchVacuousEh;
     private int[] scratchCalleePredCount;
     private int[] scratchProvenIsSrc;
     private int[] scratchProvenIsTid;
@@ -73,9 +79,12 @@ public class MirInlinePass {
         this.calleeHasHeapAlloc = new bool[fc];
         this.calleeIsAlwaysInline = new bool[fc];
         this.calleeHasThrowTerm = new bool[fc];
+        this.calleeIsSynthIter = new bool[fc];
+        this.calleeReadOnlyParamMask = new ulong[fc];
         this.funcHasRefParam = null;
         this.funcHasArcRefParam = null;
         this.symToFidCache = new int[mod.Symbols.SymbolCount() + 1];
+        this.symNoThrowIntrinsicCache = new byte[mod.Symbols.SymbolCount() + 1];
         this.optSize = optSize;
         this.minSize = minSize;
         this.allowNormalInline = allowNormalInline;
@@ -94,6 +103,9 @@ public class MirInlinePass {
         this.scratchCalleeNonNull = new bool[64];
         this.scratchCalleeDefCounts = new int[64];
         this.scratchKnownNullNow = new bool[64];
+        this.scratchEntryNullState = new byte[64];
+        this.scratchBalancedBorrow = new bool[64];
+        this.scratchVacuousEh = new bool[64];
         this.scratchCalleePredCount = new int[32];
         this.scratchProvenIsSrc = new int[32];
         this.scratchProvenIsTid = new int[32];
@@ -299,6 +311,8 @@ public class MirInlinePass {
         int firstArcBlock = -1;
         int lastThrowBlock = -1;
         bool hasBackwardEdge = false;
+        ulong mutatedParamMask = 0UL;
+        int paramMaskLim = paramCount < 64 ? paramCount : 64;
         for (int b = 0; b < nb; b = b + 1) {
             MirBlock blk = fn.Blocks[b];
             if (blk.IsUnwind || !blk.HasTerminator) { return false; }
@@ -377,6 +391,19 @@ public class MirInlinePass {
                     return false;
                 }
                 int dst = inst.DstLocal;
+                if (dst >= 0 && dst < paramMaskLim) {
+                    mutatedParamMask = mutatedParamMask | (1UL << dst);
+                }
+                if (op == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < paramMaskLim) {
+                    mutatedParamMask = mutatedParamMask | (1UL << inst.SrcA);
+                } else if ((op == MirOp.Call || op == MirOp.CallVirtual || op == MirOp.CallIndirect) && inst.ArgLen > 0) {
+                    for (int k = 0; k < inst.ArgLen; k = k + 1) {
+                        int a = fn.ArgPool[inst.ArgStart + k];
+                        if (a >= 0 && a < paramMaskLim) {
+                            mutatedParamMask = mutatedParamMask | (1UL << a);
+                        }
+                    }
+                }
                 if (op == MirOp.IsInst && (inst.Flags & MirInstFlags.GctxSlot()) == 0 &&
                     dst >= 0 && dst < lc && defCounts[dst] == 1 &&
                     inst.SrcA >= 0 && inst.SrcA < lc && defCounts[inst.SrcA] == 1 && inst.FieldIdx > 0) {
@@ -438,6 +465,8 @@ public class MirInlinePass {
         this.calleeHasHeapAlloc[fid] = hasHeapAlloc;
         this.calleeIsAlwaysInline[fid] = isAlways;
         this.calleeHasThrowTerm[fid] = hasThrowTerm;
+        this.calleeIsSynthIter[fid] = isSynthIter;
+        this.calleeReadOnlyParamMask[fid] = ~mutatedParamMask;
         return true;
     }
 
@@ -474,11 +503,19 @@ public class MirInlinePass {
                 MirInst ki = blk.Insts[i];
                 if ((ki.Op == MirOp.Retain || ki.Op == MirOp.Release) &&
                     ki.SrcA >= 0 && ki.SrcA < lc && knownNullNow[ki.SrcA]) {
-                    if (balanced == null) { balanced = new bool[ni]; }
+                    if (balanced == null) {
+                        if (this.scratchBalancedBorrow.Length < ni) { this.scratchBalancedBorrow = new bool[ni + 32]; }
+                        balanced = this.scratchBalancedBorrow;
+                        for (int z = 0; z < ni; z = z + 1) { balanced[z] = false; }
+                    }
                     balanced[i] = true;
                 }
                 if (ki.EhCleanup != 0 && MirInlinePass.IsVacuousInstEhCleanup(fn, ki, knownNullNow, lc)) {
-                    if (outVacuousEh == null) { outVacuousEh = new bool[ni]; }
+                    if (outVacuousEh == null) {
+                        if (this.scratchVacuousEh.Length < ni) { this.scratchVacuousEh = new bool[ni + 32]; }
+                        outVacuousEh = this.scratchVacuousEh;
+                        for (int z = 0; z < ni; z = z + 1) { outVacuousEh[z] = false; }
+                    }
                     outVacuousEh[i] = true;
                 }
                 int kd = ki.DstLocal;
@@ -507,7 +544,11 @@ public class MirInlinePass {
                     if (mj.Op == MirOp.Release &&
                         (mj.SrcA == curTracked || (aliasLoc >= 0 && mj.SrcA == aliasLoc)) &&
                         (balanced == null || !balanced[j])) {
-                        if (balanced == null) { balanced = new bool[ni]; }
+                        if (balanced == null) {
+                            if (this.scratchBalancedBorrow.Length < ni) { this.scratchBalancedBorrow = new bool[ni + 32]; }
+                            balanced = this.scratchBalancedBorrow;
+                            for (int z = 0; z < ni; z = z + 1) { balanced[z] = false; }
+                        }
                         balanced[i] = true;
                         balanced[j] = true;
                         break;
@@ -1687,9 +1728,7 @@ public class MirInlinePass {
             }
             if (!provenRecv) {
                 bool synthIterInline = (callee.Blocks.Count == 1 || this.calleeNoThrow[calleeFid]) &&
-                    !callee.IsStatic && callee.OwnerTypeSymId > 0 &&
-                    this.mod.Interner != null && this.mod.Symbols.GetSymbol(callee.OwnerTypeSymId).NameId > 0 &&
-                    this.mod.Interner.Get(this.mod.Symbols.GetSymbol(callee.OwnerTypeSymId).NameId).StartsWith("__Iter_");
+                    this.calleeIsSynthIter[calleeFid];
                 if ((this.calleeIsAlwaysInline[calleeFid] || synthIterInline) && !this.optSize && !this.minSize &&
                     !this.calleeHasThrowTerm[calleeFid] && (caller.EhFrameCount == 0 || this.calleeNoThrow[calleeFid])) {
                     outNeedsNullCheck = true;
@@ -1721,6 +1760,7 @@ public class MirInlinePass {
             this.scratchConstNull = new bool[cap];
             this.scratchIsClosure = new bool[cap];
             this.scratchDirectClosureFid = new int[cap];
+            this.scratchEntryNullState = new byte[cap];
         }
         List<MirBlock> blocks = fn.Blocks;
         List<int> argPool = fn.ArgPool;
@@ -1839,10 +1879,42 @@ public class MirInlinePass {
             nonNull[0] = true;
         }
         if (nb > 0) {
+            byte[] nullState = this.scratchEntryNullState;
+            bool anyDeadNullCand = false;
             for (int l = 0; l < n; l = l + 1) {
-                if (!addrTaken[l] && !fn.Locals[l].IsParam && totalDefs[l] == 2 && nonNullDefs[l] == 1 && goodDefs[l] == 1 &&
-                    MirInlinePass.IsEntryDeadNullOverwritten(fn, blocks[0], l)) {
-                    totalDefs[l] = 1;
+                if (!addrTaken[l] && !fn.Locals[l].IsParam && totalDefs[l] == 2 && nonNullDefs[l] == 1 && goodDefs[l] == 1) {
+                    nullState[l] = (byte)1;
+                    anyDeadNullCand = true;
+                } else {
+                    nullState[l] = (byte)0;
+                }
+            }
+            if (anyDeadNullCand) {
+                List<MirInst> b0Insts = blocks[0].Insts;
+                int b0Count = b0Insts.Count;
+                for (int i = 0; i < b0Count; i = i + 1) {
+                    MirInst inst = b0Insts[i];
+                    if (inst.SrcA >= 0 && inst.SrcA < n && nullState[inst.SrcA] == (byte)2) { nullState[inst.SrcA] = (byte)4; }
+                    if (inst.SrcB >= 0 && inst.SrcB < n && nullState[inst.SrcB] == (byte)2) { nullState[inst.SrcB] = (byte)4; }
+                    if (inst.SrcC >= 0 && inst.SrcC < n && nullState[inst.SrcC] == (byte)2) { nullState[inst.SrcC] = (byte)4; }
+                    for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                        int al = argPool[inst.ArgStart + a];
+                        if (al >= 0 && al < n && nullState[al] == (byte)2) { nullState[al] = (byte)4; }
+                    }
+                    int dl = inst.DstLocal;
+                    if (dl >= 0 && dl < n) {
+                        byte st = nullState[dl];
+                        if (st == (byte)1) {
+                            nullState[dl] = inst.Op == MirOp.ConstNull ? (byte)2 : (byte)4;
+                        } else if (st == (byte)2) {
+                            nullState[dl] = inst.Op != MirOp.ConstNull ? (byte)3 : (byte)4;
+                        }
+                    }
+                }
+                for (int l = 0; l < n; l = l + 1) {
+                    if (nullState[l] == (byte)3) {
+                        totalDefs[l] = 1;
+                    }
                 }
             }
         }
@@ -2042,33 +2114,44 @@ public class MirInlinePass {
             symId = this.mod.Funcs[symId].SymId;
         }
         if (symId <= 0) { return false; }
-        IntrinsicKind ik = IntrinsicCatalog.ResolveSymbol(this.mod.Symbols, this.mod.Interner, symId);
-        if (ik == IntrinsicKind.None) { return false; }
-        if (IntrinsicCatalog.IsBitOps(ik) || IntrinsicCatalog.IsMath(ik) ||
-            IntrinsicCatalog.IsSimd128(ik) || IntrinsicCatalog.IsVector(ik) ||
-            IntrinsicCatalog.IsSimdVec(ik) || IntrinsicCatalog.IsAtomicOrVolatile(ik)) {
-            return true;
+        if (symId < this.symNoThrowIntrinsicCache.Length) {
+            byte cached = this.symNoThrowIntrinsicCache[symId];
+            if (cached != (byte)0) { return cached == (byte)2; }
         }
-        return ik == IntrinsicKind.CoreRtArrAt || ik == IntrinsicKind.CoreRtArrSet || ik == IntrinsicKind.CoreRtArrRef ||
-               ik == IntrinsicKind.CoreRtArrTrySortStr || ik == IntrinsicKind.CoreRtObjIsUnique ||
-               ik == IntrinsicKind.CoreRtArrSwap || ik == IntrinsicKind.CoreRtArrRotateRight1 ||
-               ik == IntrinsicKind.CoreRtBytesToStr || ik == IntrinsicKind.CoreRtHashKey ||
-               ik == IntrinsicKind.CoreRtHashKeyFast || ik == IntrinsicKind.ValueHashCode ||
-               ik == IntrinsicKind.CoreRtReadByte || ik == IntrinsicKind.CoreRtWriteByte ||
-               ik == IntrinsicKind.CoreRtReadI32 || ik == IntrinsicKind.CoreRtWriteI32 ||
-               ik == IntrinsicKind.CoreRtReadNInt ||
-               ik == IntrinsicKind.NativeMemCopy || ik == IntrinsicKind.NativeMemFill ||
-               ik == IntrinsicKind.NativeMemCompare || ik == IntrinsicKind.NativeMemFind ||
-               ik == IntrinsicKind.NativeMemGetString || ik == IntrinsicKind.NativeMemPutString ||
-               ik == IntrinsicKind.NativeMemRead || ik == IntrinsicKind.NativeMemReadUnaligned ||
-               ik == IntrinsicKind.NativeMemWrite || ik == IntrinsicKind.NativeMemWriteUnaligned ||
-               ik == IntrinsicKind.NativeMemAt || ik == IntrinsicKind.NativeMemAdd ||
-               ik == IntrinsicKind.NativeMemLoad64 || ik == IntrinsicKind.NativeMemByteOffset ||
-               ik == IntrinsicKind.NativeMemAsI32 || ik == IntrinsicKind.NativeMemAsF32 ||
-               ik == IntrinsicKind.NativeMemAsI64 || ik == IntrinsicKind.NativeMemAsF64 ||
-               ik == IntrinsicKind.NativeMemBitCast || ik == IntrinsicKind.NativeMemAsSpan ||
-               ik == IntrinsicKind.NativeMemAddressOf || ik == IntrinsicKind.NativeMemAsRef ||
-               ik == IntrinsicKind.NativeMemZeroInit;
+        IntrinsicKind ik = IntrinsicCatalog.ResolveSymbol(this.mod.Symbols, this.mod.Interner, symId);
+        bool isSafe = false;
+        if (ik != IntrinsicKind.None) {
+            if (IntrinsicCatalog.IsBitOps(ik) || IntrinsicCatalog.IsMath(ik) ||
+                IntrinsicCatalog.IsSimd128(ik) || IntrinsicCatalog.IsVector(ik) ||
+                IntrinsicCatalog.IsSimdVec(ik) || IntrinsicCatalog.IsAtomicOrVolatile(ik)) {
+                isSafe = true;
+            } else {
+                isSafe = ik == IntrinsicKind.CoreRtArrAt || ik == IntrinsicKind.CoreRtArrSet || ik == IntrinsicKind.CoreRtArrRef ||
+                         ik == IntrinsicKind.CoreRtArrTrySortStr || ik == IntrinsicKind.CoreRtObjIsUnique ||
+                         ik == IntrinsicKind.CoreRtArrSwap || ik == IntrinsicKind.CoreRtArrRotateRight1 ||
+                         ik == IntrinsicKind.CoreRtBytesToStr || ik == IntrinsicKind.CoreRtHashKey ||
+                         ik == IntrinsicKind.CoreRtHashKeyFast || ik == IntrinsicKind.ValueHashCode ||
+                         ik == IntrinsicKind.CoreRtReadByte || ik == IntrinsicKind.CoreRtWriteByte ||
+                         ik == IntrinsicKind.CoreRtReadI32 || ik == IntrinsicKind.CoreRtWriteI32 ||
+                         ik == IntrinsicKind.CoreRtReadNInt ||
+                         ik == IntrinsicKind.NativeMemCopy || ik == IntrinsicKind.NativeMemFill ||
+                         ik == IntrinsicKind.NativeMemCompare || ik == IntrinsicKind.NativeMemFind ||
+                         ik == IntrinsicKind.NativeMemGetString || ik == IntrinsicKind.NativeMemPutString ||
+                         ik == IntrinsicKind.NativeMemRead || ik == IntrinsicKind.NativeMemReadUnaligned ||
+                         ik == IntrinsicKind.NativeMemWrite || ik == IntrinsicKind.NativeMemWriteUnaligned ||
+                         ik == IntrinsicKind.NativeMemAt || ik == IntrinsicKind.NativeMemAdd ||
+                         ik == IntrinsicKind.NativeMemLoad64 || ik == IntrinsicKind.NativeMemByteOffset ||
+                         ik == IntrinsicKind.NativeMemAsI32 || ik == IntrinsicKind.NativeMemAsF32 ||
+                         ik == IntrinsicKind.NativeMemAsI64 || ik == IntrinsicKind.NativeMemAsF64 ||
+                         ik == IntrinsicKind.NativeMemBitCast || ik == IntrinsicKind.NativeMemAsSpan ||
+                         ik == IntrinsicKind.NativeMemAddressOf || ik == IntrinsicKind.NativeMemAsRef ||
+                         ik == IntrinsicKind.NativeMemZeroInit;
+            }
+        }
+        if (symId < this.symNoThrowIntrinsicCache.Length) {
+            this.symNoThrowIntrinsicCache[symId] = isSafe ? (byte)2 : (byte)1;
+        }
+        return isSafe;
     }
 
     private bool IsInstGuaranteedNoThrow(
@@ -2160,11 +2243,12 @@ public class MirInlinePass {
         }
         bool[] directParam = this.scratchDirectParam;
         for (int p = 0; p < call.ArgLen; p = p + 1) { directParam[p] = false; }
+        ulong roMask = this.calleeReadOnlyParamMask[calleeFid];
         for (int p = 0; p < call.ArgLen && p < nCalleeLocals; p = p + 1) {
             int argLocal = caller.ArgPool[call.ArgStart + p];
             if (argLocal >= 0 && argLocal < caller.Locals.Count &&
                 caller.Locals[argLocal].TypeId == callee.Locals[p].TypeId &&
-                this.IsCalleeParamReadOnly(callee, p)) {
+                (p < 64 ? ((roMask & (1UL << p)) != 0UL) : this.IsCalleeParamReadOnly(callee, p))) {
                 localMap[p] = argLocal;
                 directParam[p] = true;
             }
