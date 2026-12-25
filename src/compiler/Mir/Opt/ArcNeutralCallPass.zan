@@ -36,6 +36,11 @@ internal class ArcNeutralWork {
     public int[] RegionStamp;
     public int RegionGen;
     public List<int> RegionWork;
+    public List<int> AliasFrom;
+    public List<int> AliasTo;
+    public int[] BorrowedDefs;
+    public int[] BorrowedRetainCnt;
+    public int[] BorrowedSrcFieldBase;
     public bool ClosedWorldClosures;
 
     public ArcNeutralWork(int symCap) {
@@ -49,6 +54,11 @@ internal class ArcNeutralWork {
         this.RegionStamp = new int[0];
         this.RegionGen = 0;
         this.RegionWork = new List<int>();
+        this.AliasFrom = new List<int>();
+        this.AliasTo = new List<int>();
+        this.BorrowedDefs = new int[0];
+        this.BorrowedRetainCnt = new int[0];
+        this.BorrowedSrcFieldBase = new int[0];
         this.ClosedWorldClosures = false;
     }
 
@@ -57,6 +67,16 @@ internal class ArcNeutralWork {
             int cap = nLocals < 64 ? 64 : nLocals;
             this.PureAlias = new bool[cap];
             this.Refs = new int[cap];
+        }
+    }
+
+    public void EnsureBorrowedLocals(int nLocals) {
+        this.EnsureLocals(nLocals);
+        if (this.BorrowedDefs.Length < nLocals) {
+            int cap = nLocals < 64 ? 64 : nLocals;
+            this.BorrowedDefs = new int[cap];
+            this.BorrowedRetainCnt = new int[cap];
+            this.BorrowedSrcFieldBase = new int[cap];
         }
     }
 
@@ -668,8 +688,10 @@ public class ArcNeutralCallPass {
             pure[l] = !loc.IsParam && !loc.IsRef;
             refs[l] = 0;
         }
-        List<int> aliasFrom = new List<int>();
-        List<int> aliasTo = new List<int>();
+        List<int> aliasFrom = work.AliasFrom;
+        List<int> aliasTo = work.AliasTo;
+        aliasFrom.Clear();
+        aliasTo.Clear();
         for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
             MirBlock blk = fn.Blocks[b];
             for (int i = 0; i < blk.Insts.Count; i = i + 1) {
@@ -1062,10 +1084,18 @@ public class ArcNeutralCallPass {
         }
         if (!hasField || !hasBb0Retain) { return null; }
 
-        // Fused single pass for defs, refs, and retainCnt.
-        int[] defs = new int[nLocals];
-        int[] refs = new int[nLocals];
-        int[] retainCnt = new int[nLocals];
+        // Fused single pass for defs, refs, and retainCnt into reusable work buffers.
+        work.EnsureBorrowedLocals(nLocals);
+        int[] defs = work.BorrowedDefs;
+        int[] refs = work.Refs;
+        int[] retainCnt = work.BorrowedRetainCnt;
+        int[] srcFieldBase = work.BorrowedSrcFieldBase;
+        for (int l = 0; l < nLocals; l = l + 1) {
+            defs[l] = 0;
+            refs[l] = 0;
+            retainCnt[l] = 0;
+            srcFieldBase[l] = -1;
+        }
         for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
             MirBlock blk = fn.Blocks[b];
             for (int i = 0; i < blk.Insts.Count; i = i + 1) {
@@ -1114,8 +1144,7 @@ public class ArcNeutralCallPass {
             }
         }
 
-        int[] srcFieldBase = new int[nLocals];
-        for (int l = 0; l < nLocals; l = l + 1) { srcFieldBase[l] = -1; }
+
         for (int i = 0; i < bb0.Insts.Count; i = i + 1) {
             MirInst inst = bb0.Insts[i];
             if (inst.Op == MirOp.GetField && inst.DstLocal >= 0 && inst.DstLocal < nLocals &&
@@ -1745,13 +1774,13 @@ public class ArcNeutralCallPass {
             }
             bool[] tObj = null;
             if (fn.IsStatic) {
-                if (ArcNeutralCallPass.CheckIsolatedBody(mod, fn, false, out tObj)) {
+                if (ArcNeutralCallPass.CheckIsolatedBody(mod, fn, false, work, out tObj)) {
                     isoCand[f] = true;
                     targetObjs[f] = tObj;
                     anyCand = true;
                 }
             } else {
-                if (ArcNeutralCallPass.CheckIsolatedBody(mod, fn, true, out tObj)) {
+                if (ArcNeutralCallPass.CheckIsolatedBody(mod, fn, true, work, out tObj)) {
                     ctorCand[f] = true;
                     targetObjs[f] = tObj;
                     anyCand = true;
@@ -1783,7 +1812,7 @@ public class ArcNeutralCallPass {
         }
     }
 
-    private static bool CheckIsolatedBody(MirModule mod, MirFunc fn, bool isCtor, out bool[] outTargetObj) {
+    private static bool CheckIsolatedBody(MirModule mod, MirFunc fn, bool isCtor, ArcNeutralWork work, out bool[] outTargetObj) {
         outTargetObj = null;
         int nLocs = fn.Locals.Count;
         if (nLocs > 96 || fn.Blocks.Count > 24) { return false; }
@@ -1796,8 +1825,12 @@ public class ArcNeutralCallPass {
                 return false;
             }
         }
-        bool[] paramTaint = new bool[nLocs];
+        work.EnsureLocals(nLocs);
+        bool[] paramTaint = work.PureAlias;
+        int[] defs = work.Refs;
         for (int l = 0; l < nLocs; l = l + 1) {
+            paramTaint[l] = false;
+            defs[l] = 0;
             MirLocal loc = fn.Locals[l];
             if (!loc.IsParam) { continue; }
             if (loc.IsRef) { return false; }
@@ -1805,8 +1838,6 @@ public class ArcNeutralCallPass {
             if (!ArcNeutralCallPass.IsScalarOrStringType(mod, loc.TypeId)) { return false; }
             if (mod.Types.NeedsArc(loc.TypeId)) { paramTaint[l] = true; }
         }
-        int[] defs = new int[nLocs];
-        bool[] addrTaken = new bool[nLocs];
         for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
             MirBlock blk = fn.Blocks[b];
             if (blk.IsUnwind) { return false; }
@@ -1822,12 +1853,12 @@ public class ArcNeutralCallPass {
             }
         }
         bool[] targetObj = new bool[nLocs];
-        if (isCtor && !addrTaken[0]) { targetObj[0] = true; }
+        if (isCtor) { targetObj[0] = true; }
         bool tChanged = true;
         while (tChanged) {
             tChanged = false;
             for (int l = 0; l < nLocs; l = l + 1) {
-                if (addrTaken[l] || defs[l] <= 0) { continue; }
+                if (defs[l] <= 0) { continue; }
                 if (!targetObj[l]) {
                     bool allTarget = true;
                     bool sawNonNull = false;

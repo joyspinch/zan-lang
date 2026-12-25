@@ -45,10 +45,17 @@ public class MirInlinePass {
     private int[] scratchBlkNonNullLocal;
     private int scratchBlkNonNullCount;
     private bool[] scratchCalleeNonNull;
+    private int[] scratchCalleeDefCounts;
+    private bool[] scratchKnownNullNow;
+    private int[] scratchCalleePredCount;
+    private int[] scratchProvenIsSrc;
+    private int[] scratchProvenIsTid;
     private bool[] scratchIsClosure;
     private int[] scratchDirectClosureFid;
     private int[] scratchLocalMap;
     private int[] scratchBlockMap;
+    private bool[] scratchDirectParam;
+    private List<MirInst> scratchSpliceTail;
     private List<int> scratchArgs;
     private List<MirSwitchCase> scratchCases;
 
@@ -85,10 +92,17 @@ public class MirInlinePass {
         this.scratchBlkNonNullLocal = new int[32];
         this.scratchBlkNonNullCount = 0;
         this.scratchCalleeNonNull = new bool[64];
+        this.scratchCalleeDefCounts = new int[64];
+        this.scratchKnownNullNow = new bool[64];
+        this.scratchCalleePredCount = new int[32];
+        this.scratchProvenIsSrc = new int[32];
+        this.scratchProvenIsTid = new int[32];
         this.scratchIsClosure = new bool[64];
         this.scratchDirectClosureFid = new int[64];
         this.scratchLocalMap = new int[64];
         this.scratchBlockMap = new int[16];
+        this.scratchDirectParam = new bool[16];
+        this.scratchSpliceTail = new List<MirInst>();
         this.scratchArgs = new List<int>();
         this.scratchCases = new List<MirSwitchCase>();
     }
@@ -226,21 +240,34 @@ public class MirInlinePass {
         }
 
         if (this.scratchCalleeNonNull.Length < lc) {
-            this.scratchCalleeNonNull = new bool[lc + 32];
+            int lCap = lc + 32;
+            this.scratchCalleeNonNull = new bool[lCap];
+            this.scratchCalleeDefCounts = new int[lCap];
+            this.scratchKnownNullNow = new bool[lCap];
         }
         bool[] localNonNull = this.scratchCalleeNonNull;
-        int[] defCounts = new int[lc];
+        int[] defCounts = this.scratchCalleeDefCounts;
         for (int l = 0; l < lc; l = l + 1) {
             localNonNull[l] = false;
             defCounts[l] = fn.Locals[l].IsParam ? 1 : 0;
         }
         if ((needsNonNull || selfGuardsNullThis) && lc > 0) { localNonNull[0] = true; }
 
-        int[] predCount = new int[nb];
-        int[] provenIsSrc = new int[nb];
-        int[] provenIsTid = new int[nb];
+        if (this.scratchCalleePredCount.Length < nb) {
+            int bCap = nb + 32;
+            this.scratchCalleePredCount = new int[bCap];
+            this.scratchProvenIsSrc = new int[bCap];
+            this.scratchProvenIsTid = new int[bCap];
+        }
+        int[] predCount = this.scratchCalleePredCount;
+        int[] provenIsSrc = this.scratchProvenIsSrc;
+        int[] provenIsTid = this.scratchProvenIsTid;
         for (int b = 0; b < nb; b = b + 1) {
+            predCount[b] = 0;
             provenIsSrc[b] = -1;
+            provenIsTid[b] = 0;
+        }
+        for (int b = 0; b < nb; b = b + 1) {
             MirBlock blk = fn.Blocks[b];
             for (int i = 0; i < blk.Insts.Count; i = i + 1) {
                 int dl = blk.Insts[i].DstLocal;
@@ -441,7 +468,8 @@ public class MirInlinePass {
         outVacuousEh = null;
         bool[] balanced = null;
         if (ni >= 1) {
-            bool[] knownNullNow = new bool[lc];
+            bool[] knownNullNow = this.scratchKnownNullNow;
+            for (int l = 0; l < lc; l = l + 1) { knownNullNow[l] = false; }
             for (int i = 0; i < ni; i = i + 1) {
                 MirInst ki = blk.Insts[i];
                 if ((ki.Op == MirOp.Retain || ki.Op == MirOp.Release) &&
@@ -2127,7 +2155,11 @@ public class MirInlinePass {
 
         // Direct-map read-only parameters whose caller argument has the exact same type
         // so ArcOptPass sees Retain/SetField/Release on the exact same caller local.
-        bool[] directParam = new bool[call.ArgLen];
+        if (this.scratchDirectParam.Length < call.ArgLen) {
+            this.scratchDirectParam = new bool[call.ArgLen + 8];
+        }
+        bool[] directParam = this.scratchDirectParam;
+        for (int p = 0; p < call.ArgLen; p = p + 1) { directParam[p] = false; }
         for (int p = 0; p < call.ArgLen && p < nCalleeLocals; p = p + 1) {
             int argLocal = caller.ArgPool[call.ArgStart + p];
             if (argLocal >= 0 && argLocal < caller.Locals.Count &&
@@ -2138,7 +2170,7 @@ public class MirInlinePass {
             }
         }
         for (int l = 0; l < nCalleeLocals; l = l + 1) {
-            if (l < directParam.Length && directParam[l]) { continue; }
+            if (l < call.ArgLen && directParam[l]) { continue; }
             MirLocal cl = callee.Locals[l];
             localMap[l] = caller.AddLocal(
                 cl.NameId, cl.TypeId, false, true, cl.IsRef, cl.IsMut, cl.NeedsArc, cl.Span
@@ -2148,7 +2180,8 @@ public class MirInlinePass {
         if (singleBlockReturn) {
             // Splice single-block return callees directly into origBlk so no CFG split
             // hides intra-block ARC pairs (e.g. ctor Retain + SetField + caller Release).
-            List<MirInst> tail = new List<MirInst>();
+            List<MirInst> tail = this.scratchSpliceTail;
+            tail.Clear();
             for (int k = callInstIdx + 1; k < origBlk.Insts.Count; k = k + 1) {
                 tail.Add(origBlk.Insts[k]);
             }
@@ -2232,7 +2265,8 @@ public class MirInlinePass {
             int nullFbBlkId = caller.AddBlock();
             origBlk.SetTerm(MirTerm.MakeBranch(nonNullCond, blockMap[0], nullFbBlkId, call.Span));
             MirBlock nullFbBlk = caller.Blocks[nullFbBlkId];
-            List<int> fbArgs = new List<int>();
+            List<int> fbArgs = this.scratchArgs;
+            fbArgs.Clear();
             fbArgs.Add(nullRecvLoc);
             for (int a = 1; a < call.ArgLen; a = a + 1) {
                 fbArgs.Add(caller.ArgPool[call.ArgStart + a]);
