@@ -1797,9 +1797,12 @@ endif()
 # ---- zanfmt (lexer-backed code formatter reusing Zan.Compiler.{Base,Frontend}) ----
 file(GLOB _zanfmt_srcs CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/src/fmt/*.zan"
+)
+file(GLOB_RECURSE _zanfmt_compiler_srcs CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/src/compiler/Base/*.zan"
     "${CMAKE_SOURCE_DIR}/src/compiler/Frontend/*.zan"
 )
+list(APPEND _zanfmt_srcs ${_zanfmt_compiler_srcs})
 list(SORT _zanfmt_srcs)
 set(_zanfmt_exe ${CMAKE_BINARY_DIR}/zanfmt${_exe_ext})
 add_custom_command(OUTPUT ${_zanfmt_exe}
@@ -1836,9 +1839,12 @@ if(ZAN_BUILD_SDK)
 # ---- zandoc (AST-backed documentation generator reusing Zan.Compiler.{Base,Frontend}) ----
 file(GLOB _zandoc_srcs CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/src/doc/*.zan"
+)
+file(GLOB_RECURSE _zandoc_compiler_srcs CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/src/compiler/Base/*.zan"
     "${CMAKE_SOURCE_DIR}/src/compiler/Frontend/*.zan"
 )
+list(APPEND _zandoc_srcs ${_zandoc_compiler_srcs})
 list(SORT _zandoc_srcs)
 set(_zandoc_exe ${CMAKE_BINARY_DIR}/zandoc${_exe_ext})
 add_custom_command(OUTPUT ${_zandoc_exe}
@@ -1856,9 +1862,12 @@ endif()
 # 不依赖 Python。契约用例 zan_check_report（tests/test_zan_check.py）。
 file(GLOB _zancheck_srcs CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/src/check/*.zan"
+)
+file(GLOB_RECURSE _zancheck_compiler_srcs CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/src/compiler/Base/*.zan"
     "${CMAKE_SOURCE_DIR}/src/compiler/Frontend/*.zan"
 )
+list(APPEND _zancheck_srcs ${_zancheck_compiler_srcs})
 list(SORT _zancheck_srcs)
 set(_zancheck_exe ${CMAKE_BINARY_DIR}/zan-check${_exe_ext})
 add_custom_command(OUTPUT ${_zancheck_exe}

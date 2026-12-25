@@ -367,10 +367,13 @@ endif()
 file(GLOB _zan_lsp_srcs CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/src/lsp/*.zan"
     "${CMAKE_SOURCE_DIR}/src/common/*.zan"
+)
+file(GLOB_RECURSE _zan_lsp_compiler_srcs CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/src/compiler/Base/*.zan"
     "${CMAKE_SOURCE_DIR}/src/compiler/Frontend/*.zan"
     "${CMAKE_SOURCE_DIR}/src/compiler/Sema/*.zan"
 )
+list(APPEND _zan_lsp_srcs ${_zan_lsp_compiler_srcs})
 list(SORT _zan_lsp_srcs)
 set(_zan_lsp_exe "${CMAKE_BINARY_DIR}/zan-lsp${CMAKE_EXECUTABLE_SUFFIX}")
 add_custom_command(OUTPUT "${_zan_lsp_exe}"
@@ -390,9 +393,12 @@ endif()
 file(GLOB _zan_dap_srcs CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/src/dap/*.zan"
     "${CMAKE_SOURCE_DIR}/src/common/*.zan"
+)
+file(GLOB_RECURSE _zan_dap_compiler_srcs CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/src/compiler/Base/*.zan"
     "${CMAKE_SOURCE_DIR}/src/compiler/Frontend/*.zan"
 )
+list(APPEND _zan_dap_srcs ${_zan_dap_compiler_srcs})
 list(SORT _zan_dap_srcs)
 set(_zan_dap_exe "${CMAKE_BINARY_DIR}/zan-dap${CMAKE_EXECUTABLE_SUFFIX}")
 add_custom_command(OUTPUT "${_zan_dap_exe}"
@@ -411,13 +417,12 @@ endif()
 file(GLOB _zan_pm_srcs CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/src/pm/*.zan"
     "${CMAKE_SOURCE_DIR}/src/common/*.zan"
-    "${CMAKE_SOURCE_DIR}/src/compiler/Base/*.zan"
 )
-list(APPEND _zan_pm_srcs "${CMAKE_SOURCE_DIR}/src/compiler/Packaging/Sha256.zan")
-list(APPEND _zan_pm_srcs "${CMAKE_SOURCE_DIR}/src/compiler/Packaging/ByteBuf.zan")
-list(APPEND _zan_pm_srcs "${CMAKE_SOURCE_DIR}/src/compiler/Packaging/Der.zan")
-list(APPEND _zan_pm_srcs "${CMAKE_SOURCE_DIR}/src/compiler/Packaging/P256.zan")
-list(APPEND _zan_pm_srcs "${CMAKE_SOURCE_DIR}/src/compiler/Packaging/ProtectedModule.zan")
+file(GLOB_RECURSE _zan_pm_compiler_srcs CONFIGURE_DEPENDS
+    "${CMAKE_SOURCE_DIR}/src/compiler/Base/*.zan"
+    "${CMAKE_SOURCE_DIR}/src/compiler/Packaging/Crypto/*.zan"
+)
+list(APPEND _zan_pm_srcs ${_zan_pm_compiler_srcs})
 list(SORT _zan_pm_srcs)
 set(_zan_pm_exe "${CMAKE_BINARY_DIR}/zan-pm${CMAKE_EXECUTABLE_SUFFIX}")
 add_custom_command(OUTPUT "${_zan_pm_exe}"

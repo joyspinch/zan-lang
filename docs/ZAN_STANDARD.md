@@ -39,7 +39,7 @@ AI 工作循环已收敛为：**改代码 → `zan-check` → 应用 fix-it**；
 
 - **S6 上下文感知插值字符串（已落地）**：见 `stdlib/System/SqlInterpolation.zan`、`stdlib/System/HtmlInterpolation.zan`、`stdlib/System/ArgvInterpolation.zan`、`stdlib/System/Diagnostics/Process.zan` 与诊断 `S0134`（默认告警）/ `S0135`（`--publish` 报错）。直接传 `$"..."` 自动匹配参数化/转义/拆分重载；先拼普通 `string` 再传触发告警或报错。
 - **S7 包能力清单（已落地）**：见 `docs/ZANC_CLI.md`（`--check-capabilities` / `--publish`）与 `S0133`。从调用图推导 `Net`/`File`/`Process`/`Registry`/`Clipboard`/`Native`；入口工程必须声明 `capabilities`，未声明依赖包的能力并入入口工程校验。
-- **S8 可空引用流分析（主干已落地，持续渐进标注）**：由 `TypeChecker` 与 `src/compiler/Sema/NullFlowChecker.zan` 实现。支持 `T?`、`?.`、`??`、后缀 `!` 及空检查收窄；`--publish`/`--release` 默认 `--strict-null`（`--no-strict-null` 显式降级）。
+- **S8 可空引用流分析（主干已落地，持续渐进标注）**：由 `TypeChecker` 与 `src/compiler/Sema/Checks/NullFlowChecker.zan` 实现。支持 `T?`、`?.`、`??`、后缀 `!` 及空检查收窄；`--publish`/`--release` 默认 `--strict-null`（`--no-strict-null` 显式降级）。
 
 | 场景 | 默认档 | `--strict-null`（仅用户代码） |
 |---|---|---|
@@ -65,9 +65,9 @@ AI 工作循环已收敛为：**改代码 → `zan-check` → 应用 fix-it**；
 
 ## 4. 高并发（S16–S19）
 
-- **S16 跨线程共享推导（主干已落地）**：`src/compiler/Sema/SendableChecker.zan`（默认 `W2210`，`--strict-sendable`/`--publish`/`--release` 为 `E3107`，`--no-strict-sendable` 降级）。要求传入 `Thread.Start`、`Task.Run`/`Task.Spawn`、并发集合/通道的对象为值类型、深度不可变或标注 `[ThreadSafe]`；支持 `Locked<T>`（`stdlib/System/Threading/Locked.zan`）且禁止将 `[UiThreadOnly]` 作为 `[ThreadSafe]` 泛型实参。附带收益：`EscapeAnalysisPass` 对不逃逸堆对象标 `ObjTwNonAtomic = 0x10000000U`，`MirCodegen.ArcFast` 与 `CoreArc` 走内联非原子 RC 分支。
+- **S16 跨线程共享推导（主干已落地）**：`src/compiler/Sema/Checks/SendableChecker.zan`（默认 `W2210`，`--strict-sendable`/`--publish`/`--release` 为 `E3107`，`--no-strict-sendable` 降级）。要求传入 `Thread.Start`、`Task.Run`/`Task.Spawn`、并发集合/通道的对象为值类型、深度不可变或标注 `[ThreadSafe]`；支持 `Locked<T>`（`stdlib/System/Threading/Locked.zan`）且禁止将 `[UiThreadOnly]` 作为 `[ThreadSafe]` 泛型实参。附带收益：`EscapeAnalysisPass` 对不逃逸堆对象标 `ObjTwNonAtomic = 0x10000000U`，`MirCodegen.ArcFast` 与 `CoreArc` 走内联非原子 RC 分支。
   *剩余缺口*：委托值、类型参数及 `async` 方法跨 `await` 换线程暂不在静态检查范围内。
-- **S17 结构化并发（已落地）**：`stdlib/System/Threading/TaskGroup.zan` 与 `TaskTree.zan` 绑定父子任务生命周期与取消；`src/compiler/Sema/ParseRiskChecker.zan` 检测丢弃未 `await`/未保存的 `Task`（默认 `W2214`，发布档报错，`--no-strict-tasks` 降级）。
+- **S17 结构化并发（已落地）**：`stdlib/System/Threading/TaskGroup.zan` 与 `TaskTree.zan` 绑定父子任务生命周期与取消；`src/compiler/Sema/Checks/ParseRiskChecker.zan` 检测丢弃未 `await`/未保存的 `Task`（默认 `W2214`，发布档报错，`--no-strict-tasks` 降级）。
 - **S18 确定性测试调度器（主干已落地）**：`AsyncRuntime` 单线程确定性驱动、虚拟时钟与调度种子（联动 S14）已落地。*剩余缺口*：DAP 时间回溯调试尚未实现。
 - **S19 UI 线程归属推导（已落地）**：`Control` 及派生类标注 `[UiThreadOnly]`，`SendableChecker.zan` 拦截后台线程直接访问（默认 `W2211`，发布档 `E3109`）。
 
