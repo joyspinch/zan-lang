@@ -25,6 +25,10 @@ internal class EscapeWorkState {
     public int[] BfsQueue;
     public int CurVisStamp;
 
+    public int[] LiveVarMap;
+    public int[] PropSrc;
+    public int[] PropDst;
+
     public ulong[] LiveIn;
     public ulong[] LiveOut;
     public ulong[] InstGen;
@@ -49,6 +53,9 @@ internal class EscapeWorkState {
         this.ConstIntVals = new long[128];
         this.CandBatch = new int[128];
         this.CandBit = new ulong[128];
+        this.LiveVarMap = new int[128];
+        this.PropSrc = new int[128];
+        this.PropDst = new int[128];
 
         this.BlkInLoop = new int[64];
         this.VisStamp = new int[64];
@@ -84,6 +91,23 @@ internal class EscapeWorkState {
         this.ConstIntVals = new long[cap];
         this.CandBatch = new int[cap];
         this.CandBit = new ulong[cap];
+        this.LiveVarMap = new int[cap];
+    }
+
+    public void EnsurePropEdgeCapacity(int needed) {
+        if (needed <= this.PropSrc.Length) { return; }
+        int oldLen = this.PropSrc.Length;
+        long capL = oldLen < 128 ? 128L : (long)oldLen;
+        while (capL < (long)needed) { capL = capL * 2L; }
+        int cap = capL > (long)int.MaxValue ? int.MaxValue : (int)capL;
+        int[] ns = new int[cap];
+        int[] nd = new int[cap];
+        for (int i = 0; i < oldLen; i = i + 1) {
+            ns[i] = this.PropSrc[i];
+            nd[i] = this.PropDst[i];
+        }
+        this.PropSrc = ns;
+        this.PropDst = nd;
     }
 
     public void EnsureLivenessCapacity(int totalWords, int stride) {
@@ -157,25 +181,32 @@ public partial class EscapeAnalysisPass {
 
         EscapeWorkState ws = new EscapeWorkState();
         bool closureCallSafe = EscapeAnalysisPass.AreAllClosureWrappersEnvSafe(mod);
+        bool anySpanType = false;
+        byte[] typeFlags = EscapeAnalysisPass.BuildTypeFlagTable(mod, out anySpanType);
+        byte[] funcNonEscIntr = EscapeAnalysisPass.BuildFuncNonEscIntrinsicTable(mod);
 
         // Build per-function parameter escape summaries via bounded monotonic fixpoint
         // so non-escaping constructors/helpers (including base ctors) do not spuriously
         // mark allocations as escaping.
-        List<bool[]> paramSummaries = EscapeAnalysisPass.ComputeAllParamEscapeSummaries(mod, ws, closureCallSafe);
-        List<bool[]> closureCapSummaries = EscapeAnalysisPass.ComputeClosureCaptureEscapeSummaries(mod, ws, paramSummaries, closureCallSafe);
+        bool[][] paramSummaries = EscapeAnalysisPass.ComputeAllParamEscapeSummaries(mod, ws, closureCallSafe, typeFlags, funcNonEscIntr);
+        bool[][] closureCapSummaries = EscapeAnalysisPass.ComputeClosureCaptureEscapeSummaries(mod, ws, paramSummaries, closureCallSafe, typeFlags, funcNonEscIntr);
 
         int nFuncs = mod.Funcs.Count;
-        // Run borrowed Span ARC elision sequentially first since IsBorrowedSpanSafeCalleeParam
-        // inspects callee MIR bodies; functions without local Span locals exit in O(Locals.Count).
-        for (int f = 0; f < nFuncs; f = f + 1) {
-            MirFunc fn = mod.Funcs[f];
-            if (fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
-            int prevRet = stats.RetainsElided;
-            int prevRel = stats.ReleasesElided;
-            EscapeAnalysisPass.ElideBorrowedSpanArc(mod, fn, paramSummaries, ref stats);
-            if ((stats.RetainsElided != prevRet || stats.ReleasesElided != prevRel) &&
-                modifiedFuncs != null && f < modifiedFuncs.Length) {
-                modifiedFuncs[f] = true;
+        // Run borrowed Span ARC elision sequentially only when the module defines Span<T>/ReadOnlySpan<T>
+        // types; flat typeFlags eliminates shared mod.Types lookups and cross-core ARC contention.
+        if (anySpanType) {
+            List<bool[]> paramSummariesList = new List<bool[]>(nFuncs);
+            for (int f = 0; f < nFuncs; f = f + 1) { paramSummariesList.Add(paramSummaries[f]); }
+            for (int f = 0; f < nFuncs; f = f + 1) {
+                MirFunc fn = mod.Funcs[f];
+                if (fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+                int prevRet = stats.RetainsElided;
+                int prevRel = stats.ReleasesElided;
+                EscapeAnalysisPass.ElideBorrowedSpanArc(mod, fn, paramSummariesList, typeFlags, ref stats);
+                if ((stats.RetainsElided != prevRet || stats.ReleasesElided != prevRel) &&
+                    modifiedFuncs != null && f < modifiedFuncs.Length) {
+                    modifiedFuncs[f] = true;
+                }
             }
         }
         if (nFuncs >= 64) {
@@ -186,7 +217,7 @@ public partial class EscapeAnalysisPass {
                 for (int f = start; f < end; f = f + 1) {
                     MirFunc fn = mod.Funcs[f];
                     if (fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
-                    int promoted = EscapeAnalysisPass.AnalyzeFunc(mod, fn, paramSummaries, closureCapSummaries, localWs, closureCallSafe, true);
+                    int promoted = EscapeAnalysisPass.AnalyzeFunc(mod, fn, paramSummaries, closureCapSummaries, localWs, closureCallSafe, true, typeFlags, funcNonEscIntr);
                     chunkPromoted = chunkPromoted + promoted;
                     int elidedStackArc = DeadEhElisionPass.ElideBorrowedStackObjFieldArc(mod, fn);
                     if ((promoted > 0 || elidedStackArc > 0) &&
@@ -203,7 +234,7 @@ public partial class EscapeAnalysisPass {
             for (int f = 0; f < nFuncs; f = f + 1) {
                 MirFunc fn = mod.Funcs[f];
                 if (fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
-                int promoted = EscapeAnalysisPass.AnalyzeFunc(mod, fn, paramSummaries, closureCapSummaries, ws, closureCallSafe, true);
+                int promoted = EscapeAnalysisPass.AnalyzeFunc(mod, fn, paramSummaries, closureCapSummaries, ws, closureCallSafe, true, typeFlags, funcNonEscIntr);
                 stats.StackPromoted = stats.StackPromoted + promoted;
                 int elidedStackArc = DeadEhElisionPass.ElideBorrowedStackObjFieldArc(mod, fn);
                 if ((promoted > 0 || elidedStackArc > 0) &&
@@ -436,22 +467,80 @@ public partial class EscapeAnalysisPass {
         return true;
     }
 
-    private static bool IsPureScalarNonPtrParam(MirModule mod, MirLocal loc) {
-        if (loc.IsRef || mod == null || mod.Types == null || loc.TypeId <= 0 || loc.TypeId >= mod.Types.TypeCount()) {
-            return false;
+    // Flat per-TypeId bitflags built once sequentially so parallel workers never touch
+    // mod.Types (eliminating 12-core atomic ARC contention on the shared TypeInterner).
+    // Bit 1: pure scalar non-ptr, Bit 2: IsValueType, Bit 4: CanCarryManagedOrPtrRef,
+    // Bit 8: IsOpaqueIntegerType, Bit 16: IsSpanType, Bit 32: IsRefOrPtr.
+    private static byte[] BuildTypeFlagTable(MirModule mod, out bool anySpanType) {
+        anySpanType = false;
+        if (mod == null || mod.Types == null) { return new byte[0]; }
+        TypeInterner types = mod.Types;
+        int nTypes = types.TypeCount();
+        byte[] flags = new byte[nTypes];
+        int spanSym = types.SpanSymId;
+        int roSpanSym = types.ReadOnlySpanSymId;
+        int valFlag = TypeFlags.IsValueType();
+        int arcFlag = TypeFlags.NeedsArc();
+        for (int tid = 1; tid < nTypes; tid = tid + 1) {
+            SemaType ti = types.GetType(tid);
+            TypeKind k = ti.Kind;
+            byte f = (byte)0;
+            if (k == TypeKind.Bool || k == TypeKind.Char ||
+                k == TypeKind.I8 || k == TypeKind.U8 ||
+                k == TypeKind.I16 || k == TypeKind.U16 ||
+                k == TypeKind.I32 || k == TypeKind.U32 ||
+                k == TypeKind.I64 || k == TypeKind.U64 ||
+                k == TypeKind.F32 || k == TypeKind.F64) {
+                f = (byte)(f | (byte)1);
+            }
+            if ((ti.Flags & valFlag) != 0) {
+                f = (byte)(f | (byte)2);
+            }
+            if ((ti.Flags & arcFlag) != 0 || k == TypeKind.Ref || k == TypeKind.Ptr) {
+                f = (byte)(f | (byte)4);
+            }
+            if (k == TypeKind.I8 || k == TypeKind.U8 || k == TypeKind.I16 || k == TypeKind.U16 ||
+                k == TypeKind.I32 || k == TypeKind.U32 || k == TypeKind.I64 || k == TypeKind.U64 ||
+                k == TypeKind.NInt || k == TypeKind.NUInt || k == TypeKind.Char) {
+                f = (byte)(f | (byte)8);
+            }
+            if (k == TypeKind.GenericInst && ti.ArgLen == 1 &&
+                ((spanSym > 0 && ti.SymId == spanSym) || (roSpanSym > 0 && ti.SymId == roSpanSym))) {
+                f = (byte)(f | (byte)16);
+                anySpanType = true;
+            }
+            if (k == TypeKind.Ref || k == TypeKind.Ptr) {
+                f = (byte)(f | (byte)32);
+            }
+            flags[tid] = f;
         }
-        TypeKind k = mod.Types.GetType(loc.TypeId).Kind;
-        return k == TypeKind.Bool || k == TypeKind.Char ||
-               k == TypeKind.I8 || k == TypeKind.U8 ||
-               k == TypeKind.I16 || k == TypeKind.U16 ||
-               k == TypeKind.I32 || k == TypeKind.U32 ||
-               k == TypeKind.I64 || k == TypeKind.U64 ||
-               k == TypeKind.F32 || k == TypeKind.F64;
+        return flags;
     }
 
-    private static List<bool[]> ComputeAllParamEscapeSummaries(MirModule mod, EscapeWorkState ws, bool closureCallSafe) {
+    // Flat per-FuncId non-escaping intrinsic tag built once sequentially:
+    // 0 = normal, 1 = all args non-escaping, 2 = arg 0 non-escaping (CoreRtArrSet).
+    private static byte[] BuildFuncNonEscIntrinsicTable(MirModule mod) {
+        if (mod == null || mod.Funcs == null) { return new byte[0]; }
         int nFuncs = mod.Funcs.Count;
-        List<bool[]> summaries = new List<bool[]>(nFuncs);
+        byte[] table = new byte[nFuncs];
+        if (mod.Symbols == null || mod.Interner == null) { return table; }
+        for (int f = 0; f < nFuncs; f = f + 1) {
+            MirFunc fn = mod.Funcs[f];
+            if (fn == null || fn.SymId <= 0) { continue; }
+            IntrinsicKind ik = IntrinsicCatalog.ResolveSymbol(mod.Symbols, mod.Interner, fn.SymId);
+            if (ik == IntrinsicKind.None) { continue; }
+            if (EscapeAnalysisPass.IsNonEscapingIntrinsicArg(ik, 1)) {
+                table[f] = (byte)1;
+            } else if (ik == IntrinsicKind.CoreRtArrSet) {
+                table[f] = (byte)2;
+            }
+        }
+        return table;
+    }
+
+    private static bool[][] ComputeAllParamEscapeSummaries(MirModule mod, EscapeWorkState ws, bool closureCallSafe, byte[] typeFlags, byte[] funcNonEscIntr) {
+        int nFuncs = mod.Funcs.Count;
+        bool[][] summaries = new bool[nFuncs][];
 
         for (int f = 0; f < nFuncs; f = f + 1) {
             MirFunc fn = mod.Funcs[f];
@@ -463,7 +552,7 @@ public partial class EscapeAnalysisPass {
             if (fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) {
                 for (int i = 0; i < paramCount; i = i + 1) { escapes[i] = true; }
             }
-            summaries.Add(escapes);
+            summaries[f] = escapes;
         }
 
         // Pass 0: process up to 64 candidate parameters per function simultaneously using
@@ -501,10 +590,14 @@ public partial class EscapeAnalysisPass {
                     if (fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
                     bool[] origEsc = summaries[f];
                     fnCandParams.Clear();
+                    int nTypes = typeFlags.Length;
                     for (int p = 0; p < origEsc.Length; p = p + 1) {
                         if (origEsc[p]) { continue; }
-                        if (p < fn.Locals.Count && EscapeAnalysisPass.IsPureScalarNonPtrParam(mod, fn.Locals[p])) {
-                            continue;
+                        if (p < fn.Locals.Count) {
+                            MirLocal pl = fn.Locals[p];
+                            if (!pl.IsRef && pl.TypeId > 0 && pl.TypeId < nTypes && (typeFlags[pl.TypeId] & (byte)1) != (byte)0) {
+                                continue;
+                            }
                         }
                         fnCandParams.Add(p);
                     }
@@ -515,6 +608,7 @@ public partial class EscapeAnalysisPass {
                         if (bLen > 64) { bLen = 64; }
                         EscapeAnalysisPass.ProcessParamSummaryBatch(
                             mod, fn, f, localEsc, fnCandParams, bStart, bLen, summaries, localWs, closureCallSafe,
+                            typeFlags, funcNonEscIntr,
                             batchBits, batchCallees, batchCalleeParams,
                             cFuncs, cParams, cStarts, cLens, cCallees, cCParams
                         );
@@ -569,10 +663,14 @@ public partial class EscapeAnalysisPass {
                 if (fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
                 bool[] escapes = summaries[f];
                 fnCandParams.Clear();
+                int nTypes = typeFlags.Length;
                 for (int p = 0; p < escapes.Length; p = p + 1) {
                     if (escapes[p]) { continue; }
-                    if (p < fn.Locals.Count && EscapeAnalysisPass.IsPureScalarNonPtrParam(mod, fn.Locals[p])) {
-                        continue;
+                    if (p < fn.Locals.Count) {
+                        MirLocal pl = fn.Locals[p];
+                        if (!pl.IsRef && pl.TypeId > 0 && pl.TypeId < nTypes && (typeFlags[pl.TypeId] & (byte)1) != (byte)0) {
+                            continue;
+                        }
                     }
                     fnCandParams.Add(p);
                 }
@@ -583,6 +681,7 @@ public partial class EscapeAnalysisPass {
                     if (bLen > 64) { bLen = 64; }
                     EscapeAnalysisPass.ProcessParamSummaryBatch(
                         mod, fn, f, escapes, fnCandParams, bStart, bLen, summaries, ws, closureCallSafe,
+                        typeFlags, funcNonEscIntr,
                         batchBits, batchCallees, batchCalleeParams,
                         candFuncs, candParams, depStarts, depLens, depCalleePool, depParamPool
                     );
@@ -637,9 +736,11 @@ public partial class EscapeAnalysisPass {
         List<int> fnCandParams,
         int bStart,
         int bLen,
-        List<bool[]> summaries,
+        bool[][] summaries,
         EscapeWorkState ws,
         bool closureCallSafe,
+        byte[] typeFlags,
+        byte[] funcNonEscIntr,
         List<int> batchBits,
         List<int> batchCallees,
         List<int> batchCalleeParams,
@@ -661,7 +762,7 @@ public partial class EscapeAnalysisPass {
                 tracked[p] = tracked[p] | (1UL << bit);
             }
         }
-        EscapeAnalysisPass.ExtendTrackedMaskClosure(mod, fn, tracked, ws, null, null);
+        EscapeAnalysisPass.ExtendTrackedMaskClosure(fn, tracked, ws, null, null, typeFlags);
 
         batchBits.Clear();
         batchCallees.Clear();
@@ -679,13 +780,13 @@ public partial class EscapeAnalysisPass {
             int instCount = blk.Insts.Count;
             for (int i = 0; i < instCount; i = i + 1) {
                 MirInst inst = blk.Insts[i];
-                escapedMask = escapedMask | EscapeAnalysisPass.InstLocallyEscapesMask(mod, fn, inst, tracked, nLocals, closureCallSafe, null, null);
+                escapedMask = escapedMask | EscapeAnalysisPass.InstLocallyEscapesMask(fn, inst, tracked, nLocals, closureCallSafe, null, null, typeFlags);
                 if (escapedMask == allBitsMask) { break; }
                 if (inst.Op == MirOp.Call) {
                     bool directFid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0;
                     escapedMask = escapedMask | EscapeAnalysisPass.RecordBatchCallDepsOrEscape(
                         mod, fn, inst.SymId, directFid, inst.ArgStart, inst.ArgLen,
-                        bLen, tracked, escapedMask, summaries, batchBits, batchCallees, batchCalleeParams
+                        bLen, tracked, escapedMask, summaries, funcNonEscIntr, batchBits, batchCallees, batchCalleeParams
                     );
                     if (escapedMask == allBitsMask) { break; }
                 }
@@ -706,7 +807,7 @@ public partial class EscapeAnalysisPass {
                     bool directFid = (t.Flags & MirInstFlags.DirectFuncId()) != 0;
                     escapedMask = escapedMask | EscapeAnalysisPass.RecordBatchCallDepsOrEscape(
                         mod, fn, t.CallSymId, directFid, t.ArgStart, t.ArgLen,
-                        bLen, tracked, escapedMask, summaries, batchBits, batchCallees, batchCalleeParams
+                        bLen, tracked, escapedMask, summaries, funcNonEscIntr, batchBits, batchCallees, batchCalleeParams
                     );
                 }
             }
@@ -746,7 +847,8 @@ public partial class EscapeAnalysisPass {
         int bLen,
         ulong[] tracked,
         ulong alreadyEscaped,
-        List<bool[]> summaries,
+        bool[][] summaries,
+        byte[] funcNonEscIntr,
         List<int> batchBits,
         List<int> batchCallees,
         List<int> batchCalleeParams
@@ -761,13 +863,21 @@ public partial class EscapeAnalysisPass {
             }
         }
         if (anyArgMask == 0UL) { return 0UL; }
-        IntrinsicKind intrKind = EscapeAnalysisPass.ResolveCallIntrinsicKind(mod, callSymId, isDirectFuncId);
 
         int calleeFid = isDirectFuncId ? callSymId : (mod != null ? mod.LookupFuncBySym(callSymId) : -1);
-        bool[] calleeSummary = (calleeFid >= 0 && calleeFid < summaries.Count) ? summaries[calleeFid] : null;
+        byte intrTag = (calleeFid >= 0 && calleeFid < funcNonEscIntr.Length) ? funcNonEscIntr[calleeFid] : (byte)0;
+        if (intrTag == (byte)1) { return 0UL; }
+        IntrinsicKind fallbackIntr = (calleeFid < 0 && !isDirectFuncId)
+            ? EscapeAnalysisPass.ResolveCallIntrinsicKind(mod, callSymId, false)
+            : IntrinsicKind.None;
+
+        bool[] calleeSummary = (calleeFid >= 0 && calleeFid < summaries.Length) ? summaries[calleeFid] : null;
         ulong newlyEscaped = 0UL;
         for (int a = 0; a < argLen; a = a + 1) {
-            if (EscapeAnalysisPass.IsNonEscapingIntrinsicArg(intrKind, a)) { continue; }
+            if ((intrTag == (byte)2 && a == 0) ||
+                (fallbackIntr != IntrinsicKind.None && EscapeAnalysisPass.IsNonEscapingIntrinsicArg(fallbackIntr, a))) {
+                continue;
+            }
             int al = fn.ArgPool[argStart + a];
             if (al < 0 || al >= nLocals) { continue; }
             ulong m = tracked[al] & (~(alreadyEscaped | newlyEscaped));
@@ -787,75 +897,86 @@ public partial class EscapeAnalysisPass {
         return newlyEscaped;
     }
 
-    private static List<bool[]> ComputeClosureCaptureEscapeSummaries(
+    private static bool[] ComputeSingleClosureCaptureEscape(
         MirModule mod,
+        MirClosureInfo ci,
         EscapeWorkState ws,
-        List<bool[]> paramSummaries,
-        bool closureCallSafe
+        bool[][] paramSummaries,
+        bool closureCallSafe,
+        byte[] typeFlags,
+        byte[] funcNonEscIntr
     ) {
-        List<bool[]> res = new List<bool[]>();
-        if (mod == null || mod.Closures == null) { return res; }
-        for (int c = 0; c < mod.Closures.Count; c = c + 1) {
-            MirClosureInfo ci = mod.Closures[c];
-            if (ci == null || ci.DirectFuncId >= 0 || ci.WrapperFuncId < 0 || ci.WrapperFuncId >= mod.Funcs.Count) {
-                res.Add(null);
-                continue;
-            }
-            int capCnt = ci.CaptureOffsets.Count;
-            if (capCnt == 0) {
-                res.Add(new bool[0]);
-                continue;
-            }
-            MirFunc wfn = mod.Funcs[ci.WrapperFuncId];
-            if (wfn == null || wfn.IsExtern || wfn.IsAsync || wfn.Blocks.Count == 0 || capCnt > 64) {
-                bool[] allEsc = new bool[capCnt];
-                for (int k = 0; k < capCnt; k = k + 1) { allEsc[k] = true; }
-                res.Add(allEsc);
-                continue;
-            }
-            int nLoc = wfn.Locals.Count;
-            ws.EnsureLocalCapacity(nLoc);
-            ulong[] tracked = ws.Tracked;
-            for (int l = 0; l < nLoc; l = l + 1) { tracked[l] = 0UL; }
-            ulong preEsc = 0UL;
-            for (int b = 0; b < wfn.Blocks.Count; b = b + 1) {
-                List<MirInst> insts = wfn.Blocks[b].Insts;
-                for (int i = 0; i < insts.Count; i = i + 1) {
-                    MirInst inst = insts[i];
-                    if (inst.SrcA != 0) { continue; }
-                    if (inst.Op == MirOp.GetField && (inst.Flags & MirInstFlags.RawByteOffset()) != 0 &&
-                        inst.DstLocal >= 0 && inst.DstLocal < nLoc) {
-                        int slot = -1;
-                        for (int k = 0; k < capCnt; k = k + 1) {
-                            if (ci.CaptureOffsets[k] == inst.FieldIdx) { slot = k; break; }
-                        }
-                        if (slot >= 0) { tracked[inst.DstLocal] = tracked[inst.DstLocal] | (1UL << slot); }
-                        else { preEsc = ~0UL; }
-                    } else if (inst.Op == MirOp.SetField && (inst.Flags & MirInstFlags.RawByteOffset()) != 0) {
-                        int slot = -1;
-                        for (int k = 0; k < capCnt; k = k + 1) {
-                            if (ci.CaptureOffsets[k] == inst.FieldIdx) { slot = k; break; }
-                        }
-                        if (slot >= 0) { preEsc = preEsc | (1UL << slot); }
-                        else { preEsc = ~0UL; }
-                    } else {
-                        preEsc = ~0UL;
+        if (ci == null || ci.DirectFuncId >= 0 || ci.WrapperFuncId < 0 || ci.WrapperFuncId >= mod.Funcs.Count) {
+            return null;
+        }
+        int capCnt = ci.CaptureOffsets.Count;
+        if (capCnt == 0) {
+            return new bool[0];
+        }
+        MirFunc wfn = mod.Funcs[ci.WrapperFuncId];
+        if (wfn == null || wfn.IsExtern || wfn.IsAsync || wfn.Blocks.Count == 0 || capCnt > 64) {
+            bool[] allEsc = new bool[capCnt];
+            for (int k = 0; k < capCnt; k = k + 1) { allEsc[k] = true; }
+            return allEsc;
+        }
+        int nLoc = wfn.Locals.Count;
+        ws.EnsureLocalCapacity(nLoc);
+        ulong[] tracked = ws.Tracked;
+        for (int l = 0; l < nLoc; l = l + 1) { tracked[l] = 0UL; }
+        ulong preEsc = 0UL;
+        for (int b = 0; b < wfn.Blocks.Count; b = b + 1) {
+            List<MirInst> insts = wfn.Blocks[b].Insts;
+            for (int i = 0; i < insts.Count; i = i + 1) {
+                MirInst inst = insts[i];
+                if (inst.SrcA != 0) { continue; }
+                if (inst.Op == MirOp.GetField && (inst.Flags & MirInstFlags.RawByteOffset()) != 0 &&
+                    inst.DstLocal >= 0 && inst.DstLocal < nLoc) {
+                    int slot = -1;
+                    for (int k = 0; k < capCnt; k = k + 1) {
+                        if (ci.CaptureOffsets[k] == inst.FieldIdx) { slot = k; break; }
                     }
+                    if (slot >= 0) { tracked[inst.DstLocal] = tracked[inst.DstLocal] | (1UL << slot); }
+                    else { preEsc = ~0UL; }
+                } else if (inst.Op == MirOp.SetField && (inst.Flags & MirInstFlags.RawByteOffset()) != 0) {
+                    int slot = -1;
+                    for (int k = 0; k < capCnt; k = k + 1) {
+                        if (ci.CaptureOffsets[k] == inst.FieldIdx) { slot = k; break; }
+                    }
+                    if (slot >= 0) { preEsc = preEsc | (1UL << slot); }
+                    else { preEsc = ~0UL; }
+                } else {
+                    preEsc = ~0UL;
                 }
             }
-            EscapeAnalysisPass.ExtendTrackedMaskClosure(mod, wfn, tracked, ws, null, null);
-            ulong allMask = capCnt == 64 ? (~0UL) : ((1UL << capCnt) - 1UL);
-            ulong esc = (preEsc & allMask) | EscapeAnalysisPass.CheckAliasesEscapeMask(mod, wfn, tracked, allMask, paramSummaries, closureCallSafe, null, null);
-            bool[] capEsc = new bool[capCnt];
-            for (int k = 0; k < capCnt; k = k + 1) {
-                capEsc[k] = ((esc >> k) & 1UL) != 0UL;
-            }
-            res.Add(capEsc);
+        }
+        EscapeAnalysisPass.ExtendTrackedMaskClosure(wfn, tracked, ws, null, null, typeFlags);
+        ulong allMask = capCnt == 64 ? (~0UL) : ((1UL << capCnt) - 1UL);
+        ulong esc = (preEsc & allMask) | EscapeAnalysisPass.CheckAliasesEscapeMask(mod, wfn, tracked, allMask, paramSummaries, closureCallSafe, null, null, typeFlags, funcNonEscIntr);
+        bool[] capEsc = new bool[capCnt];
+        for (int k = 0; k < capCnt; k = k + 1) {
+            capEsc[k] = ((esc >> k) & 1UL) != 0UL;
+        }
+        return capEsc;
+    }
+
+    private static bool[][] ComputeClosureCaptureEscapeSummaries(
+        MirModule mod,
+        EscapeWorkState ws,
+        bool[][] paramSummaries,
+        bool closureCallSafe,
+        byte[] typeFlags,
+        byte[] funcNonEscIntr
+    ) {
+        if (mod == null || mod.Closures == null) { return new bool[0][]; }
+        int nClosures = mod.Closures.Count;
+        bool[][] res = new bool[nClosures][];
+        for (int c = 0; c < nClosures; c = c + 1) {
+            res[c] = EscapeAnalysisPass.ComputeSingleClosureCaptureEscape(mod, mod.Closures[c], ws, paramSummaries, closureCallSafe, typeFlags, funcNonEscIntr);
         }
         return res;
     }
 
-    private static int AnalyzeFunc(MirModule mod, MirFunc fn, List<bool[]> paramSummaries, List<bool[]> closureCapSummaries, EscapeWorkState ws, bool closureCallSafe, bool allowCoPromoteRound) {
+    private static int AnalyzeFunc(MirModule mod, MirFunc fn, bool[][] paramSummaries, bool[][] closureCapSummaries, EscapeWorkState ws, bool closureCallSafe, bool allowCoPromoteRound, byte[] typeFlags, byte[] funcNonEscIntr) {
         int nLocals = fn.Locals.Count;
         if (nLocals == 0) { return 0; }
 
@@ -1023,10 +1144,10 @@ public partial class EscapeAnalysisPass {
             EscapeAnalysisPass.ComputeAliasMaskClosure(fn, aliasMask, ws);
             ulong[] trackedMask = new ulong[nLocals];
             for (int v = 0; v < nLocals; v = v + 1) { trackedMask[v] = aliasMask[v]; }
-            EscapeAnalysisPass.ExtendTrackedMaskClosure(mod, fn, trackedMask, ws, localFlags, closureCapSummaries);
+            EscapeAnalysisPass.ExtendTrackedMaskClosure(fn, trackedMask, ws, localFlags, closureCapSummaries, typeFlags);
 
             ulong allCandMask = bLen == 64 ? (~0UL) : ((1UL << bLen) - 1UL);
-            ulong escapedMask = EscapeAnalysisPass.CheckAliasesEscapeMask(mod, fn, trackedMask, allCandMask, paramSummaries, closureCallSafe, localFlags, closureCapSummaries);
+            ulong escapedMask = EscapeAnalysisPass.CheckAliasesEscapeMask(mod, fn, trackedMask, allCandMask, paramSummaries, closureCallSafe, localFlags, closureCapSummaries, typeFlags, funcNonEscIntr);
             batchAliasMasks.Add(aliasMask);
             batchTrackedMasks.Add(trackedMask);
 
@@ -1067,16 +1188,42 @@ public partial class EscapeAnalysisPass {
         }
 
         if (hasLoopCandidate) {
-            int stride = (nLocals + 63) >> 6;
-            ws.EnsureLivenessCapacity(nBlocks * stride, stride);
-            EscapeAnalysisPass.ComputeBlockLiveness(fn, stride, ws);
+            int nBatches = batchTrackedMasks.Count;
+            ulong[] loopBatchMasks = new ulong[nBatches];
             for (int c = 0; c < allocCands.Count; c = c + 1) {
                 int l = allocCands[c];
                 if ((localFlags[l] & (byte)8) == (byte)0 || allocBlk[l] < 0 || blkInLoop[allocBlk[l]] != 2) { continue; }
-                if (EscapeAnalysisPass.IsTrackedBitLiveAtAlloc(
-                        fn, allocBlk[l], allocInstIdx[l], stride,
-                        batchTrackedMasks[candBatch[l]], candBit[l], ws)) {
-                    localFlags[l] = (byte)((localFlags[l] & (byte)247) | (byte)2); // clear candidate, set hasExternalSource
+                loopBatchMasks[candBatch[l]] = loopBatchMasks[candBatch[l]] | candBit[l];
+            }
+            int[] liveVarMap = ws.LiveVarMap;
+            int nLiveVars = 0;
+            for (int v = 0; v < nLocals; v = v + 1) {
+                bool needed = false;
+                for (int bi = 0; bi < nBatches; bi = bi + 1) {
+                    if (loopBatchMasks[bi] != 0UL && (batchTrackedMasks[bi][v] & loopBatchMasks[bi]) != 0UL) {
+                        needed = true;
+                        break;
+                    }
+                }
+                if (needed) {
+                    liveVarMap[v] = nLiveVars;
+                    nLiveVars = nLiveVars + 1;
+                } else {
+                    liveVarMap[v] = -1;
+                }
+            }
+            if (nLiveVars > 0) {
+                int stride = (nLiveVars + 63) >> 6;
+                ws.EnsureLivenessCapacity(nBlocks * stride, stride);
+                EscapeAnalysisPass.ComputeBlockLiveness(fn, stride, liveVarMap, ws);
+                for (int c = 0; c < allocCands.Count; c = c + 1) {
+                    int l = allocCands[c];
+                    if ((localFlags[l] & (byte)8) == (byte)0 || allocBlk[l] < 0 || blkInLoop[allocBlk[l]] != 2) { continue; }
+                    if (EscapeAnalysisPass.IsTrackedBitLiveAtAlloc(
+                            fn, allocBlk[l], allocInstIdx[l], stride, liveVarMap,
+                            batchTrackedMasks[candBatch[l]], candBit[l], ws)) {
+                        localFlags[l] = (byte)((localFlags[l] & (byte)247) | (byte)2); // clear candidate, set hasExternalSource
+                    }
                 }
             }
         }
@@ -1159,7 +1306,7 @@ public partial class EscapeAnalysisPass {
         }
 
         if (allowCoPromoteRound && promotedAnyClosure && hasRemainingCand && closureCapSummaries != null) {
-            promoted = promoted + EscapeAnalysisPass.AnalyzeFunc(mod, fn, paramSummaries, closureCapSummaries, ws, closureCallSafe, false);
+            promoted = promoted + EscapeAnalysisPass.AnalyzeFunc(mod, fn, paramSummaries, closureCapSummaries, ws, closureCallSafe, false, typeFlags, funcNonEscIntr);
         }
 
         return promoted;
@@ -1168,39 +1315,80 @@ public partial class EscapeAnalysisPass {
     private static void ComputeAliasMaskClosure(MirFunc fn, ulong[] alias, EscapeWorkState ws) {
         int nLocals = fn.Locals.Count;
         int[] seenStamp = ws.SeenStamp;
-        bool changed = true;
-        int guard = 0;
-        while (changed && guard < 16) {
-            changed = false;
-            int stamp = ws.NextSeenStamp(nLocals);
-            guard = guard + 1;
-            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
-                MirBlock blk = fn.Blocks[b];
-                for (int i = 0; i < blk.Insts.Count; i = i + 1) {
-                    MirInst inst = blk.Insts[i];
-                    MirOp op = inst.Op;
-                    if ((op == MirOp.Copy || op == MirOp.Move || op == MirOp.Cast || op == MirOp.AsInst) &&
-                        inst.SrcA >= 0 && inst.SrcA < nLocals && inst.DstLocal >= 0 && inst.DstLocal < nLocals) {
-                        seenStamp[inst.SrcA] = stamp;
-                        ulong next = alias[inst.DstLocal] | alias[inst.SrcA];
-                        if (next != alias[inst.DstLocal]) {
-                            alias[inst.DstLocal] = next;
-                            if (seenStamp[inst.DstLocal] == stamp) { changed = true; }
+        int stamp = ws.NextSeenStamp(nLocals);
+        bool changed = false;
+        int edgeCount = 0;
+        int[] propSrc = ws.PropSrc;
+        int[] propDst = ws.PropDst;
+        int edgeCap = propSrc.Length;
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            List<MirInst> insts = fn.Blocks[b].Insts;
+            int ni = insts.Count;
+            for (int i = 0; i < ni; i = i + 1) {
+                MirInst inst = insts[i];
+                MirOp op = inst.Op;
+                if ((op == MirOp.Copy || op == MirOp.Move || op == MirOp.Cast || op == MirOp.AsInst) &&
+                    inst.SrcA >= 0 && inst.SrcA < nLocals && inst.DstLocal >= 0 && inst.DstLocal < nLocals) {
+                    int src = inst.SrcA;
+                    int dst = inst.DstLocal;
+                    if (src != dst) {
+                        if (edgeCount >= edgeCap) {
+                            ws.EnsurePropEdgeCapacity(edgeCount + 1);
+                            propSrc = ws.PropSrc;
+                            propDst = ws.PropDst;
+                            edgeCap = propSrc.Length;
                         }
-                    } else if (op == MirOp.Phi && inst.DstLocal >= 0 && inst.DstLocal < nLocals) {
-                        ulong acc = alias[inst.DstLocal];
-                        for (int pi = 1; pi < inst.ArgLen; pi = pi + 2) {
-                            int inLoc = fn.ArgPool[inst.ArgStart + pi];
-                            if (inLoc >= 0 && inLoc < nLocals) {
-                                seenStamp[inLoc] = stamp;
-                                acc = acc | alias[inLoc];
+                        propSrc[edgeCount] = src;
+                        propDst[edgeCount] = dst;
+                        edgeCount = edgeCount + 1;
+                    }
+                    seenStamp[src] = stamp;
+                    ulong next = alias[dst] | alias[src];
+                    if (next != alias[dst]) {
+                        alias[dst] = next;
+                        if (seenStamp[dst] == stamp) { changed = true; }
+                    }
+                } else if (op == MirOp.Phi && inst.DstLocal >= 0 && inst.DstLocal < nLocals) {
+                    int dst = inst.DstLocal;
+                    ulong acc = alias[dst];
+                    for (int pi = 1; pi < inst.ArgLen; pi = pi + 2) {
+                        int inLoc = fn.ArgPool[inst.ArgStart + pi];
+                        if (inLoc >= 0 && inLoc < nLocals) {
+                            if (inLoc != dst) {
+                                if (edgeCount >= edgeCap) {
+                                    ws.EnsurePropEdgeCapacity(edgeCount + 1);
+                                    propSrc = ws.PropSrc;
+                                    propDst = ws.PropDst;
+                                    edgeCap = propSrc.Length;
+                                }
+                                propSrc[edgeCount] = inLoc;
+                                propDst[edgeCount] = dst;
+                                edgeCount = edgeCount + 1;
                             }
-                        }
-                        if (acc != alias[inst.DstLocal]) {
-                            alias[inst.DstLocal] = acc;
-                            if (seenStamp[inst.DstLocal] == stamp) { changed = true; }
+                            seenStamp[inLoc] = stamp;
+                            acc = acc | alias[inLoc];
                         }
                     }
+                    if (acc != alias[dst]) {
+                        alias[dst] = acc;
+                        if (seenStamp[dst] == stamp) { changed = true; }
+                    }
+                }
+            }
+        }
+        int guard = 1;
+        while (changed && guard < 16) {
+            changed = false;
+            stamp = ws.NextSeenStamp(nLocals);
+            guard = guard + 1;
+            for (int e = 0; e < edgeCount; e = e + 1) {
+                int src = propSrc[e];
+                int dst = propDst[e];
+                seenStamp[src] = stamp;
+                ulong next = alias[dst] | alias[src];
+                if (next != alias[dst]) {
+                    alias[dst] = next;
+                    if (seenStamp[dst] == stamp) { changed = true; }
                 }
             }
         }
@@ -1208,14 +1396,14 @@ public partial class EscapeAnalysisPass {
 
     // Extends object alias bitmasks with interior pointers derived via FieldAddr / IndexAddr
     // so escaping a field/element address into a stack-promoted allocation is also caught.
-    private static bool IsUnaddressedValueStructLocal(MirModule mod, MirFunc fn, byte[] localFlags, int localId, int nLocals) {
-        if (localFlags == null || localId < 0 || localId >= nLocals || mod == null || mod.Types == null) { return false; }
+    private static bool IsUnaddressedValueStructLocal(MirFunc fn, byte[] localFlags, int localId, int nLocals, byte[] typeFlags) {
+        if (localFlags == null || localId < 0 || localId >= nLocals || typeFlags == null) { return false; }
         if ((localFlags[localId] & (byte)64) != (byte)0) { return false; }
         MirLocal loc = fn.Locals[localId];
-        if (loc.IsRef || loc.AsyncFrameOffset >= 0 || loc.TypeId <= 0) { return false; }
-        TypeKind k = mod.Types.GetType(loc.TypeId).Kind;
-        if (k == TypeKind.Ref || k == TypeKind.Ptr) { return false; }
-        return mod.Types.IsValueType(loc.TypeId);
+        int tid = loc.TypeId;
+        if (loc.IsRef || loc.AsyncFrameOffset >= 0 || tid <= 0 || tid >= typeFlags.Length) { return false; }
+        byte tf = typeFlags[tid];
+        return (tf & (byte)32) == (byte)0 && (tf & (byte)2) != (byte)0;
     }
 
     private static bool CanCarryManagedOrPtrRef(MirModule mod, int typeId) {
@@ -1225,74 +1413,149 @@ public partial class EscapeAnalysisPass {
         return k == TypeKind.Ref || k == TypeKind.Ptr;
     }
 
-    private static void ExtendTrackedMaskClosure(MirModule mod, MirFunc fn, ulong[] tracked, EscapeWorkState ws, byte[] localFlags, List<bool[]> closureCapSummaries) {
+    private static void ExtendTrackedMaskClosure(MirFunc fn, ulong[] tracked, EscapeWorkState ws, byte[] localFlags, bool[][] closureCapSummaries, byte[] typeFlags) {
         int nLocals = fn.Locals.Count;
+        int nTypes = typeFlags != null ? typeFlags.Length : 0;
         int[] seenStamp = ws.SeenStamp;
-        bool changed = true;
-        int guard = 0;
-        while (changed && guard < 16) {
-            changed = false;
-            int stamp = ws.NextSeenStamp(nLocals);
-            guard = guard + 1;
-            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
-                MirBlock blk = fn.Blocks[b];
-                for (int i = 0; i < blk.Insts.Count; i = i + 1) {
-                    MirInst inst = blk.Insts[i];
-                    MirOp op = inst.Op;
-                    if ((op == MirOp.Copy || op == MirOp.Move || op == MirOp.Cast ||
-                         op == MirOp.AsInst || op == MirOp.FieldAddr || op == MirOp.IndexAddr ||
-                         (op == MirOp.GetField && inst.SrcA >= 0 && inst.SrcA < nLocals &&
-                          inst.DstLocal >= 0 && inst.DstLocal < nLocals && mod != null && mod.Types != null &&
-                          mod.Types.IsValueType(fn.Locals[inst.SrcA].TypeId) &&
-                          EscapeAnalysisPass.CanCarryManagedOrPtrRef(mod, fn.Locals[inst.DstLocal].TypeId))) &&
-                        inst.SrcA >= 0 && inst.SrcA < nLocals && inst.DstLocal >= 0 && inst.DstLocal < nLocals) {
-                        seenStamp[inst.SrcA] = stamp;
-                        ulong next = tracked[inst.DstLocal] | tracked[inst.SrcA];
-                        if (next != tracked[inst.DstLocal]) {
-                            tracked[inst.DstLocal] = next;
-                            if (seenStamp[inst.DstLocal] == stamp) { changed = true; }
-                        }
-                    } else if (op == MirOp.SetField && inst.SrcB >= 0 && inst.SrcB < nLocals &&
-                               EscapeAnalysisPass.IsUnaddressedValueStructLocal(mod, fn, localFlags, inst.SrcA, nLocals)) {
-                        seenStamp[inst.SrcB] = stamp;
-                        ulong next = tracked[inst.SrcA] | tracked[inst.SrcB];
-                        if (next != tracked[inst.SrcA]) {
-                            tracked[inst.SrcA] = next;
-                            if (seenStamp[inst.SrcA] == stamp) { changed = true; }
-                        }
-                    } else if (op == MirOp.MakeClosure && closureCapSummaries != null &&
-                               inst.DstLocal >= 0 && inst.DstLocal < nLocals && fn.Locals[inst.DstLocal].StackPromoted &&
-                               inst.FieldIdx >= 0 && inst.FieldIdx < closureCapSummaries.Count) {
-                        bool[] capEsc = closureCapSummaries[inst.FieldIdx];
-                        if (capEsc != null) {
-                            ulong acc = tracked[inst.DstLocal];
-                            for (int a = 0; a < inst.ArgLen && a < capEsc.Length; a = a + 1) {
-                                if (capEsc[a]) { continue; }
-                                int al = fn.ArgPool[inst.ArgStart + a];
-                                if (al >= 0 && al < nLocals) {
-                                    seenStamp[al] = stamp;
-                                    acc = acc | tracked[al];
-                                }
-                            }
-                            if (acc != tracked[inst.DstLocal]) {
-                                tracked[inst.DstLocal] = acc;
-                                if (seenStamp[inst.DstLocal] == stamp) { changed = true; }
-                            }
-                        }
-                    } else if (op == MirOp.Phi && inst.DstLocal >= 0 && inst.DstLocal < nLocals) {
-                        ulong acc = tracked[inst.DstLocal];
-                        for (int pi = 1; pi < inst.ArgLen; pi = pi + 2) {
-                            int inLoc = fn.ArgPool[inst.ArgStart + pi];
-                            if (inLoc >= 0 && inLoc < nLocals) {
-                                seenStamp[inLoc] = stamp;
-                                acc = acc | tracked[inLoc];
-                            }
-                        }
-                        if (acc != tracked[inst.DstLocal]) {
-                            tracked[inst.DstLocal] = acc;
-                            if (seenStamp[inst.DstLocal] == stamp) { changed = true; }
+        int stamp = ws.NextSeenStamp(nLocals);
+        bool changed = false;
+        int edgeCount = 0;
+        int[] propSrc = ws.PropSrc;
+        int[] propDst = ws.PropDst;
+        int edgeCap = propSrc.Length;
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            List<MirInst> insts = fn.Blocks[b].Insts;
+            int ni = insts.Count;
+            for (int i = 0; i < ni; i = i + 1) {
+                MirInst inst = insts[i];
+                MirOp op = inst.Op;
+                bool isPropEdge = false;
+                if (inst.SrcA >= 0 && inst.SrcA < nLocals && inst.DstLocal >= 0 && inst.DstLocal < nLocals) {
+                    if (op == MirOp.Copy || op == MirOp.Move || op == MirOp.Cast ||
+                        op == MirOp.AsInst || op == MirOp.FieldAddr || op == MirOp.IndexAddr) {
+                        isPropEdge = true;
+                    } else if (op == MirOp.GetField && nTypes > 0) {
+                        int srcTid = fn.Locals[inst.SrcA].TypeId;
+                        int dstTid = fn.Locals[inst.DstLocal].TypeId;
+                        if (srcTid > 0 && srcTid < nTypes && (typeFlags[srcTid] & (byte)2) != (byte)0 &&
+                            dstTid > 0 && dstTid < nTypes && (typeFlags[dstTid] & (byte)4) != (byte)0) {
+                            isPropEdge = true;
                         }
                     }
+                }
+                if (isPropEdge) {
+                    int src = inst.SrcA;
+                    int dst = inst.DstLocal;
+                    if (src != dst) {
+                        if (edgeCount >= edgeCap) {
+                            ws.EnsurePropEdgeCapacity(edgeCount + 1);
+                            propSrc = ws.PropSrc;
+                            propDst = ws.PropDst;
+                            edgeCap = propSrc.Length;
+                        }
+                        propSrc[edgeCount] = src;
+                        propDst[edgeCount] = dst;
+                        edgeCount = edgeCount + 1;
+                    }
+                    seenStamp[src] = stamp;
+                    ulong next = tracked[dst] | tracked[src];
+                    if (next != tracked[dst]) {
+                        tracked[dst] = next;
+                        if (seenStamp[dst] == stamp) { changed = true; }
+                    }
+                } else if (op == MirOp.SetField && localFlags != null && inst.SrcB >= 0 && inst.SrcB < nLocals &&
+                           EscapeAnalysisPass.IsUnaddressedValueStructLocal(fn, localFlags, inst.SrcA, nLocals, typeFlags)) {
+                    int src = inst.SrcB;
+                    int dst = inst.SrcA;
+                    if (src != dst) {
+                        if (edgeCount >= edgeCap) {
+                            ws.EnsurePropEdgeCapacity(edgeCount + 1);
+                            propSrc = ws.PropSrc;
+                            propDst = ws.PropDst;
+                            edgeCap = propSrc.Length;
+                        }
+                        propSrc[edgeCount] = src;
+                        propDst[edgeCount] = dst;
+                        edgeCount = edgeCount + 1;
+                    }
+                    seenStamp[src] = stamp;
+                    ulong next = tracked[dst] | tracked[src];
+                    if (next != tracked[dst]) {
+                        tracked[dst] = next;
+                        if (seenStamp[dst] == stamp) { changed = true; }
+                    }
+                } else if (op == MirOp.MakeClosure && closureCapSummaries != null &&
+                           inst.DstLocal >= 0 && inst.DstLocal < nLocals && fn.Locals[inst.DstLocal].StackPromoted &&
+                           inst.FieldIdx >= 0 && inst.FieldIdx < closureCapSummaries.Length) {
+                    bool[] capEsc = closureCapSummaries[inst.FieldIdx];
+                    if (capEsc != null) {
+                        int dst = inst.DstLocal;
+                        ulong acc = tracked[dst];
+                        for (int a = 0; a < inst.ArgLen && a < capEsc.Length; a = a + 1) {
+                            if (capEsc[a]) { continue; }
+                            int al = fn.ArgPool[inst.ArgStart + a];
+                            if (al >= 0 && al < nLocals) {
+                                if (al != dst) {
+                                    if (edgeCount >= edgeCap) {
+                                        ws.EnsurePropEdgeCapacity(edgeCount + 1);
+                                        propSrc = ws.PropSrc;
+                                        propDst = ws.PropDst;
+                                        edgeCap = propSrc.Length;
+                                    }
+                                    propSrc[edgeCount] = al;
+                                    propDst[edgeCount] = dst;
+                                    edgeCount = edgeCount + 1;
+                                }
+                                seenStamp[al] = stamp;
+                                acc = acc | tracked[al];
+                            }
+                        }
+                        if (acc != tracked[dst]) {
+                            tracked[dst] = acc;
+                            if (seenStamp[dst] == stamp) { changed = true; }
+                        }
+                    }
+                } else if (op == MirOp.Phi && inst.DstLocal >= 0 && inst.DstLocal < nLocals) {
+                    int dst = inst.DstLocal;
+                    ulong acc = tracked[dst];
+                    for (int pi = 1; pi < inst.ArgLen; pi = pi + 2) {
+                        int inLoc = fn.ArgPool[inst.ArgStart + pi];
+                        if (inLoc >= 0 && inLoc < nLocals) {
+                            if (inLoc != dst) {
+                                if (edgeCount >= edgeCap) {
+                                    ws.EnsurePropEdgeCapacity(edgeCount + 1);
+                                    propSrc = ws.PropSrc;
+                                    propDst = ws.PropDst;
+                                    edgeCap = propSrc.Length;
+                                }
+                                propSrc[edgeCount] = inLoc;
+                                propDst[edgeCount] = dst;
+                                edgeCount = edgeCount + 1;
+                            }
+                            seenStamp[inLoc] = stamp;
+                            acc = acc | tracked[inLoc];
+                        }
+                    }
+                    if (acc != tracked[dst]) {
+                        tracked[dst] = acc;
+                        if (seenStamp[dst] == stamp) { changed = true; }
+                    }
+                }
+            }
+        }
+        int guard = 1;
+        while (changed && guard < 16) {
+            changed = false;
+            stamp = ws.NextSeenStamp(nLocals);
+            guard = guard + 1;
+            for (int e = 0; e < edgeCount; e = e + 1) {
+                int src = propSrc[e];
+                int dst = propDst[e];
+                seenStamp[src] = stamp;
+                ulong next = tracked[dst] | tracked[src];
+                if (next != tracked[dst]) {
+                    tracked[dst] = next;
+                    if (seenStamp[dst] == stamp) { changed = true; }
                 }
             }
         }
@@ -1370,21 +1633,28 @@ public partial class EscapeAnalysisPass {
         }
     }
 
-    private static void SetBit(ulong[] bits, int rowOffset, int localId, int nLocals) {
+    private static void SetBit(ulong[] bits, int rowOffset, int localId, int nLocals, int[] liveVarMap) {
         if (localId >= 0 && localId < nLocals) {
-            bits[rowOffset + (localId >> 6)] = bits[rowOffset + (localId >> 6)] | (1UL << (localId & 63));
+            int mapped = liveVarMap[localId];
+            if (mapped >= 0) {
+                bits[rowOffset + (mapped >> 6)] = bits[rowOffset + (mapped >> 6)] | (1UL << (mapped & 63));
+            }
         }
     }
 
-    private static void ClearBit(ulong[] bits, int rowOffset, int localId, int nLocals) {
+    private static void ClearBit(ulong[] bits, int rowOffset, int localId, int nLocals, int[] liveVarMap) {
         if (localId >= 0 && localId < nLocals) {
-            bits[rowOffset + (localId >> 6)] = bits[rowOffset + (localId >> 6)] & (~(1UL << (localId & 63)));
+            int mapped = liveVarMap[localId];
+            if (mapped >= 0) {
+                bits[rowOffset + (mapped >> 6)] = bits[rowOffset + (mapped >> 6)] & (~(1UL << (mapped & 63)));
+            }
         }
     }
 
-    // 64-bit bitvector liveness dataflow: precomputes per-block `instGen`, `instKill`, and `termGen`
-    // once so each fixpoint iteration executes `stride` word bitwise operations per basic block.
-    private static void ComputeBlockLiveness(MirFunc fn, int stride, EscapeWorkState ws) {
+    // 64-bit bitvector liveness dataflow restricted to compact tracked-variable indices:
+    // precomputes per-block `instGen`, `instKill`, and `termGen` once so each fixpoint
+    // iteration executes `stride` (typically 1) word bitwise operations per basic block.
+    private static void ComputeBlockLiveness(MirFunc fn, int stride, int[] liveVarMap, EscapeWorkState ws) {
         int nBlocks = fn.Blocks.Count;
         int nLocals = fn.Locals.Count;
         if (nBlocks == 0 || nLocals == 0 || stride == 0) { return; }
@@ -1400,19 +1670,19 @@ public partial class EscapeAnalysisPass {
             int row = b * stride;
             MirTerm t = blk.Term;
             if ((t.Kind == MirTermKind.Branch || t.Kind == MirTermKind.Switch) && t.CondLocal >= 0) {
-                EscapeAnalysisPass.SetBit(termGen, row, t.CondLocal, nLocals);
+                EscapeAnalysisPass.SetBit(termGen, row, t.CondLocal, nLocals, liveVarMap);
             }
             if ((t.Kind == MirTermKind.Return || t.Kind == MirTermKind.Throw) && t.RetLocal >= 0) {
-                EscapeAnalysisPass.SetBit(termGen, row, t.RetLocal, nLocals);
+                EscapeAnalysisPass.SetBit(termGen, row, t.RetLocal, nLocals, liveVarMap);
             }
             if (t.Kind == MirTermKind.Invoke) {
                 for (int a = 0; a < t.ArgLen; a = a + 1) {
-                    EscapeAnalysisPass.SetBit(termGen, row, fn.ArgPool[t.ArgStart + a], nLocals);
+                    EscapeAnalysisPass.SetBit(termGen, row, fn.ArgPool[t.ArgStart + a], nLocals, liveVarMap);
                 }
             }
 
             for (int i = blk.Insts.Count - 1; i >= 0; i = i - 1) {
-                EscapeAnalysisPass.AccumulateInstGenKillBackward(fn, blk.Insts[i], row, nLocals, instGen, instKill);
+                EscapeAnalysisPass.AccumulateInstGenKillBackward(fn, blk.Insts[i], row, nLocals, liveVarMap, instGen, instKill);
             }
         }
 
@@ -1439,7 +1709,7 @@ public partial class EscapeAnalysisPass {
                         break;
                     case MirTermKind.Invoke:
                         EscapeAnalysisPass.OrBlockLiveInBits(t.TargetA, nBlocks, stride, liveIn, work);
-                        EscapeAnalysisPass.ClearBit(work, 0, t.RetLocal, nLocals);
+                        EscapeAnalysisPass.ClearBit(work, 0, t.RetLocal, nLocals, liveVarMap);
                         EscapeAnalysisPass.OrBlockLiveInBits(t.TargetB, nBlocks, stride, liveIn, work);
                         break;
                     case MirTermKind.Switch:
@@ -1480,36 +1750,37 @@ public partial class EscapeAnalysisPass {
         MirInst inst,
         int row,
         int nLocals,
+        int[] liveVarMap,
         ulong[] gen,
         ulong[] kill
     ) {
         if (inst.DstLocal >= 0 && inst.DstLocal < nLocals) {
-            EscapeAnalysisPass.ClearBit(gen, row, inst.DstLocal, nLocals);
-            EscapeAnalysisPass.SetBit(kill, row, inst.DstLocal, nLocals);
+            EscapeAnalysisPass.ClearBit(gen, row, inst.DstLocal, nLocals, liveVarMap);
+            EscapeAnalysisPass.SetBit(kill, row, inst.DstLocal, nLocals, liveVarMap);
         }
-        EscapeAnalysisPass.MarkInstUsesBits(fn, inst, row, nLocals, gen);
+        EscapeAnalysisPass.MarkInstUsesBits(fn, inst, row, nLocals, liveVarMap, gen);
     }
 
-    private static void StepInstLivenessBitsBackward(MirFunc fn, MirInst inst, int nLocals, ulong[] live) {
+    private static void StepInstLivenessBitsBackward(MirFunc fn, MirInst inst, int nLocals, int[] liveVarMap, ulong[] live) {
         if (inst.DstLocal >= 0 && inst.DstLocal < nLocals) {
-            EscapeAnalysisPass.ClearBit(live, 0, inst.DstLocal, nLocals);
+            EscapeAnalysisPass.ClearBit(live, 0, inst.DstLocal, nLocals, liveVarMap);
         }
-        EscapeAnalysisPass.MarkInstUsesBits(fn, inst, 0, nLocals, live);
+        EscapeAnalysisPass.MarkInstUsesBits(fn, inst, 0, nLocals, liveVarMap, live);
     }
 
-    private static void MarkInstUsesBits(MirFunc fn, MirInst inst, int row, int nLocals, ulong[] bits) {
+    private static void MarkInstUsesBits(MirFunc fn, MirInst inst, int row, int nLocals, int[] liveVarMap, ulong[] bits) {
         if (inst.EhCleanup > 0 && fn.EhCleanups != null && inst.EhCleanup <= fn.EhCleanups.Count) {
             int[] ehItems = fn.EhCleanups[inst.EhCleanup - 1];
             for (int e = 0; e < ehItems.Length; e = e + 1) {
-                EscapeAnalysisPass.SetBit(bits, row, ehItems[e], nLocals);
+                EscapeAnalysisPass.SetBit(bits, row, ehItems[e], nLocals, liveVarMap);
             }
         }
-        EscapeAnalysisPass.SetBit(bits, row, inst.SrcA, nLocals);
-        EscapeAnalysisPass.SetBit(bits, row, inst.SrcB, nLocals);
-        EscapeAnalysisPass.SetBit(bits, row, inst.SrcC, nLocals);
+        EscapeAnalysisPass.SetBit(bits, row, inst.SrcA, nLocals, liveVarMap);
+        EscapeAnalysisPass.SetBit(bits, row, inst.SrcB, nLocals, liveVarMap);
+        EscapeAnalysisPass.SetBit(bits, row, inst.SrcC, nLocals, liveVarMap);
         if (inst.Op == MirOp.Phi) {
             for (int a = 1; a < inst.ArgLen; a = a + 2) {
-                EscapeAnalysisPass.SetBit(bits, row, fn.ArgPool[inst.ArgStart + a], nLocals);
+                EscapeAnalysisPass.SetBit(bits, row, fn.ArgPool[inst.ArgStart + a], nLocals, liveVarMap);
             }
         } else if (inst.ArgLen > 0 &&
             (inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect ||
@@ -1517,7 +1788,7 @@ public partial class EscapeAnalysisPass {
              inst.Op == MirOp.GetElem || inst.Op == MirOp.SetElem || inst.Op == MirOp.IndexAddr ||
              inst.Op == MirOp.StrConcat)) {
             for (int a = 0; a < inst.ArgLen; a = a + 1) {
-                EscapeAnalysisPass.SetBit(bits, row, fn.ArgPool[inst.ArgStart + a], nLocals);
+                EscapeAnalysisPass.SetBit(bits, row, fn.ArgPool[inst.ArgStart + a], nLocals, liveVarMap);
             }
         }
     }
@@ -1527,6 +1798,7 @@ public partial class EscapeAnalysisPass {
         int allocBlk,
         int allocInstIdx,
         int stride,
+        int[] liveVarMap,
         ulong[] batchTrackedMask,
         ulong candBit,
         EscapeWorkState ws
@@ -1539,7 +1811,10 @@ public partial class EscapeAnalysisPass {
         for (int w = 0; w < stride; w = w + 1) { trackedBits[w] = 0UL; }
         for (int v = 0; v < nLocals; v = v + 1) {
             if ((batchTrackedMask[v] & candBit) != 0UL) {
-                trackedBits[v >> 6] = trackedBits[v >> 6] | (1UL << (v & 63));
+                int mapped = liveVarMap[v];
+                if (mapped >= 0) {
+                    trackedBits[mapped >> 6] = trackedBits[mapped >> 6] | (1UL << (mapped & 63));
+                }
             }
         }
         for (int w = 0; w < stride; w = w + 1) {
@@ -1552,7 +1827,7 @@ public partial class EscapeAnalysisPass {
         }
         MirBlock blk = fn.Blocks[allocBlk];
         for (int i = blk.Insts.Count - 1; i >= allocInstIdx; i = i - 1) {
-            EscapeAnalysisPass.StepInstLivenessBitsBackward(fn, blk.Insts[i], nLocals, live);
+            EscapeAnalysisPass.StepInstLivenessBitsBackward(fn, blk.Insts[i], nLocals, liveVarMap, live);
         }
         for (int w = 0; w < stride; w = w + 1) {
             if ((trackedBits[w] & live[w]) != 0UL) { return true; }
@@ -1560,21 +1835,14 @@ public partial class EscapeAnalysisPass {
         return false;
     }
 
-    private static bool IsOpaqueIntegerType(MirModule mod, int typeId) {
-        if (mod == null || mod.Types == null || typeId <= 0 || typeId >= mod.Types.TypeCount()) { return false; }
-        TypeKind k = mod.Types.GetType(typeId).Kind;
-        return k == TypeKind.I8 || k == TypeKind.U8 || k == TypeKind.I16 || k == TypeKind.U16 ||
-               k == TypeKind.I32 || k == TypeKind.U32 || k == TypeKind.I64 || k == TypeKind.U64 ||
-               k == TypeKind.NInt || k == TypeKind.NUInt || k == TypeKind.Char;
-    }
-
-    private static ulong InstLocallyEscapesMask(MirModule mod, MirFunc fn, MirInst inst, ulong[] alias, int nLocals, bool closureCallSafe, byte[] localFlags, List<bool[]> closureCapSummaries) {
+    private static ulong InstLocallyEscapesMask(MirFunc fn, MirInst inst, ulong[] alias, int nLocals, bool closureCallSafe, byte[] localFlags, bool[][] closureCapSummaries, byte[] typeFlags) {
         ulong mask = 0UL;
         MirOp op = inst.Op;
         // Storing an alias or interior pointer into a heap field, array element, or pointer escapes it.
         if (op == MirOp.SetField && inst.SrcB >= 0 && inst.SrcB < nLocals) {
-            if (!EscapeAnalysisPass.IsUnaddressedValueStructLocal(mod, fn, localFlags, inst.SrcA, nLocals)) {
-                mask = mask | alias[inst.SrcB];
+            ulong sbMask = alias[inst.SrcB];
+            if (sbMask != 0UL && (localFlags == null || !EscapeAnalysisPass.IsUnaddressedValueStructLocal(fn, localFlags, inst.SrcA, nLocals, typeFlags))) {
+                mask = mask | sbMask;
             }
         } else if (op == MirOp.SetElem && inst.SrcC >= 0 && inst.SrcC < nLocals) {
             mask = mask | alias[inst.SrcC];
@@ -1590,7 +1858,8 @@ public partial class EscapeAnalysisPass {
             if (inst.SrcA >= 0 && inst.SrcA < nLocals) { mask = mask | alias[inst.SrcA]; }
             if (inst.SrcB >= 0 && inst.SrcB < nLocals) { mask = mask | alias[inst.SrcB]; }
         } else if (op == MirOp.Cast && inst.SrcA >= 0 && inst.SrcA < nLocals &&
-                   alias[inst.SrcA] != 0UL && EscapeAnalysisPass.IsOpaqueIntegerType(mod, inst.TypeId)) {
+                   alias[inst.SrcA] != 0UL && typeFlags != null && inst.TypeId > 0 &&
+                   inst.TypeId < typeFlags.Length && (typeFlags[inst.TypeId] & (byte)8) != (byte)0) {
             mask = mask | alias[inst.SrcA];
         } else if (op == MirOp.WeakRetain && inst.SrcA >= 0 && inst.SrcA < nLocals) {
             // Creating a weak handle registers the object address in the global weak table.
@@ -1613,7 +1882,7 @@ public partial class EscapeAnalysisPass {
             bool[] capEsc = null;
             if (closureCapSummaries != null && inst.DstLocal >= 0 && inst.DstLocal < nLocals &&
                 fn.Locals[inst.DstLocal].StackPromoted &&
-                inst.FieldIdx >= 0 && inst.FieldIdx < closureCapSummaries.Count) {
+                inst.FieldIdx >= 0 && inst.FieldIdx < closureCapSummaries.Length) {
                 capEsc = closureCapSummaries[inst.FieldIdx];
             }
             for (int a = 0; a < inst.ArgLen; a = a + 1) {
@@ -1636,10 +1905,12 @@ public partial class EscapeAnalysisPass {
         MirFunc fn,
         ulong[] alias,
         ulong allCandMask,
-        List<bool[]> paramSummaries,
+        bool[][] paramSummaries,
         bool closureCallSafe,
         byte[] localFlags,
-        List<bool[]> closureCapSummaries
+        bool[][] closureCapSummaries,
+        byte[] typeFlags,
+        byte[] funcNonEscIntr
     ) {
         int nLocals = fn.Locals.Count;
         ulong escaped = 0UL;
@@ -1655,12 +1926,12 @@ public partial class EscapeAnalysisPass {
             MirBlock blk = fn.Blocks[b];
             for (int i = 0; i < blk.Insts.Count; i = i + 1) {
                 MirInst inst = blk.Insts[i];
-                escaped = escaped | EscapeAnalysisPass.InstLocallyEscapesMask(mod, fn, inst, alias, nLocals, closureCallSafe, localFlags, closureCapSummaries);
+                escaped = escaped | EscapeAnalysisPass.InstLocallyEscapesMask(fn, inst, alias, nLocals, closureCallSafe, localFlags, closureCapSummaries, typeFlags);
                 if (escaped == allCandMask) { return escaped; }
                 if (inst.Op == MirOp.Call) {
                     bool directFid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0;
                     escaped = escaped | EscapeAnalysisPass.CallEscapesAliasMask(
-                        mod, fn, inst.SymId, directFid, inst.ArgStart, inst.ArgLen, alias, escaped, paramSummaries
+                        mod, fn, inst.SymId, directFid, inst.ArgStart, inst.ArgLen, alias, escaped, paramSummaries, funcNonEscIntr
                     );
                     if (escaped == allCandMask) { return escaped; }
                 }
@@ -1679,7 +1950,7 @@ public partial class EscapeAnalysisPass {
                 } else {
                     bool directFid = (t.Flags & MirInstFlags.DirectFuncId()) != 0;
                     escaped = escaped | EscapeAnalysisPass.CallEscapesAliasMask(
-                        mod, fn, t.CallSymId, directFid, t.ArgStart, t.ArgLen, alias, escaped, paramSummaries
+                        mod, fn, t.CallSymId, directFid, t.ArgStart, t.ArgLen, alias, escaped, paramSummaries, funcNonEscIntr
                     );
                 }
             }
@@ -1698,7 +1969,8 @@ public partial class EscapeAnalysisPass {
         int argLen,
         ulong[] alias,
         ulong alreadyEscaped,
-        List<bool[]> paramSummaries
+        bool[][] paramSummaries,
+        byte[] funcNonEscIntr
     ) {
         if (argLen <= 0) { return 0UL; }
         int nLocals = fn.Locals.Count;
@@ -1710,16 +1982,24 @@ public partial class EscapeAnalysisPass {
             }
         }
         if (anyArg == 0UL) { return 0UL; }
-        IntrinsicKind intrKind = EscapeAnalysisPass.ResolveCallIntrinsicKind(mod, callSymId, isDirectFuncId);
 
         int calleeFid = isDirectFuncId ? callSymId : (mod != null ? mod.LookupFuncBySym(callSymId) : -1);
-        bool[] calleeSummary = (calleeFid >= 0 && paramSummaries != null && calleeFid < paramSummaries.Count)
+        byte intrTag = (calleeFid >= 0 && calleeFid < funcNonEscIntr.Length) ? funcNonEscIntr[calleeFid] : (byte)0;
+        if (intrTag == (byte)1) { return 0UL; }
+        IntrinsicKind fallbackIntr = (calleeFid < 0 && !isDirectFuncId)
+            ? EscapeAnalysisPass.ResolveCallIntrinsicKind(mod, callSymId, false)
+            : IntrinsicKind.None;
+
+        bool[] calleeSummary = (calleeFid >= 0 && paramSummaries != null && calleeFid < paramSummaries.Length)
             ? paramSummaries[calleeFid]
             : null;
 
         ulong newlyEscaped = 0UL;
         for (int a = 0; a < argLen; a = a + 1) {
-            if (EscapeAnalysisPass.IsNonEscapingIntrinsicArg(intrKind, a)) { continue; }
+            if ((intrTag == (byte)2 && a == 0) ||
+                (fallbackIntr != IntrinsicKind.None && EscapeAnalysisPass.IsNonEscapingIntrinsicArg(fallbackIntr, a))) {
+                continue;
+            }
             int al = fn.ArgPool[argStart + a];
             if (al < 0 || al >= nLocals) { continue; }
             ulong m = alias[al] & (~alreadyEscaped);
