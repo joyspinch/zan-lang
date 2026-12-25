@@ -285,6 +285,19 @@ internal class DomGvnState {
     }
 }
 
+internal class ConstFoldContext {
+    public bool[] TypeIsRef;
+    public bool[] TypeIsScalarGvn;
+    public bool[] TypeIsCommIntOrBool;
+    public bool[] TypeIs1DArray;
+    public bool[] TypeIsString;
+    public bool[] TypeIsFloat;
+    public ulong[] FnRefParamMask;
+    public ulong[] SymRefParamMask;
+    public DomGvnState Ws;
+    public bool CanGvn;
+}
+
 // Pass 2: Constant propagation/folding, algebraic simplification, constant-branch folding,
 // unreachable-block pruning, dominator-tree GVN/CSE + scalar SSA copy propagation, and dead-code elimination.
 public partial class ConstFoldAndDcePass {
@@ -296,9 +309,12 @@ public partial class ConstFoldAndDcePass {
     }
 
     public static MirOptStats Run(MirModule mod, bool enableGvn) {
-        MirOptStats stats = MirOptStats.Zero();
-        if (mod == null || mod.Funcs == null) { return stats; }
+        if (mod == null || mod.Funcs == null) { return MirOptStats.Zero(); }
+        ConstFoldContext ctx = ConstFoldAndDcePass.CreateContext(mod, enableGvn);
+        return ConstFoldAndDcePass.RunWithContext(mod, enableGvn, ctx, null);
+    }
 
+    internal static ConstFoldContext CreateContext(MirModule mod, bool enableGvn) {
         int typeCap = mod.Types != null ? mod.Types.TypeCount() : 0;
         bool[] typeIsRef = new bool[typeCap];
         bool[] typeIsScalarGvn = enableGvn ? new bool[typeCap] : null;
@@ -365,7 +381,33 @@ public partial class ConstFoldAndDcePass {
             ws.BoolTypeId = mod.Types.TypeBool;
         }
 
+        ConstFoldContext ctx = new ConstFoldContext();
+        ctx.TypeIsRef = typeIsRef;
+        ctx.TypeIsScalarGvn = typeIsScalarGvn;
+        ctx.TypeIsCommIntOrBool = typeIsCommIntOrBool;
+        ctx.TypeIs1DArray = typeIs1DArray;
+        ctx.TypeIsString = typeIsString;
+        ctx.TypeIsFloat = typeIsFloat;
+        ctx.FnRefParamMask = fnRefParamMask;
+        ctx.SymRefParamMask = symRefParamMask;
+        ctx.Ws = ws;
+        ctx.CanGvn = canGvn;
+        return ctx;
+    }
+
+    internal static MirOptStats RunWithContext(
+        MirModule mod,
+        bool enableGvn,
+        ConstFoldContext ctx,
+        bool[] onlyFuncs
+    ) {
+        MirOptStats stats = MirOptStats.Zero();
+        if (mod == null || mod.Funcs == null || ctx == null) { return stats; }
+
+        bool runGvn = enableGvn && ctx.CanGvn;
+        int nFuncs = mod.Funcs.Count;
         for (int i = 0; i < nFuncs; i = i + 1) {
+            if (onlyFuncs != null && (i >= onlyFuncs.Length || !onlyFuncs[i])) { continue; }
             MirFunc fn = mod.Funcs[i];
             if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
             bool cfgChanged = false;
@@ -373,18 +415,18 @@ public partial class ConstFoldAndDcePass {
             int copyCount = 0;
             bool hasPhi = false;
             stats.ConstsFolded = stats.ConstsFolded + ConstFoldAndDcePass.FoldFunc(
-                mod, fn, typeIsRef, typeIsFloat, fnRefParamMask, symRefParamMask, ws, canGvn,
+                mod, fn, ctx.TypeIsRef, ctx.TypeIsFloat, ctx.FnRefParamMask, ctx.SymRefParamMask, ctx.Ws, runGvn,
                 out cfgChanged, out pureExprCount, out copyCount, out hasPhi);
-            int pruned = ConstFoldAndDcePass.PruneUnreachableBlocks(fn, cfgChanged, ws);
+            int pruned = ConstFoldAndDcePass.PruneUnreachableBlocks(fn, cfgChanged, ctx.Ws);
             stats.BlocksPruned = stats.BlocksPruned + pruned;
             int threaded = 0;
             if (hasPhi && fn.Blocks.Count > 1) {
                 bool threadCfg = false;
                 threaded = ConstFoldAndDcePass.ThreadBooleanPhisAndMergeGotos(
-                    fn, mod.Types, ws, ref threadCfg, ref copyCount, ref hasPhi);
+                    fn, mod.Types, ctx.Ws, ref threadCfg, ref copyCount, ref hasPhi);
                 stats.ConstsFolded = stats.ConstsFolded + threaded;
                 if (threadCfg) {
-                    int pruned2 = ConstFoldAndDcePass.PruneUnreachableBlocks(fn, true, ws);
+                    int pruned2 = ConstFoldAndDcePass.PruneUnreachableBlocks(fn, true, ctx.Ws);
                     pruned = pruned + pruned2;
                     stats.BlocksPruned = stats.BlocksPruned + pruned2;
                 }
@@ -392,11 +434,13 @@ public partial class ConstFoldAndDcePass {
             if ((pruned > 0 || threaded > 0) && hasPhi) {
                 copyCount = copyCount + 1;
             }
-            if (canGvn && fn.Locals.Count > 1 && (pureExprCount >= 2 || copyCount > 0)) {
-                stats.ConstsFolded = stats.ConstsFolded + ConstFoldAndDcePass.EliminateRedundantDominatedValues(
-                    fn, pruned > 0 || threaded > 0, ws.DefCount, ws.AddrTaken, pureExprCount, hasPhi, typeIsScalarGvn, ws);
+            int gvnElim = 0;
+            if (runGvn && fn.Locals.Count > 1 && (pureExprCount >= 2 || copyCount > 0)) {
+                gvnElim = ConstFoldAndDcePass.EliminateRedundantDominatedValues(
+                    fn, pruned > 0 || threaded > 0, ctx.Ws.DefCount, ctx.Ws.AddrTaken, pureExprCount, hasPhi, ctx.TypeIsScalarGvn, ctx.Ws);
+                stats.ConstsFolded = stats.ConstsFolded + gvnElim;
             }
-            stats.DeadInstsRemoved = stats.DeadInstsRemoved + ConstFoldAndDcePass.EliminateDeadInsts(fn, mod.Types, typeIsFloat, ws);
+            stats.DeadInstsRemoved = stats.DeadInstsRemoved + ConstFoldAndDcePass.EliminateDeadInsts(fn, mod.Types, ctx.TypeIsFloat, ctx.Ws);
         }
         return stats;
     }

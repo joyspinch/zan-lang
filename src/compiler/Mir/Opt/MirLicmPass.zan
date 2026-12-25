@@ -177,6 +177,10 @@ public class MirLicmPass {
     private const byte TfString = 64;
 
     public static MirOptStats Run(MirModule mod) {
+        return MirLicmPass.Run(mod, null);
+    }
+
+    internal static MirOptStats Run(MirModule mod, bool[] modifiedFuncs) {
         MirOptStats stats = MirOptStats.Zero();
         if (mod == null || mod.Funcs == null) {
             return stats;
@@ -233,37 +237,41 @@ public class MirLicmPass {
             if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count <= 1 || fn.Locals.Count == 0) {
                 continue;
             }
-            MirLicmPass.OptimizeFunc(mod, fn, typeFlags, typeIsRef, fnRefParamMask, symRefParamMask, ws);
+            if (MirLicmPass.OptimizeFunc(mod, fn, typeFlags, typeIsRef, fnRefParamMask, symRefParamMask, ws) &&
+                modifiedFuncs != null && f < modifiedFuncs.Length) {
+                modifiedFuncs[f] = true;
+            }
         }
         return stats;
     }
 
-    private static void OptimizeFunc(
+    private static bool OptimizeFunc(
         MirModule mod, MirFunc fn, byte[] typeFlags, bool[] typeIsRef,
         ulong[] fnRefParamMask, ulong[] symRefParamMask, LicmWorkState ws
     ) {
         int nBlocks = fn.Blocks.Count;
-        if (nBlocks > 4096) { return; }
+        if (nBlocks > 4096) { return false; }
 
         // Zero-allocation fast exit when every CFG edge moves strictly forward (`target > b`),
         // guaranteeing a topological DAG with zero cycles.
-        if (!MirLicmPass.HasAnyNonForwardEdge(fn, nBlocks)) { return; }
+        if (!MirLicmPass.HasAnyNonForwardEdge(fn, nBlocks)) { return false; }
 
         ws.EnsureBlockCapacity(nBlocks);
         bool hasCycle = false;
         int poCount = MirLicmPass.ComputeReachabilityCycleAndPostOrder(fn, nBlocks, ws, out hasCycle);
-        if (!hasCycle) { return; }
+        if (!hasCycle) { return false; }
 
         MirLicmPass.BuildFlatPreds(fn, nBlocks, ws);
         MirLicmPass.ComputeFlatIdom(nBlocks, poCount, ws);
 
         List<MirNaturalLoop> loops = MirLicmPass.DiscoverNaturalLoops(fn, nBlocks, ws);
-        if (loops.Count == 0) { return; }
+        if (loops.Count == 0) { return false; }
 
         int nLocals = fn.Locals.Count;
         ws.EnsureLocalCapacity(nLocals);
         MirLicmPass.ScanLocalDefsAndAddrTaken(mod, fn, nBlocks, nLocals, typeIsRef, fnRefParamMask, symRefParamMask, ws);
 
+        bool modified = false;
         for (int li = 0; li < loops.Count; li = li + 1) {
             // Recompute CFG dominance if an earlier inner loop synthesized a new preheader block.
             if (fn.Blocks.Count != nBlocks) {
@@ -277,8 +285,11 @@ public class MirLicmPass {
                 ws.EnsureLocalCapacity(nLocals);
                 MirLicmPass.ScanLocalDefsAndAddrTaken(mod, fn, nBlocks, nLocals, typeIsRef, fnRefParamMask, symRefParamMask, ws);
             }
-            MirLicmPass.HoistLoop(fn, loops[li], nBlocks, nLocals, typeFlags, ws);
+            if (MirLicmPass.HoistLoop(fn, loops[li], nBlocks, nLocals, typeFlags, ws)) {
+                modified = true;
+            }
         }
+        return modified;
     }
 
     private static bool HasAnyNonForwardEdge(MirFunc fn, int nBlocks) {
@@ -746,7 +757,7 @@ public class MirLicmPass {
         return false;
     }
 
-    private static void HoistLoop(
+    private static bool HoistLoop(
         MirFunc fn,
         MirNaturalLoop loop,
         int nBlocks,
@@ -763,7 +774,7 @@ public class MirLicmPass {
         int[] defBlock = ws.DefBlock;
 
         int header = loop.Header;
-        if (header <= 0 || header >= nBlocks || !reachable[header]) { return; }
+        if (header <= 0 || header >= nBlocks || !reachable[header]) { return false; }
 
         int loopStamp = ws.NextLoopStamp(nBlocks);
         int[] inLoopStamp = ws.InLoopStamp;
@@ -806,7 +817,7 @@ public class MirLicmPass {
             if (inLoopStamp[p] != loopStamp) {
                 MirTermKind ptk = fn.Blocks[p].Term.Kind;
                 if (ptk != MirTermKind.Goto && ptk != MirTermKind.Branch && ptk != MirTermKind.Switch) {
-                    return;
+                    return false;
                 }
                 bool dup = false;
                 for (int k = 0; k < outsidePreds.Count; k = k + 1) {
@@ -815,7 +826,7 @@ public class MirLicmPass {
                 if (!dup) { outsidePreds.Add(p); }
             }
         }
-        if (outsidePreds.Count == 0) { return; }
+        if (outsidePreds.Count == 0) { return false; }
 
         int existingPreheader = -1;
         if (outsidePreds.Count == 1) {
@@ -900,7 +911,7 @@ public class MirLicmPass {
             }
         }
 
-        if (hoisted.Count == 0) { return; }
+        if (hoisted.Count == 0) { return false; }
 
         // Avoid synthesizing a new basic block solely for bare constants when no preheader exists;
         // restore those constants directly at their exact recorded `(block, instIdx)` slots.
@@ -909,7 +920,7 @@ public class MirLicmPass {
                 MirBlock rBlk = fn.Blocks[hoistedBlk[k]];
                 rBlk.Insts[hoistedIdx[k]] = hoisted[k];
             }
-            return;
+            return false;
         }
 
         int preheader = existingPreheader >= 0
@@ -920,6 +931,7 @@ public class MirLicmPass {
         for (int i = 0; i < hoisted.Count; i = i + 1) {
             preBlk.Insts.Add(hoisted[i]);
         }
+        return true;
     }
 
     private static int SynthesizePreheader(
