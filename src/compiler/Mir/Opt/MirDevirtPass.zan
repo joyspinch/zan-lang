@@ -24,6 +24,8 @@ public class MirDevirtPass {
 
     // Lazy cache of whether each function has any ref parameter.
     private bool[] funcHasRefParam;
+    // Precomputed cache of whether each function is an identity `return this` callee.
+    private bool[] funcIsIdentityThis;
     // Interprocedural concrete return tag per function (> 0: class SymId, < 0: -genericSpecId, 0: unknown).
     private int[] funcReturnConcrete;
 
@@ -53,7 +55,31 @@ public class MirDevirtPass {
         this.ifaceVisitedStamp = new int[sc];
         this.ifaceVisitEpoch = 0;
         this.funcHasRefParam = null;
+        this.funcIsIdentityThis = null;
         this.funcReturnConcrete = null;
+        this.scratchAddrTaken = new bool[64];
+        this.scratchConcreteSym = new int[64];
+        this.scratchDefCount = new int[64];
+        this.scratchSingleConcrete = new int[64];
+        this.scratchCopySrc = new int[64];
+        this.scratchStack = new List<int>();
+        this.classMethodCache = new Dictionary<long, int>();
+        this.ifaceUniqueCache = new Dictionary<long, int>();
+        this.classTreeUniqueCache = new Dictionary<long, int>();
+    }
+
+    private MirDevirtPass(MirDevirtPass shared) {
+        this.mod = shared.mod;
+        this.allowClosedWorld = shared.allowClosedWorld;
+        this.symCount = shared.symCount;
+        this.classChildren = shared.classChildren;
+        this.ifaceLiveImpls = shared.ifaceLiveImpls;
+        this.nonUniqueTypes = shared.nonUniqueTypes;
+        this.ifaceVisitedStamp = null;
+        this.ifaceVisitEpoch = 0;
+        this.funcHasRefParam = shared.funcHasRefParam;
+        this.funcIsIdentityThis = shared.funcIsIdentityThis;
+        this.funcReturnConcrete = shared.funcReturnConcrete;
         this.scratchAddrTaken = new bool[64];
         this.scratchConcreteSym = new int[64];
         this.scratchDefCount = new int[64];
@@ -80,18 +106,60 @@ public class MirDevirtPass {
 
     private int Execute() {
         int funcCount = this.mod.Funcs.Count;
-        bool hierarchyBuilt = false;
-        int converted = 0;
+        bool anyEligible = false;
         for (int f = 0; f < funcCount; f = f + 1) {
             MirFunc fn = this.mod.Funcs[f];
             if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 || fn.Locals.Count == 0) { continue; }
-            if (!this.HasEligibleCallVirtual(fn)) { continue; }
-            if (!hierarchyBuilt) {
-                this.BuildHierarchy();
-                this.BuildFuncReturnSummaries();
-                hierarchyBuilt = true;
+            if (this.HasEligibleCallVirtual(fn)) {
+                anyEligible = true;
+                break;
             }
-            converted = converted + this.DevirtFunc(fn);
+        }
+        if (!anyEligible) { return 0; }
+
+        this.BuildHierarchy();
+        this.EnsureFuncRefParamCache();
+        this.EnsureFuncIdentityThisCache();
+        this.BuildFuncReturnSummaries();
+
+        int converted = 0;
+        if (funcCount >= 64) {
+            bool[] needsIfaceExpand = this.allowClosedWorld ? new bool[funcCount] : null;
+            int[] acc = new int[1];
+            Parallel.ForRange(0, funcCount, (int start, int end) => {
+                MirDevirtPass worker = new MirDevirtPass(this);
+                int localConv = 0;
+                for (int f = start; f < end; f = f + 1) {
+                    MirFunc fn = this.mod.Funcs[f];
+                    if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 || fn.Locals.Count == 0) { continue; }
+                    if (!worker.HasEligibleCallVirtual(fn)) { continue; }
+                    localConv = localConv + worker.DevirtFuncDirect(fn);
+                    if (needsIfaceExpand != null && !fn.IsAsync && fn.EhFrameCount == 0 && worker.HasEligibleCallVirtual(fn)) {
+                        needsIfaceExpand[f] = true;
+                    }
+                }
+                if (localConv != 0) {
+                    Atomic.FetchAdd<int>(ref acc[0], localConv, MemoryOrder.Relaxed);
+                }
+            });
+            converted = acc[0];
+            if (needsIfaceExpand != null) {
+                for (int f = 0; f < funcCount; f = f + 1) {
+                    if (needsIfaceExpand[f]) {
+                        converted = converted + this.TryExpandPolymorphicIfaceCalls(this.mod.Funcs[f]);
+                    }
+                }
+            }
+        } else {
+            for (int f = 0; f < funcCount; f = f + 1) {
+                MirFunc fn = this.mod.Funcs[f];
+                if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 || fn.Locals.Count == 0) { continue; }
+                if (!this.HasEligibleCallVirtual(fn)) { continue; }
+                converted = converted + this.DevirtFuncDirect(fn);
+                if (this.allowClosedWorld && !fn.IsAsync && fn.EhFrameCount == 0) {
+                    converted = converted + this.TryExpandPolymorphicIfaceCalls(fn);
+                }
+            }
         }
         return converted;
     }
@@ -275,7 +343,17 @@ public class MirDevirtPass {
         }
     }
 
-    private bool IsIdentityThisCallee(int fid) {
+    private void EnsureFuncIdentityThisCache() {
+        if (this.funcIsIdentityThis != null) { return; }
+        int fc = this.mod.Funcs.Count;
+        bool[] cache = new bool[fc];
+        for (int f = 0; f < fc; f = f + 1) {
+            cache[f] = this.ComputeIsIdentityThisCallee(f);
+        }
+        this.funcIsIdentityThis = cache;
+    }
+
+    private bool ComputeIsIdentityThisCallee(int fid) {
         if (fid < 0 || fid >= this.mod.Funcs.Count) { return false; }
         MirFunc callee = this.mod.Funcs[fid];
         if (callee == null || callee.IsStatic || callee.IsPruned || callee.IsExtern || callee.Blocks.Count != 1) {
@@ -297,6 +375,14 @@ public class MirDevirtPass {
             return false;
         }
         return cur == 0;
+    }
+
+    private bool IsIdentityThisCallee(int fid) {
+        if (fid < 0 || fid >= this.mod.Funcs.Count) { return false; }
+        if (this.funcIsIdentityThis != null && fid < this.funcIsIdentityThis.Length) {
+            return this.funcIsIdentityThis[fid];
+        }
+        return this.ComputeIsIdentityThisCallee(fid);
     }
 
     private int ExtractNewObjConcreteTag(MirInst inst) {
@@ -405,58 +491,91 @@ public class MirDevirtPass {
         }
     }
 
+    private int ComputeFuncReturnConcreteTag(MirFunc fn) {
+        if (fn == null || fn.IsPruned || fn.IsExtern || fn.IsAsync || fn.UsesGctx ||
+            fn.Blocks.Count == 0 || fn.Locals.Count == 0) {
+            return 0;
+        }
+        int n = fn.Locals.Count;
+        this.EnsureLocalScratch(n);
+        this.ComputeAddrTakenLocals(fn, this.scratchAddrTaken, n);
+        int[] defCount = this.scratchDefCount;
+        int[] singleConcrete = this.scratchSingleConcrete;
+        this.ComputeSingleConcreteLocals(fn, this.scratchAddrTaken, defCount, singleConcrete);
+
+        int retTag = 0;
+        bool sawReturn = false;
+        bool consistent = true;
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirTerm t = fn.Blocks[b].Term;
+            if (t.Kind != MirTermKind.Return) { continue; }
+            if (t.RetLocal < 0 || t.RetLocal >= n || this.scratchAddrTaken[t.RetLocal]) {
+                consistent = false;
+                break;
+            }
+            int lTag = singleConcrete[t.RetLocal];
+            if (lTag == 0) {
+                consistent = false;
+                break;
+            }
+            if (!sawReturn) {
+                retTag = lTag;
+                sawReturn = true;
+            } else if (retTag != lTag) {
+                consistent = false;
+                break;
+            }
+        }
+        return (sawReturn && consistent) ? retTag : 0;
+    }
+
     private void BuildFuncReturnSummaries() {
         int fc = this.mod.Funcs.Count;
         this.funcReturnConcrete = new int[fc];
-        for (int pass = 0; pass < 2; pass = pass + 1) {
-            bool anyChanged = false;
-            for (int f = 0; f < fc; f = f + 1) {
-                if (this.funcReturnConcrete[f] != 0) { continue; }
-                MirFunc fn = this.mod.Funcs[f];
-                if (fn == null || fn.IsPruned || fn.IsExtern || fn.IsAsync || fn.UsesGctx ||
-                    fn.Blocks.Count == 0 || fn.Locals.Count == 0) {
-                    continue;
-                }
-                int n = fn.Locals.Count;
-                this.EnsureLocalScratch(n);
-                this.ComputeAddrTakenLocals(fn, this.scratchAddrTaken, n);
-                int[] defCount = this.scratchDefCount;
-                int[] singleConcrete = this.scratchSingleConcrete;
-                this.ComputeSingleConcreteLocals(fn, this.scratchAddrTaken, defCount, singleConcrete);
-
-                int retTag = 0;
-                bool sawReturn = false;
-                bool consistent = true;
-                for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
-                    MirTerm t = fn.Blocks[b].Term;
-                    if (t.Kind != MirTermKind.Return) { continue; }
-                    if (t.RetLocal < 0 || t.RetLocal >= n || this.scratchAddrTaken[t.RetLocal]) {
-                        consistent = false;
-                        break;
+        if (fc >= 64) {
+            int[] nextReturn = new int[fc];
+            for (int pass = 0; pass < 2; pass = pass + 1) {
+                int[] anyChanged = new int[1];
+                Parallel.ForRange(0, fc, (int start, int end) => {
+                    MirDevirtPass worker = new MirDevirtPass(this);
+                    bool localChanged = false;
+                    for (int f = start; f < end; f = f + 1) {
+                        if (this.funcReturnConcrete[f] != 0) { continue; }
+                        int retTag = worker.ComputeFuncReturnConcreteTag(this.mod.Funcs[f]);
+                        if (retTag != 0) {
+                            nextReturn[f] = retTag;
+                            localChanged = true;
+                        }
                     }
-                    int lTag = singleConcrete[t.RetLocal];
-                    if (lTag == 0) {
-                        consistent = false;
-                        break;
+                    if (localChanged) {
+                        Atomic.Store<int>(ref anyChanged[0], 1, MemoryOrder.Relaxed);
                     }
-                    if (!sawReturn) {
-                        retTag = lTag;
-                        sawReturn = true;
-                    } else if (retTag != lTag) {
-                        consistent = false;
-                        break;
+                });
+                if (anyChanged[0] == 0) { break; }
+                for (int f = 0; f < fc; f = f + 1) {
+                    if (nextReturn[f] != 0) {
+                        this.funcReturnConcrete[f] = nextReturn[f];
+                        nextReturn[f] = 0;
                     }
-                }
-                if (sawReturn && consistent && retTag != 0) {
-                    this.funcReturnConcrete[f] = retTag;
-                    anyChanged = true;
                 }
             }
-            if (!anyChanged) { break; }
+        } else {
+            for (int pass = 0; pass < 2; pass = pass + 1) {
+                bool anyChanged = false;
+                for (int f = 0; f < fc; f = f + 1) {
+                    if (this.funcReturnConcrete[f] != 0) { continue; }
+                    int retTag = this.ComputeFuncReturnConcreteTag(this.mod.Funcs[f]);
+                    if (retTag != 0) {
+                        this.funcReturnConcrete[f] = retTag;
+                        anyChanged = true;
+                    }
+                }
+                if (!anyChanged) { break; }
+            }
         }
     }
 
-    private int DevirtFunc(MirFunc fn) {
+    private int DevirtFuncDirect(MirFunc fn) {
         int n = fn.Locals.Count;
         if (n == 0) { return 0; }
         this.EnsureLocalScratch(n);
@@ -531,9 +650,6 @@ public class MirDevirtPass {
             }
             converted = converted + passConv;
             if (passConv == 0 || !this.HasEligibleCallVirtual(fn)) { break; }
-        }
-        if (this.allowClosedWorld && !fn.IsAsync && fn.EhFrameCount == 0) {
-            converted = converted + this.TryExpandPolymorphicIfaceCalls(fn);
         }
         return converted;
     }

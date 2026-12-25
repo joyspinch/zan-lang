@@ -36,10 +36,27 @@ public class ReturnBorrowPass {
         int symCap = mod.Symbols.SymbolCount();
         bool[] cand = new bool[n];
         int candCount = 0;
-        for (int i = 0; i < n; i = i + 1) {
-            if (ReturnBorrowPass.IsStructuralCandidate(mod, mod.Funcs[i])) {
-                cand[i] = true;
-                candCount = candCount + 1;
+        if (n >= 64) {
+            int[] accCand = new int[1];
+            Parallel.ForRange(0, n, (int start, int end) => {
+                int localCand = 0;
+                for (int i = start; i < end; i = i + 1) {
+                    if (ReturnBorrowPass.IsStructuralCandidate(mod, mod.Funcs[i])) {
+                        cand[i] = true;
+                        localCand = localCand + 1;
+                    }
+                }
+                if (localCand != 0) {
+                    Atomic.FetchAdd<int>(ref accCand[0], localCand, MemoryOrder.Relaxed);
+                }
+            });
+            candCount = accCand[0];
+        } else {
+            for (int i = 0; i < n; i = i + 1) {
+                if (ReturnBorrowPass.IsStructuralCandidate(mod, mod.Funcs[i])) {
+                    cand[i] = true;
+                    candCount = candCount + 1;
+                }
             }
         }
         if (candCount == 0) { return stats; }
@@ -140,45 +157,66 @@ public class ReturnBorrowPass {
         // Caller side: every call to a borrowed-return method takes its own reference, except
         // a borrowed-return method passing such a call straight through as its own result.
         int directFlag = MirInstFlags.DirectFuncId();
-        for (int f = 0; f < n; f = f + 1) {
-            MirFunc fn = mod.Funcs[f];
-            if (fn == null || fn.IsExtern || fn.IsPruned || fn.Blocks.Count == 0) { continue; }
-            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
-                MirBlock blk = fn.Blocks[b];
-                int passThroughCall = fn.ReturnsBorrowedArg0 ? ReturnBorrowPass.PassThroughCallIndex(mod, fn, blk, cand, symToCandFid) : -1;
-                List<MirInst> outInsts = null;
-                int ic = blk.Insts.Count;
-                for (int k = 0; k < ic; k = k + 1) {
-                    MirInst inst = blk.Insts[k];
-                    bool needRetain = false;
-                    if (inst.Op == MirOp.Call && inst.DstLocal >= 0 && k != passThroughCall) {
-                        int sid = inst.SymId;
-                        if ((inst.Flags & directFlag) != 0) {
-                            needRetain = sid >= 0 && sid < n && cand[sid];
-                        } else {
-                            needRetain = sid > 0 && sid < symCap && symToCandFid[sid] >= 0;
-                        }
-                    }
-                    if (needRetain && outInsts == null) {
-                        outInsts = new List<MirInst>(ic + 4);
-                        for (int c = 0; c < k; c = c + 1) { outInsts.Add(blk.Insts[c]); }
-                    }
-                    if (outInsts != null) {
-                        outInsts.Add(inst);
-                        if (needRetain) {
-                            MirInst ret = new MirInst(MirOp.Retain, inst.Span);
-                            ret.SrcA = inst.DstLocal;
-                            outInsts.Add(ret);
-                        }
-                    }
+        if (n >= 64) {
+            Parallel.ForRange(0, n, (int start, int end) => {
+                for (int f = start; f < end; f = f + 1) {
+                    ReturnBorrowPass.RewriteCallerFunc(mod, f, n, symCap, directFlag, cand, symToCandFid, modifiedFuncs);
                 }
-                if (outInsts != null) {
-                    blk.Insts = outInsts;
-                    if (modifiedFuncs != null && f < modifiedFuncs.Length) { modifiedFuncs[f] = true; }
-                }
+            });
+        } else {
+            for (int f = 0; f < n; f = f + 1) {
+                ReturnBorrowPass.RewriteCallerFunc(mod, f, n, symCap, directFlag, cand, symToCandFid, modifiedFuncs);
             }
         }
         return stats;
+    }
+
+    private static void RewriteCallerFunc(
+        MirModule mod,
+        int f,
+        int n,
+        int symCap,
+        int directFlag,
+        bool[] cand,
+        int[] symToCandFid,
+        bool[] modifiedFuncs
+    ) {
+        MirFunc fn = mod.Funcs[f];
+        if (fn == null || fn.IsExtern || fn.IsPruned || fn.Blocks.Count == 0) { return; }
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            int passThroughCall = fn.ReturnsBorrowedArg0 ? ReturnBorrowPass.PassThroughCallIndex(mod, fn, blk, cand, symToCandFid) : -1;
+            List<MirInst> outInsts = null;
+            int ic = blk.Insts.Count;
+            for (int k = 0; k < ic; k = k + 1) {
+                MirInst inst = blk.Insts[k];
+                bool needRetain = false;
+                if (inst.Op == MirOp.Call && inst.DstLocal >= 0 && k != passThroughCall) {
+                    int sid = inst.SymId;
+                    if ((inst.Flags & directFlag) != 0) {
+                        needRetain = sid >= 0 && sid < n && cand[sid];
+                    } else {
+                        needRetain = sid > 0 && sid < symCap && symToCandFid[sid] >= 0;
+                    }
+                }
+                if (needRetain && outInsts == null) {
+                    outInsts = new List<MirInst>(ic + 4);
+                    for (int c = 0; c < k; c = c + 1) { outInsts.Add(blk.Insts[c]); }
+                }
+                if (outInsts != null) {
+                    outInsts.Add(inst);
+                    if (needRetain) {
+                        MirInst ret = new MirInst(MirOp.Retain, inst.Span);
+                        ret.SrcA = inst.DstLocal;
+                        outInsts.Add(ret);
+                    }
+                }
+            }
+            if (outInsts != null) {
+                blk.Insts = outInsts;
+                if (modifiedFuncs != null && f < modifiedFuncs.Length) { modifiedFuncs[f] = true; }
+            }
+        }
     }
 
     // Some instruction from `start` on would release t or r on its exceptional exit.
@@ -238,6 +276,71 @@ public class ReturnBorrowPass {
         int n = cand.Length;
         int symCap = candSymHint.Length;
         int directFlag = MirInstFlags.DirectFuncId();
+        if (n >= 64) {
+            int[] exclCand = new int[n];
+            int[] exclSym = new int[symCap];
+            int[] anySymExcl = new int[1];
+            Parallel.ForRange(0, n, (int start, int end) => {
+                for (int f = start; f < end; f = f + 1) {
+                    MirFunc fn = mod.Funcs[f];
+                    if (fn == null || fn.IsPruned || fn.Blocks.Count == 0) { continue; }
+                    for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                        MirBlock blk = fn.Blocks[b];
+                        for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                            MirInst inst = blk.Insts[k];
+                            if (inst.Op == MirOp.MakeClosure) {
+                                int sid = inst.SymId;
+                                if (sid >= 0 && sid < n && cand[sid]) {
+                                    Atomic.Store<int>(ref exclCand[sid], 1, MemoryOrder.Relaxed);
+                                }
+                                if ((inst.Flags & directFlag) == 0 && sid > 0 && sid < symCap && candSymHint[sid]) {
+                                    Atomic.Store<int>(ref exclSym[sid], 1, MemoryOrder.Relaxed);
+                                    Atomic.Store<int>(ref anySymExcl[0], 1, MemoryOrder.Relaxed);
+                                }
+                            } else if (inst.Op == MirOp.Call && inst.DstLocal < 0) {
+                                // Result dropped without a local: the old +1 was leaked; keep it that way.
+                                int sid = inst.SymId;
+                                if ((inst.Flags & directFlag) != 0) {
+                                    if (sid >= 0 && sid < n && cand[sid]) {
+                                        Atomic.Store<int>(ref exclCand[sid], 1, MemoryOrder.Relaxed);
+                                    }
+                                } else if (sid > 0 && sid < symCap && candSymHint[sid]) {
+                                    Atomic.Store<int>(ref exclSym[sid], 1, MemoryOrder.Relaxed);
+                                    Atomic.Store<int>(ref anySymExcl[0], 1, MemoryOrder.Relaxed);
+                                }
+                            }
+                        }
+                        if (blk.Term.Kind == MirTermKind.Invoke) {
+                            int sid = blk.Term.CallSymId;
+                            if ((blk.Term.Flags & directFlag) != 0) {
+                                if (sid >= 0 && sid < n && cand[sid]) {
+                                    Atomic.Store<int>(ref exclCand[sid], 1, MemoryOrder.Relaxed);
+                                }
+                            } else if (sid > 0 && sid < symCap && candSymHint[sid]) {
+                                Atomic.Store<int>(ref exclSym[sid], 1, MemoryOrder.Relaxed);
+                                Atomic.Store<int>(ref anySymExcl[0], 1, MemoryOrder.Relaxed);
+                            }
+                        }
+                    }
+                }
+            });
+            bool checkSym = anySymExcl[0] != 0;
+            for (int i = 0; i < n; i = i + 1) {
+                if (!cand[i]) { continue; }
+                bool drop = exclCand[i] != 0;
+                if (!drop && checkSym) {
+                    int sym = mod.Funcs[i].SymId;
+                    if (sym > 0 && sym < symCap && exclSym[sym] != 0) {
+                        drop = true;
+                    }
+                }
+                if (drop) {
+                    cand[i] = false;
+                    candCount = candCount - 1;
+                }
+            }
+            return candCount;
+        }
         bool[] excludedSymbols = null;
         for (int f = 0; f < n; f = f + 1) {
             MirFunc fn = mod.Funcs[f];
