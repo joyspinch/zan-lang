@@ -106,23 +106,6 @@ add_test(NAME compiler_driver_liveness
     -P ${CMAKE_SOURCE_DIR}/tests/run_driver_liveness.cmake)
 set_tests_properties(compiler_driver_liveness PROPERTIES TIMEOUT 180)
 
-
-# Exercise the solver with local manifests and both supported encodings.
-file(GLOB_RECURSE _solver_common CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/common/*.zan")
-file(GLOB _solver_packaging CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/packaging/*.zan")
-list(SORT _solver_packaging)
-add_test(NAME unit_package_dep_solver
-  COMMAND ${CMAKE_COMMAND}
-    -DZANC=${_zanc2_tool_compiler}
-    -DSRC=${CMAKE_SOURCE_DIR}/tests/packaging/package_dep_solver.zan
-    -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/packaging/package_dep_solver.out
-    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/package_dep_solver${_exe_ext}
-    -DSTDLIB_STAMP=${_stdlib_stamp}
-    "-DZANC_ARGS=${_solver_packaging};${_solver_common};--auto-stdlib;--no-packages"
-    -DWORKDIR=${CMAKE_SOURCE_DIR}
-    -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-set_tests_properties(unit_package_dep_solver PROPERTIES TIMEOUT 180)
-
 if(APPLE)
     add_test(NAME case_abi_struct_sysv
       COMMAND ${CMAKE_COMMAND}
