@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using Zan.Compiler.Base;
 using Zan.Compiler.Frontend;
 using Zan.Compiler.Mir;
@@ -182,32 +183,26 @@ public class RuntimeLocator {
             return found;
         }
 
+        List<string> reqUnits = new List<string>();
         // WASM/WASI uses single-threaded RtSyncWasm instead of POSIX/Win32 IO/Sync/Mem.
         if (effTarget.IsWasm) {
-            if (needsFile) {
-                RuntimeLocator.AddRequired("file", effTarget, opts, seen, found);
-            }
-            if (needsEmbed) {
-                RuntimeLocator.AddRequired("embed", effTarget, opts, seen, found);
-            }
-            if (needsInflate) {
-                RuntimeLocator.AddRequired("inflate", effTarget, opts, seen, found);
-            }
-            if (needsDecimal) {
-                RuntimeLocator.AddRequired("decimal", effTarget, opts, seen, found);
-            }
+            if (needsFile) { reqUnits.Add("file"); }
+            if (needsEmbed) { reqUnits.Add("embed"); }
+            if (needsInflate) { reqUnits.Add("inflate"); }
+            if (needsDecimal) { reqUnits.Add("decimal"); }
             if (needsSync || needsIo || needsAsync || needsCo) {
-                RuntimeLocator.AddRequired("wasm_sync", effTarget, opts, seen, found);
-                RuntimeLocator.AddRequired("co", effTarget, opts, seen, found);
+                reqUnits.Add("wasm_sync");
+                reqUnits.Add("co");
             }
-            RuntimeLocator.AddRequired("timer", effTarget, opts, seen, found);
-            RuntimeLocator.AddRequired("crash", effTarget, opts, seen, found);
-            RuntimeLocator.AddRequired("crypto", effTarget, opts, seen, found);
+            reqUnits.Add("timer");
+            reqUnits.Add("crash");
+            reqUnits.Add("crypto");
+            RuntimeLocator.AddRequiredUnits(reqUnits, effTarget, opts, seen, found);
             return found;
         }
 
         if (needsIo || needsAsync) {
-            RuntimeLocator.AddRequired("io_mt", effTarget, opts, seen, found);
+            reqUnits.Add("io_mt");
             needsCo = false;
             if (effTarget.IsWindows) {
                 extraSysLibs.Add("ws2_32");
@@ -215,37 +210,28 @@ public class RuntimeLocator {
             }
         }
         if (needsSync) {
-            RuntimeLocator.AddRequired("sync", effTarget, opts, seen, found);
+            reqUnits.Add("sync");
             if (effTarget.IsWindows) {
                 extraSysLibs.Add("advapi32");
             }
         }
-        if (needsFile) {
-            RuntimeLocator.AddRequired("file", effTarget, opts, seen, found);
-        }
-        if (needsDecimal) {
-            RuntimeLocator.AddRequired("decimal", effTarget, opts, seen, found);
-        }
-        if (needsEmbed) {
-            RuntimeLocator.AddRequired("embed", effTarget, opts, seen, found);
-        }
-        if (needsInflate) {
-            RuntimeLocator.AddRequired("inflate", effTarget, opts, seen, found);
-        }
-        if (needsCo) {
-            RuntimeLocator.AddRequired("co", effTarget, opts, seen, found);
-        }
+        if (needsFile) { reqUnits.Add("file"); }
+        if (needsDecimal) { reqUnits.Add("decimal"); }
+        if (needsEmbed) { reqUnits.Add("embed"); }
+        if (needsInflate) { reqUnits.Add("inflate"); }
+        if (needsCo) { reqUnits.Add("co"); }
 
         // Fast slab allocator: enabled on host, Linux, and macOS/OHOS executables; skipped on
         // Android/iOS/cross-Windows and shared DSOs (--emit-lib/--emit-hap) where CRT malloc wrapping is not used.
         if (RuntimeLocator.SupportsFastAllocator(effTarget, opts)) {
-            RuntimeLocator.AddRequired("mem", effTarget, opts, seen, found);
+            reqUnits.Add("mem");
         }
 
         // 2. Demand-loaded static archives.
-        RuntimeLocator.AddRequired("timer", effTarget, opts, seen, found);
-        RuntimeLocator.AddRequired("crash", effTarget, opts, seen, found);
-        RuntimeLocator.AddRequired("crypto", effTarget, opts, seen, found);
+        reqUnits.Add("timer");
+        reqUnits.Add("crash");
+        reqUnits.Add("crypto");
+        RuntimeLocator.AddRequiredUnits(reqUnits, effTarget, opts, seen, found);
 
         return found;
     }
@@ -856,6 +842,35 @@ public class RuntimeLocator {
                 ". Check runtime/accel sources and llvm-ar, or specify --runtime-dir");
         }
         if (seen.Add(CompilerPath.CanonicalKey(path))) { outPaths.Add(path); }
+    }
+
+    private static void AddRequiredUnits(List<string> units, TargetSpec target, CompileOptions opts,
+        HashSet<string> seen, List<string> outPaths) {
+        int count = units.Count;
+        if (count == 0) { return; }
+        if (count == 1 || (opts != null && opts.RuntimeDir.Length > 0)) {
+            for (int i = 0; i < count; i = i + 1) {
+                RuntimeLocator.AddRequired(units[i], target, opts, seen, outPaths);
+            }
+            return;
+        }
+        string[] resolved = new string[count];
+        int[] cursor = new int[1];
+        Parallel.ForRange(0, 64, (int _s, int _e) => {
+            while (true) {
+                int i = Atomic.FetchAdd<int>(ref cursor[0], 1, MemoryOrder.Relaxed);
+                if (i >= count) { break; }
+                resolved[i] = RuntimeBundle.Resolve(units[i], target, opts);
+            }
+        });
+        for (int i = 0; i < count; i = i + 1) {
+            string path = resolved[i] != null ? resolved[i] : "";
+            if (path.Length == 0 || !File.Exists(path)) {
+                throw new Exception("cannot build pure-Zan runtime unit " + units[i] + " for " + target.Alias +
+                    ". Check runtime/accel sources and llvm-ar, or specify --runtime-dir");
+            }
+            if (seen.Add(CompilerPath.CanonicalKey(path))) { outPaths.Add(path); }
+        }
     }
 
     /// <summary>
