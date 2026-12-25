@@ -364,16 +364,13 @@ endif()
 
 # ---- Language Server (pure-Zan zan-lsp) ----
 # Pure-Zan LSP server reusing src/compiler/{Base,Frontend,Sema} + src/common.
-file(GLOB _zan_lsp_srcs CONFIGURE_DEPENDS
+file(GLOB_RECURSE _zan_lsp_srcs CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/src/lsp/*.zan"
     "${CMAKE_SOURCE_DIR}/src/common/*.zan"
-)
-file(GLOB_RECURSE _zan_lsp_compiler_srcs CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/src/compiler/Base/*.zan"
     "${CMAKE_SOURCE_DIR}/src/compiler/Frontend/*.zan"
     "${CMAKE_SOURCE_DIR}/src/compiler/Sema/*.zan"
 )
-list(APPEND _zan_lsp_srcs ${_zan_lsp_compiler_srcs})
 list(SORT _zan_lsp_srcs)
 set(_zan_lsp_exe "${CMAKE_BINARY_DIR}/zan-lsp${CMAKE_EXECUTABLE_SUFFIX}")
 add_custom_command(OUTPUT "${_zan_lsp_exe}"
@@ -390,15 +387,12 @@ endif()
 # ---- Debug Adapter (pure-Zan zan-dap) ----
 # Pure-Zan DAP server exposing GDB/MI debugging over stdio and TCP (--port),
 # reusing src/compiler/{Base,Frontend} as the single source of truth.
-file(GLOB _zan_dap_srcs CONFIGURE_DEPENDS
+file(GLOB_RECURSE _zan_dap_srcs CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/src/dap/*.zan"
     "${CMAKE_SOURCE_DIR}/src/common/*.zan"
-)
-file(GLOB_RECURSE _zan_dap_compiler_srcs CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/src/compiler/Base/*.zan"
     "${CMAKE_SOURCE_DIR}/src/compiler/Frontend/*.zan"
 )
-list(APPEND _zan_dap_srcs ${_zan_dap_compiler_srcs})
 list(SORT _zan_dap_srcs)
 set(_zan_dap_exe "${CMAKE_BINARY_DIR}/zan-dap${CMAKE_EXECUTABLE_SUFFIX}")
 add_custom_command(OUTPUT "${_zan_dap_exe}"
@@ -414,15 +408,12 @@ endif()
 
 # ---- Package Manager (pure-Zan zan-pm) ----
 # Standalone pure-Zan CLI package manager for the Zan language ecosystem.
-file(GLOB _zan_pm_srcs CONFIGURE_DEPENDS
+file(GLOB_RECURSE _zan_pm_srcs CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/src/pm/*.zan"
     "${CMAKE_SOURCE_DIR}/src/common/*.zan"
-)
-file(GLOB_RECURSE _zan_pm_compiler_srcs CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/src/compiler/Base/*.zan"
     "${CMAKE_SOURCE_DIR}/src/compiler/Packaging/Crypto/*.zan"
 )
-list(APPEND _zan_pm_srcs ${_zan_pm_compiler_srcs})
 list(SORT _zan_pm_srcs)
 set(_zan_pm_exe "${CMAKE_BINARY_DIR}/zan-pm${CMAKE_EXECUTABLE_SUFFIX}")
 add_custom_command(OUTPUT "${_zan_pm_exe}"
