@@ -85,6 +85,17 @@ public partial class MirCodegen {
     private bool[] curLocalIsNoDtorStackOnly;
     private int[] curLocalInlineStackDtorRoot;
     private int[] curLocalSingleClosureId;
+    private bool[] cgStackObjHasDtor;
+    private int[] cgStackObjBytes;
+    private bool[] cgIsSpanLocal;
+    private bool[] cgAddrTaken;
+    private int[] cgNonNullDefCount;
+    private int[] cgCopySrc;
+    private List<int> cgPendingPhiBlocks;
+    private List<int> cgPendingPhiInsts;
+    private List<nint> cgPendingPhiNodes;
+    private List<nint> cgPhiInVals;
+    private List<nint> cgPhiInBbs;
     private int[] curLocalMdShapeRank;
     private long[] curLocalMdDimConsts;
     private int[] curLocalMdDimVars;
@@ -153,10 +164,22 @@ public partial class MirCodegen {
         this.curLocalIsNoDtorStackOnly = new bool[0];
         this.curLocalInlineStackDtorRoot = new int[0];
         this.curLocalSingleClosureId = new int[0];
+        this.cgStackObjHasDtor = new bool[0];
+        this.cgStackObjBytes = new int[0];
+        this.cgIsSpanLocal = new bool[0];
+        this.cgAddrTaken = new bool[0];
+        this.cgNonNullDefCount = new int[0];
+        this.cgCopySrc = new int[0];
+        this.cgPendingPhiBlocks = new List<int>();
+        this.cgPendingPhiInsts = new List<int>();
+        this.cgPendingPhiNodes = new List<nint>();
+        this.cgPhiInVals = new List<nint>();
+        this.cgPhiInBbs = new List<nint>();
         this.curLocalMdShapeRank = null;
         this.curLocalMdDimConsts = null;
         this.curLocalMdDimVars = null;
         this.curBlockHandles = new nint[0];
+        this.curBlockExitBlocks = new nint[0];
     }
 
     public bool EmitObject(MirModule mir, CodegenOptions opts, DiagEngine diag) {
@@ -975,15 +998,21 @@ public partial class MirCodegen {
             return;
         }
         int staticOrRaw = MirInstFlags.StaticField() | MirInstFlags.RawByteOffset();
+        int[] newObjState = null;
         for (int f = 0; f < this.mir.Funcs.Count; f = f + 1) {
             MirFunc fn = this.mir.Funcs[f];
             if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
             bool isCtor = fn.SymId > 0 && this.mir.Symbols.GetSymbol(fn.SymId).Kind == SymbolKind.Ctor;
             int lc = fn.Locals.Count;
-            int[] newObjState = null;
             if (!isCtor && lc > 0) {
                 // 0 = unseen, 1 = sole def is NewObj (init-only), 2 = other/multiple def or addr-taken
-                newObjState = new int[lc];
+                if (newObjState == null || newObjState.Length < lc) {
+                    int cap = newObjState == null ? 64 : newObjState.Length;
+                    while (cap < lc) { cap = cap * 2; }
+                    newObjState = new int[cap];
+                } else {
+                    for (int z = 0; z < lc; z = z + 1) { newObjState[z] = 0; }
+                }
                 for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
                     List<MirInst> insts = fn.Blocks[b].Insts;
                     for (int i = 0; i < insts.Count; i = i + 1) {
@@ -1126,8 +1155,9 @@ public partial class MirCodegen {
 
         nint entryBb = this.mod.AppendBasicBlock(this.curLlvmFn, "entry");
         this.curEntryBb = entryBb;
-        this.curBlockHandles = new nint[fn.Blocks.Count];
-        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+        int blockCount = fn.Blocks.Count;
+        this.EnsureLoweringBlockBuffers(blockCount);
+        for (int b = 0; b < blockCount; b = b + 1) {
             this.curBlockHandles[b] = this.mod.AppendBasicBlock(this.curLlvmFn, "bb" + Convert.ToString(b));
         }
 
@@ -1140,16 +1170,10 @@ public partial class MirCodegen {
             this.builder.BuildStore(this.ctx.ConstInt(i32PollTy, 0UL, false), this.curCoPollTickPtr);
         }
         int localCount = fn.Locals.Count;
-        this.curLocalPtrs = new nint[localCount];
-        this.curStackObjBufs = new nint[localCount];
-        this.curStackArrBufs = new nint[localCount];
-        this.curStackArrLens = new long[localCount];
-        this.curStackArrElemTids = new int[localCount];
+        this.EnsureLoweringLocalBuffers(localCount);
         this.curFuncHasDynStackArr = false;
-        this.curLocalInlineStackDtorRoot = new int[localCount];
-        for (int k = 0; k < localCount; k = k + 1) { this.curLocalInlineStackDtorRoot[k] = -1; }
-        bool[] stackObjHasDtor = new bool[localCount];
-        int[] stackObjBytes = new int[localCount];
+        bool[] stackObjHasDtor = this.cgStackObjHasDtor;
+        int[] stackObjBytes = this.cgStackObjBytes;
 
         int paramIdx = 0;
         for (int i = 0; i < localCount; i = i + 1) {
@@ -1245,10 +1269,12 @@ public partial class MirCodegen {
 
         this.builder.BuildBr(this.curBlockHandles[0]);
 
-        this.curBlockExitBlocks = new nint[fn.Blocks.Count];
-        List<int> pendingPhiBlocks = new List<int>();
-        List<int> pendingPhiInsts = new List<int>();
-        List<nint> pendingPhiNodes = new List<nint>();
+        List<int> pendingPhiBlocks = this.cgPendingPhiBlocks;
+        List<int> pendingPhiInsts = this.cgPendingPhiInsts;
+        List<nint> pendingPhiNodes = this.cgPendingPhiNodes;
+        pendingPhiBlocks.Clear();
+        pendingPhiInsts.Clear();
+        pendingPhiNodes.Clear();
 
         // Lower every MIR basic block in order.
         for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
@@ -1311,14 +1337,16 @@ public partial class MirCodegen {
         }
 
         // Wire incoming values for every MIR phi now that all blocks and exit edges are lowered.
+        List<nint> inVals = this.cgPhiInVals;
+        List<nint> inBbs = this.cgPhiInBbs;
         for (int p = 0; p < pendingPhiNodes.Count; p = p + 1) {
             int phiBlk = pendingPhiBlocks[p];
             MirInst phiInst = fn.Blocks[phiBlk].Insts[pendingPhiInsts[p]];
             nint phiNode = pendingPhiNodes[p];
             int dstTid = fn.Locals[phiInst.DstLocal].TypeId;
 
-            List<nint> inVals = new List<nint>();
-            List<nint> inBbs = new List<nint>();
+            inVals.Clear();
+            inBbs.Clear();
             for (int a = 0; a + 1 < phiInst.ArgLen; a = a + 2) {
                 int predBlk = fn.ArgPool[phiInst.ArgStart + a];
                 int inLoc = fn.ArgPool[phiInst.ArgStart + a + 1];
@@ -1358,6 +1386,47 @@ public partial class MirCodegen {
 
         if (emitDi) {
             this.debugInfo.EndFunction(this.builder);
+        }
+    }
+
+    private void EnsureLoweringBlockBuffers(int blockCount) {
+        if (this.curBlockHandles.Length < blockCount) {
+            int cap = this.curBlockHandles.Length < 32 ? 32 : this.curBlockHandles.Length;
+            while (cap < blockCount) { cap = cap * 2; }
+            this.curBlockHandles = new nint[cap];
+            this.curBlockExitBlocks = new nint[cap];
+        } else {
+            for (int b = 0; b < blockCount; b = b + 1) {
+                this.curBlockExitBlocks[b] = 0;
+            }
+        }
+    }
+
+    private void EnsureLoweringLocalBuffers(int localCount) {
+        if (this.curLocalPtrs.Length < localCount) {
+            int cap = this.curLocalPtrs.Length < 64 ? 64 : this.curLocalPtrs.Length;
+            while (cap < localCount) { cap = cap * 2; }
+            this.curLocalPtrs = new nint[cap];
+            this.curStackObjBufs = new nint[cap];
+            this.curStackArrBufs = new nint[cap];
+            this.curStackArrLens = new long[cap];
+            this.curStackArrElemTids = new int[cap];
+            this.curLocalInlineStackDtorRoot = new int[cap];
+            this.cgStackObjHasDtor = new bool[cap];
+            this.cgStackObjBytes = new int[cap];
+            for (int k = 0; k < localCount; k = k + 1) {
+                this.curLocalInlineStackDtorRoot[k] = -1;
+            }
+        } else {
+            for (int k = 0; k < localCount; k = k + 1) {
+                this.curStackObjBufs[k] = 0;
+                this.curStackArrBufs[k] = 0;
+                this.curStackArrLens[k] = 0L;
+                this.curStackArrElemTids[k] = 0;
+                this.curLocalInlineStackDtorRoot[k] = -1;
+                this.cgStackObjHasDtor[k] = false;
+                this.cgStackObjBytes[k] = 0;
+            }
         }
     }
 

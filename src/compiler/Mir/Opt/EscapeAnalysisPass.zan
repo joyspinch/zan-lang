@@ -12,6 +12,7 @@ internal class EscapeWorkState {
     public int CurSeenStamp;
 
     public int[] DefCount;
+    public int[] NonNullDefs;
     public byte[] LocalFlags;
     public int[] AllocBlk;
     public int[] AllocInstIdx;
@@ -24,6 +25,15 @@ internal class EscapeWorkState {
     public int[] BfsQueue;
     public int CurVisStamp;
 
+    public ulong[] LiveIn;
+    public ulong[] LiveOut;
+    public ulong[] InstGen;
+    public ulong[] InstKill;
+    public ulong[] TermGen;
+    public ulong[] LiveWork;
+    public ulong[] LiveTrackedBits;
+    public ulong[] LiveCur;
+
     public List<int> AllocCands;
 
     public EscapeWorkState() {
@@ -32,6 +42,7 @@ internal class EscapeWorkState {
         this.CurSeenStamp = 0;
 
         this.DefCount = new int[128];
+        this.NonNullDefs = new int[128];
         this.LocalFlags = new byte[128];
         this.AllocBlk = new int[128];
         this.AllocInstIdx = new int[128];
@@ -43,6 +54,15 @@ internal class EscapeWorkState {
         this.VisStamp = new int[64];
         this.BfsQueue = new int[64];
         this.CurVisStamp = 0;
+
+        this.LiveIn = null;
+        this.LiveOut = null;
+        this.InstGen = null;
+        this.InstKill = null;
+        this.TermGen = null;
+        this.LiveWork = null;
+        this.LiveTrackedBits = null;
+        this.LiveCur = null;
 
         this.AllocCands = new List<int>();
     }
@@ -57,12 +77,41 @@ internal class EscapeWorkState {
         this.SeenStamp = new int[cap];
         this.CurSeenStamp = 0;
         this.DefCount = new int[cap];
+        this.NonNullDefs = new int[cap];
         this.LocalFlags = new byte[cap];
         this.AllocBlk = new int[cap];
         this.AllocInstIdx = new int[cap];
         this.ConstIntVals = new long[cap];
         this.CandBatch = new int[cap];
         this.CandBit = new ulong[cap];
+    }
+
+    public void EnsureLivenessCapacity(int totalWords, int stride) {
+        if (this.LiveIn == null || this.LiveIn.Length < totalWords) {
+            long capL = this.LiveIn == null ? 256L : (long)this.LiveIn.Length;
+            while (capL < (long)totalWords) { capL = capL * 2L; }
+            int cap = capL > (long)int.MaxValue ? int.MaxValue : (int)capL;
+            this.LiveIn = new ulong[cap];
+            this.LiveOut = new ulong[cap];
+            this.InstGen = new ulong[cap];
+            this.InstKill = new ulong[cap];
+            this.TermGen = new ulong[cap];
+        } else {
+            for (int i = 0; i < totalWords; i = i + 1) {
+                this.LiveIn[i] = 0UL;
+                this.LiveOut[i] = 0UL;
+                this.InstGen[i] = 0UL;
+                this.InstKill[i] = 0UL;
+                this.TermGen[i] = 0UL;
+            }
+        }
+        if (this.LiveWork == null || this.LiveWork.Length < stride) {
+            int scap = this.LiveWork == null ? 16 : this.LiveWork.Length;
+            while (scap < stride) { scap = scap * 2; }
+            this.LiveWork = new ulong[scap];
+            this.LiveTrackedBits = new ulong[scap];
+            this.LiveCur = new ulong[scap];
+        }
     }
 
     public void EnsureBlockCapacity(int nBlocks) {
@@ -587,7 +636,8 @@ public partial class EscapeAnalysisPass {
             }
             int nLoc = wfn.Locals.Count;
             ws.EnsureLocalCapacity(nLoc);
-            ulong[] tracked = new ulong[nLoc];
+            ulong[] tracked = ws.Tracked;
+            for (int l = 0; l < nLoc; l = l + 1) { tracked[l] = 0UL; }
             ulong preEsc = 0UL;
             for (int b = 0; b < wfn.Blocks.Count; b = b + 1) {
                 List<MirInst> insts = wfn.Blocks[b].Insts;
@@ -656,7 +706,7 @@ public partial class EscapeAnalysisPass {
 
         // LocalFlags bits: 1 = isNewObjLocal, 2 = hasExternalSource, 4 = sawConstInt,
         // 8 = candidate, 16 = nonEscaping, 32 = pendingNewArray, 64 = address taken
-        int[] nonNullDefs = new int[nLocals];
+        int[] nonNullDefs = ws.NonNullDefs;
         for (int l = 0; l < nLocals; l = l + 1) {
             bool isParam = fn.Locals[l].IsParam;
             defCount[l] = isParam ? 1 : 0;
@@ -839,15 +889,14 @@ public partial class EscapeAnalysisPass {
 
         if (hasLoopCandidate) {
             int stride = (nLocals + 63) >> 6;
-            ulong[] liveIn = new ulong[nBlocks * stride];
-            ulong[] liveOut = new ulong[nBlocks * stride];
-            EscapeAnalysisPass.ComputeBlockLiveness(fn, stride, liveIn, liveOut);
+            ws.EnsureLivenessCapacity(nBlocks * stride, stride);
+            EscapeAnalysisPass.ComputeBlockLiveness(fn, stride, ws);
             for (int c = 0; c < allocCands.Count; c = c + 1) {
                 int l = allocCands[c];
                 if ((localFlags[l] & (byte)8) == (byte)0 || allocBlk[l] < 0 || blkInLoop[allocBlk[l]] != 2) { continue; }
                 if (EscapeAnalysisPass.IsTrackedBitLiveAtAlloc(
                         fn, allocBlk[l], allocInstIdx[l], stride,
-                        batchTrackedMasks[candBatch[l]], candBit[l], liveIn, liveOut)) {
+                        batchTrackedMasks[candBatch[l]], candBit[l], ws)) {
                     localFlags[l] = (byte)((localFlags[l] & (byte)247) | (byte)2); // clear candidate, set hasExternalSource
                 }
             }
@@ -1156,15 +1205,16 @@ public partial class EscapeAnalysisPass {
 
     // 64-bit bitvector liveness dataflow: precomputes per-block `instGen`, `instKill`, and `termGen`
     // once so each fixpoint iteration executes `stride` word bitwise operations per basic block.
-    private static void ComputeBlockLiveness(MirFunc fn, int stride, ulong[] liveIn, ulong[] liveOut) {
+    private static void ComputeBlockLiveness(MirFunc fn, int stride, EscapeWorkState ws) {
         int nBlocks = fn.Blocks.Count;
         int nLocals = fn.Locals.Count;
         if (nBlocks == 0 || nLocals == 0 || stride == 0) { return; }
 
-        int totalWords = nBlocks * stride;
-        ulong[] instGen = new ulong[totalWords];
-        ulong[] instKill = new ulong[totalWords];
-        ulong[] termGen = new ulong[totalWords];
+        ulong[] liveIn = ws.LiveIn;
+        ulong[] liveOut = ws.LiveOut;
+        ulong[] instGen = ws.InstGen;
+        ulong[] instKill = ws.InstKill;
+        ulong[] termGen = ws.TermGen;
 
         for (int b = 0; b < nBlocks; b = b + 1) {
             MirBlock blk = fn.Blocks[b];
@@ -1187,7 +1237,7 @@ public partial class EscapeAnalysisPass {
             }
         }
 
-        ulong[] work = new ulong[stride];
+        ulong[] work = ws.LiveWork;
         bool changed = true;
         int iter = 0;
         int maxIter = nBlocks * 4 + 16;
@@ -1300,12 +1350,14 @@ public partial class EscapeAnalysisPass {
         int stride,
         ulong[] batchTrackedMask,
         ulong candBit,
-        ulong[] liveIn,
-        ulong[] liveOut
+        EscapeWorkState ws
     ) {
         int nLocals = fn.Locals.Count;
         int row = allocBlk * stride;
-        ulong[] trackedBits = new ulong[stride];
+        ulong[] liveIn = ws.LiveIn;
+        ulong[] liveOut = ws.LiveOut;
+        ulong[] trackedBits = ws.LiveTrackedBits;
+        for (int w = 0; w < stride; w = w + 1) { trackedBits[w] = 0UL; }
         for (int v = 0; v < nLocals; v = v + 1) {
             if ((batchTrackedMask[v] & candBit) != 0UL) {
                 trackedBits[v >> 6] = trackedBits[v >> 6] | (1UL << (v & 63));
@@ -1315,7 +1367,7 @@ public partial class EscapeAnalysisPass {
             if ((trackedBits[w] & liveIn[row + w]) != 0UL) { return true; }
         }
 
-        ulong[] live = new ulong[stride];
+        ulong[] live = ws.LiveCur;
         for (int w = 0; w < stride; w = w + 1) {
             live[w] = liveOut[row + w];
         }
