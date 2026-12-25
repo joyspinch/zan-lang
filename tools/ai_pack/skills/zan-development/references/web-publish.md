@@ -1,7 +1,7 @@
 # 浏览器静态网页发布
 
-单个声明式 `Form` 可用 `zanc Counter.zan --auto-stdlib --target web --publish -o dist/web`。
-从项目目录调用 SDK 的 `toolchain/zanc`。浏览器先显示 HTML/CSS，再由 WASM 接管 `bind` 和 `@click`。
+单个声明式 `Form` 可用 `build/zanc examples/web_counter/Counter.zan --auto-stdlib --target web --publish -o dist/web`。
+浏览器先显示 HTML/CSS，再由 WASM 接管 `bind` 和 `@click`。首屏文字直接写进 HTML。
 `bind` 先于同一输入事件的方法执行，事件结束后按字段增量同步。`<ul :items="notes"></ul>` 或 `ol`
 绑定已初始化的 `List<string>`，按下标更新纯文本行。`Form.GetText(url, this.OnReply)` 异步 GET，
 回调 `void OnReply(int status, string body)` 按完成顺序执行，处理非 2xx 及状态 0 的网络错误。
@@ -11,7 +11,7 @@
 绑定 `List<Book>`，每行一个根元素，主键稳定且唯一。行内事件传主键，`:if` 插入或移除节点。
 发布器为 CSS、JS、WASM 和常规 `assets/` 引用加内容版本，CDN 缓存键须保留完整查询串。
 静态多页签用 `<a href="#/orders">` 和 `data-route="/orders"`，`*` 兜底。`OnRoute(string route)`
-收到含查询串的路径，`Form.Navigate("/orders?open=1")` 写入历史。见 `templates/web/web-orders/README.md` 或 `zan_example` 的 `web-orders` 主题。
+收到含查询串的路径，`Form.Navigate("/orders?open=1")` 写入历史。见 `templates/web/web-orders/README.md`。
 `--publish` 另生成四个 `.gz` 副本。保留原文件，按 `Accept-Encoding` 协商并返回 `Content-Encoding: gzip`
 和 `Vary: Accept-Encoding`。`.wasm` 使用 `application/wasm` 以启用流式实例化。
 可复用组件见 `examples/web_components/README.md`（`zan_example` 主题 `web-components`）。先用
@@ -34,6 +34,5 @@ CSS 明确宽高，DOM 保留输入和文字。事件中更新控件后调用 `I
 `SetAsync(store, key, value)` 和 `RemoveAsync(store, key)`。`WebStore.Session` 保存标签页状态，
 `WebStore.IndexedDB` 按键保存记录。项目清单声明 `Native` 以调用宿主等待接口。读取 `WebReply.Status`
 区分成功 200、缺键 404、类型错误 422、不可用 503、配额不足 507。失败时提示未保存，禁止存放凭证。
-首屏文字直接写进 HTML。用 HTTP(S) 预览并验证输入、点击、禁用状态。整体部署新输出目录，
-`assets/` 仅放公开文件。整页 GUI 或游戏主循环继续用 `--target wasm32`。
-完整示例见 SDK 的 `examples/web_counter/README.md` 或 `zan_example` 的 `web-counter` 主题。
+用 HTTP(S) 预览并验证输入、点击、禁用状态。整体部署新输出目录，`assets/` 仅放公开文件。
+整页 GUI 或游戏主循环继续用 `--target wasm32`。见 `examples/web_counter/README.md`。

@@ -12,7 +12,7 @@ Escalate in this order; most problems die at step 1 or 2.
 ```
 zan_build_project        # MCP: {ok, exitCode, diagnostics[], raw}
 zan_compile(content)       # MCP: same, for one snippet
-<ZAN_SDK>/toolchain/zanc <entry.zan> --auto-stdlib -o build/app
+build/zanc.exe <entry.zan> --auto-stdlib -o build/app
 ```
 
 Fix the **first** diagnostic first — the rest are often its fallout. Each one
@@ -200,23 +200,23 @@ did: 4 blind compile-run-probe rounds (v3→v6) guessing at the culprit. Instead
 
 ### gdb 定位协程/异步崩溃：能拿到源级回溯，但硬件观察点会静默失效
 
-- 工具链自带的 gdb，对 `-g` 构建的 Zan 程序能给出**带 Zan 源文件行号的
+- TDM-GCC 自带 gdb，对 `-g` 构建的 Zan 程序能给出**带 Zan 源文件行号的
   回溯**（`gdb -batch -ex run -ex bt --args app.exe`）——协程崩溃第一时
   间先拿回溯，别靠猜。
 - **Windows gdb 的硬件观察点（`watch`/`awatch`）对新起线程的写入不可靠**：
   协程调度器 worker 线程晚于观察点创建时，写入不触发、也不报错——观察点
-  "全程未命中"**不能**当作"没人写"的证据（实测两次被它误导）。要对"谁
+  "全程未命中"**不能**当作"没人写"的证据（本会话两次被它误导）。要对"谁
   改了这块内存"下结论，改用：断点抓好值 → 崩溃点/下次到达再读值对比。
 - 汇编绕不出来时直接上 IR：`zanc --emit-ir > ir.ll`，按崩溃地址的指令
   （常量偏移、GEP 索引）回 IR 找对应语句——IR 里的类型/索引比反汇编直读
-  可靠得多。实例：异常处理器槽位数组被写死索引越界，踩进相邻槽位的高
-  32 位，指针值呈"低 32 位不变、高 32 位变 1"的形状——这种"半截指针"
-  直接指向**重叠写入**，是帧/槽位布局账目错了的指纹。
+  可靠得多。实例（A549）：`eh.pending[7]` 数组被写死索引 11，越界 16 字节
+  踩进相邻槽位的高 32 位，指针值呈"低 32 位不变、高 32 位变 1"的形状——
+  这种"半截指针"直接指向**重叠写入**，是帧/槽位布局账目错了的指纹。
 
 ## 3. Memory / ARC
 
 ```
-<ZAN_SDK>/toolchain/zanc <entry.zan> --auto-stdlib --check-leaks -o build/app
+build/zanc.exe <entry.zan> --auto-stdlib --check-leaks -o build/app
 build/app
 ```
 
@@ -248,7 +248,7 @@ debugging.
 
 ## 4. Semantic questions: `zan-lsp`
 
-`<ZAN_SDK>/toolchain/zan-lsp` speaks **LSP over stdio with `Content-Length`
+`build/zan-lsp.exe` speaks **LSP over stdio with `Content-Length`
 framing**. Point your editor's language client at it (`command: zan-lsp`,
 `transport: stdio`, language id `zan`) and use hover / go-to-definition /
 references / completion instead of reading the standard library by hand.
@@ -261,7 +261,7 @@ There is no MCP wrapper around it: it is a protocol server, so it is the editor
 
 ## 5. Stepping: `zan-dap`
 
-`<ZAN_SDK>/toolchain/zan-dap` speaks **DAP over stdio with `Content-Length`
+`build/zan-dap.exe` speaks **DAP over stdio with `Content-Length`
 framing**, and drives a real native session through gdb: the bundled
 `toolchain/debugger/bin/gdb`, else `ZAN_GDB`, else a system gdb. If the bundle
 omitted gdb (it is not always relocatable), set `ZAN_GDB` to a gdb you have.

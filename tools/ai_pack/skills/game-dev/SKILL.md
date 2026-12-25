@@ -1,6 +1,6 @@
 ---
 name: game-dev
-description: Zan 游戏开发规范——Gui 美术风格一致性、帧循环、HUD 合成、性能与手感、无头仿真与像素复核。用 Zan 写实时游戏、改游戏模板、用 Gui 做游戏 HUD/菜单/面板，或排查帧率/卡顿/失焦/HUD 字号/DPI 异常时使用；无帧循环游戏的排版同时读 gui-design。 仓库内有同名项目级版本，会自动优先。
+description: Zan 游戏开发规范——Gui 美术风格一致性、帧循环、HUD 合成、性能与手感、无头仿真与像素复核。用 Zan 写实时游戏、改游戏模板、用 Gui 做游戏 HUD/菜单/面板，或排查帧率/卡顿/失焦/HUD 字号/DPI 异常时使用；无帧循环游戏的排版同时读 gui-design。
 ---
 
 # Zan 游戏开发：美术风格、帧循环、HUD 与手感
@@ -35,9 +35,10 @@ description: Zan 游戏开发规范——Gui 美术风格一致性、帧循环�
   信息层级、文字对比度、命中反馈和目标窗口/DPI 下的清晰度；只看孤立
   控件或只通过功能测试不算美术验收。默认桌面外观可作开发占位，交付前
   必须替换并复核发布后的游戏皮肤与素材是否加载。
-- **皮肤基线由编译器内嵌，磁盘上不要再放一份**：编译器对 GUI 程序自动把
-  Gui 皮肤目录整份烤进 exe，而它的过滤器只作用于**皮肤包目录**——`base.css`
-  是文件，照内嵌。运行时 `Skin.BaseCss()` 是**磁盘优先、内嵌兜底**。所以项目
+- **皮肤基线由编译器内嵌，磁盘上不要再放一份**：编译器对 GUI 程序按包清单自动内嵌
+  皮肤基线（见 `github:joyspinch/zan-gui/zan.pkg` 与 `src/compiler/Driver/PackageEmbeds.zan`），
+  而 `embedres` 的过滤器只作用于 depth-1 的**皮肤包目录**——`base.css` 是
+  文件，照内嵌。运行时 `Skin.BaseCss()` 是**磁盘优先、内嵌兜底**。所以项目
   只需把**自己的**皮肤包拷到 exe 同级 `skins/<名>/skin.css`（它被过滤器排
   除在内嵌之外），**不要**手工拷 `base.css`：磁盘那份会盖住 exe 内嵌的新
   基线，"内嵌兜底到底生效没有"就永远测不出来。
@@ -147,7 +148,7 @@ description: Zan 游戏开发规范——Gui 美术风格一致性、帧循环�
   zoom 从 1 漂到 2.2/0.45/1.12，程序内事件审计却干净）。
 - **ZPX1 像素是内存序 B,G,R,A**：转 PNG 按 R=px[2] G=px[1] B=px[0]
   A=px[3] 切片赋值；按 RGB 直觉写映射会整帧红蓝互换（琥珀变青）。
-  转换器脚本见 SDK 仓库 `scripts/zpx2png.py`。
+  现成转换器 `scripts/zpx2png.py`。
 - **像素取证按应用类型选通道，两条通道都会骗人**：UiDriver `dump pixels` 读的是
   画布表面——Form 类应用保留上一帧（dump 可信），GuiHost 游戏每帧 present 后
   表面被清空，dump 拿到的是**全白帧**（尺寸对、像素全 255），那不是渲染失败；
@@ -178,6 +179,7 @@ description: Zan 游戏开发规范——Gui 美术风格一致性、帧循环�
 ## 商业化外壳与高能效游戏架构
 
 - **玩法封装遵循扁平直达与帧热路径零搬运**：按玩法系统用 `Type.Facet.zan` 同构分片；高频帧循环（`[FrameHot]`）直接读写紧凑定长数组/强类型结构体，技能冷却、无敌帧与连击窗口优先用“单调钟 + 绝对到期戳” $O(1)$ 判过期自愈（零后台定时器协程）；**严禁**在帧循环内引入单实现接口转发、进程内动态 `EventBus`、弱类型字典查表或 `Entity → DTO` 对象拷贝链。
+- **核心数值防篡改与反加速（语言层内置）**：金币、元宝、等级、经验、材料、血量等核心标量字段直接加 `[Protected]`（`using System;`），由编译器脱糖为 4 槽动态轮换密钥掩码 + 备份自动回滚（堆内存零明文）；游戏主循环将每帧 `dt` 经 `RuntimeGuard.ClampDelta(dt)` 过滤（Windows 直读 `KUSER_SHARED_DATA.InterruptTime` 三源反加速，必要时用 `RuntimeGuard.IsSpeedTampered()` 弹提示）；发布构建使用 `--publish`（或 `--release`）即默认开启字符串混淆、`--hide-diagnostics`、`--protect-fields=attr` 与 `--anti-tamper=throttle`（详见 `docs/STDLIB.md` §3.2c 与 `docs/ZANC_CLI.md` §2.2）。
 - **外壳用基座，不各写一遍**：`Game.Foundation` 的 `GameProfile`（纪录/计数/
   开关，落用户数据目录 `ZanGames/<游戏>/`，无头用 `InMemory()`）、`SfxPresets` +
   `SfxBank.AddPresets/AddSynth/Warm`（零音频文件的程序化音效）、

@@ -52,7 +52,7 @@
 
 ## 三、物理动效编排与微交互手感（Motion & Tactile Feel）
 
-> 引擎能力边界：`Css` / `StyleSheet` 原生支持 `spring` / `spring-snappy` / `spring-smooth` / `spring-bouncy` / `spring-gentle`、`spring(bounce)` 及 `transform: translate/scale/rotate`；代码侧提供可中途打断速度连续的 `Gui.Animation.SpringAnim` 与零分配瞬态属性 `Control.ScalePct / SetMotionOffset / SetMotionTransform`。
+> 引擎能力边界：`Css.zan` / `StyleSheet.Effect.zan` 原生支持 `spring` / `spring-snappy` / `spring-smooth` / `spring-bouncy` / `spring-gentle`、`spring(bounce)` 及 `transform: translate/scale/rotate`；代码侧提供可中途打断速度连续的 `Gui.Animation.SpringAnim` 与零分配瞬态属性 `Control.ScalePct / SetMotionOffset / SetMotionTransform`（`Gui/Core/Control/Control.Style.zan`）。
 
 ### 1. 按下反馈
 
@@ -64,7 +64,7 @@
   - 浮层/抽屉/展开区入场：`var(--anim-medium) spring-smooth`（`k=220, c=26`），退场切回 `var(--anim-fast) ease-in`（快速让路，不拖慢下一步操作）；
   - 连续拖动松手或可打断手势回弹：用 `SpringAnim.Retarget(newTarget)` 保留当前速度平滑转向，禁止直接新建补间覆盖导致瞬时停顿。
 - **理由**：用户打开面板时关注出现轨迹，关闭时只想它立刻消失；固定线性或对称慢速退场会让人觉得界面迟钝。
-- **边界**：**所有 CSS `transition` / `animation-duration` 必须用 `var(--anim-fast/medium/slow)`**，不得手写 `150ms`、`240ms` 等裸毫秒值。
+- **边界**：**所有 CSS `transition` / `animation-duration` 必须用 `var(--anim-fast/medium/slow)`**（由 `scripts/style_audit.py` 硬守门），不得手写 `150ms`、`240ms` 等裸毫秒值。
 
 ### 3. 联合过渡与动效克制红线
 - **动作**：浮层、通知卡（`toast`/`notification`）与折叠区展开优先使用 **透明度 + 小幅位移（8–12px）或微缩放（0.96 → 1.0）** 联合过渡，避免从 0px 生硬弹开或全屏飞入；高频工具条按钮、表格滚动单元格、输入框光标移动**禁止附加位移或弹跳动画**；同一屏幕内循环氛围动效（`glow`/`breath`/`shimmer`）≤ 1–2 处。
@@ -76,7 +76,7 @@
 ## 四、非正常态与渐进披露（Edge States & Progressive Disclosure）
 
 ### 1. 空状态（Empty State）标准配方
-- **动作**：列表、画布或搜索无结果时，优先使用标准 `Gui.Widget.Empty` 控件：
+- **动作**：列表、画布或搜索无结果时，优先使用标准 `Empty` 控件（`github:joyspinch/zan-gui/src/Zan/Gui/Widgets/Empty.zan`）：
   - 图标：单色弱化图标（`empty-icon` 降对比度）；
   - 结论：`empty-title` 写明具体原因（如“暂无匹配记录”，不写空洞的“这里什么都没有”）；
   - 引导：`empty-desc` 用一行 `--text-secondary` 说明下一步怎么补救，限制行宽；

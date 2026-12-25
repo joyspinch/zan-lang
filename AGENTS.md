@@ -1,11 +1,8 @@
 # AGENTS.md
 
-Guidance for humans and AI agents working in this repo. **本文件只是一行式门禁
-清单：每条规则的可执行全文在
-[`docs/WORKSPACE_CONVENTIONS.md`](docs/WORKSPACE_CONVENTIONS.md)（下称 WC），
-第 N 条 = WC §N；Zan 编码规范在 `.agents/skills/`（清单与准入标准见
-`.agents/skills/SKILLS_GOVERNANCE.md`）。行为守则（八荣八耻、对话与执行纪律）
-见用户全局守则与 `zan-dev-standards` §二，此处不重复。**
+Guidance for humans and AI agents working in this repo.
+- **全生态唯一工程总纲（动手与交付必读）**：[`docs/standards/CONSTITUTION.md`](docs/standards/CONSTITUTION.md)（后端/编译/数据/门禁）与 [`docs/standards/FRONTEND_CONSTITUTION.md`](docs/standards/FRONTEND_CONSTITUTION.md)（Web/Zan.Gui/Game）。
+- **本文件是一行式门禁清单**：本仓协作与脚本细则全文在 [`docs/WORKSPACE_CONVENTIONS.md`](docs/WORKSPACE_CONVENTIONS.md)（第 N 条 = WC §N）；语言 S1–S33 验收见 [`docs/ZAN_STANDARD.md`](docs/ZAN_STANDARD.md)；领域专项技能见 `.agents/skills/`（总纲与技能同步跑 `python3 scripts/sync_standards.py`）。
 
 ## Directory map
 
@@ -27,9 +24,9 @@ git hooks（`core.hooksPath`，`cmake -B build` 自动配置）每次 commit/mer
 ## Hard rules — 一行门禁，全文见 WC 对应章节
 
 1. **根目录只放长期受控内容**；产物、日志、探针、PR 草稿不进根目录。— §1
-2. **一次性文件全进 `_scratch/`**，收尾清理是任务的一部分；长驻大件带一行 README。— §2
-3. **只做 out-of-source 构建进 `build/`**；Windows 写共享 CMake 构建树走 `scripts/build.ps1`；没有 pwsh 的平台（macOS/Linux）可直接 `cmake --build build --target <目标>`，同一时间只跑一个。— §3
-4. **测试进 `tests/` 并提交**；一次性内存/泄漏探针不是测试，进 `_scratch/`。— §4
+2. **一次性最小复现探针统一进 `build/_probe/`（跑完即清，严禁 `/tmp`）**；`_scratch/` 仅用于本仓二分 `git worktree` 与长驻大件（带 README），收尾清理是任务一部分。— §2
+3. **唯一相对路径构建进 `build/`（严禁 `/tmp`、禁 `build2` 或 `build/` 内嵌套垃圾子目录）**；Windows 写共享 CMake 构建树走 `scripts/build.ps1`；macOS/Linux 直接 `cmake --build build --target <目标>`，同一时间只跑一个。— §3
+4. **长期测试进 `tests/` 并提交**；一次性验证探针放 `build/_probe/` 跑完即清，不混入正式测试。— §4
 5. **PR 用 `gh` / 模板**；不在仓库生成 PR 脚本、正文 md、diff 文件。— §5
 6. **`.gitignore` 是兜底不是借口**，忽略的文件也不许在源码树堆积。— §6
 7. **任务收尾干净、以一次提交结束**：验证过（规则 8）即自行 commit+push，不等批准；绝不 `git add .`。— §7
@@ -39,12 +36,12 @@ git hooks（`core.hooksPath`，`cmake -B build` 自动配置）每次 commit/mer
 10. **编译器有缺陷修编译器，禁止绕行写法**：探针 → 修根因 → 补 conformance 单跑 → 再用自然写法。— §10
 11. **并发会话验证过即提交**；stash 前 git status、路径限定；冲突逐文件手工合并、UU 清零，禁止一切单边回退。— §11
 12. **回退是决定不是调试手段**，默认向前修；仅限用户点名或有证据的陈旧重复。— §12
-13. **验证过的教训进 skills**：先进工作区 `.agents/skills/`；发布副本 `tools/ai_pack/skills/` 与全局副本可在紧随其后的单独提交里同步（`sync_skills.ps1 -SyncGlobal`）。— §13
+13. **总纲与技能唯一真源同步**：总纲只改 `docs/standards/`，技能只改 `.agents/skills/`，改完执行 `python3 scripts/sync_standards.py` 同步至 `ZanAgent/docs/standards/`、`tools/ai_pack/skills/` 与全局副本。— §13
 14. **公共机制进独立包仓，模板只放"这个游戏"本身**（判据：换个游戏还成立吗）。— §14
 15. **测试产物收口**：一用例 = 一条 ctest = 一个 exe，只进 `build\cases\`；日志归 `build\test-out\`；清扫用 `scripts/clean_build.ps1`。— §15
 16. **多任务并行走调度器**：`scripts/sched.ps1 register/heartbeat/finish`，同题拒重、超限排队；裸 ctest 也自动排队。— §16
-17. **代码规范机器硬拦截**：增量提交由 pre-commit 自动机检（禁手写 `__` 标识符、禁 stdlib 反向依赖 packages、公开 API 统一 PascalCase、新建文件 ≤3000 行、单函数 ≤400 行、生产源码文件名与主类型同名、包目录与命名空间对齐，按增量检查）；独立包仓 `zan-packages-split/*` 通过 `scripts/setup_package_governance.py --apply` 挂载共享钩子 `scripts/hooks/pkg` 执行同一标准。— §17
-18. **全栈高能效封装与按导入精确裁剪**：`using X;` 只加载精确声明 `namespace X;` 的文件，绝不隐式拉入后代命名空间或兄弟包；跨 GUI/游戏/3D/数据/网络/SDK/服务端统一恪守六大母定律（同构直达、单源编译派生、基座兜底、非二不抽、边界零搬运、状态三级归位），严禁单实现空接口、无校验 `*Builder/*Factory`、空壳透传层、`DTO/Mapper` 多层拷贝链及生成器重复词缀长名与单参请求/响应碎片类。— §18
+17. **代码规范机器硬拦截**：增量提交由 pre-commit 自动机检（禁手写 `__` 标识符、禁 stdlib 反向依赖 packages、公开 API 统一 PascalCase、新建文件 ≤3000 行、单函数 ≤400 行、生产源码文件名与主类型同名、包目录与命名空间对齐、单目录 ≤15 文件且禁 `Utils/Helpers/Common`）；独立包仓 `zan-packages-split/*` 挂载共享钩子 `scripts/hooks/pkg` 执行同一标准。— §17
+18. **包内分层解耦与按导入精确裁剪**：`using X;` 精确加载无级联，禁隐式全量注册表；不拆微包，包内强制 `Core ← Features ← Presets` 单向分层、Feature Slots、基类 Backing 字段、反射 setter 零反向拉入与 `-Oz` 符号裁剪审计（完整红线见 `docs/standards/CONSTITUTION.md` §1/§8）。— §18
 
 ## Build / dev quickstart
 

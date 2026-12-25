@@ -3,6 +3,7 @@
 > 主干与硬边界见 SKILL.md「HTML 窗口开发定式」；本文件是窗口入口/文档装载、
 > 内容事件与模型、嵌入视图输入与生命周期、布局与样式、浏览器集成的逐坑细则，
 > 每条都真实踩过。核心契约另见 [html-window.md](html-window.md)。
+
 ## HTML 窗口开发定式(硬规则)
 
 GUI 创作采用两条标准通道：HTML + CSS，或保留模式声明式对象树。
@@ -107,8 +108,7 @@ Zan.Game 的世界渲染属于游戏引擎，按其世界/视口渲染契约执�
 - 根与中间内容区用 Flex/Grid/Flow；顶栏、内容、底栏按文档序排列，
   固定栏 `flex-shrink: 0`，内容 `flex-grow: 1; min-height: 0`。
   百分比高度须有确定包含块；不能用历史 dock 数字解决高度塌陷。
-- `Control.dock` 仅为兼容属性：setter 只在值为 5 时调用 `Grow()`，
-  其余值无操作；新代码不使用 DockTop/Bottom/Left/Right/Manual。
+- 历史 `Control.dock` 与 `DockTop/Bottom/Left/Right/Manual` 已全面移除；
   需要独立浮层时使用 CSS absolute 或 `Float(x, y)`，它经 `Place`
   写 absolute 样式；普通表单排布继续留在自动流中。
 - 样式使用语义类与 token；HTML 不执行脚本。`line-height: 72` 表示

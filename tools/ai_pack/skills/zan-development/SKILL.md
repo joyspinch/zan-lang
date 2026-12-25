@@ -9,7 +9,7 @@ description: The fixed workflow for Zan coding tasks — orient, look the API up
 
 MCP connected: `zan_start_here` → layout, entry point, build/test commands,
 which optional tools this installation actually has.
-No MCP: follow the project instructions and `<ZAN_SDK>/ai/docs/AI_ONBOARDING.md`.
+No MCP: follow the project instructions and `tools/ai_pack/docs/AI_ONBOARDING.md`.
 
 For 3D reconstruction from reference images, use the [Zan reference modeling workflow](../zan-modeling/references/reference-fit.md) before generating geometry.
 
@@ -112,9 +112,9 @@ zan_compile(content)           # one snippet in an isolated dir
 Direct:
 
 ```
-<ZAN_SDK>/toolchain/zanc <entry.zan> --auto-stdlib -o build/app
-<ZAN_SDK>/toolchain/zanc <entry.zan> --auto-stdlib --publish -o build/app   # release
-<ZAN_SDK>/toolchain/zanc <entry.zan> --auto-stdlib --check-leaks -o build/app
+build/zanc.exe <entry.zan> --auto-stdlib -o build/app
+build/zanc.exe <entry.zan> --auto-stdlib --publish -o build/app   # release
+build/zanc.exe <entry.zan> --auto-stdlib --check-leaks -o build/app
 ```
 
 **多文件项目必须枚举全部 .zan 源**（实证）：`--auto-stdlib` 只自动
@@ -131,7 +131,7 @@ down: later errors are usually fallout.
 
 Run the actual executable or the project's test entry point. Record the exit status, output and observable behavior. Check stderr for leak diagnostics even after exit code zero. Give each probe a distinct output path and confirm the run used the intended build.
 
-For SDK projects use the project’s own test runner. Package regression suites live in their development repositories.
+主仓默认用探针和受影响单例收口。包回归在独立仓，SDK 集成需启用 `-Sdk`。详见 [zan-sdk-agent](../zan-sdk-agent/SKILL.md)。
 
 **`System.Threading.Timer` 构造后不自启**（实证）：`new Timer(50, cb)`
 只是注册，必须再调 `t.Start`，否则共享泵根本不投 tick——全程无任何报错，

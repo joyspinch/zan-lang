@@ -1,8 +1,9 @@
 # 仓库工作区规范 (Workspace Conventions)
 
-本规范是仓库全部硬规则的**唯一全文**；`AGENTS.md` 的"第 N 条"即本文的 §N
-（一行门禁在 AGENTS.md，可执行流程在这里）。所有贡献者（包括 Devin/AI 会话）
-都必须遵守。
+全生态唯一工程总纲见 [`docs/standards/CONSTITUTION.md`](standards/CONSTITUTION.md) 与
+[`docs/standards/FRONTEND_CONSTITUTION.md`](standards/FRONTEND_CONSTITUTION.md)。
+本文件只承载 **`zan-lang` 仓库自身的协作流程、构建/测试锁与机检脚本细则**；
+`AGENTS.md` 的"第 N 条"即本文的 §N。所有贡献者与 AI 会话都必须遵守。
 
 ## 0. 并发踩踏防护闸门（git hooks，强制生效）
 
@@ -33,20 +34,15 @@ hooks 管不住的部分（untracked 堆积、stash 纪律、路径限定 add）
 - PR/提交流程产物（`commit_msg*.txt`、`pr*_body.md`、`pr*.diff`、`*.patch`、`pr_meta.json`、`.dev_*`）
 - 一次性脚本（`mkpr*.py`、`updpr*.py`、`push.bat`、`_*.ps1`）
 
-## 2. 所有临时文件放进被忽略的目录
-任何调试、探针、benchmark、草稿文件一律放进 `_scratch/`（已被 `.gitignore` 忽略）。不要散落在源码树里。
-
-**清理是任务收尾的一部分，不是可选项。**（2026-09 清理时 `_scratch` 已积到 48G：bisect 整树、A/B 快照、SDK 解压副本只进不出，没人认领。）规则：
-
-- 会话里造的树**当场造、当场收**：bisect 用 `git worktree add _scratch/xxx_wt <commit>` 开树，定位完 `git worktree remove --force` + `git worktree prune`（掉注册的 worktree 目录就是纯垃圾）；A/B 对照、stdlib 整树快照**复用固定目录名**（如 `_scratch/zanc-good`、`_scratch/zanc-mine`）覆盖使用，不新起名字，对照一结束当场删。二分定位的 worktree 只当检查点快照，**不当构建环境/公共包来源**（见 §8a）。
-- 确实要留的大件（SDK、工具链、会话库等再取成本高的）**必须带一页 `README.md`**，写明是什么、怎么再取；带 README 的条目会被 `scripts/clean_scratch.ps1` 跳过。
-- `_scratch` 涨过几个 GB 就跑 `scripts/clean_scratch.ps1`：默认 dry-run 只列清单，`-Apply` 才真删；默认清 7 天前的条目（按条目内最新文件时间算，别按目录自身时间），`-KeepDays N` 可调。
+## 2. 临时探针统一进 build/_probe/，大件与二分树进 _scratch/
+- **一次性最小复现探针**：按 `docs/standards/CONSTITUTION.md` §6.4 统一固定放入 `build/_probe/`（原地覆盖复用、跑完即清，**严禁跳至系统 `/tmp`**，严禁在根目录、`src/` 或 `build/` 下散建 `test_*`/`probe_*`/`tmp_*` 垃圾目录）。
+- **`_scratch/`（仅限本仓大件与二分快照）**：仅用于编译器 `git worktree` 二分定位与 A/B 工具链快照，**当场造、当场收**；确实要留的大件须带一页 `README.md`，定期用 `scripts/clean_scratch.ps1` 清扫。
 
 ## 3. 构建产物只进 build/
-使用 CMake 的 out-of-source 构建：`cmake -B build && cmake --build build`。产物留在 `build/`（已忽略），绝不手动拷到根目录或提交。写共享 CMake 构建树时走 `scripts/build.ps1`（§8a）。没有 pwsh 的平台（macOS/Linux）允许直接 `cmake --build build --target <目标>` 与锚定的 `ctest -R "^case_<name>$"`，自觉保证同一时间只有一个共享 CMake 构建或共享测试在跑。
+使用 CMake 的 out-of-source 构建：`cmake -B build && cmake --build build`。产物留在 `build/`（已忽略），绝不手动拷到根目录或提交，严禁建 `build2`/`build_old` 或跳至 `/tmp`。写共享 CMake 构建树时走 `scripts/build.ps1`（§8a）。没有 pwsh 的平台（macOS/Linux）允许直接 `cmake --build build --target <目标>` 与锚定的 `ctest -R "^case_<name>$"`，自觉保证同一时间只有一个共享 CMake 构建或共享测试在跑。
 
 ## 4. 测试放对位置
-真实测试进 `tests/`（泄漏回归进 `tests/leak/`）并纳入版本控制；一次性内存/泄漏探针进 `_scratch/`，不要混在正式测试里。
+真实测试进 `tests/`（泄漏回归进 `tests/leak/`）并纳入版本控制；一次性最小复现探针统一放 `build/_probe/`（跑完即清），不要混在正式测试或源码树里。
 
 ## 5. PR 使用规范工具
 使用 `gh` CLI / PR 模板创建 PR，不要在仓库里生成 `mkpr*.py`、PR 正文 md、diff 文件。这些草稿如需保留，放 `_scratch/`。
@@ -358,17 +354,12 @@ checkout` / `git restore` / `git reset --hard` 抹掉报错、拿旧版本文件
 9. **独立包仓（`zan-packages-split/*`）同步纳管**：
    - 所有独立包仓与主仓遵守同一套总纲与 §17/§18 硬规则，通过 `scripts/setup_package_governance.py --apply` 统一将本地 `core.hooksPath` 指向共享钩子 `scripts/hooks/pkg`（不污染包仓工作树），由 `scripts/check_package_repos_standards.py` 负责 `--staged` 增量拦截与全量只读审计。
 
-## 18. 按导入精确裁剪与极简模块化封装规范
-
-可执行体积、编译耗时与长期可维护性的根本保障，是**前端按导入精确加载**叠加**反学院派极简封装**（总纲见 `docs/ZAN_STANDARD.md` §9）：
+## 18. 按导入精确裁剪与封装门禁
 
 1. **编译器硬契约（无级联）**：无论是 `stdlib/` 还是 `packages/`，`using A;` 永远只加载精确声明 `namespace A;` 的源文件，**绝不隐式级联加载** `A.B`、`A.C` 后代命名空间或其他兄弟包。用到哪个子命名空间，调用方必须显式 `using`。
-2. **全库与后续封装按职责拆细子命名空间**：不要把核心宿主、样式/皮肤、声明式解析、各类重型组件或协议驱动塞进同一个根命名空间或巨石 `partial class`；可选能力应独立为子命名空间并通过接口/组合/扩展方法按需挂载。
-3. **禁止隐式全量注册表**：不要在核心入口的静态初始化或默认构造中无条件注册整包所有实现类（如全量控件/全量数据库驱动）；让用户按 `using` 显式引入所需子模块，没导入即不进编译图、零字节零耗时。
-4. **全栈高能效封装与反学院派套娃（主仓与独立包各领域通用，涵盖 GUI / 游戏 / 3D / 数据 / 网络 / SDK / Web）**：
-   - **非二不抽与直构直调**：无第二个真实生产实现（测试桩除外）时禁止预抽 `IXxx` 接口、`*Provider`、`*Adapter`、`*Strategy`；常规对象构造直用构造函数或初始化器，无复杂多阶段不变式校验时禁止为单一类型/窗口/模型生成函数配套 `*Builder` / `*Factory`；禁止无业务增量的透传 `Service` / `Presenter` / 空壳仓储子类及打断 `zanc --query` 静态调用图的进程内消息总线。
-   - **单源派生与边界零搬运**：同一结构或契约只声明一次，依赖编译期 AOT/MIR 静态降级派生绑定、校验与元数据，不在文档或代码中手写平行同步清单；I/O、UI 绑定与渲染热路径坚持零 DOM 扁平直读、单遍流式直写与紧凑定长结构，禁止 `Entity → BO → DTO → VO` 多层同构拷贝与反射 `Mapper`。
-   - **扁平领域门面与标量直传**：GUI/游戏/3D 组件、基础工具包与外部 SDK 统一按领域暴露扁平门面，少量标量参数直接作为形参；严禁保留代码生成器产出的重复词缀超长类名（如 `*ApisApi*`）及仅含 1–2 个标量字段的一次性 `*Request` / `*Response` / `*Options` 碎片空壳文件。
+2. **按职责拆细子命名空间**：可选能力独立为子命名空间，不把重型组件或协议驱动塞进根命名空间。
+3. **禁止隐式全量注册表**：不要在核心入口静态初始化或默认构造中无条件注册整包所有实现类；未导入即不进编译图、零字节零耗时。
+4. **全栈高能效封装与包内分层解耦（五条硬规则 + `-Oz` 符号审计）**：唯一权威正文已收敛至 [`docs/standards/CONSTITUTION.md`](standards/CONSTITUTION.md) §1 与 §8（含 `Core ← Features ← Presets`、Feature Slots、基类 Backing 字段、反射 setter 零反向拉入、反空壳抽象与 `-Oz` 符号裁剪门禁），本文件不重复维护。
 
 ---
 

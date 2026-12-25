@@ -1,6 +1,6 @@
 ---
 name: app-migration
-description: 现有业务程序（特别是 C#/WinForms/WPF/Web 后端等）迁移复刻到 Zan 的方法论与纪律——复刻不创造不阉割、原版↔新版映射双账本、语义照原版写法归 Zan、一行一实体、ARC 防泄漏、小步编译验证闭环。凡迁移/复刻/还原/照原版改写、补齐功能缺口时使用。 仓库内有同名项目级版本，会自动优先。
+description: 现有业务程序（特别是 C#/WinForms/WPF/Web 后端等）迁移复刻到 Zan 的方法论与纪律——复刻不创造不阉割、原版↔新版映射双账本、语义照原版写法归 Zan、一行一实体、ARC 防泄漏、小步编译验证闭环。凡迁移/复刻/还原/照原版改写、补齐功能缺口时使用。
 ---
 
 # 业务程序迁移与复刻规范（以 C# 等强类型业务为主）
@@ -70,7 +70,7 @@ description: 现有业务程序（特别是 C#/WinForms/WPF/Web 后端等）迁�
 1. **单模块/单窗体即时编译，严禁积压**：
    - 每写完一个实体或页面，立即执行编译：
      ```bash
-     zanc <file.zan> --auto-stdlib -o _scratch/verify.exe
+     build/zanc <file.zan> --auto-stdlib -o _scratch/verify.exe
      ```
    - 严禁连续改写多个页面却不编译验证一次；编译阻塞时立即停下排查，严禁在未验证状态下继续铺展代码。
 2. **算法探针断言先行**：

@@ -138,7 +138,7 @@
   失败），diag_virtual_hides_inherited_virtual 用例锁定，合法重载与
   真 override 不误报。
 - **语言事实第五则（XML DOM 包首日踩出）**：① 包命名空间按
-  using 拉取：`packages/*` 里的类型必须先 `using System.Xml;`（对应的
+  using 拉取：`packages/*` 里的类型必须先 `using Zan.Xml;`（对应的
   包命名空间）才入编，漏 using 直接报 `undefined type 'XmlNode'` 且不
   指向缺 using——新包首次使用先补 using 再排查别的（与 stdlib 按需拉入
   同一门槛，包从 packages/ 发现根扫描）；② 可空返回值不得链式解引用：
@@ -246,7 +246,7 @@
   内层摘要 ih 会让下一轮错拿 ih（链静默变错）；③ 最小对拍集必须含
   c=1 与 c≥2、短盐与 >64B 长键、dkLen≤32 与 >32 分块——c=1 与
   单块向量对上述两类 bug 全都测不出来（RFC 7914 形状
-  向量 + Hmac.Compute 对拍双保险锁进 tests/conformance/pbkdf2）。
+  向量 + Hmac.Compute 对拍双保险锁进 `<zan-security>/tests/conformance/pbkdf2.zan`）。
 - **动态加载系统 C API 时逐参数对照目标 SDK 头文件**：函数指针不得凭
   印象省略“编码类型”等中间参数；Crypt32 的 `CertAddEncodedCertificateToStore`
   曾少声明一参，编译和链接都通过，却在首次加入证书时进入系统 DLL 后
@@ -344,9 +344,9 @@
   **排名**不看分数（`score(d) = Σ 1/(k + rank_i(d))`，k=60 取自原论文），
   对量纲完全免疫。两路原始排名与分数都保留在命中实体上，要自己加权时可用。
   ⑦ **依赖用子命名空间而不是包根**：`System.Ai` 依赖
-  `System.Data.ZanDb`（HNSW 索引，17 个编译单元）与 `System.Text`
-  （BM25，37 个）——**不拖 ORM 与 sqlite 驱动**（那些在 `System.Data` 根与
-  `System.Data.Orm` 下）。实测编译单元数是判断依赖代价的硬指标。
+  `Zan.Data.ZanDb`（HNSW 索引，17 个编译单元）与 `System.Text`
+  （BM25，37 个）——**不拖 ORM 与 sqlite 驱动**（那些在 `Zan.Data` 根与
+  `Zan.Data.Orm` 下）。实测编译单元数是判断依赖代价的硬指标。
   ⑧ **`double` → `float` 的转换代价要实测再写文档**：向量索引用 `float[]`
   （单精度，因为索引常驻内存、量大），embedding 服务返回 `double`。实测
   分量相对误差约 1e-8、余弦偏差约 1e-9，对检索排序没有可观察影响——但要
@@ -582,6 +582,8 @@
   ③ **HTTP/2 TLS 截止解除、TLS 1.2 密钥派发与 `WebApp` HTTPS 流式通道**：`HttpServer`/`WebApp` 将 TLS 连接转交 `Http2ServerConnection.ServeTlsAsync` 前必须调用 `HttpDeadline.Disarm(watch)`，否则 HTTP/1 看门狗会半路掐断长连接；TLS 1.2 `ServerKeyExchange` 签名分支须按叶证书公钥类型（`cachedCert.HasEcKey()`）而非签发者签名算法（`SigIsEcdsa()`）派发，与 `ServerHello` 套件保持一致；`WebApp` 在 HTTPS 下 `ctx.Conn()` 为 `null` 而 `ctx.Tls()` 非空，`HttpContext.SendAllTcp`、`HttpSseStreamer`、`WsSession` 与 `WebWs.Upgrade`（`WsReader.WrapTls`）须按 `ctx.Tls() != null` 分支。
   ④ **规范 16 字节 IPv6 SSRF 防护、压缩分块与 SSH 通道复用**：SSRF 防护（`ExternalTarget`）严禁靠字符串前缀匹配回环/私网（会被 `0:0:0:0:0:0:0:1`、`0::1`、`0:0:0:0:0:ffff:a9fe:a9fe`、`2001:0db8::1` 绕过），须解析为规范 16 字节大端字节数组再按网段拦截；RFC 1951 `Deflate.Store` 超 65535 字节须分多块且仅末块置 `BFINAL=1`，Zstd 偏移查表与附加位加法须在 64 位域（`1L << k`）算完防 32 位移位/加法溢出，流式 `ZipWriter` 须把实际读取长度 `len` 传给 `DeflateChunker.Push`（且 `Zip.Read` 仅解析中央目录元数据，取解压字节须调 `Zip.Extract`）；SSH 连续 `Exec()` 须单调递增本地通道号并在 `OpenSessionChannel()` 排空滞后的旧通道帧（同时兼容不发 `CHANNEL_CLOSE` 的精简服务端），公钥认证须校验 `PK_OK` 返回的算法名与公钥 blob。
   ⑤ **一次性网络/代理资源与边界收口**：重定向链、静态 HTTP Verb、`DownloadJob.FetchAsync` 创建的临时 `HttpClient` 及代理读缓冲（`FwdReader`）必须在 `try/finally` 中 `Dispose()`；`Http2ServerConnection` 须在锁内先校验 `maxConcurrentStreams` 再 `new Http2ServerStream`（避免分配 `ByteBuffer` 泄漏），多条 `cookie` 头按 RFC 7540 用 `"; "` 拼接；`SmtpClient.readResponse()` 入口与 `Close()` 须重置 `lastCode`/`lastResponse` 并在所有调用点检查 `null`；CSRF 路径前缀匹配须按 `/` 段边界判定，静态文件根挂载 `"/"` 不可吞空路径。
+
+- **Windows COM 自动化**：一般调用优先 `Zan.Com.ComObject`，用 `using` 在同一 STA 上释放，事件先退订再销毁宿主。直接调用 `IDispatch.GetIDsOfNames/Invoke` 时，`riid` 必须指向 16 字节全零 `IID_NULL`，传空指针会导致部分组件访问冲突。Win64 `VARIANTARG` 步长 24 字节，实参倒序存放，写属性还需命名参数 `DISPID_PROPERTYPUT`。只清理自己拥有的 `VARIANT`，回调入参是借用的。
 
 - **重度治理实证九则（Waves 29–31：密码/SDK 安全边界、脚本/格式解析防爆、Win64/POSIX ABI、零泄漏锁与消息协议收口）**：
   ① **密码学、Web3 与三方 SDK 签名/校验防线**：JWT/RSA/ECDSA/SM2/Secp256k1/BIP39 须校验曲线标量范围 `1 <= d < n`、点在曲线上、DER/签名非空与防静默降级（如 `ResourcePack.Open` 传半套 RSA 密钥 `nHex != null || eHex != null` 须报错而非跳过验签，`UpdateBootstrap` 哈希比对前须用 `IsHex(..., 64, 64)` 拦截空串匹配）；WeChatPay/Jushuitan/Taobao/Steam 等 SDK 入口须清理 `HttpResponse`/原生句柄并拒绝缺失平台密钥或空回调签名。

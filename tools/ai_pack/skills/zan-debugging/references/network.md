@@ -35,8 +35,9 @@
   绑定，于是本应用的 worker 把 HELLO/CHAN 握手发给外来的占用者，
   master 永远等不到通道，master 受理的每个请求都被直接 RST。
 - 定式：控制端口上"连得上但应答不是 PONG" = **被占** → 改用邻近端口，
-  绝不复用（实现在 Zan.Net 包的 `Worker.zan` 控制端口探测里；仓库的
-  conformance 目录有钉住这条语义的回归用例）。
+  绝不复用（实现见 `<zan-net>/src/Zan/Net/Worker.zan` 的
+  `ProbeControlPort`；回归用例 `<zan-net>/tests/conformance/ctl_port_foreign.zan`
+  把这条语义钉死）。
 - 这类故障没有别的证据面：服务端没有日志、客户端只见 RST，靠
   `ZAN_WORKER_DEBUG=1` 打 master/worker 交接轨迹（ctl accepted /
   ctl handshake / worker sent CHAN）才定位得到。

@@ -5,11 +5,9 @@ description: Zan 开发规范总纲——开发工作流闭环、代码规范（
 
 # Zan 开发规范总纲
 
-定位：给 AI 的可落地标准。每条规则都是"动作 + 为什么"，不含项目流水。
-领域细则：GUI 排版见 `gui-design`；游戏帧循环见 `game-dev`；服务端架构见
-`server-dev-standards`；数据建模见 `data-modeling`；SQL 细则见
-`server-db-design`；编译器内部契约见 `zan-compiler-internals`；
-版本提交/任务台账/会话卫生见 `zan-workflow`。
+- **唯一工程总纲（SSOT）**：全生态研发红线、四大北极星、包内分层解耦五条硬规则、目录骨架与 `≤15` 阈值、数据库双红线、前后端统一契约、唯一 `build/` + `build/_probe/` 路径与统一机检门禁，均以 `docs/standards/CONSTITUTION.md` 与 `docs/standards/FRONTEND_CONSTITUTION.md` 为唯一真源（本 skill 不重复抄录总纲正文，改动总纲或技能后运行 `python3 scripts/sync_standards.py` 同步）。
+- **本 skill 定位**：聚焦 Zan 开发工作流闭环、具体语言/编译/运行时踩坑与验证/沉淀纪律。
+- **领域细则**：GUI 排版见 `gui-design`；游戏帧循环见 `game-dev`；服务端架构见 `server-dev-standards`；数据建模见 `data-modeling`；SQL 细则见 `server-db-design`；编译器内部契约见 `zan-compiler-internals`；版本提交/任务台账/会话卫生见 `zan-workflow`。
 
 ## 一、开发工作流（固定闭环）
 
@@ -137,13 +135,7 @@ description: Zan 开发规范总纲——开发工作流闭环、代码规范（
 - **Zan 里 `base` 是保留字**：不能当参数名（编译报 "expected ')'"）。
   坑出处：写分批解析时把参数起名 `base`。
 
-- **全栈高能效封装六大母定律（跨编译器 / GUI / 游戏 / 3D 建模 / 服务端 / 数据 / SDK 通用总纲）**：**同构直达，单源派生；基座兜底，非二不抽；边界直通，状态归位。** 封装以**能效比**（最少概念、最低跳转层数、最小运行期税消灭整类缺陷）为唯一标尺，规范只锁死架构不变式，具体签名与路由/表映射一律经编译器及语义索引实时查证，禁在文档和代码中维护硬编码平行清单：
-  ① **拓扑同构，一跳直达**：外部入口（URL / 窗口面板 / 游戏系统与资产 / CLI / SDK 业务域）↔ 物理目录与 `namespace` ↔ 主类型文件 ↔ 状态/存储真源保持 $O(1)$ 同构，一跳反查，零路由注册表、零 IoC 容器迷宫、零 `Common/Utils/Misc` 杂物间；
-  ② **单源声明，编译派生**：同一事实（类型结构、标记布局、接口契约、配表 schema、仿真规则）只写一次，校验、绑定、序列化、样式预索引、权限、文档与结构同步一律由编译器 AOT/MIR 降级或声明式引擎自动派生；
-  ③ **横切下沉，基座兜底**：资源确定性释放（ARC + `IDisposable` 门禁 + 顶层 `finally`）、UI 线程隔离（`[UiThreadOnly]`）、帧预算零分配（`[FrameHot]`）、插值防注入、可空流收窄、惰性租约、默认拒绝鉴权、异常脱敏与耗时记账全部焊死在编译器与基座，业务只写规则差异；
-  ④ **非二不抽，扁平门面**：无第二个真实生产实现禁预抽 `IXxx/*Provider/*Adapter/*Strategy`；无复杂分阶段状态校验禁单类造 `*Builder/*Factory`；禁无逻辑增量的空壳透传层（`Service/Presenter/空壳仓储`）与打断静态调用链的进程内消息总线；组件库、建模器与外部 SDK 按领域暴露扁平门面 + 标量形参直传，禁生成器重复词缀长类名与 1–2 字段一次性请求/响应空壳类；
-  ⑤ **边界直通，紧凑布局**：契合原生编译与 ARC 特性，I/O、UI 与渲染边界坚持只读零 DOM 扁平直读、输出单遍流式直写、连续缓冲与 SIMD 批处理，禁 `Entity→BO→DTO→VO` 多层同构拷贝与反射 `Mapper`；主记录、布局盒、游戏实体与 3D 网格坚持 4/8 字节定长扁平结构优先，大载荷按键拆分、边缘键控批量缝合；
-  ⑥ **状态归位，自愈并发**：瞬时高频态（悬停动画、帧内碰撞、限流/互斥槽位、打点）留纯内存定长槽位或原子变量，热数据受控同步缓存（多键窄指针收敛单一主键真源），不可丢事实落持久层；防抖、冷却、租约锁与缓存失效优先用“单调钟 + 绝对到期戳惰性自愈”或“代际版本号比对” $O(1)$ 同步完成，禁起后台轮询协程，禁跨 `await` 持 OS 互斥锁。
+- **全栈封装与包内分层解耦**：恪守 `docs/standards/CONSTITUTION.md` 总则（**同构直达，单源派生；基座兜底，非二不抽；边界直通，状态归位**）及 §1.1 包内分层解耦五条硬规则（不拆微包、`Core ← Features ← Presets`、Feature Slots、基类 Backing 字段、反射 setter 零反向拉入与 `-Oz` 符号裁剪审计）；具体签名与路由/表映射一律经编译器及语义索引实时查证，不在文档中维护平行 API 清单。
 - **集合操作与零分配字典遍历**。`new List<T>(capacity)` 预留容量，初始 `Count` 为零。只读遍历 `Dictionary<K,V>` 一律直写 `foreach (K k in dict)` 配合 `TryGetValue`（编译器直扫底层槽位，零堆分配），禁止只读路径调 `dict.Keys` 分配临时 `List<K>`；仅在遍历期增删该字典键时才取 `dict.Keys` 快照。列表批量剔除用读写双游标单遍紧缩加尾部截断，禁止循环内 `RemoveAt(i)` 触发 $O(N^2)$ 搬移。见[集合与语言细节](../zan-development/references/language-facts.md)。
 
 - **一条消息/一条记录有两个字段时，用实体不用 `List<string[]>`**：

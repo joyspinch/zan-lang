@@ -24,3 +24,10 @@ description: 在 Zan 项目中准备 Git 提交、处理并发编辑、维护未
 - 有任务台账时按其格式登记可复现的问题、预期行为、证据、阻塞与下一步。排期前用当前实现和回归测试复核。关闭时按项目约定处理，结论与验证证据写入提交正文。
 - 临时探针、日志、截图和中间产物使用本任务专属目录并显式指定输出路径。迭代复用同一探针。收尾只清理自己产生的文件，检查 `git status`。长期保留的基线说明来源与恢复方式。
 - CI 失败先查 job 是否启动、首个失败步骤和注解，区分配额、环境和行为回归。手工触发和推送触发的条件可能不同。用远端实际提交号和构建输入确认结果。
+
+## zan-lang 源仓约定
+
+- 以 `AGENTS.md` 和 `docs/WORKSPACE_CONVENTIONS.md` 为准。多任务并行先用 `pwsh -File scripts/sched.ps1 register -Title "<任务>"`，长任务用 `heartbeat -Id <租约>` 续租，收尾用 `finish -Id <租约>`。直接在 `main` 工作，验证后按路径提交并正常推送。
+- `_scratch/<任务>/` 放一次性文件。主仓 `packages/` 由锁文件恢复。包源码和包回归在独立仓提交，主仓按需更新 `tools/sdk_packages/zan.pkg` 和 `zan.lock`。具体步骤见 `docs/PACKAGE_MIGRATION.md` 与 `zan-sdk-agent`。
+- 主仓默认验证为探针加受影响单例，一轮收口时执行一次。整档仅用于用户指定或发布门槛。`src/compiler/` 改动的提交正文按 `scripts/hooks/commit-msg` 写 `selfhost-verified:` 并列实际运行的检查。纯注释等未跑自举时如实写 `selfhost-verified: none -- comment/doc-only`，门禁名以实际目标和测试注册为准。
+- `TASKS.md` 只保留未完成项，编号不复用。修复与回归一起提交，闭账时移出整条。技能修订按 `.agents/skills/SKILLS_GOVERNANCE.md` 同步工作区、发布变体和全局副本。

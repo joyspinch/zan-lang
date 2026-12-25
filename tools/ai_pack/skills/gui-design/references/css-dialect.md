@@ -2,7 +2,7 @@
 
 > 引擎认什么、不认什么，改皮肤/CSS 前先查本册；正文只保留排版规范。
 
-皮肤使用 CSS 子集。遇到规则没有生效，先核对 `Css.zan` 与 `StyleSheet/StyleSheet.zan` 的解析和应用逻辑。
+皮肤使用 CSS 子集。遇到规则没有生效，先核对 `Css.zan` 与 `StyleSheet/StyleSheet.zan` 的解析和应用逻辑。仓内路径为 `github:joyspinch/zan-gui/src/Zan/Gui/Core/Styling/`。
 
 - **八位十六进制是 `AARRGGBB`,alpha 在前**(`#22c9962f` = alpha 0x22 的金色)。
   按网页习惯写成 `#c9962f22` 会被读成 alpha=c9 的暗红——hover 一整块变不透明
@@ -16,7 +16,7 @@
   @import 指不到磁盘文件)。`@supports (prop: value)` 是静态可判定的——条件
   成立把内层规则照常解析,判假只跳过这一块并按条件原文报出;取值不在引擎
   取值表就判假(`@supports (display: grid)` 为假),这是刻意的兜底保护。
-  `@layer` 没有层叠优先级模型,按文档顺序摊平。`@keyframes` 原生解析生效
+  `@layer` 现已完整实现 CSS Cascade 5 级联层优先级（支持 `@layer a, b;` 声明序、`@layer a { ... }` 命名块、嵌套层与匿名层、跨表 `MergeSheet` 合层、`@layer` 内 `:root` 自定义属性采集，以及 `!important` 层序反转；未分层规则在常规声明中高于一切分层规则）。`@keyframes` 原生解析生效
   (支持百分比、`from`/`to`、`var(...)` 变量与多停止点插值);仅 `@font-face`
   仍整块跳过并计数。
 - **选择器是复合块链**:type/`.class`/`#id`/`::part` 可用后代(空格)、`>`、`+`、
@@ -38,12 +38,13 @@
   按未缩放前的当前值)、`ex`/`ch`(近似半字宽/半字高)、`vw`/`vh`/`vmin`/
   `vmax`(设计视口)、`pt`/`pc`/`in`/`cm`/`mm`/`q`(96dpi 换算)、`ms`/`s`/
   `deg`/`turn`;`calc/min/max/clamp` 可嵌套(calc 里 `%` 按视口宽
-  近似)。长度不再需要写裸数字,`padding: 12px 1.5em` 这类网页写法直接抄。
+  近似);原生环境变量 `env(safe-area-inset-top/bottom/left/right, fallback)` 与
+  `env(keyboard-inset-height, fallback)` 直接读取平台安全区与软键盘高度(支持嵌入 `calc/max/min/clamp`)。长度不再需要写裸数字,`padding: 12px 1.5em` 这类网页写法直接抄。
 - **现代颜色函数**:`rgb(0 128 255)`/`rgb(0 128 255 / 50%)`(空格语法 + 斜杠
   alpha,逗号旧语法也认)、hue 单位 `0.5turn`/`200grad`/`3.14rad`、
   `hwb(h w% b%)`、`oklab/oklch`(Tailwind 调色板的缺省写法)、
   `lab/lch`、`color-mix(in srgb, a, b)`(混合空间按 sRGB 近似,百分比
-  缺省 50%)。**`currentColor` 生效**:`border-color: currentColor` 记账后
+  缺省 50%)、`light-dark(lightColor, darkColor)`(随当前明暗主题自动求值,可用于所有颜色/渐变/边框/阴影属性)。**`currentColor` 生效**:`border-color: currentColor` 记账后
   在级联完成时替换成最终前景色(嵌在 `border: 1px solid currentcolor`
   shorthand 里也认;写 `color: currentColor` 等于保持主题前景)。
 - **`var(--x, fallback)` 支持回退值**,未定义或空值时用回退;定义了就永远
@@ -204,7 +205,7 @@
   `LastIndexOf("")` 作为首个 NUL 边界，再在当前区间内向前查找。
   分层媒体规则可复用层级与选择器优先级顺序。每次仍要按当前控件和视口求值，
   同一轮的条件全部判断完再应用声明，避免 `font-size` 改变后续 `em` 条件。
-  合并样式表后需同时验证普通规则和反向层序的 `!important`。
+  合并样式表后需同时验证普通规则和反向层序的 `!important`，用例见 `<zan-gui>/tests/gui/css_test.zan`。
 - **评估"支持度"必须带语料**:`scripts/css_coverage_audit.py` 按出现次数计权,
   分三层报(选择器:接受/语法接受但永不匹配/整条被丢弃;声明:认得/空转/不认得;
   取值:白名单外单位的静默强转),外加"解析进盒子但没有绘制消费者"的静默失败
