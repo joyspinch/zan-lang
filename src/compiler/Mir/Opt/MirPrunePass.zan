@@ -38,11 +38,11 @@ public partial class MirPrunePass {
     private bool[] scannedRefTypes;
     private bool[] scannedInstTypes;
     private bool[] scannedStoredTypes;
-    private short[] symIntrinsicCache;
+    private int[] symIntrinsicCache;
     // Flat O(1) caches indexed by symId to avoid repeated Dictionary/HashSet lookups in hot loops.
     private bool[] scannedCallSyms;
     private byte[] scannedVCallSyms;
-    private byte[] reflectNameArgState;
+    private int[] reflectNameArgState;
     private bool[] reachableTypeFlags;
     private bool[] instantiatedTypeFlags;
     private bool[] reachableStaticGlobalFlags;
@@ -108,10 +108,10 @@ public partial class MirPrunePass {
         this.scannedInstTypes = new bool[typeCap];
         this.scannedStoredTypes = new bool[typeCap];
         int symCap = mod.Symbols != null ? mod.Symbols.SymbolCount() : 0;
-        this.symIntrinsicCache = new short[symCap];
+        this.symIntrinsicCache = new int[symCap];
         this.scannedCallSyms = new bool[symCap];
         this.scannedVCallSyms = new byte[symCap];
-        this.reflectNameArgState = new byte[symCap];
+        this.reflectNameArgState = new int[symCap];
         this.reachableTypeFlags = new bool[symCap];
         this.instantiatedTypeFlags = new bool[symCap];
         this.reachableStaticGlobalFlags = new bool[symCap];
@@ -148,10 +148,10 @@ public partial class MirPrunePass {
     private int LookupFuncBySymCached(int symId) {
         if (symId <= 0) { return -1; }
         if (symId < this.symToFidCache.Length) {
-            int enc = this.symToFidCache[symId];
+            int enc = Atomic.Load<int>(ref this.symToFidCache[symId], MemoryOrder.Relaxed);
             if (enc != 0) { return enc - 2; }
             int fid = this.mod.LookupFuncBySym(symId);
-            this.symToFidCache[symId] = fid + 2;
+            Atomic.Store<int>(ref this.symToFidCache[symId], fid + 2, MemoryOrder.Relaxed);
             return fid;
         }
         return this.mod.LookupFuncBySym(symId);
@@ -160,15 +160,33 @@ public partial class MirPrunePass {
     private IntrinsicKind ResolveIntrinsicCached(int symId) {
         if (symId <= 0) { return IntrinsicKind.None; }
         if (symId < this.symIntrinsicCache.Length) {
-            short cached = this.symIntrinsicCache[symId];
-            if (cached != (short)0) {
-                return (IntrinsicKind)((int)cached - 1);
+            int cached = Atomic.Load<int>(ref this.symIntrinsicCache[symId], MemoryOrder.Relaxed);
+            if (cached != 0) {
+                return (IntrinsicKind)(cached - 1);
             }
             IntrinsicKind ik = IntrinsicCatalog.ResolveSymbol(this.mod.Symbols, this.mod.Interner, symId);
-            this.symIntrinsicCache[symId] = (short)((int)ik + 1);
+            Atomic.Store<int>(ref this.symIntrinsicCache[symId], (int)ik + 1, MemoryOrder.Relaxed);
             return ik;
         }
         return IntrinsicCatalog.ResolveSymbol(this.mod.Symbols, this.mod.Interner, symId);
+    }
+
+    private bool HasReflectNameArgsCached(int symId) {
+        if (symId <= 0 || this.mod.Symbols == null) { return false; }
+        if (symId < this.reflectNameArgState.Length) {
+            int st = Atomic.Load<int>(ref this.reflectNameArgState[symId], MemoryOrder.Relaxed);
+            if (st == 1) { return false; }
+            if (st == 2) { return true; }
+            List<int> regs = this.mod.Symbols.GetReflectNameArgs(symId);
+            if (regs == null || regs.Count == 0) {
+                Atomic.Store<int>(ref this.reflectNameArgState[symId], 1, MemoryOrder.Relaxed);
+                return false;
+            }
+            Atomic.Store<int>(ref this.reflectNameArgState[symId], 2, MemoryOrder.Relaxed);
+            return true;
+        }
+        List<int> regs2 = this.mod.Symbols.GetReflectNameArgs(symId);
+        return regs2 != null && regs2.Count > 0;
     }
 
     public static void Run(MirModule mod) {
