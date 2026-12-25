@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using Zan.Compiler.Llvm;
 
 namespace Zan.Compiler.Codegen;
@@ -30,6 +31,10 @@ public static class ClosureInliner {
     private const string PreDelegateSimplify = "instcombine<no-verify-fixpoint>,simplifycfg";
     private const string CallerCleanup =
         "function(sroa,early-cse<memssa>,gvn,instcombine<no-verify-fixpoint>,reassociate,simplifycfg,loop-mssa(licm),indvars,simple-loop-unswitch,loop-vectorize,reassociate,instcombine<no-verify-fixpoint>,simplifycfg)";
+    private const string LightCleanup =
+        "function(early-cse,instcombine<no-verify-fixpoint>,simplifycfg)";
+    private const string ErasedCleanup =
+        "function(simplifycfg)";
 
     public static int Run(LlvmModule mod, LlvmTargetMachine tm) {
         return ClosureInliner.Run(mod, tm, false);
@@ -89,6 +94,9 @@ public static class ClosureInliner {
             noInline = mod.GetEnumAttrKind("noinline");
             if (noInline != 0U) { delegateKind = mod.Context.GetMDKindID("zan.delegate"); }
         }
+        bool prof = Environment.GetEnvironmentVariable("ZAN_CODEGEN_TIME") == "1";
+        long tStart = prof ? Stopwatch.GetTimestamp() : 0L;
+        double msIpsccp = 0.0;
         // Propagate constant function/closure arguments exposed by post-IPSCCP wrapper inlining
         // (e.g. List<T>.Sort -> recursive IntroSortCmp) into internal workers so indirect
         // delegate calls become direct before the closure/delegate inline scan below.
@@ -122,12 +130,14 @@ public static class ClosureInliner {
                 sf = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextFunction, sf);
             }
             if (indirectDelegateFns != null && indirectDelegateFns.Count > 0) {
+                long tIp = prof ? Stopwatch.GetTimestamp() : 0L;
                 string ipErr = "";
                 if (tm.RunPasses(mod, "ipsccp", out ipErr)) {
                     for (int k = 0; k < indirectDelegateFns.Count; k = k + 1) {
                         tm.RunPassesOnFunction(indirectDelegateFns[k], PreDelegateSimplify, out ipErr);
                     }
                 }
+                if (prof) { msIpsccp = Stopwatch.GetElapsedTimeMilliseconds(tIp); }
             }
         }
         if (!canEraseNullArc && delegateKind == 0U && smallCount == 0 && lenProbe == 0 && clenProbe == 0 && hashProbe == 0 && eqProbe == 0 && idxProbe == 0 && ehTls == 0 &&
@@ -135,13 +145,18 @@ public static class ClosureInliner {
             return 0;
         }
 
-        List<nint> callers = new List<nint>();
+        List<nint> heavyCallers = new List<nint>();
+        List<nint> lightCallers = new List<nint>();
+        List<nint> erasedCallers = new List<nint>();
+        int skipped1Bb = 0;
         int sites = 0;
         int erasedSites = 0;
         f = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstFunction, m);
         while (f != 0) {
-            bool hit = false;
+            bool heavyHit = false;
+            bool lightHit = false;
             bool erasedInFn = false;
+            int bbCount = 0;
             if (NativeMemory.Invoke<int>(LlvmLib.FnIsDeclaration, f) == 0 && !small.Contains((long)f)) {
                 string fnName = ClosureInliner.ValueName(f);
                 bool isDtor = fnName.StartsWith("zan_dtor_");
@@ -154,6 +169,7 @@ public static class ClosureInliner {
                 int delegateSites = 0;
                 nint bb = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstBasicBlock, f);
                 while (bb != 0) {
+                    bbCount = bbCount + 1;
                     nint ins = NativeMemory.Invoke<nint>(LlvmLib.FnGetFirstInstruction, bb);
                     while (ins != 0) {
                         nint nextIns = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextInstruction, ins);
@@ -176,7 +192,7 @@ public static class ClosureInliner {
                             if (callee != 0 && small.Contains((long)callee) &&
                                 mod.AddValueAttr(ins, FunctionIndex, "alwaysinline", 0UL, true)) {
                                 sites = sites + 1;
-                                hit = true;
+                                heavyHit = true;
                             } else if (callee != 0 && (callee == lenProbe || callee == clenProbe || callee == hashProbe || callee == eqProbe || callee == idxProbe || callee == ehTls)) {
                                 probeSites.Add(ins);
                             } else if ((!coldSynthetic || isDtor) && callee != 0 && (callee == arcRet || callee == arcRel ||
@@ -189,7 +205,7 @@ public static class ClosureInliner {
                                 mod.AddValueAttr(ins, FunctionIndex, "alwaysinline", 0UL, true)) {
                                 delegateSites++;
                                 sites++;
-                                hit = true;
+                                heavyHit = true;
                             }
                         } else {
                             fnInsts = fnInsts + 1;
@@ -206,7 +222,7 @@ public static class ClosureInliner {
                         nint pCallee = NativeMemory.Invoke<nint>(LlvmLib.FnGetCalledValue, probeSites[h]);
                         if (mod.AddValueAttr(probeSites[h], FunctionIndex, "alwaysinline", 0UL, true)) {
                             sites = sites + 1;
-                            if (!optSize && (pCallee == hashProbe || pCallee == eqProbe)) { hit = true; }
+                            if (!optSize && (pCallee == hashProbe || pCallee == eqProbe)) { heavyHit = true; }
                         }
                     }
                 }
@@ -220,19 +236,42 @@ public static class ClosureInliner {
                     for (int h = 0; h < arcSites.Count; h = h + 1) {
                         if (mod.AddValueAttr(arcSites[h], FunctionIndex, "alwaysinline", 0UL, true)) {
                             sites = sites + 1;
-                            hit = true;
+                            lightHit = true;
                         }
                     }
                 }
             }
-            if (hit || erasedInFn) { callers.Add(f); }
+            if (heavyHit) { heavyCallers.Add(f); }
+            else if (lightHit) { lightCallers.Add(f); }
+            else if (erasedInFn) {
+                if (bbCount > 1) { erasedCallers.Add(f); }
+                else { skipped1Bb = skipped1Bb + 1; }
+            }
             f = NativeMemory.Invoke<nint>(LlvmLib.FnGetNextFunction, f);
         }
         if (sites == 0 && erasedSites == 0) { return 0; }
         string err = "";
+        long tAi = prof ? Stopwatch.GetTimestamp() : 0L;
         if (sites > 0 && !tm.RunPasses(mod, "always-inline", out err)) { return erasedSites; }
-        for (int i = 0; i < callers.Count; i = i + 1) {
-            tm.RunPassesOnFunction(callers[i], CallerCleanup, out err);
+        double msAi = prof ? Stopwatch.GetElapsedTimeMilliseconds(tAi) : 0.0;
+        long tH = prof ? Stopwatch.GetTimestamp() : 0L;
+        for (int i = 0; i < heavyCallers.Count; i = i + 1) {
+            tm.RunPassesOnFunction(heavyCallers[i], CallerCleanup, out err);
+        }
+        double msH = prof ? Stopwatch.GetElapsedTimeMilliseconds(tH) : 0.0;
+        long tL = prof ? Stopwatch.GetTimestamp() : 0L;
+        for (int i = 0; i < lightCallers.Count; i = i + 1) {
+            tm.RunPassesOnFunction(lightCallers[i], LightCleanup, out err);
+        }
+        double msL = prof ? Stopwatch.GetElapsedTimeMilliseconds(tL) : 0.0;
+        long tE = prof ? Stopwatch.GetTimestamp() : 0L;
+        for (int i = 0; i < erasedCallers.Count; i = i + 1) {
+            tm.RunPassesOnFunction(erasedCallers[i], ErasedCleanup, out err);
+        }
+        double msE = prof ? Stopwatch.GetElapsedTimeMilliseconds(tE) : 0.0;
+        if (prof) {
+            double msTot = Stopwatch.GetElapsedTimeMilliseconds(tStart);
+            Console.ErrorWriteLine("[closure-inliner] total=" + msTot.ToString("F1") + "ms ipsccp=" + msIpsccp.ToString("F1") + "ms alwaysinline=" + msAi.ToString("F1") + "ms heavy=" + heavyCallers.Count.ToString() + "(" + msH.ToString("F1") + "ms) light=" + lightCallers.Count.ToString() + "(" + msL.ToString("F1") + "ms) erased=" + erasedCallers.Count.ToString() + "(" + msE.ToString("F1") + "ms) skip1bb=" + skipped1Bb.ToString());
         }
         return sites + erasedSites;
     }

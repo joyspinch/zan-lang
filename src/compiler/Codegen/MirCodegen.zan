@@ -77,6 +77,12 @@ public partial class MirCodegen {
     private nint curEntryBb;
     private nint curCoPollTickPtr;
     private nint[] curLocalPtrs;
+    private bool[] curLocalDirectSsa;
+    private nint[] curLocalSsaVals;
+    private int[] cgSsaDefBlk;
+    private int[] cgSsaDefIdx;
+    private int[] cgSsaDefCount;
+    private bool[] cgSsaBad;
     private nint[] curStackObjBufs;
     private nint[] curStackArrBufs;
     private long[] curStackArrLens;
@@ -156,6 +162,12 @@ public partial class MirCodegen {
         this.curFunc = null;
         this.curLlvmFn = 0;
         this.curLocalPtrs = new nint[0];
+        this.curLocalDirectSsa = new bool[0];
+        this.curLocalSsaVals = new nint[0];
+        this.cgSsaDefBlk = new int[0];
+        this.cgSsaDefIdx = new int[0];
+        this.cgSsaDefCount = new int[0];
+        this.cgSsaBad = new bool[0];
         this.curStackObjBufs = new nint[0];
         this.curStackArrBufs = new nint[0];
         this.curStackArrLens = new long[0];
@@ -1171,6 +1183,7 @@ public partial class MirCodegen {
         }
         int localCount = fn.Locals.Count;
         this.EnsureLoweringLocalBuffers(localCount);
+        this.ComputeDirectSsaLocals(fn, emitDi);
         this.curFuncHasDynStackArr = false;
         bool[] stackObjHasDtor = this.cgStackObjHasDtor;
         int[] stackObjBytes = this.cgStackObjBytes;
@@ -1181,6 +1194,12 @@ public partial class MirCodegen {
             nint llTy = this.mapper.MapType(loc.TypeId);
             if (llTy == this.ctx.VoidType()) {
                 this.curLocalPtrs[i] = 0;
+                this.curLocalDirectSsa[i] = false;
+                continue;
+            }
+            if (this.curLocalDirectSsa[i]) {
+                this.curLocalPtrs[i] = 0;
+                this.curLocalSsaVals[i] = 0;
                 continue;
             }
 
@@ -1407,6 +1426,12 @@ public partial class MirCodegen {
             int cap = this.curLocalPtrs.Length < 64 ? 64 : this.curLocalPtrs.Length;
             while (cap < localCount) { cap = cap * 2; }
             this.curLocalPtrs = new nint[cap];
+            this.curLocalDirectSsa = new bool[cap];
+            this.curLocalSsaVals = new nint[cap];
+            this.cgSsaDefBlk = new int[cap];
+            this.cgSsaDefIdx = new int[cap];
+            this.cgSsaDefCount = new int[cap];
+            this.cgSsaBad = new bool[cap];
             this.curStackObjBufs = new nint[cap];
             this.curStackArrBufs = new nint[cap];
             this.curStackArrLens = new long[cap];
@@ -1419,6 +1444,8 @@ public partial class MirCodegen {
             }
         } else {
             for (int k = 0; k < localCount; k = k + 1) {
+                this.curLocalDirectSsa[k] = false;
+                this.curLocalSsaVals[k] = 0;
                 this.curStackObjBufs[k] = 0;
                 this.curStackArrBufs[k] = 0;
                 this.curStackArrLens[k] = 0L;
@@ -1427,6 +1454,211 @@ public partial class MirCodegen {
                 this.cgStackObjHasDtor[k] = false;
                 this.cgStackObjBytes[k] = 0;
             }
+        }
+    }
+
+    private bool IsDirectSsaSafeDefOp(MirInst inst) {
+        switch (inst.Op) {
+            case MirOp.ConstInt:
+            case MirOp.ConstFloat:
+            case MirOp.ConstBool:
+            case MirOp.ConstString:
+            case MirOp.ConstNull:
+            case MirOp.Copy:
+            case MirOp.Move:
+            case MirOp.Load:
+            case MirOp.AddrOfLocal:
+            case MirOp.Unary:
+            case MirOp.Binary:
+            case MirOp.Cmp:
+            case MirOp.Cast:
+            case MirOp.AsInst:
+            case MirOp.IsInst:
+            case MirOp.TypeOf:
+            case MirOp.SizeOf:
+            case MirOp.GctxSlot:
+            case MirOp.NewObj:
+            case MirOp.NewArray:
+            case MirOp.StrConcat:
+                return true;
+            case MirOp.IndexAddr:
+                return (inst.Flags & MirInstFlags.SoftBoundsCheck()) == 0;
+            case MirOp.GetElem:
+                return (inst.Flags & (MirInstFlags.SoftBoundsCheck() | MirInstFlags.MultiDimArray())) == 0;
+            case MirOp.GetField:
+                return (inst.Flags & (MirInstFlags.ArrayLength() | MirInstFlags.StringLength() |
+                    MirInstFlags.StrSwitchSameLen() | MirInstFlags.NullableHasValue() |
+                    MirInstFlags.NullableValue() | MirInstFlags.StaticField())) != 0;
+            default:
+                return false;
+        }
+    }
+
+    private void ComputeDirectSsaLocals(MirFunc fn, bool emitDi) {
+        int n = fn.Locals.Count;
+        if (emitDi || n == 0) {
+            for (int i = 0; i < n; i = i + 1) { this.curLocalDirectSsa[i] = false; }
+            return;
+        }
+        int[] defBlk = this.cgSsaDefBlk;
+        int[] defIdx = this.cgSsaDefIdx;
+        int[] defCount = this.cgSsaDefCount;
+        bool[] bad = this.cgSsaBad;
+        for (int i = 0; i < n; i = i + 1) {
+            defBlk[i] = -1;
+            defIdx[i] = -1;
+            defCount[i] = 0;
+            bad[i] = false;
+        }
+        nint voidTy = this.ctx.VoidType();
+        for (int i = 0; i < n; i = i + 1) {
+            MirLocal loc = fn.Locals[i];
+            if (loc.DropFlag >= 0 && loc.DropFlag < n) {
+                bad[loc.DropFlag] = true;
+            }
+            if (loc.TypeId <= 0 || loc.IsParam || loc.IsRef || loc.IsWeak ||
+                loc.StackPromoted || loc.DropFlag >= 0 || loc.AsyncFrameOffset >= 0) {
+                bad[i] = true;
+                continue;
+            }
+            nint llTy = this.mapper.MapType(loc.TypeId);
+            if (llTy == voidTy ||
+                this.mapper.IsStructValueType(loc.TypeId) ||
+                this.mapper.StructNeedsArc(loc.TypeId) ||
+                this.mapper.IsDecimalType(loc.TypeId)) {
+                bad[i] = true;
+                continue;
+            }
+            SemaType ti = this.mir.Types.GetType(loc.TypeId);
+            if (ti.Kind == TypeKind.InlineArray || ti.Kind == TypeKind.SimdVec || ti.Kind == TypeKind.Ref ||
+                (ti.Kind == TypeKind.Nullable && this.mir.Types.IsValueType(ti.ElemTypeId))) {
+                bad[i] = true;
+                continue;
+            }
+            if (!this.mapper.IsIntLikeType(loc.TypeId) && !this.mapper.IsFloatType(loc.TypeId) && !this.mapper.IsPointerLikeType(loc.TypeId)) {
+                bad[i] = true;
+            }
+        }
+
+        int bc = fn.Blocks.Count;
+        for (int b = 0; b < bc; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            List<MirInst> insts = blk.Insts;
+            int ic = insts.Count;
+            for (int k = 0; k < ic; k = k + 1) {
+                MirInst inst = insts[k];
+                int d = inst.DstLocal;
+                if (d >= 0 && d < n) {
+                    defCount[d] = defCount[d] + 1;
+                    if (defCount[d] > 1 || !this.IsDirectSsaSafeDefOp(inst)) {
+                        bad[d] = true;
+                    } else {
+                        defBlk[d] = b;
+                        defIdx[d] = k;
+                    }
+                }
+                if (inst.Op == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < n) {
+                    bad[inst.SrcA] = true;
+                } else if (inst.Op == MirOp.Cmp && inst.SrcA >= 0 && inst.SrcA < n && inst.SrcB >= 0 && inst.SrcB < n) {
+                    TypeKind lk = this.mir.Types.GetType(fn.Locals[inst.SrcA].TypeId).Kind;
+                    TypeKind rk = this.mir.Types.GetType(fn.Locals[inst.SrcB].TypeId).Kind;
+                    if (lk == TypeKind.Nullable || rk == TypeKind.Nullable) {
+                        bad[inst.SrcA] = true;
+                        bad[inst.SrcB] = true;
+                    }
+                } else if (inst.Op == MirOp.Phi) {
+                    for (int a = 1; a < inst.ArgLen; a = a + 2) {
+                        int inLoc = fn.ArgPool[inst.ArgStart + a];
+                        if (inLoc >= 0 && inLoc < n) { bad[inLoc] = true; }
+                    }
+                } else if (inst.Op == MirOp.CallIndirect) {
+                    for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                        int al = fn.ArgPool[inst.ArgStart + a];
+                        if (al >= 0 && al < n) { bad[al] = true; }
+                    }
+                } else if (inst.Op == MirOp.Call && inst.ArgLen > 0) {
+                    bool isDirectFid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0;
+                    bool markAll = !isDirectFid && inst.SymId < 0;
+                    List<int> pTids = null;
+                    if (!markAll) {
+                        int actualSymId = isDirectFid
+                            ? (inst.SymId >= 0 && inst.SymId < this.mir.Funcs.Count ? this.mir.Funcs[inst.SymId].SymId : 0)
+                            : inst.SymId;
+                        if (this.IsBuiltinIntrinsicSym(actualSymId)) {
+                            markAll = true;
+                        } else {
+                            int fid = isDirectFid ? inst.SymId : this.mir.LookupFuncBySym(inst.SymId);
+                            if (fid < 0 || fid >= this.funcDecls.Count || this.funcDecls[fid].ParamTypeIds == null) {
+                                markAll = true;
+                            } else {
+                                pTids = this.funcDecls[fid].ParamTypeIds;
+                            }
+                        }
+                    }
+                    for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                        if (markAll || (a < pTids.Count && this.mapper.IsRefType(pTids[a]))) {
+                            int al = fn.ArgPool[inst.ArgStart + a];
+                            if (al >= 0 && al < n) { bad[al] = true; }
+                        }
+                    }
+                } else if (inst.Op == MirOp.CallVirtual && inst.ArgLen > 0) {
+                    if ((inst.Flags & (MirInstFlags.PropGetterCall() | MirInstFlags.PropSetterCall())) != 0) {
+                        if ((inst.Flags & MirInstFlags.PropSetterCall()) != 0 && inst.ArgLen >= 2 && this.mapper.IsRefType(inst.FieldIdx)) {
+                            int al = fn.ArgPool[inst.ArgStart + 1];
+                            if (al >= 0 && al < n) { bad[al] = true; }
+                        }
+                    } else {
+                        int fid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0 && inst.FieldIdx >= 0
+                            ? inst.FieldIdx
+                            : this.mir.LookupFuncBySym(inst.SymId);
+                        List<int> pTids = (fid >= 0 && fid < this.funcDecls.Count) ? this.funcDecls[fid].ParamTypeIds : null;
+                        for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                            if (pTids == null || (a < pTids.Count && this.mapper.IsRefType(pTids[a]))) {
+                                int al = fn.ArgPool[inst.ArgStart + a];
+                                if (al >= 0 && al < n) { bad[al] = true; }
+                            }
+                        }
+                    }
+                }
+            }
+            if (blk.Term.Kind == MirTermKind.Invoke) {
+                if (blk.Term.RetLocal >= 0 && blk.Term.RetLocal < n) { bad[blk.Term.RetLocal] = true; }
+                for (int a = 0; a < blk.Term.ArgLen; a = a + 1) {
+                    int al = fn.ArgPool[blk.Term.ArgStart + a];
+                    if (al >= 0 && al < n) { bad[al] = true; }
+                }
+            }
+        }
+
+        for (int b = 0; b < bc; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            List<MirInst> insts = blk.Insts;
+            int ic = insts.Count;
+            for (int k = 0; k < ic; k = k + 1) {
+                MirInst inst = insts[k];
+                int sa = inst.SrcA;
+                if (sa >= 0 && sa < n && !bad[sa] && (defBlk[sa] != b || k <= defIdx[sa])) { bad[sa] = true; }
+                int sb = inst.SrcB;
+                if (sb >= 0 && sb < n && !bad[sb] && (defBlk[sb] != b || k <= defIdx[sb])) { bad[sb] = true; }
+                int sc = inst.SrcC;
+                if (sc >= 0 && sc < n && !bad[sc] && (defBlk[sc] != b || k <= defIdx[sc])) { bad[sc] = true; }
+                if (inst.ArgLen > 0 && inst.Op != MirOp.Phi) {
+                    for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                        int al = fn.ArgPool[inst.ArgStart + a];
+                        if (al >= 0 && al < n && !bad[al] && (defBlk[al] != b || k <= defIdx[al])) { bad[al] = true; }
+                    }
+                }
+            }
+            int cl = blk.Term.CondLocal;
+            if (cl >= 0 && cl < n && !bad[cl] && defBlk[cl] != b) { bad[cl] = true; }
+            if (blk.Term.Kind != MirTermKind.Invoke) {
+                int rl = blk.Term.RetLocal;
+                if (rl >= 0 && rl < n && !bad[rl] && defBlk[rl] != b) { bad[rl] = true; }
+            }
+        }
+
+        for (int i = 0; i < n; i = i + 1) {
+            this.curLocalDirectSsa[i] = !bad[i] && defCount[i] == 1 && defBlk[i] >= 0;
         }
     }
 
