@@ -31,18 +31,51 @@ public class DisposableLeakPass {
         int closeNameId = mod.Interner.Intern("Close");
         int closeAsyncNameId = mod.Interner.Intern("CloseAsync");
 
-        Dictionary<int, bool> dispCache = new Dictionary<int, bool>();
+        int nFuncs = mod.Funcs.Count;
+        int[] dispCache = new int[mod.Symbols.SymbolCount() + 1]; // 0=uncached, 1=false, 2=true
 
-        for (int f = 0; f < mod.Funcs.Count; f = f + 1) {
-            MirFunc fn = mod.Funcs[f];
-            if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 || fn.Locals.Count == 0) {
-                continue;
+        if (nFuncs >= 64) {
+            DiagEngine[] chunkDiags = new DiagEngine[nFuncs];
+            SourceMap sm = diag.GetSourceMap();
+            Parallel.ForRange(0, nFuncs, (int start, int end) => {
+                DiagEngine localDiag = new DiagEngine(2147483647);
+                localDiag.SetSourceMap(sm);
+                for (int f = start; f < end; f = f + 1) {
+                    MirFunc fn = mod.Funcs[f];
+                    if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 || fn.Locals.Count == 0) {
+                        continue;
+                    }
+                    DisposableLeakPass.AnalyzeFunc(
+                        mod, fn, localDiag, strictDisposable,
+                        idispNameId, disposeNameId, disposeAsyncNameId, closeNameId, closeAsyncNameId,
+                        dispCache
+                    );
+                }
+                if (localDiag.Count() > 0) {
+                    chunkDiags[start] = localDiag;
+                }
+            });
+            for (int i = 0; i < nFuncs; i = i + 1) {
+                DiagEngine ld = chunkDiags[i];
+                if (ld == null) { continue; }
+                int cnt = ld.Count();
+                for (int k = 0; k < cnt; k = k + 1) {
+                    Diagnostic d = ld.Get(k);
+                    diag.ReportRich(d.Severity, d.Code, d.Category, d.Message, d.Location, d.FixHint, d.Fixits, d.RelatedSpans);
+                }
             }
-            DisposableLeakPass.AnalyzeFunc(
-                mod, fn, diag, strictDisposable,
-                idispNameId, disposeNameId, disposeAsyncNameId, closeNameId, closeAsyncNameId,
-                dispCache
-            );
+        } else {
+            for (int f = 0; f < nFuncs; f = f + 1) {
+                MirFunc fn = mod.Funcs[f];
+                if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 || fn.Locals.Count == 0) {
+                    continue;
+                }
+                DisposableLeakPass.AnalyzeFunc(
+                    mod, fn, diag, strictDisposable,
+                    idispNameId, disposeNameId, disposeAsyncNameId, closeNameId, closeAsyncNameId,
+                    dispCache
+                );
+            }
         }
     }
 
@@ -50,7 +83,7 @@ public class DisposableLeakPass {
         MirModule mod,
         int typeId,
         int idispNameId,
-        Dictionary<int, bool> cache
+        int[] cache
     ) {
         if (typeId <= 0 || typeId >= mod.Types.TypeCount()) { return false; }
         SemaType ti = mod.Types.GetType(typeId);
@@ -62,21 +95,22 @@ public class DisposableLeakPass {
         MirModule mod,
         int symId,
         int idispNameId,
-        Dictionary<int, bool> cache,
+        int[] cache,
         int depth
     ) {
         if (symId <= 0 || depth > 32) { return false; }
-        bool cached = false;
-        if (cache.TryGetValue(symId, out cached)) {
-            return cached;
+        if (symId < cache.Length) {
+            int cached = Atomic.Load<int>(ref cache[symId], MemoryOrder.Relaxed);
+            if (cached != 0) { return cached == 2; }
         }
-        // Prevent infinite recursion on cyclic hierarchies during lookup.
-        cache[symId] = false;
 
         Symbol sym = mod.Symbols.GetSymbol(symId);
-        if (!sym.IsValid()) { return false; }
+        if (!sym.IsValid()) {
+            if (symId < cache.Length) { Atomic.Store<int>(ref cache[symId], 1, MemoryOrder.Relaxed); }
+            return false;
+        }
         if (sym.Kind == SymbolKind.Interface && sym.NameId == idispNameId) {
-            cache[symId] = true;
+            if (symId < cache.Length) { Atomic.Store<int>(ref cache[symId], 2, MemoryOrder.Relaxed); }
             return true;
         }
 
@@ -86,18 +120,19 @@ public class DisposableLeakPass {
             if (itype <= 0 || itype >= mod.Types.TypeCount()) { continue; }
             int isym = mod.Types.GetType(itype).SymId;
             if (isym > 0 && DisposableLeakPass.SymImplementsIDisposable(mod, isym, idispNameId, cache, depth + 1)) {
-                cache[symId] = true;
+                if (symId < cache.Length) { Atomic.Store<int>(ref cache[symId], 2, MemoryOrder.Relaxed); }
                 return true;
             }
         }
 
         if (sym.BaseSymId > 0 && sym.BaseSymId != symId) {
             if (DisposableLeakPass.SymImplementsIDisposable(mod, sym.BaseSymId, idispNameId, cache, depth + 1)) {
-                cache[symId] = true;
+                if (symId < cache.Length) { Atomic.Store<int>(ref cache[symId], 2, MemoryOrder.Relaxed); }
                 return true;
             }
         }
 
+        if (symId < cache.Length) { Atomic.Store<int>(ref cache[symId], 1, MemoryOrder.Relaxed); }
         return false;
     }
 
@@ -111,7 +146,7 @@ public class DisposableLeakPass {
         int disposeAsyncNameId,
         int closeNameId,
         int closeAsyncNameId,
-        Dictionary<int, bool> dispCache
+        int[] dispCache
     ) {
         int nBlocks = fn.Blocks.Count;
         int nLocals = fn.Locals.Count;

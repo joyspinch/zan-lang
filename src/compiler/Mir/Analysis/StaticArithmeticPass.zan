@@ -31,11 +31,76 @@ public class StaticArithmeticPass {
 
     public static void Run(MirModule mod, DiagEngine diag, bool strict) {
         if (mod == null || diag == null || mod.Funcs.Count == 0) { return; }
-        StaticArithmeticPass pass = null;
         int checkedFlag = MirInstFlags.Checked();
         int divZeroHandler = MirInstFlags.HandlesDivideByZero();
         List<MirFunc> funcs = mod.Funcs;
         int fc = funcs.Count;
+        if (fc >= 64) {
+            DiagEngine[] chunkDiags = new DiagEngine[fc];
+            SourceMap sm = diag.GetSourceMap();
+            Parallel.ForRange(0, fc, (int start, int end) => {
+                StaticArithmeticPass pass = null;
+                DiagEngine localDiag = null;
+                for (int f = start; f < end; f = f + 1) {
+                    MirFunc fn = funcs[f];
+                    if (fn == null || fn.IsPruned || fn.IsExtern) { continue; }
+                    List<MirBlock> fnBlocks = fn.Blocks;
+                    int nb = fnBlocks.Count;
+                    if (nb == 0) { continue; }
+                    bool built = false;
+                    for (int b = 0; b < nb; b = b + 1) {
+                        List<MirInst> insts = fnBlocks[b].Insts;
+                        int ni = insts.Count;
+                        for (int i = 0; i < ni; i = i + 1) {
+                            MirInst inst = insts[i];
+                            MirOp op = inst.Op;
+                            if (op == MirOp.Binary) {
+                                if (inst.TokenOp != TokenKind.Slash && inst.TokenOp != TokenKind.Percent &&
+                                    (inst.Flags & checkedFlag) == 0) { continue; }
+                            } else if (op == MirOp.Unary || op == MirOp.Cast) {
+                                if ((inst.Flags & checkedFlag) == 0) { continue; }
+                            } else {
+                                continue;
+                            }
+                            if (!inst.Span.IsValid() || !mod.Types.IsInteger(inst.TypeId)) { continue; }
+                            if (!built) {
+                                if (pass == null) { pass = new StaticArithmeticPass(mod); }
+                                pass.Build(fn);
+                                built = true;
+                            }
+                            if (!pass.reachable[b]) { continue; }
+                            int handler = 0;
+                            string risk = pass.Fault(inst, out handler);
+                            if (risk == null) { continue; }
+                            if (localDiag == null) {
+                                localDiag = new DiagEngine(2147483647);
+                                localDiag.SetSourceMap(sm);
+                            }
+                            if (strict && (inst.Flags & handler) == 0) {
+                                string type = handler == divZeroHandler ? "DivideByZeroException" : "OverflowException";
+                                localDiag.Error("E3111", risk, inst.Span, "no unconditional local handler for " + type);
+                            } else {
+                                localDiag.Warning("W2213", risk, inst.Span);
+                            }
+                        }
+                    }
+                }
+                if (localDiag != null && localDiag.Count() > 0) {
+                    chunkDiags[start] = localDiag;
+                }
+            });
+            for (int i = 0; i < fc; i = i + 1) {
+                DiagEngine ld = chunkDiags[i];
+                if (ld == null) { continue; }
+                int cnt = ld.Count();
+                for (int k = 0; k < cnt; k = k + 1) {
+                    Diagnostic d = ld.Get(k);
+                    diag.ReportRich(d.Severity, d.Code, d.Category, d.Message, d.Location, d.FixHint, d.Fixits, d.RelatedSpans);
+                }
+            }
+            return;
+        }
+        StaticArithmeticPass seqPass = null;
         for (int f = 0; f < fc; f = f + 1) {
             MirFunc fn = funcs[f];
             if (fn == null || fn.IsPruned || fn.IsExtern) { continue; }
@@ -59,13 +124,13 @@ public class StaticArithmeticPass {
                     }
                     if (!inst.Span.IsValid() || !mod.Types.IsInteger(inst.TypeId)) { continue; }
                     if (!built) {
-                        if (pass == null) { pass = new StaticArithmeticPass(mod); }
-                        pass.Build(fn);
+                        if (seqPass == null) { seqPass = new StaticArithmeticPass(mod); }
+                        seqPass.Build(fn);
                         built = true;
                     }
-                    if (!pass.reachable[b]) { continue; }
+                    if (!seqPass.reachable[b]) { continue; }
                     int handler = 0;
-                    string risk = pass.Fault(inst, out handler);
+                    string risk = seqPass.Fault(inst, out handler);
                     if (risk == null) { continue; }
                     if (strict && (inst.Flags & handler) == 0) {
                         string type = handler == divZeroHandler ? "DivideByZeroException" : "OverflowException";
