@@ -19,6 +19,15 @@ internal class DomGvnState {
     public int[] DefBlk;
     public bool[] DirtyBlk;
     public bool[] DeadMask;
+    public int[] UnaryInner;
+    public TokenKind[] UnaryOp;
+    public int[] PredEdges;
+    public int[] TbpDefCount;
+    public bool[] TbpAddrTaken;
+    public int[] TbpConstBool;
+    public int[] TbpCopySrc;
+    public int[] TbpNotSrc;
+    public bool[] TbpTouched;
 
     public int BucketMask;
     public int[] BucketHead;
@@ -137,6 +146,40 @@ internal class DomGvnState {
             int cap = this.DeadMask != null ? this.DeadMask.Length * 2 : 64;
             if (cap < nInsts) { cap = nInsts; }
             this.DeadMask = new bool[cap];
+        }
+    }
+
+    public void EnsureUnaryCapacity(int nLocals) {
+        if (this.UnaryInner == null || this.UnaryInner.Length < nLocals) {
+            int cap = this.UnaryInner != null ? this.UnaryInner.Length * 2 : 64;
+            if (cap < nLocals) { cap = nLocals; }
+            this.UnaryInner = new int[cap];
+            this.UnaryOp = new TokenKind[cap];
+        }
+    }
+
+    public void EnsurePredEdgesCapacity(int nBlocks) {
+        if (this.PredEdges == null || this.PredEdges.Length < nBlocks) {
+            int cap = this.PredEdges != null ? this.PredEdges.Length * 2 : 32;
+            if (cap < nBlocks) { cap = nBlocks; }
+            this.PredEdges = new int[cap];
+        }
+    }
+
+    public void EnsureTbpCapacity(int nLocals, int nBlocks) {
+        if (this.TbpDefCount == null || this.TbpDefCount.Length < nLocals) {
+            int cap = this.TbpDefCount != null ? this.TbpDefCount.Length * 2 : 64;
+            if (cap < nLocals) { cap = nLocals; }
+            this.TbpDefCount = new int[cap];
+            this.TbpAddrTaken = new bool[cap];
+            this.TbpConstBool = new int[cap];
+            this.TbpCopySrc = new int[cap];
+            this.TbpNotSrc = new int[cap];
+        }
+        if (this.TbpTouched == null || this.TbpTouched.Length < nBlocks) {
+            int bcap = this.TbpTouched != null ? this.TbpTouched.Length * 2 : 32;
+            if (bcap < nBlocks) { bcap = nBlocks; }
+            this.TbpTouched = new bool[bcap];
         }
     }
 
@@ -338,7 +381,7 @@ public partial class ConstFoldAndDcePass {
             if (hasPhi && fn.Blocks.Count > 1) {
                 bool threadCfg = false;
                 threaded = ConstFoldAndDcePass.ThreadBooleanPhisAndMergeGotos(
-                    fn, mod.Types, ref threadCfg, ref copyCount, ref hasPhi);
+                    fn, mod.Types, ws, ref threadCfg, ref copyCount, ref hasPhi);
                 stats.ConstsFolded = stats.ConstsFolded + threaded;
                 if (threadCfg) {
                     int pruned2 = ConstFoldAndDcePass.PruneUnreachableBlocks(fn, true, ws);
@@ -431,10 +474,9 @@ public partial class ConstFoldAndDcePass {
         if (argLen <= 0 || argStart < 0 || mod == null) { return; }
         int n = fn.Locals.Count;
         int typeCap = typeIsRef.Length;
-        if (op == MirOp.Call) {
-            int calleeFid = (flags & MirInstFlags.DirectFuncId()) != 0 ? symId : mod.LookupFuncBySym(symId);
-            if (calleeFid >= 0 && calleeFid < fnRefParamMask.Length) {
-                ulong mask = fnRefParamMask[calleeFid];
+        if (op == MirOp.Call && (flags & MirInstFlags.DirectFuncId()) != 0) {
+            if (symId >= 0 && symId < fnRefParamMask.Length) {
+                ulong mask = fnRefParamMask[symId];
                 if (mask == 0UL) { return; }
                 if ((mask & ConstFoldAndDcePass.RefMaskOverflowBit) == 0UL) {
                     int lim = argLen < 62 ? argLen : 62;
@@ -455,16 +497,21 @@ public partial class ConstFoldAndDcePass {
                 ulong entry = symRefParamMask[symId];
                 if ((entry & ConstFoldAndDcePass.SymCacheComputedBit) == 0UL) {
                     ulong sm = ConstFoldAndDcePass.SymCacheComputedBit;
-                    Symbol cs = mod.Symbols.GetSymbol(symId);
-                    if (cs.IsValid()) {
-                        int pOff = cs.IsStatic() ? 0 : 1;
-                        int pCount = mod.Symbols.GetParamCount(symId);
-                        for (int p = 0; p < pCount; p = p + 1) {
-                            int argIdx = p + pOff;
-                            int pid = mod.Symbols.GetParam(symId, p);
-                            int pTid = mod.Symbols.GetSymbol(pid).TypeId;
-                            if (pTid > 0 && pTid < typeCap && typeIsRef[pTid]) {
-                                sm = argIdx < 62 ? (sm | (1UL << argIdx)) : (sm | ConstFoldAndDcePass.RefMaskOverflowBit);
+                    int resolvedFid = op == MirOp.Call ? mod.LookupFuncBySym(symId) : -1;
+                    if (resolvedFid >= 0 && resolvedFid < fnRefParamMask.Length) {
+                        sm = sm | fnRefParamMask[resolvedFid];
+                    } else {
+                        Symbol cs = mod.Symbols.GetSymbol(symId);
+                        if (cs.IsValid()) {
+                            int pOff = cs.IsStatic() ? 0 : 1;
+                            int pCount = mod.Symbols.GetParamCount(symId);
+                            for (int p = 0; p < pCount; p = p + 1) {
+                                int argIdx = p + pOff;
+                                int pid = mod.Symbols.GetParam(symId, p);
+                                int pTid = mod.Symbols.GetSymbol(pid).TypeId;
+                                if (pTid > 0 && pTid < typeCap && typeIsRef[pTid]) {
+                                    sm = argIdx < 62 ? (sm | (1UL << argIdx)) : (sm | ConstFoldAndDcePass.RefMaskOverflowBit);
+                                }
                             }
                         }
                     }
@@ -557,7 +604,7 @@ public partial class ConstFoldAndDcePass {
     }
 
     private static void RecordSingleDefUnary(
-        MirFunc fn, MirInst inst, int[] defCount, bool[] addrTaken,
+        MirFunc fn, MirInst inst, int[] defCount, bool[] addrTaken, DomGvnState ws,
         ref int[] unaryInner, ref TokenKind[] unaryOp
     ) {
         int dst = inst.DstLocal;
@@ -571,8 +618,9 @@ public partial class ConstFoldAndDcePass {
             defCount[inst.SrcA] == 1 && !addrTaken[inst.SrcA] &&
             fn.Locals[dst].TypeId == inst.TypeId && fn.Locals[inst.SrcA].TypeId == inst.TypeId) {
             if (unaryInner == null) {
-                unaryInner = new int[nLocals];
-                unaryOp = new TokenKind[nLocals];
+                ws.EnsureUnaryCapacity(nLocals);
+                unaryInner = ws.UnaryInner;
+                unaryOp = ws.UnaryOp;
                 for (int l = 0; l < nLocals; l = l + 1) { unaryInner[l] = -1; }
             }
             unaryInner[dst] = inst.SrcA;
@@ -789,17 +837,17 @@ public partial class ConstFoldAndDcePass {
                         instFolded = true;
                     } else {
                         cKind[dst] = 0;
-                        ConstFoldAndDcePass.RecordSingleDefUnary(fn, inst, defCount, addrTaken, ref unaryInner, ref unaryOp);
+                        ConstFoldAndDcePass.RecordSingleDefUnary(fn, inst, defCount, addrTaken, ws, ref unaryInner, ref unaryOp);
                     }
                 } else if (op == MirOp.Binary && dst >= 0 && inst.SrcA >= 0 && inst.SrcB >= 0) {
-                    if (ConstFoldAndDcePass.TryFoldBinary(fn, blk, i, inst, defCount, cKind, cInt, cFloat, globalKind, globalInt, globalFloat, addrTaken, ref unaryInner, ref unaryOp, types)) {
+                    if (ConstFoldAndDcePass.TryFoldBinary(fn, blk, i, inst, defCount, cKind, cInt, cFloat, globalKind, globalInt, globalFloat, addrTaken, ws, ref unaryInner, ref unaryOp, types)) {
                         folded = folded + 1;
                         instFolded = true;
                     } else {
                         cKind[dst] = 0;
                     }
                 } else if (op == MirOp.Cmp && dst >= 0 && inst.SrcA >= 0 && inst.SrcB >= 0) {
-                    if (ConstFoldAndDcePass.TryFoldCmp(fn, blk, i, inst, defCount, cKind, cInt, cFloat, globalKind, globalInt, addrTaken, ref unaryInner, ref unaryOp, types)) {
+                    if (ConstFoldAndDcePass.TryFoldCmp(fn, blk, i, inst, defCount, cKind, cInt, cFloat, globalKind, globalInt, addrTaken, ws, ref unaryInner, ref unaryOp, types)) {
                         folded = folded + 1;
                         instFolded = true;
                     } else {

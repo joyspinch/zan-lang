@@ -49,7 +49,8 @@ public class MirInlinePass {
     private int scratchBlkNonNullCount;
     private bool[] scratchCalleeNonNull;
     private int[] scratchCalleeDefCounts;
-    private bool[] scratchKnownNullNow;
+    private int[] scratchKnownNullGen;
+    private int knownNullCurGen;
     private byte[] scratchEntryNullState;
     private bool[] scratchBalancedBorrow;
     private bool[] scratchVacuousEh;
@@ -102,7 +103,8 @@ public class MirInlinePass {
         this.scratchBlkNonNullCount = 0;
         this.scratchCalleeNonNull = new bool[64];
         this.scratchCalleeDefCounts = new int[64];
-        this.scratchKnownNullNow = new bool[64];
+        this.scratchKnownNullGen = new int[64];
+        this.knownNullCurGen = 0;
         this.scratchEntryNullState = new byte[64];
         this.scratchBalancedBorrow = new bool[64];
         this.scratchVacuousEh = new bool[64];
@@ -152,18 +154,21 @@ public class MirInlinePass {
             this.inlineEligible[f] = ok;
             if (ok) { eligibleCount = eligibleCount + 1; }
         }
+        bool[] newlyEligibleMask = null;
         int newlyEligible = 0;
         for (int f = 0; f < fc; f = f + 1) {
             MirFunc fn = this.mod.Funcs[f];
             if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
-            this.DevirtStatelessClosuresInFunc(fn);
+            bool fnChanged = this.DevirtStatelessClosuresInFunc(fn);
             if (!this.optSize && !this.minSize && this.allowNormalInline) {
-                this.InlineLocalCapturingClosuresInFunc(fn);
+                if (this.InlineLocalCapturingClosuresInFunc(fn)) { fnChanged = true; }
             }
             if (eligibleCount > 0) {
-                this.InlineIntoFunc(fn);
-                if (!this.inlineEligible[f] && this.CheckCalleeEligible(f)) {
+                if (this.InlineIntoFunc(fn)) { fnChanged = true; }
+                if (fnChanged && !this.inlineEligible[f] && this.CheckCalleeEligible(f)) {
                     this.inlineEligible[f] = true;
+                    if (newlyEligibleMask == null) { newlyEligibleMask = new bool[fc]; }
+                    newlyEligibleMask[f] = true;
                     eligibleCount = eligibleCount + 1;
                     newlyEligible = newlyEligible + 1;
                 }
@@ -176,12 +181,32 @@ public class MirInlinePass {
             for (int f = 0; f < fc; f = f + 1) {
                 MirFunc fn = this.mod.Funcs[f];
                 if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
-                this.InlineIntoFunc(fn);
-                if (!this.optSize && !this.minSize && this.allowNormalInline) {
+                if (!this.FuncCallsAnyCallee(fn, newlyEligibleMask)) { continue; }
+                bool didInline = this.InlineIntoFunc(fn);
+                if (didInline && !this.optSize && !this.minSize && this.allowNormalInline) {
                     this.ScalarizeSingleElemArraysInFunc(fn);
                 }
             }
         }
+    }
+
+    private bool FuncCallsAnyCallee(MirFunc fn, bool[] mask) {
+        int directFlag = MirInstFlags.DirectFuncId();
+        int nb = fn.Blocks.Count;
+        int lim = mask.Length;
+        for (int b = 0; b < nb; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            if (blk.IsUnwind) { continue; }
+            List<MirInst> insts = blk.Insts;
+            int ni = insts.Count;
+            for (int i = 0; i < ni; i = i + 1) {
+                MirInst inst = insts[i];
+                if (inst.Op != MirOp.Call) { continue; }
+                int cfid = (inst.Flags & directFlag) != 0 ? inst.SymId : this.LookupFidCached(inst.SymId);
+                if (cfid >= 0 && cfid < lim && mask[cfid]) { return true; }
+            }
+        }
+        return false;
     }
 
     private bool CheckCalleeEligible(int fid) {
@@ -255,7 +280,8 @@ public class MirInlinePass {
             int lCap = lc + 32;
             this.scratchCalleeNonNull = new bool[lCap];
             this.scratchCalleeDefCounts = new int[lCap];
-            this.scratchKnownNullNow = new bool[lCap];
+            this.scratchKnownNullGen = new int[lCap];
+            this.knownNullCurGen = 0;
         }
         bool[] localNonNull = this.scratchCalleeNonNull;
         int[] defCounts = this.scratchCalleeDefCounts;
@@ -470,7 +496,7 @@ public class MirInlinePass {
         return true;
     }
 
-    private static bool IsVacuousInstEhCleanup(MirFunc fn, MirInst inst, bool[] knownNullNow, int lc) {
+    private static bool IsVacuousInstEhCleanup(MirFunc fn, MirInst inst, int[] knownNullGen, int curGen, int lc) {
         if (fn.EhCleanups == null) { return false; }
         int ehIdx = inst.EhCleanup - 1;
         if (ehIdx < 0 || ehIdx >= fn.EhCleanups.Count) { return false; }
@@ -483,7 +509,7 @@ public class MirInlinePass {
             if (locId < 0 || locId >= lc || fn.Locals[locId].DropFlag >= 0 || fn.Locals[locId].IsWeak) {
                 return false;
             }
-            if (knownNullNow[locId]) { continue; }
+            if (knownNullGen[locId] == curGen) { continue; }
             if (isInstFieldOnSrcA && locId == inst.SrcA) { continue; }
             return false;
         }
@@ -496,13 +522,20 @@ public class MirInlinePass {
     ) {
         outVacuousEh = null;
         bool[] balanced = null;
+        bool anyRetain = false;
         if (ni >= 1) {
-            bool[] knownNullNow = this.scratchKnownNullNow;
-            for (int l = 0; l < lc; l = l + 1) { knownNullNow[l] = false; }
+            if (this.knownNullCurGen > 1000000000) {
+                for (int l = 0; l < this.scratchKnownNullGen.Length; l = l + 1) { this.scratchKnownNullGen[l] = 0; }
+                this.knownNullCurGen = 0;
+            }
+            this.knownNullCurGen = this.knownNullCurGen + 1;
+            int curGen = this.knownNullCurGen;
+            int[] knownNullGen = this.scratchKnownNullGen;
             for (int i = 0; i < ni; i = i + 1) {
                 MirInst ki = blk.Insts[i];
+                if (ki.Op == MirOp.Retain) { anyRetain = true; }
                 if ((ki.Op == MirOp.Retain || ki.Op == MirOp.Release) &&
-                    ki.SrcA >= 0 && ki.SrcA < lc && knownNullNow[ki.SrcA]) {
+                    ki.SrcA >= 0 && ki.SrcA < lc && knownNullGen[ki.SrcA] == curGen) {
                     if (balanced == null) {
                         if (this.scratchBalancedBorrow.Length < ni) { this.scratchBalancedBorrow = new bool[ni + 32]; }
                         balanced = this.scratchBalancedBorrow;
@@ -510,7 +543,7 @@ public class MirInlinePass {
                     }
                     balanced[i] = true;
                 }
-                if (ki.EhCleanup != 0 && MirInlinePass.IsVacuousInstEhCleanup(fn, ki, knownNullNow, lc)) {
+                if (ki.EhCleanup != 0 && MirInlinePass.IsVacuousInstEhCleanup(fn, ki, knownNullGen, curGen, lc)) {
                     if (outVacuousEh == null) {
                         if (this.scratchVacuousEh.Length < ni) { this.scratchVacuousEh = new bool[ni + 32]; }
                         outVacuousEh = this.scratchVacuousEh;
@@ -521,17 +554,17 @@ public class MirInlinePass {
                 int kd = ki.DstLocal;
                 if (kd >= 0 && kd < lc) {
                     if (ki.Op == MirOp.ConstNull && !fn.Locals[kd].IsRef) {
-                        knownNullNow[kd] = true;
+                        knownNullGen[kd] = curGen;
                     } else if ((ki.Op == MirOp.Copy || ki.Op == MirOp.Move) && !fn.Locals[kd].IsRef &&
-                               ki.SrcA >= 0 && ki.SrcA < lc && knownNullNow[ki.SrcA]) {
-                        knownNullNow[kd] = true;
-                    } else {
-                        knownNullNow[kd] = false;
+                               ki.SrcA >= 0 && ki.SrcA < lc && knownNullGen[ki.SrcA] == curGen) {
+                        knownNullGen[kd] = curGen;
+                    } else if (knownNullGen[kd] == curGen) {
+                        knownNullGen[kd] = 0;
                     }
                 }
             }
         }
-        if (ni >= 2) {
+        if (anyRetain && ni >= 2) {
             for (int i = 0; i + 1 < ni; i = i + 1) {
                 MirInst ri = blk.Insts[i];
                 if (ri.Op != MirOp.Retain || (balanced != null && balanced[i])) { continue; }
@@ -710,11 +743,11 @@ public class MirInlinePass {
         return true;
     }
 
-    private void InlineLocalCapturingClosuresInFunc(MirFunc caller) {
-        if (this.mod.Closures == null || this.mod.Closures.Count == 0 || caller.EhFrameCount != 0) { return; }
+    private bool InlineLocalCapturingClosuresInFunc(MirFunc caller) {
+        if (this.mod.Closures == null || this.mod.Closures.Count == 0 || caller.EhFrameCount != 0) { return false; }
         int nLoc = caller.Locals.Count;
         int nbOrig = caller.Blocks.Count;
-        if (nLoc == 0 || nbOrig == 0 || nbOrig > 180) { return; }
+        if (nLoc == 0 || nbOrig == 0 || nbOrig > 180) { return false; }
         bool anyMakeCls = false;
         bool anyIndirect = false;
         for (int b = 0; b < nbOrig && (!anyMakeCls || !anyIndirect); b = b + 1) {
@@ -725,7 +758,7 @@ public class MirInlinePass {
                 else if (op == MirOp.CallIndirect) { anyIndirect = true; }
             }
         }
-        if (!anyMakeCls || !anyIndirect) { return; }
+        if (!anyMakeCls || !anyIndirect) { return false; }
         anyMakeCls = false;
         anyIndirect = false;
         int[] defCnt = new int[nLoc];
@@ -763,7 +796,7 @@ public class MirInlinePass {
                 }
             }
         }
-        if (!anyMakeCls || !anyIndirect) { return; }
+        if (!anyMakeCls || !anyIndirect) { return false; }
 
         int[] clsRoot = new int[nLoc];
         for (int l = 0; l < nLoc; l = l + 1) { clsRoot[l] = -1; }
@@ -917,7 +950,7 @@ public class MirInlinePass {
             bIdx = contBB;
         }
 
-        if (spliced == 0) { return; }
+        if (spliced == 0) { return false; }
 
         // Prune MakeClosure allocations whose closure local (and single-def Copy/Move aliases) no longer have value reads.
         bool[] rootHasValueUse = new bool[nLoc];
@@ -966,6 +999,7 @@ public class MirInlinePass {
                 caller.Locals[l] = ml;
             }
         }
+        return true;
     }
 
     private bool CanScalarizeCellElemType(int elemTid, out int initKind) {
@@ -1562,11 +1596,11 @@ public class MirInlinePass {
         this.funcHasArcRefParam = arcCache;
     }
 
-    private void InlineIntoFunc(MirFunc caller) {
+    private bool InlineIntoFunc(MirFunc caller) {
         int maxCallerInsts = (this.optSize || this.minSize) ? 1800 : 2800;
         int maxCallerBlocks = (this.optSize || this.minSize) ? 240 : 380;
         int totalInsts = this.CountInsts(caller);
-        if (totalInsts >= maxCallerInsts || caller.Blocks.Count >= maxCallerBlocks) { return; }
+        if (totalInsts >= maxCallerInsts || caller.Blocks.Count >= maxCallerBlocks) { return false; }
 
         bool callerIsFrameHot = false;
         if (caller.SymId > 0) {
@@ -1576,6 +1610,7 @@ public class MirInlinePass {
         bool callerNonNullValid = false;
         int callerNonNullLen = 0;
         int inlinedCount = 0;
+        bool anySpliced = false;
         int directFlag = MirInstFlags.DirectFuncId();
         bool[] eligible = this.inlineEligible;
 
@@ -1584,7 +1619,7 @@ public class MirInlinePass {
             if (blk.IsUnwind) { continue; }
             List<MirInst> insts = blk.Insts;
             for (int i = 0; i < insts.Count && inlinedCount < this.maxPerCaller; i = i + 1) {
-                if (totalInsts >= maxCallerInsts || caller.Blocks.Count >= maxCallerBlocks) { return; }
+                if (totalInsts >= maxCallerInsts || caller.Blocks.Count >= maxCallerBlocks) { return anySpliced; }
                 MirInst inst = insts[i];
                 if (inst.Op != MirOp.Call) { continue; }
                 bool isDirect = (inst.Flags & directFlag) != 0;
@@ -1618,6 +1653,7 @@ public class MirInlinePass {
                 bool singleBlkRet = !needsNullCheck && callee.Blocks.Count == 1 && callee.Blocks[0].Term.Kind == MirTermKind.Return;
                 int inheritedEh = (inst.EhCleanup != 0 && !this.calleeNoThrow[calleeFid]) ? inst.EhCleanup : 0;
                 this.SpliceCallee(caller, b, i, inst, callee, calleeFid, inheritedEh, needsNullCheck);
+                anySpliced = true;
                 if ((!this.calleeIsAlwaysInline[calleeFid] || this.minSize) &&
                     (this.optSize || this.minSize || callee.Blocks.Count > 1 || addedInsts > 14)) {
                     inlinedCount = inlinedCount + 1;
@@ -1635,10 +1671,13 @@ public class MirInlinePass {
                     i = i - 1;
                     continue;
                 }
-                callerNonNullValid = false;
+                if (callerNonNullValid && b < this.scratchBlkNonNullCount && this.scratchBlkNonNullLocal[b] >= 0) {
+                    callerNonNullValid = false;
+                }
                 break;
             }
         }
+        return anySpliced;
     }
 
     private bool IsCallsiteSafe(

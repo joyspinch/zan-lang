@@ -319,7 +319,7 @@ public partial class ConstFoldAndDcePass {
         MirFunc fn, MirBlock blk, int idx, MirInst inst,
         int[] defCount, int[] cKind, long[] cInt, double[] cFloat,
         int[] globalKind, long[] globalInt, double[] globalFloat,
-        bool[] addrTaken, ref int[] unaryInner, ref TokenKind[] unaryOp, TypeInterner types
+        bool[] addrTaken, DomGvnState ws, ref int[] unaryInner, ref TokenKind[] unaryOp, TypeInterner types
     ) {
         int dst = inst.DstLocal;
         int ak = cKind[inst.SrcA];
@@ -448,14 +448,14 @@ public partial class ConstFoldAndDcePass {
         }
 
         return ConstFoldAndDcePass.TrySimplifyAlgebraicBinary(
-            fn, blk, idx, inst, ak, bk, defCount, cKind, cInt, globalKind, globalInt, addrTaken, ref unaryInner, ref unaryOp, types
+            fn, blk, idx, inst, ak, bk, defCount, cKind, cInt, globalKind, globalInt, addrTaken, ws, ref unaryInner, ref unaryOp, types
         );
     }
 
     private static bool TrySimplifyAlgebraicBinary(
         MirFunc fn, MirBlock blk, int idx, MirInst inst,
         int ak, int bk, int[] defCount, int[] cKind, long[] cInt,
-        int[] globalKind, long[] globalInt, bool[] addrTaken,
+        int[] globalKind, long[] globalInt, bool[] addrTaken, DomGvnState ws,
         ref int[] unaryInner, ref TokenKind[] unaryOp, TypeInterner types
     ) {
         int dst = inst.DstLocal;
@@ -498,7 +498,7 @@ public partial class ConstFoldAndDcePass {
                         : MirInst.MakeCopy(dst, inst.TypeId, varLoc, inst.Span);
                     blk.Insts[idx] = rep;
                     cKind[dst] = 0;
-                    ConstFoldAndDcePass.RecordSingleDefUnary(fn, rep, defCount, addrTaken, ref unaryInner, ref unaryOp);
+                    ConstFoldAndDcePass.RecordSingleDefUnary(fn, rep, defCount, addrTaken, ws, ref unaryInner, ref unaryOp);
                     return true;
                 }
             }
@@ -662,7 +662,7 @@ public partial class ConstFoldAndDcePass {
     private static bool TryFoldCmp(
         MirFunc fn, MirBlock blk, int idx, MirInst inst,
         int[] defCount, int[] cKind, long[] cInt, double[] cFloat,
-        int[] globalKind, long[] globalInt, bool[] addrTaken,
+        int[] globalKind, long[] globalInt, bool[] addrTaken, DomGvnState ws,
         ref int[] unaryInner, ref TokenKind[] unaryOp, TypeInterner types
     ) {
         int dst = inst.DstLocal;
@@ -729,7 +729,7 @@ public partial class ConstFoldAndDcePass {
                 : MirInst.MakeUnary(dst, inst.TypeId, TokenKind.Bang, varLoc, inst.Span);
             blk.Insts[idx] = rep;
             cKind[dst] = 0;
-            ConstFoldAndDcePass.RecordSingleDefUnary(fn, rep, defCount, addrTaken, ref unaryInner, ref unaryOp);
+            ConstFoldAndDcePass.RecordSingleDefUnary(fn, rep, defCount, addrTaken, ws, ref unaryInner, ref unaryOp);
             return true;
         } else if (inst.SrcA == inst.SrcB && !addrTaken[inst.SrcA] &&
                    ConstFoldAndDcePass.IsReflexiveCmpSafeType(fn.Locals[inst.SrcA].TypeId, inst.TokenOp, types)) {
@@ -896,7 +896,66 @@ public partial class ConstFoldAndDcePass {
         return cnt;
     }
 
-    private static int ThreadBooleanPhisRound(MirFunc fn, TypeInterner types, ref bool cfgChanged, ref int copyCount) {
+    private static void ComputeReachFast(MirFunc fn, DomGvnState ws) {
+        int n = fn.Blocks.Count;
+        ws.EnsureReachCapacity(n);
+        bool[] reach = ws.Reachable;
+        for (int b = 0; b < n; b = b + 1) { reach[b] = false; }
+        if (n == 0) { return; }
+        reach[0] = true;
+        if (n == 1) { return; }
+        ws.DfsStack[0] = 0;
+        int sp = 1;
+        while (sp > 0) {
+            sp = sp - 1;
+            int b = ws.DfsStack[sp];
+            MirTerm t = fn.Blocks[b].Term;
+            switch (t.Kind) {
+                case MirTermKind.Goto:
+                    if (t.TargetA >= 0 && t.TargetA < n && !reach[t.TargetA]) {
+                        reach[t.TargetA] = true;
+                        if (sp >= ws.DfsStack.Length) { ws.GrowDfsStack(sp + 1); }
+                        ws.DfsStack[sp] = t.TargetA; sp = sp + 1;
+                    }
+                    break;
+                case MirTermKind.Branch:
+                case MirTermKind.Invoke:
+                case MirTermKind.TryEnter:
+                    if (t.TargetA >= 0 && t.TargetA < n && !reach[t.TargetA]) {
+                        reach[t.TargetA] = true;
+                        if (sp >= ws.DfsStack.Length) { ws.GrowDfsStack(sp + 1); }
+                        ws.DfsStack[sp] = t.TargetA; sp = sp + 1;
+                    }
+                    if (t.TargetB >= 0 && t.TargetB < n && !reach[t.TargetB]) {
+                        reach[t.TargetB] = true;
+                        if (sp >= ws.DfsStack.Length) { ws.GrowDfsStack(sp + 1); }
+                        ws.DfsStack[sp] = t.TargetB; sp = sp + 1;
+                    }
+                    break;
+                case MirTermKind.Switch:
+                    if (t.TargetA >= 0 && t.TargetA < n && !reach[t.TargetA]) {
+                        reach[t.TargetA] = true;
+                        if (sp >= ws.DfsStack.Length) { ws.GrowDfsStack(sp + 1); }
+                        ws.DfsStack[sp] = t.TargetA; sp = sp + 1;
+                    }
+                    for (int c = 0; c < t.CaseLen; c = c + 1) {
+                        if (t.CaseStart + c < fn.SwitchCases.Count) {
+                            int tgt = fn.SwitchCases[t.CaseStart + c].TargetBlock;
+                            if (tgt >= 0 && tgt < n && !reach[tgt]) {
+                                reach[tgt] = true;
+                                if (sp >= ws.DfsStack.Length) { ws.GrowDfsStack(sp + 1); }
+                                ws.DfsStack[sp] = tgt; sp = sp + 1;
+                            }
+                        }
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+
+    private static int ThreadBooleanPhisRound(MirFunc fn, TypeInterner types, DomGvnState ws, ref bool cfgChanged, ref int copyCount) {
         int nBlocks = fn.Blocks.Count;
         int nLocals = fn.Locals.Count;
         if (nBlocks < 3 || nLocals == 0 || types == null) { return 0; }
@@ -924,18 +983,26 @@ public partial class ConstFoldAndDcePass {
         }
         if (!hasCandBranch) { return 0; }
 
-        int[] defCount = new int[nLocals];
-        bool[] addrTaken = new bool[nLocals];
-        int[] constBool = new int[nLocals];
-        int[] copySrc = new int[nLocals];
-        int[] notSrc = new int[nLocals];
-        int[] uses = new int[nLocals];
+        ws.EnsureTbpCapacity(nLocals, nBlocks);
+        ws.EnsureDceCapacity(nLocals, nBlocks);
+        int[] defCount = ws.TbpDefCount;
+        bool[] addrTaken = ws.TbpAddrTaken;
+        int[] constBool = ws.TbpConstBool;
+        int[] copySrc = ws.TbpCopySrc;
+        int[] notSrc = ws.TbpNotSrc;
+        int[] uses = ws.Uses;
         for (int l = 0; l < nLocals; l = l + 1) {
             MirLocal loc = fn.Locals[l];
             defCount[l] = (loc.IsParam || loc.AsyncFrameOffset >= 0) ? 1 : 0;
+            addrTaken[l] = false;
+            constBool[l] = 0;
             copySrc[l] = -1;
             notSrc[l] = -1;
-            if (loc.DropFlag >= 0 && loc.DropFlag < nLocals) { uses[loc.DropFlag] = uses[loc.DropFlag] + 1; }
+            uses[l] = 0;
+        }
+        for (int l = 0; l < nLocals; l = l + 1) {
+            int df = fn.Locals[l].DropFlag;
+            if (df >= 0 && df < nLocals) { uses[df] = uses[df] + 1; }
         }
 
         for (int b = 0; b < nBlocks; b = b + 1) {
@@ -1002,8 +1069,10 @@ public partial class ConstFoldAndDcePass {
             }
         }
 
-        bool[] reach = MirCfgUtil.ComputeReachability(fn);
-        bool[] touched = new bool[nBlocks];
+        ConstFoldAndDcePass.ComputeReachFast(fn, ws);
+        bool[] reach = ws.Reachable;
+        bool[] touched = ws.TbpTouched;
+        for (int b = 0; b < nBlocks; b = b + 1) { touched[b] = false; }
         int threadedCount = 0;
 
         for (int m = 1; m < nBlocks; m = m + 1) {
@@ -1190,11 +1259,14 @@ public partial class ConstFoldAndDcePass {
         }
     }
 
-    private static int MergeSinglePredGotosRound(MirFunc fn, ref bool cfgChanged, ref int copyCount) {
+    private static int MergeSinglePredGotosRound(MirFunc fn, DomGvnState ws, ref bool cfgChanged, ref int copyCount) {
         int nBlocks = fn.Blocks.Count;
         if (nBlocks < 2) { return 0; }
-        bool[] reach = MirCfgUtil.ComputeReachability(fn);
-        int[] predEdges = new int[nBlocks];
+        ConstFoldAndDcePass.ComputeReachFast(fn, ws);
+        bool[] reach = ws.Reachable;
+        ws.EnsurePredEdgesCapacity(nBlocks);
+        int[] predEdges = ws.PredEdges;
+        for (int b = 0; b < nBlocks; b = b + 1) { predEdges[b] = 0; }
         for (int b = 0; b < nBlocks; b = b + 1) {
             if (!reach[b]) { continue; }
             MirBlock blk = fn.Blocks[b];
@@ -1292,7 +1364,7 @@ public partial class ConstFoldAndDcePass {
     }
 
     private static int ThreadBooleanPhisAndMergeGotos(
-        MirFunc fn, TypeInterner types, ref bool cfgChanged, ref int copyCount, ref bool hasPhi
+        MirFunc fn, TypeInterner types, DomGvnState ws, ref bool cfgChanged, ref int copyCount, ref bool hasPhi
     ) {
         int nBlocks = fn.Blocks.Count;
         if (nBlocks < 2) { return 0; }
@@ -1315,8 +1387,8 @@ public partial class ConstFoldAndDcePass {
 
         int total = 0;
         for (int round = 0; round < 12; round = round + 1) {
-            int t = hasPhi ? ConstFoldAndDcePass.ThreadBooleanPhisRound(fn, types, ref cfgChanged, ref copyCount) : 0;
-            int m = ConstFoldAndDcePass.MergeSinglePredGotosRound(fn, ref cfgChanged, ref copyCount);
+            int t = hasPhi ? ConstFoldAndDcePass.ThreadBooleanPhisRound(fn, types, ws, ref cfgChanged, ref copyCount) : 0;
+            int m = ConstFoldAndDcePass.MergeSinglePredGotosRound(fn, ws, ref cfgChanged, ref copyCount);
             int step = t + m;
             if (step == 0) { break; }
             total = total + step;
