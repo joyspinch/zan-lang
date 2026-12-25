@@ -608,10 +608,14 @@ public partial class BoundsCheckOptPass {
     private const ulong RefMaskOverflowBit = 1UL << 62;
 
     public static MirOptStats Run(MirModule mod) {
-        return BoundsCheckOptPass.Run(mod, null);
+        return BoundsCheckOptPass.Run(mod, null, null);
     }
 
     internal static MirOptStats Run(MirModule mod, bool[] modifiedFuncs) {
+        return BoundsCheckOptPass.Run(mod, modifiedFuncs, modifiedFuncs);
+    }
+
+    internal static MirOptStats Run(MirModule mod, bool[] foldDirtyFuncs, bool[] dceDirtyFuncs) {
         MirOptStats stats = MirOptStats.Zero();
         if (mod == null || mod.Funcs == null) { return stats; }
 
@@ -672,9 +676,16 @@ public partial class BoundsCheckOptPass {
             if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 || fn.Locals.Count == 0) {
                 continue;
             }
-            if (BoundsCheckOptPass.OptimizeFunc(mod, fn, typeKinds, typeIsRef, fnRefParamMask, symRefParamMask, work, ref stats) &&
-                modifiedFuncs != null && f < modifiedFuncs.Length) {
-                modifiedFuncs[f] = true;
+            bool fnFoldDirty = false;
+            bool fnDceDirty = false;
+            BoundsCheckOptPass.OptimizeFunc(
+                mod, fn, typeKinds, typeIsRef, fnRefParamMask, symRefParamMask, work, ref stats,
+                out fnFoldDirty, out fnDceDirty);
+            if (fnFoldDirty && foldDirtyFuncs != null && f < foldDirtyFuncs.Length) {
+                foldDirtyFuncs[f] = true;
+            }
+            if (fnDceDirty && dceDirtyFuncs != null && f < dceDirtyFuncs.Length) {
+                dceDirtyFuncs[f] = true;
             }
         }
         return stats;
@@ -727,7 +738,7 @@ public partial class BoundsCheckOptPass {
         return false;
     }
 
-    private static bool OptimizeFunc(
+    private static void OptimizeFunc(
         MirModule mod,
         MirFunc fn,
         TypeKind[] typeKinds,
@@ -735,10 +746,14 @@ public partial class BoundsCheckOptPass {
         ulong[] fnRefParamMask,
         ulong[] symRefParamMask,
         BceWorkState work,
-        ref MirOptStats stats
+        ref MirOptStats stats,
+        out bool outFoldDirty,
+        out bool outDceDirty
     ) {
+        outFoldDirty = false;
+        outDceDirty = false;
         // Fast-exit before computing reachability/CFG if the function contains no bounds checks at all.
-        if (!BoundsCheckOptPass.HasAnyBoundsCheck(mod, fn, work)) { return false; }
+        if (!BoundsCheckOptPass.HasAnyBoundsCheck(mod, fn, work)) { return; }
 
         int nBlocks = fn.Blocks.Count;
         int nLocals = fn.Locals.Count;
@@ -849,11 +864,11 @@ public partial class BoundsCheckOptPass {
                 hasBranch = true;
             }
         }
-        if (emitted == 0 && divCandidates == 0 && spanCandidates == 0 && listCandidates == 0) { return false; }
+        if (emitted == 0 && divCandidates == 0 && spanCandidates == 0 && listCandidates == 0) { return; }
         stats.BoundsChecksEmitted = stats.BoundsChecksEmitted + emitted;
-        int prevElim = stats.BoundsChecksEliminated;
         int prevBlocks = fn.Blocks.Count;
-        bool fnMod = false;
+        bool fnFoldMod = false;
+        bool fnDceMod = false;
 
         bool[] hasConstInt = work.HasConstInt;
         long[] constIntVal = work.ConstIntVal;
@@ -1036,6 +1051,7 @@ public partial class BoundsCheckOptPass {
                             blk.Insts[i] = inst;
                         } else {
                             blk.Insts[i] = MirInst.MakeNop(inst.Span);
+                            fnDceMod = true;
                         }
                         stats.BoundsChecksEliminated = stats.BoundsChecksEliminated + 1;
                     } else if (inst.Op == MirOp.BoundsCheck) {
@@ -1064,7 +1080,7 @@ public partial class BoundsCheckOptPass {
                         if (safePosDiv) {
                             inst.Flags = inst.Flags | safeDivFlag | MirInstFlags.NoArithmeticGuard();
                             blk.Insts[i] = inst;
-                            fnMod = true;
+                            fnFoldMod = true;
                         }
                     }
                 }
@@ -1098,14 +1114,15 @@ public partial class BoundsCheckOptPass {
                     BoundsCheckOptPass.TryEliminateListCountBoundsBranch(mod, fn, defs, work, b, ref listMutCache);
                 }
                 if (blk.Term.Kind != MirTermKind.Branch) {
-                    fnMod = true;
+                    fnFoldMod = true;
                 }
             }
         }
         if (hasMultiDimAccess) {
             BoundsCheckMultiDimLoop.TryVersionInnerLoops(mod, fn, defs, work, ref stats);
         }
-        return fnMod || stats.BoundsChecksEliminated != prevElim || fn.Blocks.Count != prevBlocks;
+        outFoldDirty = fnFoldMod || fn.Blocks.Count != prevBlocks;
+        outDceDirty = fnDceMod;
     }
 
     private static void TryEliminateSpanBoundsBranch(
