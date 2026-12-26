@@ -82,6 +82,9 @@ internal class BceWorkState {
     public bool[] HasConstInt;
     public long[] ConstIntVal;
     public long[] NewArrLen;
+    public int[] NewArrSymLen;
+    public int[] NewArrDefBlk;
+    public int[] NewArrDefIdx;
     public int[] ArrLenOf;
     public bool[] AlwaysNonNeg;
     public long[] KnownMinVal;
@@ -231,6 +234,9 @@ internal class BceWorkState {
             this.HasConstInt = new bool[cap];
             this.ConstIntVal = new long[cap];
             this.NewArrLen = new long[cap];
+            this.NewArrSymLen = new int[cap];
+            this.NewArrDefBlk = new int[cap];
+            this.NewArrDefIdx = new int[cap];
             this.ArrLenOf = new int[cap];
             this.AlwaysNonNeg = new bool[cap];
             this.KnownMinVal = new long[cap];
@@ -293,6 +299,9 @@ internal class BceWorkState {
             this.HasConstInt[l] = false;
             this.ConstIntVal[l] = 0L;
             this.NewArrLen[l] = -1L;
+            this.NewArrSymLen[l] = -1;
+            this.NewArrDefBlk[l] = -1;
+            this.NewArrDefIdx[l] = -1;
             this.ArrLenOf[l] = -1;
             this.AlwaysNonNeg[l] = false;
             this.KnownMinVal[l] = -1L;
@@ -975,6 +984,7 @@ public partial class BoundsCheckOptPass {
             mod, fn, reachable, defs, addrTaken, hasConstInt, constIntVal, newArrLen, arrLenOf,
             work.TypeIsSpan, hasSpanSetField, spanCandidates > 0,
             work.SpanLenSetCnt, work.SpanLenSetBlk, work.SpanLenSetVal, work.NewObjBlk);
+        BoundsCheckOptPass.CollectNewArrSymLens(fn, reachable, defs, work);
 
         if (hasMultiDimAccess) {
             BoundsCheckOptPass.CollectMultiDimShapes(mod, fn, reachable, defs, work);
@@ -1045,15 +1055,21 @@ public partial class BoundsCheckOptPass {
 
                     bool proven = false;
 
-                    // 1a. Constant index vs constant NewArray length: 0 <= k < N.
-                    if (hasConstInt[idx] && constIntVal[idx] >= 0L && newArrLen[arr] >= 0L && constIntVal[idx] < newArrLen[arr]) {
-                        proven = true;
+                    // 1a. Constant index vs constant or symbolic NewArray length: 0 <= k < N.
+                    if (hasConstInt[idx] && constIntVal[idx] >= 0L) {
+                        if (newArrLen[arr] >= 0L && constIntVal[idx] < newArrLen[arr]) {
+                            proven = true;
+                        } else if (defs[arr] <= 1 && !addrTaken[arr] &&
+                                   BoundsCheckOptPass.SymArrHasMinLen(fn, work, arr, b, i, constIntVal[idx] + 1L)) {
+                            proven = true;
+                        }
                     }
 
                     // 1b. Bounded non-negative index (`0 <= idx <= M` from mask/modulo/unsigned cast) vs `arr.Length > M`.
                     if (!proven && knownMaxVal[idx] >= 0L && !addrTaken[idx] && defs[arr] <= 1 && !addrTaken[arr]) {
                         long maxIdx = knownMaxVal[idx];
-                        if (newArrLen[arr] > maxIdx) {
+                        if (newArrLen[arr] > maxIdx ||
+                            BoundsCheckOptPass.SymArrHasMinLen(fn, work, arr, b, i, maxIdx + 1L)) {
                             proven = true;
                         } else if (redefinedStamp[arr] != curStamp) {
                             for (int mg = minLenHead[arr]; mg >= 0; mg = minLenNext[mg]) {
@@ -1094,57 +1110,21 @@ public partial class BoundsCheckOptPass {
                         }
                     }
 
-                    // 4a. Loop induction-variable + dominating branch guards (`idx >= 0 && idx < arr.Length`,
-                    // or `idx < limit` where `limit <= arr.Length`).
-                    if (!proven && redefinedStamp[arr] != curStamp && redefinedStamp[idx] != curStamp &&
-                        defs[arr] <= 1 && !addrTaken[arr] && !addrTaken[idx]) {
-                        bool lowerOk = alwaysNonNeg[idx] || (hasConstInt[idx] && constIntVal[idx] >= 0L);
-                        bool upperOk = false;
+                    bool arrSameBlkDef = redefinedStamp[arr] == curStamp;
+                    bool arrGuardOk = defs[arr] <= 1 && !addrTaken[arr] &&
+                        (!arrSameBlkDef || (defs[arr] == 1 && (newArrLen[arr] >= 0L || work.NewArrSymLen[arr] >= 0)));
 
-                        for (int g = guardHead[idx]; g >= 0; g = guardNext[g]) {
-                            BoundsGuardFact gf = guards[g];
-                            if (!work.Dominates(gf.GuardedBlock, b, nBlocks)) { continue; }
-                            if (BoundsCheckOptPass.IsLocalRedefinedBetween(fn, defs, work, gf.GuardedBlock, b, idx)) {
-                                continue;
-                            }
-                            if (gf.ProvesNonNeg) {
-                                lowerOk = true;
-                            }
-                            if (!upperOk) {
-                                if (gf.UpperArrLocal == arr) {
-                                    upperOk = true;
-                                } else if (gf.UpperConstLen >= 0L && newArrLen[arr] >= 0L && gf.UpperConstLen <= newArrLen[arr]) {
-                                    upperOk = true;
-                                } else if (gf.UpperBoundVar >= 0 && gf.UpperBoundVar < nLocals &&
-                                           defs[gf.UpperBoundVar] <= 1 && !addrTaken[gf.UpperBoundVar] &&
-                                           (gf.UpperBoundSlack == 0L || BoundsCheckOptPass.IsBoundVarNonNegAt(fn, work, gf.UpperBoundVar, gf.BranchBlock))) {
-                                    int bv = gf.UpperBoundVar;
-                                    if (arrLenOf[bv] == arr ||
-                                        (hasConstInt[bv] && newArrLen[arr] >= 0L && constIntVal[bv] <= newArrLen[arr])) {
-                                        upperOk = true;
-                                    } else {
-                                        for (int lg = limitLeqHead[bv]; lg >= 0; lg = limitLeqNext[lg]) {
-                                            BoundsGuardFact lf = limitLeqGuards[lg];
-                                            if (lf.UpperArrLocal == arr && work.Dominates(lf.GuardedBlock, b, nBlocks)) {
-                                                upperOk = true;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if (lowerOk && upperOk) {
-                                proven = true;
-                                break;
-                            }
-                        }
+                    // 4a. Loop induction-variable + dominating branch guards (`idx >= 0 && idx < arr.Length`,
+                    // or `idx < limit` where `limit <= arr.Length` / `new T[limit]`).
+                    if (!proven && arrGuardOk && redefinedStamp[idx] != curStamp && !addrTaken[idx]) {
+                        proven = BoundsCheckOptPass.TryProveBranchGuardInBounds(
+                            fn, defs, work, b, i, curStamp, arr, idx, arrSameBlkDef);
                     }
 
                     // 4b. Shifted 1-D stencil index (`idx = baseL + k` or `idx = baseL - k`, `k > 0`).
-                    if (!proven && defs[idx] == 1 && !addrTaken[idx] &&
-                        redefinedStamp[arr] != curStamp && defs[arr] <= 1 && !addrTaken[arr]) {
-                        proven = BoundsCheckOptPass.TryProve1DShiftedInBounds(fn, defs, work, b, curStamp, arr, idx) ||
-                                 BoundsCheckOptPass.TryProveAffineOrReflectedInBounds(fn, defs, work, b, curStamp, arr, idx);
+                    if (!proven && defs[idx] == 1 && !addrTaken[idx] && arrGuardOk) {
+                        proven = BoundsCheckOptPass.TryProve1DShiftedInBounds(fn, defs, work, b, i, curStamp, arr, idx, arrSameBlkDef) ||
+                                 (!arrSameBlkDef && BoundsCheckOptPass.TryProveAffineOrReflectedInBounds(fn, defs, work, b, curStamp, arr, idx));
                     }
 
                     if (proven) {
@@ -1363,7 +1343,7 @@ public partial class BoundsCheckOptPass {
         }
 
         if (!proven && defs[idx] <= 1) {
-            proven = (defs[idx] == 1 && BoundsCheckOptPass.TryProve1DShiftedInBounds(fn, defs, work, b, curStamp, arr, idx)) ||
+            proven = (defs[idx] == 1 && BoundsCheckOptPass.TryProve1DShiftedInBounds(fn, defs, work, b, -1, curStamp, arr, idx, false)) ||
                      BoundsCheckOptPass.TryProveAffineOrReflectedInBounds(fn, defs, work, b, curStamp, arr, idx);
         }
 
