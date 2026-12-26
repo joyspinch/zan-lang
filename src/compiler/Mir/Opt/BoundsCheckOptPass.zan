@@ -781,7 +781,7 @@ public partial class BoundsCheckOptPass {
                 MirOp op = inst.Op;
                 if (op == MirOp.BoundsCheck ||
                     ((inst.Flags & softFlag) != 0 && (inst.Flags & lenFlag) == 0 &&
-                     (op == MirOp.GetElem || op == MirOp.SetElem || op == MirOp.IndexAddr))) {
+                     (op == MirOp.GetElem || op == MirOp.SetElem || op == MirOp.IndexAddr || op == MirOp.NewArray))) {
                     return true;
                 }
                 if (op == MirOp.Binary &&
@@ -799,6 +799,34 @@ public partial class BoundsCheckOptPass {
             }
         }
         return false;
+    }
+
+    private static void TryEliminateNewArrayCheck(
+        MirFunc fn, MirBlock blk, int instIdx, BceWorkState work, int nLocals, int b,
+        int softFlag, int mdFlag, bool[] alwaysNonNeg, bool[] hasConstInt, long[] constIntVal, ref MirOptStats stats
+    ) {
+        MirInst inst = blk.Insts[instIdx];
+        if ((inst.Flags & mdFlag) == 0) {
+            int dl = inst.SrcA;
+            if (dl < 0 || dl >= nLocals ||
+                !(alwaysNonNeg[dl] || (hasConstInt[dl] && constIntVal[dl] >= 0L) ||
+                  BoundsCheckOptPass.HasDominatingNonNegGuard(fn, work, dl, b))) {
+                return;
+            }
+        } else {
+            if (inst.ArgLen <= 0 || inst.ArgStart + inst.ArgLen > fn.ArgPool.Count) { return; }
+            for (int da = 0; da < inst.ArgLen; da = da + 1) {
+                int dl = fn.ArgPool[inst.ArgStart + da];
+                if (dl < 0 || dl >= nLocals ||
+                    !(alwaysNonNeg[dl] || (hasConstInt[dl] && constIntVal[dl] >= 0L) ||
+                      BoundsCheckOptPass.HasDominatingNonNegGuard(fn, work, dl, b))) {
+                    return;
+                }
+            }
+        }
+        inst.Flags = inst.Flags & (~softFlag);
+        blk.Insts[instIdx] = inst;
+        stats.BoundsChecksEliminated = stats.BoundsChecksEliminated + 1;
     }
 
     private static void OptimizeFunc(
@@ -855,6 +883,7 @@ public partial class BoundsCheckOptPass {
         int safeDivFlag = MirInstFlags.KnownSafeDivisor();
         int skipMask = mdFlag | lenFlag;
         int emitted = 0;
+        int newArrCandidates = 0;
         int divCandidates = 0;
         int spanCandidates = 0;
         int listCandidates = 0;
@@ -896,6 +925,8 @@ public partial class BoundsCheckOptPass {
                      (op == MirOp.GetElem || op == MirOp.SetElem || op == MirOp.IndexAddr))) {
                     emitted = emitted + 1;
                     if ((inst.Flags & mdFlag) != 0) { hasMultiDimAccess = true; }
+                } else if (op == MirOp.NewArray && (inst.Flags & softFlag) != 0) {
+                    newArrCandidates = newArrCandidates + 1;
                 } else if (op == MirOp.Binary &&
                            (inst.TokenOp == TokenKind.Slash || inst.TokenOp == TokenKind.Percent) &&
                            (inst.Flags & safeDivFlag) == 0 &&
@@ -929,7 +960,7 @@ public partial class BoundsCheckOptPass {
                 hasBranch = true;
             }
         }
-        if (emitted == 0 && divCandidates == 0 && spanCandidates == 0 && listCandidates == 0) { return; }
+        if (emitted == 0 && newArrCandidates == 0 && divCandidates == 0 && spanCandidates == 0 && listCandidates == 0) { return; }
         stats.BoundsChecksEmitted = stats.BoundsChecksEmitted + emitted;
         int prevBlocks = fn.Blocks.Count;
         bool fnFoldMod = false;
@@ -985,6 +1016,10 @@ public partial class BoundsCheckOptPass {
 
             for (int i = 0; i < blk.Insts.Count; i = i + 1) {
                 MirInst inst = blk.Insts[i];
+                if (inst.Op == MirOp.NewArray && (inst.Flags & softFlag) != 0) {
+                    BoundsCheckOptPass.TryEliminateNewArrayCheck(fn, blk, i, work, nLocals, b, softFlag, mdFlag, alwaysNonNeg, hasConstInt, constIntVal, ref stats);
+                    continue;
+                }
                 bool isSoftMdIdx = (inst.Flags & softFlag) != 0 && (inst.Flags & mdFlag) != 0 && (inst.Flags & lenFlag) == 0 &&
                                    (inst.Op == MirOp.GetElem || inst.Op == MirOp.SetElem);
                 if (isSoftMdIdx) {

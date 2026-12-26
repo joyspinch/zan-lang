@@ -119,6 +119,7 @@ public partial class MirCodegen {
     private int cachedSystemObjectSym;
     private int switchLutCounter;
     private nint curTailGotoBb;
+    private nint curTailGotoSingleEdgeBb;
 
     public MirCodegen() {
         this.mir = null;
@@ -1153,6 +1154,7 @@ public partial class MirCodegen {
         this.curEhCleanupChain.Clear();
         this.curBlockIdx = -1;
         this.curTailGotoBb = 0;
+        this.curTailGotoSingleEdgeBb = 0;
         bool isNoThrowZan = this.curFuncIdx >= 0 && this.funcCanThrow != null && this.curFuncIdx < this.funcCanThrow.Length &&
             !this.funcCanThrow[this.curFuncIdx] && !this.IsEhRuntimeSelfFunc(this.curFuncIdx);
         bool usesNativeInvoke = this.NativeEhEnabled() && MirNativeEh.FuncUsesInterop(this.mir, fn);
@@ -1438,19 +1440,11 @@ public partial class MirCodegen {
                 this.NoteNullGuardDef(phiInst.DstLocal);
             }
 
-            int tailGotoLastIdx = -1;
             nint tailGotoTargetBb = 0;
-            if (!emitDi && blk.Term.Kind == MirTermKind.Goto &&
-                blk.Term.TargetA >= 0 && blk.Term.TargetA < blockCount && !blockHasPhi[blk.Term.TargetA]) {
-                tailGotoTargetBb = this.curBlockHandles[blk.Term.TargetA];
-                for (int k = blk.Insts.Count - 1; k >= 0; k = k - 1) {
-                    MirOp opk = blk.Insts[k].Op;
-                    if (opk != MirOp.Nop && opk != MirOp.Phi) {
-                        tailGotoLastIdx = k;
-                        break;
-                    }
-                }
-            }
+            nint tailGotoSingleEdgeBb = 0;
+            int tailGotoLastIdx = !emitDi
+                ? this.ComputeTailGotoForBlock(fn, b, blk, blockCount, blockHasPhi, out tailGotoTargetBb, out tailGotoSingleEdgeBb)
+                : -1;
 
             for (int k = 0; k < blk.Insts.Count; k = k + 1) {
                 if (blk.Insts[k].Op == MirOp.Phi) { continue; }
@@ -1460,8 +1454,10 @@ public partial class MirCodegen {
                 this.curInstEhCleanup = blk.Insts[k].EhCleanup;
                 this.curInstEhCleanupBb = 0;
                 this.curTailGotoBb = (k == tailGotoLastIdx) ? tailGotoTargetBb : 0;
+                this.curTailGotoSingleEdgeBb = (k == tailGotoLastIdx) ? tailGotoSingleEdgeBb : 0;
                 this.EmitInst(blk.Insts[k]);
                 this.curTailGotoBb = 0;
+                this.curTailGotoSingleEdgeBb = 0;
                 this.curInstEhCleanup = 0;
                 this.curInstEhCleanupBb = 0;
                 this.NoteNullGuardDef(blk.Insts[k].DstLocal);
@@ -1531,6 +1527,49 @@ public partial class MirCodegen {
         if (emitDi) {
             this.debugInfo.EndFunction(this.builder);
         }
+    }
+
+    private int ComputeTailGotoForBlock(
+        MirFunc fn, int b, MirBlock blk, int blockCount, bool[] blockHasPhi,
+        out nint tailGotoTargetBb, out nint tailGotoSingleEdgeBb
+    ) {
+        tailGotoTargetBb = 0;
+        tailGotoSingleEdgeBb = 0;
+        if (blk.Term.Kind != MirTermKind.Goto || blk.Term.TargetA < 0 || blk.Term.TargetA >= blockCount) {
+            return -1;
+        }
+        int tgtA = blk.Term.TargetA;
+        nint tgtBb = this.curBlockHandles[tgtA];
+        if (!blockHasPhi[tgtA]) {
+            tailGotoTargetBb = tgtBb;
+            tailGotoSingleEdgeBb = tgtBb;
+        } else if (this.IsSingleEdgeTailGotoSafeForPhis(fn, b, tgtA)) {
+            tailGotoSingleEdgeBb = tgtBb;
+        }
+        if (tailGotoSingleEdgeBb == 0) { return -1; }
+        for (int k = blk.Insts.Count - 1; k >= 0; k = k - 1) {
+            MirOp opk = blk.Insts[k].Op;
+            if (opk != MirOp.Nop && opk != MirOp.Phi) { return k; }
+        }
+        return -1;
+    }
+
+    private bool IsSingleEdgeTailGotoSafeForPhis(MirFunc fn, int predBlk, int targetBlk) {
+        MirBlock tBlk = fn.Blocks[targetBlk];
+        int nLocs = fn.Locals.Count;
+        for (int k = 0; k < tBlk.Insts.Count; k = k + 1) {
+            MirInst phi = tBlk.Insts[k];
+            if (phi.Op != MirOp.Phi) { break; }
+            int dstTid = fn.Locals[phi.DstLocal].TypeId;
+            for (int a = 0; a + 1 < phi.ArgLen; a = a + 2) {
+                if (fn.ArgPool[phi.ArgStart + a] != predBlk) { continue; }
+                int inLoc = fn.ArgPool[phi.ArgStart + a + 1];
+                if (inLoc < 0 || inLoc >= nLocs) { continue; }
+                if (fn.Locals[inLoc].TypeId != dstTid) { return false; }
+                if (!this.curLocalDirectSsa[inLoc] && this.curLocalPtrs[inLoc] == 0) { return false; }
+            }
+        }
+        return true;
     }
 
     private void EnsureLoweringBlockBuffers(int blockCount) {
