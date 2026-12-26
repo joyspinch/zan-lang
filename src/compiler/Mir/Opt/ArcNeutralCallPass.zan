@@ -1526,6 +1526,24 @@ public class ArcNeutralCallPass {
         return sawNonArcArray;
     }
 
+    // ZanCoreRt.ArrSet / ArrClear / ArrDrop / ArrCopy / ArrMove on string[] can only release strings
+    // (strings have no user destructor and cannot drop or mutate any non-string object).
+    private static bool StringArrSetCall(MirModule mod, MirFunc fn, MirInst inst) {
+        if (inst.ArgLen < 3 || mod == null || mod.Types == null) { return false; }
+        int arrLoc = fn.ArgPool[inst.ArgStart];
+        if (arrLoc < 0 || arrLoc >= fn.Locals.Count) { return false; }
+        SemaType arrTi = mod.Types.GetType(fn.Locals[arrLoc].TypeId);
+        if (arrTi.Kind != TypeKind.Array || arrTi.ElemTypeId != mod.Types.TypeString) { return false; }
+        if (inst.ArgLen >= 5) {
+            int dstLoc = fn.ArgPool[inst.ArgStart + 2];
+            if (dstLoc >= 0 && dstLoc < fn.Locals.Count) {
+                SemaType dstTi = mod.Types.GetType(fn.Locals[dstLoc].TypeId);
+                if (dstTi.Kind == TypeKind.Array && dstTi.ElemTypeId != mod.Types.TypeString) { return false; }
+            }
+        }
+        return true;
+    }
+
     private static string FuncName(MirModule mod, MirFunc fn) {
         if (mod.Interner == null) { return ""; }
         if (fn.SymId > 0 && mod.Symbols != null) {
@@ -2043,9 +2061,25 @@ public class ArcNeutralCallPass {
                 case MirOp.Call:
                 case MirOp.CallVirtual:
                 case MirOp.CallIndirect: {
-                    if (!pinned && !ArcNeutralCallPass.CallIsReleaseFree(mod, fn, inst, releaseFree, work, isFinal)) { return -1; }
+                    if (!pinned && !ArcNeutralCallPass.CallIsReleaseFree(mod, fn, inst, releaseFree, work, isFinal)) {
+                        bool allowStrArr = false;
+                        if (inst.Op == MirOp.Call && x >= 0 && x < fn.Locals.Count) {
+                            int xTid = fn.Locals[x].TypeId;
+                            TypeKind xk = work.GetTypeKind(xTid);
+                            if (xk == TypeKind.Class || xk == TypeKind.Array || xk == TypeKind.Delegate || xk == TypeKind.Task ||
+                                (xk == TypeKind.GenericInst && !work.IsValueTypeFlag(xTid))) {
+                                int callSym = (inst.Flags & MirInstFlags.DirectFuncId()) != 0
+                                    ? (inst.SymId >= 0 && inst.SymId < mod.Funcs.Count ? mod.Funcs[inst.SymId].SymId : 0)
+                                    : inst.SymId;
+                                if (work.GetSymTag(callSym) == 4 && ArcNeutralCallPass.StringArrSetCall(mod, fn, inst)) {
+                                    allowStrArr = true;
+                                }
+                            }
+                        }
+                        if (!allowStrArr) { return -1; }
+                    }
                     if (pinned && pinFieldSym > 0 &&
-                        ArcNeutralCallPass.InstMayWriteField(mod, inst, pinFieldSym, work) &&
+                        ArcNeutralCallPass.InstMayWriteField(mod, fn, inst, pinFieldSym, work) &&
                         !ArcNeutralCallPass.CallIsReleaseFree(mod, fn, inst, releaseFree, work, isFinal)) {
                         return -1;
                     }
@@ -2549,6 +2583,56 @@ public class ArcNeutralCallPass {
         return true;
     }
 
+    // Returns true when a FieldAddr result local does not escape and its sole use in `fn` is
+    // slot argument 0 of `CoreRt.ArrGrowUnique(ref T[] slot, int newLen)`.
+    private static bool IsArrGrowUniqueOnlyFieldAddr(MirModule mod, MirFunc fn, int dstLocal) {
+        if (dstLocal < 0 || dstLocal >= fn.Locals.Count || mod.Symbols == null || mod.Interner == null) { return false; }
+        MirLocal loc = fn.Locals[dstLocal];
+        if (loc.IsParam || loc.IsRef || loc.AsyncFrameOffset >= 0) { return false; }
+        int defs = 0;
+        int uses = 0;
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            MirTerm t = blk.Term;
+            if (t.CondLocal == dstLocal || t.RetLocal == dstLocal) { return false; }
+            if (t.Kind == MirTermKind.Invoke) {
+                for (int a = 0; a < t.ArgLen; a = a + 1) {
+                    if (fn.ArgPool[t.ArgStart + a] == dstLocal) { return false; }
+                }
+            }
+            List<MirInst> insts = blk.Insts;
+            for (int i = 0; i < insts.Count; i = i + 1) {
+                MirInst inst = insts[i];
+                if (inst.DstLocal == dstLocal) {
+                    defs = defs + 1;
+                    if (defs > 1) { return false; }
+                }
+                if (ArcNeutralCallPass.CleanupHas(fn, inst, dstLocal)) { return false; }
+                if (inst.SrcA == dstLocal || inst.SrcB == dstLocal || inst.SrcC == dstLocal) { return false; }
+                if (inst.ArgLen > 0) {
+                    bool usedInArgs = false;
+                    for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                        if (fn.ArgPool[inst.ArgStart + a] == dstLocal) {
+                            if (inst.Op != MirOp.Call || a != 0 || inst.ArgLen < 2) { return false; }
+                            usedInArgs = true;
+                        }
+                    }
+                    if (usedInArgs) {
+                        int callSym = (inst.Flags & MirInstFlags.DirectFuncId()) != 0
+                            ? (inst.SymId >= 0 && inst.SymId < mod.Funcs.Count ? mod.Funcs[inst.SymId].SymId : 0)
+                            : inst.SymId;
+                        if (callSym <= 0 || IntrinsicCatalog.ResolveSymbol(mod.Symbols, mod.Interner, callSym) != IntrinsicKind.CoreRtArrGrowUnique) {
+                            return false;
+                        }
+                        uses = uses + 1;
+                        if (uses > 1) { return false; }
+                    }
+                }
+            }
+        }
+        return defs == 1 && uses == 1;
+    }
+
     // Whole-program closed-world analysis of class instance fields that are only written
     // inside non-escaping constructors (never mutated post-construction, never FieldAddr-taken).
     private static void ComputeImmutableFields(MirModule mod, ArcNeutralWork work) {
@@ -2577,7 +2661,9 @@ public class ArcNeutralCallPass {
                     }
                     if (op == MirOp.FieldAddr && inst.SymId > 0 && inst.SymId < symCap) {
                         mutated[inst.SymId] = true;
-                        fieldAddrTaken[inst.SymId] = true;
+                        if (!ArcNeutralCallPass.IsArrGrowUniqueOnlyFieldAddr(mod, fn, inst.DstLocal)) {
+                            fieldAddrTaken[inst.SymId] = true;
+                        }
                         continue;
                     }
                     if (op == MirOp.SetField) {
@@ -2678,15 +2764,33 @@ public class ArcNeutralCallPass {
                                 bits[baseOff + (bit >> 6)] = bits[baseOff + (bit >> 6)] | ((ulong)1 << (bit & 63));
                             }
                         }
+                    } else if (op == MirOp.FieldAddr) {
+                        int bit = work.GetMutFieldBit(inst.SymId);
+                        if (bit >= 0) {
+                            bits[baseOff + (bit >> 6)] = bits[baseOff + (bit >> 6)] | ((ulong)1 << (bit & 63));
+                        }
                     } else if (op == MirOp.CallIndirect || op == MirOp.Await || op == MirOp.AsyncWait) {
                         any = true;
                         break;
                     } else if (op == MirOp.Call) {
-                        if ((inst.Flags & MirInstFlags.DirectFuncId()) == 0) {
-                            int calleeFid = work.LookupFid(inst.SymId);
-                            if (calleeFid < 0 && !ArcNeutralCallPass.IsNoFieldWriteIntrinsic(mod, inst.SymId, work)) {
+                        int callSym = 0;
+                        int calleeFid = -1;
+                        if ((inst.Flags & MirInstFlags.DirectFuncId()) != 0) {
+                            calleeFid = inst.SymId;
+                            if (calleeFid >= 0 && calleeFid < nFuncs) { callSym = mod.Funcs[calleeFid].SymId; }
+                        } else {
+                            callSym = inst.SymId;
+                            calleeFid = work.LookupFid(callSym);
+                        }
+                        if (calleeFid < 0) {
+                            if (!ArcNeutralCallPass.IsNoFieldWriteIntrinsic(mod, callSym, work)) {
                                 any = true;
                                 break;
+                            }
+                            if (work.GetSymTag(callSym) == 4 &&
+                                !ArcNeutralCallPass.NonArcArrSetCall(work, fn, inst) &&
+                                !ArcNeutralCallPass.StringArrSetCall(mod, fn, inst)) {
+                                hasObjRelease[f] = true;
                             }
                         }
                     } else if (op == MirOp.CallVirtual) {
@@ -2866,12 +2970,19 @@ public class ArcNeutralCallPass {
         return !work.HasNativeCallback && IntrinsicCatalog.IsNativeMemoryInvoke(ik);
     }
 
-    private static bool InstMayWriteField(MirModule mod, MirInst inst, int fieldSym, ArcNeutralWork work) {
+    private static bool InstMayWriteField(MirModule mod, MirFunc fn, MirInst inst, int fieldSym, ArcNeutralWork work) {
         int bit = work.GetMutFieldBit(fieldSym);
         if (bit < 0) { return true; }
         if (inst.Op == MirOp.Call) {
             int cid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0 ? inst.SymId : work.LookupFid(inst.SymId);
             if (cid >= 0) { return work.FuncMayWriteField(cid, bit); }
+            if (work.GetSymTag(inst.SymId) == 4) {
+                if (ArcNeutralCallPass.NonArcArrSetCall(work, fn, inst) ||
+                    ArcNeutralCallPass.StringArrSetCall(mod, fn, inst)) {
+                    return false;
+                }
+                return work.DtorMayWriteField(bit);
+            }
             return !ArcNeutralCallPass.IsNoFieldWriteIntrinsic(mod, inst.SymId, work);
         }
         if (inst.Op == MirOp.CallVirtual) {
@@ -3170,7 +3281,7 @@ public class ArcNeutralCallPass {
                 } else if (inst.Op == MirOp.Release || inst.Op == MirOp.Drop || inst.Op == MirOp.WeakRelease) {
                     if (work.DtorMayWriteField(fBit)) { return -1; }
                 } else if (inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect) {
-                    if (ArcNeutralCallPass.InstMayWriteField(mod, inst, fSym, work)) { return -1; }
+                    if (ArcNeutralCallPass.InstMayWriteField(mod, fn, inst, fSym, work)) { return -1; }
                 }
             }
         }

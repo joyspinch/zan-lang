@@ -353,7 +353,7 @@ public class ArcOptPass {
 
         // LocalFlags bits: 1 = sawConstNull, 2 = mutatedInPlace, 4 = singleDefNull,
         //                  8 = sawConstZeroInt, 16 = singleDefZeroInt, 32 = sawConstZeroBool, 64 = singleDefZeroBool
-        // BlkFlags bits:   1 = hasRetain, 2 = hasRelease, 4 = hasDrop, 8 = hasArcCopy, 16 = hasNop, 32 = hasCrossRelease, 64 = hasNewObj
+        // BlkFlags bits:   1 = hasRetain, 2 = hasRelease, 4 = hasDrop, 8 = hasArcCopy, 16 = hasNop, 32 = hasCrossRelease, 64 = hasNewObj, 128 = hasMoveStoreOp
         for (int l = 0; l < nLocals; l = l + 1) {
             defCount[l] = (locals[l].IsParam || locals[l].AsyncFrameOffset >= 0) ? 1 : 0;
             localFlags[l] = (byte)0;
@@ -363,10 +363,12 @@ public class ArcOptPass {
         bool hasRetain = false;
         bool anyNop = false;
         bool anyMoveCandBlock = false;
+        bool anyMoveStoreCand = false;
         bool anyConstNull = false;
         bool anyConstZero = false;
         bool anyNewObj = false;
         int skipNewObjFlags = MirInstFlags.AdtObj() | MirInstFlags.GctxSlot();
+        int badMoveSetElemFlags = MirInstFlags.SoftBoundsCheck() | MirInstFlags.MultiDimArray() | MirInstFlags.MoveStoreVal();
 
         for (int b = 0; b < nBlocks; b = b + 1) {
             MirBlock blk = blocks[b];
@@ -412,6 +414,10 @@ public class ArcOptPass {
                 } else if (op == MirOp.NewObj && dst >= 0 && dst < nLocals && (inst.Flags & skipNewObjFlags) == 0) {
                     bf = (byte)(bf | (byte)64);
                     anyNewObj = true;
+                } else if (op == MirOp.SetElem && (inst.Flags & badMoveSetElemFlags) == 0 && inst.EhCleanup == 0) {
+                    bf = (byte)(bf | (byte)128);
+                } else if (op == MirOp.Call && (inst.Flags & MirInstFlags.MoveStoreVal()) == 0 && inst.ArgLen >= 3 && inst.EhCleanup == 0) {
+                    bf = (byte)(bf | (byte)128);
                 }
                 if ((op == MirOp.SetField || op == MirOp.FieldAddr || op == MirOp.AddrOfLocal) &&
                     inst.SrcA >= 0 && inst.SrcA < nLocals) {
@@ -424,6 +430,9 @@ public class ArcOptPass {
             blkFlags[b] = bf;
             if ((bf & (byte)11) == (byte)11) {
                 anyMoveCandBlock = true;
+            }
+            if ((bf & (byte)130) == (byte)130) {
+                anyMoveStoreCand = true;
             }
         }
 
@@ -485,27 +494,41 @@ public class ArcOptPass {
         int[] candIdx = ws.CandIdx;
         int stride = 1;
         ulong[] liveOut = null;
-        if (anyMoveCandBlock && nBlocks > 1) {
+        if ((anyMoveCandBlock || anyMoveStoreCand) && nBlocks > 1) {
             for (int l = 0; l < nLocals; l = l + 1) { candIdx[l] = -1; }
             int nCand = 0;
             for (int b = 0; b < nBlocks; b = b + 1) {
-                if ((blkFlags[b] & (byte)11) != (byte)11) { continue; }
+                bool isMoveBlk = (blkFlags[b] & (byte)11) == (byte)11;
+                bool isStoreBlk = (blkFlags[b] & (byte)130) == (byte)130;
+                if (!isMoveBlk && !isStoreBlk) { continue; }
                 List<MirInst> bInsts = blocks[b].Insts;
                 int bCount = bInsts.Count;
                 for (int i = 0; i < bCount; i = i + 1) {
                     MirInst inst = bInsts[i];
                     MirOp op = inst.Op;
-                    if (op == MirOp.Copy) {
+                    if (isMoveBlk && op == MirOp.Copy) {
                         int y = inst.DstLocal;
                         int x = inst.SrcA;
-                        if (y >= 0 && y < nLocals && x >= 0 && x < nLocals && y != x && locals[y].NeedsArc && candIdx[x] < 0) {
-                            candIdx[x] = nCand;
-                            nCand = nCand + 1;
+                        if (y >= 0 && y < nLocals && x >= 0 && x < nLocals && y != x && locals[y].NeedsArc) {
+                            if (candIdx[x] < 0) { candIdx[x] = nCand; nCand = nCand + 1; }
+                            if (candIdx[y] < 0) { candIdx[y] = nCand; nCand = nCand + 1; }
                         }
-                    } else if (op == MirOp.Retain) {
+                    } else if (isMoveBlk && op == MirOp.Retain) {
                         int x = inst.SrcA;
                         if (x >= 0 && x < nLocals && locals[x].NeedsArc && candIdx[x] < 0) {
                             candIdx[x] = nCand;
+                            nCand = nCand + 1;
+                        }
+                    } else if (isStoreBlk && op == MirOp.SetElem && (inst.Flags & badMoveSetElemFlags) == 0 && inst.EhCleanup == 0) {
+                        int v = inst.SrcC;
+                        if (v >= 0 && v < nLocals && locals[v].NeedsArc && candIdx[v] < 0) {
+                            candIdx[v] = nCand;
+                            nCand = nCand + 1;
+                        }
+                    } else if (isStoreBlk && op == MirOp.Call && (inst.Flags & MirInstFlags.MoveStoreVal()) == 0 && inst.ArgLen >= 3 && inst.EhCleanup == 0) {
+                        int v = fn.ArgPool[inst.ArgStart + 2];
+                        if (v >= 0 && v < nLocals && locals[v].NeedsArc && candIdx[v] < 0) {
+                            candIdx[v] = nCand;
                             nCand = nCand + 1;
                         }
                     }
@@ -578,59 +601,81 @@ public class ArcOptPass {
             }
             blkFlags[b] = bf;
 
-            if ((bf & (byte)3) != (byte)3) { continue; }
+            if ((bf & (byte)3) == (byte)3) {
+                if ((bf & (byte)8) != (byte)0) {
+                    // 2. Copy(y, x) + Retain(y) + Release(x) -> Move(y, x) when x is dead after Release(x).
+                    for (int i = 0; i < count; i = i + 1) {
+                        MirInst copyInst = insts[i];
+                        if (copyInst.Op != MirOp.Copy) { continue; }
+                        int y = copyInst.DstLocal;
+                        int x = copyInst.SrcA;
+                        if (y < 0 || x < 0 || y == x || !locals[y].NeedsArc) { continue; }
 
-            if ((bf & (byte)8) != (byte)0) {
-                // 2. Copy(y, x) + Retain(y) + Release(x) -> Move(y, x) when x is dead after Release(x).
-                for (int i = 0; i < count; i = i + 1) {
-                    MirInst copyInst = insts[i];
-                    if (copyInst.Op != MirOp.Copy) { continue; }
-                    int y = copyInst.DstLocal;
-                    int x = copyInst.SrcA;
-                    if (y < 0 || x < 0 || y == x || !locals[y].NeedsArc) { continue; }
+                        int retainIdx = ArcOptPass.FindMatchingRetainAfterCopy(fn, blk, i, y, x);
+                        if (retainIdx < 0) { continue; }
 
-                    int retainIdx = ArcOptPass.FindMatchingRetainAfterCopy(fn, blk, i, y, x);
-                    if (retainIdx < 0) { continue; }
+                        int releaseIdx = ArcOptPass.FindMatchingReleaseAfterRetain(fn, blk, retainIdx, y, x);
+                        if (releaseIdx < 0) { continue; }
 
-                    int releaseIdx = ArcOptPass.FindMatchingReleaseAfterRetain(fn, blk, retainIdx, y, x);
-                    if (releaseIdx < 0) { continue; }
-
-                    if (ArcOptPass.IsLocalDeadAfter(fn, blk, b, releaseIdx, x, candIdx, liveOut, stride, singleBlockFn)) {
-                        insts[i] = MirInst.MakeMove(y, copyInst.TypeId, x, copyInst.Span);
-                        insts[retainIdx] = MirInst.MakeNop(insts[retainIdx].Span);
-                        insts[releaseIdx] = MirInst.MakeNop(insts[releaseIdx].Span);
-                        bf = (byte)(bf | (byte)16);
-                        stats.RetainsElided = stats.RetainsElided + 1;
-                        stats.ReleasesElided = stats.ReleasesElided + 1;
+                        if (ArcOptPass.IsLocalDeadAfter(fn, blk, b, releaseIdx, x, candIdx, liveOut, stride, singleBlockFn)) {
+                            insts[i] = MirInst.MakeMove(y, copyInst.TypeId, x, copyInst.Span);
+                            insts[retainIdx] = MirInst.MakeNop(insts[retainIdx].Span);
+                            insts[releaseIdx] = MirInst.MakeNop(insts[releaseIdx].Span);
+                            bf = (byte)(bf | (byte)16);
+                            stats.RetainsElided = stats.RetainsElided + 1;
+                            stats.ReleasesElided = stats.ReleasesElided + 1;
+                        }
                     }
+
+                    // 2b. Retain(x) + Release(y) + Copy(y, x) + Release(x) -> Release(y) + Move(y, x)
+                    for (int i = 0; i < count; i = i + 1) {
+                        MirInst rInst = insts[i];
+                        if (rInst.Op != MirOp.Retain) { continue; }
+                        int x = rInst.SrcA;
+                        if (x < 0 || x >= nLocals || !locals[x].NeedsArc) { continue; }
+
+                        int relYIdx = ArcOptPass.NextNonNop(blk, i + 1);
+                        if (relYIdx < 0) { continue; }
+                        MirInst relY = insts[relYIdx];
+                        if (relY.Op != MirOp.Release) { continue; }
+                        int y = relY.SrcA;
+                        if (y < 0 || y >= nLocals || y == x) { continue; }
+
+                        int copyIdx = ArcOptPass.NextNonNop(blk, relYIdx + 1);
+                        if (copyIdx < 0) { continue; }
+                        MirInst cInst = insts[copyIdx];
+                        if (cInst.Op != MirOp.Copy || cInst.DstLocal != y || cInst.SrcA != x) { continue; }
+
+                        int relXIdx = ArcOptPass.FindMatchingReleaseAfterRetain(fn, blk, copyIdx, y, x);
+                        if (relXIdx < 0) { continue; }
+
+                        if (ArcOptPass.IsLocalDeadAfter(fn, blk, b, relXIdx, x, candIdx, liveOut, stride, singleBlockFn)) {
+                            insts[i] = MirInst.MakeNop(rInst.Span);
+                            insts[copyIdx] = MirInst.MakeMove(y, cInst.TypeId, x, cInst.Span);
+                            insts[relXIdx] = MirInst.MakeNop(insts[relXIdx].Span);
+                            bf = (byte)(bf | (byte)16);
+                            stats.RetainsElided = stats.RetainsElided + 1;
+                            stats.ReleasesElided = stats.ReleasesElided + 1;
+                        }
+                    }
+
+                    // 2c. Retain(x) ... y = Copy(x) ... Release(y) where y is dead after Release(y).
+                    ArcOptPass.EliminateCopyAliasRetainRelease(fn, blk, b, candIdx, liveOut, stride, singleBlockFn, ref bf, ref stats);
                 }
 
-                // 2b. Retain(x) + Release(y) + Copy(y, x) + Release(x) -> Release(y) + Move(y, x)
-                for (int i = 0; i < count; i = i + 1) {
+                // 3. Redundant intra-block Retain(x) ... Release(x) pair elimination.
+                // Scan backward so inner nested pairs (e.g. second ctor arg Retain/SetField/Release)
+                // cancel first, exposing enclosing pairs in a single linear pass.
+                for (int i = count - 1; i >= 0; i = i - 1) {
                     MirInst rInst = insts[i];
                     if (rInst.Op != MirOp.Retain) { continue; }
                     int x = rInst.SrcA;
-                    if (x < 0 || x >= nLocals || !locals[x].NeedsArc) { continue; }
+                    if (x < 0) { continue; }
 
-                    int relYIdx = ArcOptPass.NextNonNop(blk, i + 1);
-                    if (relYIdx < 0) { continue; }
-                    MirInst relY = insts[relYIdx];
-                    if (relY.Op != MirOp.Release) { continue; }
-                    int y = relY.SrcA;
-                    if (y < 0 || y >= nLocals || y == x) { continue; }
-
-                    int copyIdx = ArcOptPass.NextNonNop(blk, relYIdx + 1);
-                    if (copyIdx < 0) { continue; }
-                    MirInst cInst = insts[copyIdx];
-                    if (cInst.Op != MirOp.Copy || cInst.DstLocal != y || cInst.SrcA != x) { continue; }
-
-                    int relXIdx = ArcOptPass.FindMatchingReleaseAfterRetain(fn, blk, copyIdx, y, x);
-                    if (relXIdx < 0) { continue; }
-
-                    if (ArcOptPass.IsLocalDeadAfter(fn, blk, b, relXIdx, x, candIdx, liveOut, stride, singleBlockFn)) {
+                    int matchRel = ArcOptPass.FindRedundantRelease(fn, blk, i, x);
+                    if (matchRel > i) {
                         insts[i] = MirInst.MakeNop(rInst.Span);
-                        insts[copyIdx] = MirInst.MakeMove(y, cInst.TypeId, x, cInst.Span);
-                        insts[relXIdx] = MirInst.MakeNop(insts[relXIdx].Span);
+                        insts[matchRel] = MirInst.MakeNop(insts[matchRel].Span);
                         bf = (byte)(bf | (byte)16);
                         stats.RetainsElided = stats.RetainsElided + 1;
                         stats.ReleasesElided = stats.ReleasesElided + 1;
@@ -638,23 +683,9 @@ public class ArcOptPass {
                 }
             }
 
-            // 3. Redundant intra-block Retain(x) ... Release(x) pair elimination.
-            // Scan backward so inner nested pairs (e.g. second ctor arg Retain/SetField/Release)
-            // cancel first, exposing enclosing pairs in a single linear pass.
-            for (int i = count - 1; i >= 0; i = i - 1) {
-                MirInst rInst = insts[i];
-                if (rInst.Op != MirOp.Retain) { continue; }
-                int x = rInst.SrcA;
-                if (x < 0) { continue; }
-
-                int matchRel = ArcOptPass.FindRedundantRelease(fn, blk, i, x);
-                if (matchRel > i) {
-                    insts[i] = MirInst.MakeNop(rInst.Span);
-                    insts[matchRel] = MirInst.MakeNop(insts[matchRel].Span);
-                    bf = (byte)(bf | (byte)16);
-                    stats.RetainsElided = stats.RetainsElided + 1;
-                    stats.ReleasesElided = stats.ReleasesElided + 1;
-                }
+            // 3b. Consuming-move ownership transfer into CoreRt.ArrSet / unchecked SetElem.
+            if ((bf & (byte)130) == (byte)130) {
+                ArcOptPass.TryMoveStoreValInBlock(mod, fn, blk, b, candIdx, liveOut, stride, singleBlockFn, ref bf, ref stats);
             }
             blkFlags[b] = bf;
         }
@@ -1234,6 +1265,10 @@ public class ArcOptPass {
                     (inst.Flags & MirInstFlags.SoftBoundsCheck()) != 0) {
                     return -1;
                 }
+                if (!ArcOptPass.IsCallOp(inst.Op) && inst.DstLocal != x &&
+                    inst.Op != MirOp.Drop && inst.Op != MirOp.WeakRelease) {
+                    continue;
+                }
             } else if (inst.EhCleanup == 0 && (inst.Flags & MirInstFlags.SoftBoundsCheck()) == 0) {
                 if (inst.Op == MirOp.SetField && inst.SrcB == x && inst.SrcA != x && inst.DstLocal != x) {
                     transferredToSlot = true;
@@ -1247,6 +1282,159 @@ public class ArcOptPass {
             if (ArcOptPass.IsPairBarrier(fn, inst, x, false)) { return -1; }
         }
         return -1;
+    }
+
+    // Cancels Retain(x) ... y = Copy(x) ... Release(y) when y is dead after Release(y)
+    // and no barrier for x or y intervenes (e.g. ignored inlined `return this;`).
+    private static void EliminateCopyAliasRetainRelease(
+        MirFunc fn,
+        MirBlock blk,
+        int blockId,
+        int[] candIdx,
+        ulong[] liveOut,
+        int stride,
+        bool singleBlockFn,
+        ref byte bf,
+        ref MirOptStats stats
+    ) {
+        List<MirInst> insts = blk.Insts;
+        List<MirLocal> locals = fn.Locals;
+        int nLocals = locals.Count;
+        int count = insts.Count;
+        for (int i = 0; i < count; i = i + 1) {
+            MirInst rInst = insts[i];
+            if (rInst.Op != MirOp.Retain) { continue; }
+            int x = rInst.SrcA;
+            if (x < 0 || x >= nLocals || !locals[x].NeedsArc) { continue; }
+
+            int copyIdx = -1;
+            int y = -1;
+            for (int j = i + 1; j < count; j = j + 1) {
+                MirInst mid = insts[j];
+                if (mid.Op == MirOp.Nop) { continue; }
+                if (mid.Op == MirOp.Copy && mid.SrcA == x && mid.DstLocal >= 0 && mid.DstLocal < nLocals &&
+                    mid.DstLocal != x && locals[mid.DstLocal].NeedsArc && !locals[mid.DstLocal].IsRef &&
+                    locals[mid.DstLocal].DropFlag < 0 && mid.EhCleanup == 0) {
+                    copyIdx = j;
+                    y = mid.DstLocal;
+                    break;
+                }
+                if (ArcOptPass.IsPairBarrier(fn, mid, x, false)) { break; }
+            }
+            if (copyIdx < 0 || y < 0) { continue; }
+
+            int relYIdx = -1;
+            for (int k = copyIdx + 1; k < count; k = k + 1) {
+                MirInst mid = insts[k];
+                if (mid.Op == MirOp.Nop) { continue; }
+                if (mid.Op == MirOp.Release && mid.SrcA == y && mid.EhCleanup == 0) {
+                    relYIdx = k;
+                    break;
+                }
+                if (ArcOptPass.IsPairBarrier(fn, mid, x, false) || ArcOptPass.IsPairBarrier(fn, mid, y, false)) {
+                    break;
+                }
+            }
+            if (relYIdx < 0) { continue; }
+
+            if (ArcOptPass.IsLocalDeadAfter(fn, blk, blockId, relYIdx, y, candIdx, liveOut, stride, singleBlockFn)) {
+                insts[i] = MirInst.MakeNop(rInst.Span);
+                insts[relYIdx] = MirInst.MakeNop(insts[relYIdx].Span);
+                bf = (byte)(bf | (byte)16);
+                stats.RetainsElided = stats.RetainsElided + 1;
+                stats.ReleasesElided = stats.ReleasesElided + 1;
+            }
+        }
+    }
+
+    // Consuming-move ownership transfer for CoreRt.ArrSet(arr, idx, val) and unchecked SetElem(arr, idx, val):
+    // when val is a ref-ARC local released in the same block and dead afterward, mark the store MoveStoreVal
+    // so codegen transfers val's reference into the slot without retain and elide Release(val).
+    private static void TryMoveStoreValInBlock(
+        MirModule mod,
+        MirFunc fn,
+        MirBlock blk,
+        int blockId,
+        int[] candIdx,
+        ulong[] liveOut,
+        int stride,
+        bool singleBlockFn,
+        ref byte bf,
+        ref MirOptStats stats
+    ) {
+        if (mod == null || mod.Types == null) { return; }
+        List<MirInst> insts = blk.Insts;
+        List<MirLocal> locals = fn.Locals;
+        int nLocals = locals.Count;
+        int count = insts.Count;
+        int badMoveSetElemFlags = MirInstFlags.SoftBoundsCheck() | MirInstFlags.MultiDimArray() | MirInstFlags.MoveStoreVal();
+
+        for (int i = 0; i < count; i = i + 1) {
+            MirInst inst = insts[i];
+            MirOp op = inst.Op;
+            int arr = -1;
+            int val = -1;
+            int elemTid = 0;
+            if (op == MirOp.SetElem) {
+                if ((inst.Flags & badMoveSetElemFlags) != 0 || inst.EhCleanup != 0) { continue; }
+                arr = inst.SrcA;
+                val = inst.SrcC;
+                elemTid = inst.TypeId;
+                if (arr < 0 || arr >= nLocals) { continue; }
+                int baseTid = mod.Types.UnwrapNullable(locals[arr].TypeId);
+                if (baseTid <= 0 || mod.Types.GetType(baseTid).Kind != TypeKind.Array) { continue; }
+            } else if (op == MirOp.Call) {
+                if ((inst.Flags & MirInstFlags.MoveStoreVal()) != 0 || inst.EhCleanup != 0 || inst.ArgLen < 3) { continue; }
+                if (mod.Symbols == null || mod.Interner == null) { continue; }
+                int symId = (inst.Flags & MirInstFlags.DirectFuncId()) != 0
+                    ? (inst.SymId >= 0 && inst.SymId < mod.Funcs.Count ? mod.Funcs[inst.SymId].SymId : 0)
+                    : inst.SymId;
+                if (symId <= 0 || IntrinsicCatalog.ResolveSymbol(mod.Symbols, mod.Interner, symId) != IntrinsicKind.CoreRtArrSet) {
+                    continue;
+                }
+                arr = fn.ArgPool[inst.ArgStart];
+                val = fn.ArgPool[inst.ArgStart + 2];
+                if (arr < 0 || arr >= nLocals) { continue; }
+                SemaType arrTi = mod.Types.GetType(locals[arr].TypeId);
+                if (arrTi.Kind != TypeKind.Array || arrTi.ElemTypeId <= 0) { continue; }
+                elemTid = arrTi.ElemTypeId;
+            } else {
+                continue;
+            }
+
+            if (val < 0 || val >= nLocals || val == arr || !locals[val].NeedsArc || locals[val].IsRef || locals[val].DropFlag >= 0) {
+                continue;
+            }
+            if (elemTid <= 0 || !mod.Types.NeedsArc(elemTid) || mod.Types.IsValueType(elemTid)) {
+                continue;
+            }
+
+            int relIdx = -1;
+            for (int j = i + 1; j < count; j = j + 1) {
+                MirInst mid = insts[j];
+                if (mid.Op == MirOp.Nop) { continue; }
+                if (mid.Op == MirOp.Release && mid.SrcA == val && mid.EhCleanup == 0) {
+                    relIdx = j;
+                    break;
+                }
+                if (MirCfgUtil.InstUsesLocal(fn, mid, val) || mid.DstLocal == val) { break; }
+                if (mid.EhCleanup > 0 || (mid.Effects & MirEffectFlags.MayThrow()) != 0 ||
+                    (mid.Flags & MirInstFlags.SoftBoundsCheck()) != 0 || ArcOptPass.IsCallOp(mid.Op) ||
+                    mid.Op == MirOp.Drop || mid.Op == MirOp.WeakRelease) {
+                    break;
+                }
+            }
+            if (relIdx < 0) { continue; }
+
+            if (ArcOptPass.IsLocalDeadAfter(fn, blk, blockId, relIdx, val, candIdx, liveOut, stride, singleBlockFn)) {
+                inst.Flags = inst.Flags | MirInstFlags.MoveStoreVal();
+                insts[i] = inst;
+                insts[relIdx] = MirInst.MakeNop(insts[relIdx].Span);
+                bf = (byte)(bf | (byte)16);
+                stats.RetainsElided = stats.RetainsElided + 1;
+                stats.ReleasesElided = stats.ReleasesElided + 1;
+            }
+        }
     }
 
     private static bool IsLocalDeadAfter(
