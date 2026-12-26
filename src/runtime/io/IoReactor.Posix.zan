@@ -30,7 +30,8 @@ public static partial class IoReactor {
     const long SL_INEP = 114L;
     const ulong SL_SIZE = 120UL;
 
-    // Shard layout (112 bytes): mx@0..63, poll_fd@64, wake_rfd@68, wake_wfd@72, rto@80, dead@88, uring@96, rto_cnt@104
+    // Shard layout (128 bytes = 2x64B / 1x128B cache-line isolated across x86_64 & Apple Silicon):
+    // mx@0..63, poll_fd@64, wake_rfd@68, wake_wfd@72, rto@80, dead@88, uring@96, rto_cnt@104, in_poll@108
     const long SH_MX = 0L;
     internal const long SH_POLLFD = 64L;
     const long SH_WAKER = 68L;
@@ -39,7 +40,8 @@ public static partial class IoReactor {
     const long SH_DEAD = 88L;
     const long SH_URING = 96L;
     const long SH_RTO_CNT = 104L;
-    const ulong SH_SIZE = 112UL;
+    const long SH_IN_POLL = 108L;
+    const ulong SH_SIZE = 128UL;
 
     // Rto layout (48 bytes)
     const long RTO_FD = 0L;
@@ -438,6 +440,12 @@ public static partial class IoReactor {
         UringCommitSqe(u);
     }
 
+    static bool UringCqEmpty(nint u) {
+        uint head = NativeMemory.AsRef<uint>(NativeMemory.AsRef<nint>(u + (nint)UR_CQ_HEAD));
+        uint tail = Atomic.LoadAt<uint>(NativeMemory.AsRef<nint>(u + (nint)UR_CQ_TAIL), MemoryOrder.Acquire);
+        return head == tail;
+    }
+
     static int UringDrainCqes(nint u, nint evp, int maxEvents) {
         nint headPtr = NativeMemory.AsRef<nint>(u + (nint)UR_CQ_HEAD);
         nint tailPtr = NativeMemory.AsRef<nint>(u + (nint)UR_CQ_TAIL);
@@ -796,7 +804,8 @@ public static partial class IoReactor {
     }
 
     static bool ArmSlot(int fd, nint s) {
-        nint sh = ShardOfFd((nint)fd);
+        int fdSh = ShardIndexOfFd((nint)fd);
+        nint sh = ShardAt(fdSh);
         int pfd = NativeMemory.AsRef<int>((sh) + (nint)(SH_POLLFD));
 #if APPLE
         IoBuf64 chg = new IoBuf64(); // up to 2 * 32B struct kevent
@@ -835,6 +844,14 @@ public static partial class IoReactor {
             uint pmask = mask & ~IoConst.EPOLLONESHOT;
             if (pmask == 0U) return true;
             if (UringPushPollAdd(uring, fd, pmask)) {
+#if ZAN_CO_DRIVER
+                if (IoSched.CoSelf() == (nint)0 || ThreadShard() != fdSh ||
+                    Atomic.LoadAt<int>(sh + (nint)SH_IN_POLL, MemoryOrder.Acquire) != 0) {
+                    UringFlushSubmit(uring);
+                }
+#else
+                UringFlushSubmit(uring);
+#endif
                 NativeMemory.AsRef<byte>((s) + (nint)(SL_INEP)) = 1;
                 return true;
             }
@@ -1123,6 +1140,7 @@ public static partial class IoReactor {
 #if !APPLE
             UringClose(sh);
 #endif
+            Atomic.StoreAt<int>(sh + (nint)SH_IN_POLL, 0, MemoryOrder.Release);
             int pfd = NativeMemory.AsRef<int>((sh) + (nint)(SH_POLLFD));
             if (pfd >= 0) { IoPlat.PosixClose(pfd); NativeMemory.AsRef<int>((sh) + (nint)(SH_POLLFD)) = -1; }
             int wfd = NativeMemory.AsRef<int>((sh) + (nint)(SH_WAKER));
@@ -1277,6 +1295,15 @@ public static partial class IoReactor {
             int n = 0;
             nint uring = NativeMemory.AsRef<nint>((sh) + (nint)(SH_URING));
             if (uring != (nint)0) {
+                if (wait == 0L && Atomic.LoadAt<uint>(uring + (nint)UR_PENDING, MemoryOrder.Acquire) == 0U &&
+                    UringCqEmpty(uring) && Atomic.LoadAt<int>(sh + (nint)SH_RTO_CNT, MemoryOrder.Acquire) <= 0) {
+                    if (Atomic.Load(ref IoDns.s_inflight, MemoryOrder.Acquire) > 0) {
+                        int w2 = IoDns.TimeoutScan();
+                        if (w2 != 0) return w2;
+                        return IoDns.Drain();
+                    }
+                    return 0;
+                }
                 IoBuf16 uts = new IoBuf16();
                 ShardLock(sh);
                 if (wait > 0L) {
@@ -1291,11 +1318,22 @@ public static partial class IoReactor {
                 uint minComplete = wait == 0L ? 0U : 1U;
                 uint eflags = minComplete != 0U ? IoConst.IORING_ENTER_GETEVENTS : 0U;
                 if (toSubmit != 0U || minComplete != 0U) {
+                    if (minComplete != 0U) Atomic.FetchAddAt<int>(sh + (nint)SH_IN_POLL, 1, MemoryOrder.AcqRel);
                     long er = IoPlat.PosixSyscall(IoConst.SYS_IO_URING_ENTER, pfd, toSubmit, minComplete, eflags, (nint)0, 0UL);
+                    if (minComplete != 0U) Atomic.FetchAddAt<int>(sh + (nint)SH_IN_POLL, -1, MemoryOrder.AcqRel);
                     _ = er;
                 }
                 ShardLock(sh);
                 n = UringDrainCqes(uring, evp, 256);
+                if (n <= 0 && Atomic.LoadAt<int>(sh + (nint)SH_RTO_CNT, MemoryOrder.Acquire) <= 0) {
+                    ShardUnlock(sh);
+                    if (Atomic.Load(ref IoDns.s_inflight, MemoryOrder.Acquire) > 0) {
+                        int w2 = IoDns.TimeoutScan();
+                        if (w2 != 0) return w2;
+                        return IoDns.Drain();
+                    }
+                    return 0;
+                }
             } else {
                 n = IoPlat.PosixEpollWait(pfd, evp, 256, (int)wait);
                 if (n <= 0 && Atomic.LoadAt<int>(sh + (nint)SH_RTO_CNT, MemoryOrder.Acquire) <= 0) {
@@ -1504,8 +1542,10 @@ public static partial class IoReactor {
                     if (pfd >= 0) KeventDeleteFd(pfd, fd);
 #else
                     nint uring = NativeMemory.AsRef<nint>((sh) + (nint)(SH_URING));
-                    if (uring != (nint)0) UringPushPollRemove(uring, fd);
-                    else if (pfd >= 0) IoPlat.PosixEpollCtl(pfd, IoConst.EPOLL_CTL_DEL, fd, (nint)0);
+                    if (uring != (nint)0) {
+                        UringPushPollRemove(uring, fd);
+                        UringFlushSubmit(uring);
+                    } else if (pfd >= 0) IoPlat.PosixEpollCtl(pfd, IoConst.EPOLL_CTL_DEL, fd, (nint)0);
 #endif
                 }
                 first = false;
