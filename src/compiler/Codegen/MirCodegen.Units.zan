@@ -63,6 +63,10 @@ public partial class MirCodegen {
             rc = ShardProcess.RunSubprocessUnits(planned, this.opts.RawArgs);
             return -1;
         }
+        if (!this.isWindowsTarget && !this.opts.ObfuscateStrings && !this.ModuleUsesReflection()) {
+            this.PrepareShardedModuleState();
+            sharder.EnableSkipNonOwned(true);
+        }
         int unit = sharder.ForkUnits(this.mod, this.tm, keepInlineCopies, out rc);
         if (unit >= 0) {
             this.unitSharder = sharder;
@@ -222,5 +226,85 @@ public partial class MirCodegen {
             }
         }
         return false;
+    }
+
+    private bool ModuleUsesReflection() {
+        if (this.mir == null || this.mir.Funcs == null) { return false; }
+        if (this.mir.UsesReflectCreateInstance || this.mir.UsesReflectCreateInstanceDynamic) { return true; }
+        for (int f = 0; f < this.mir.Funcs.Count; f = f + 1) {
+            MirFunc fn = this.mir.Funcs[f];
+            if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                List<MirInst> insts = fn.Blocks[b].Insts;
+                for (int k = 0; k < insts.Count; k = k + 1) {
+                    MirInst inst = insts[k];
+                    if (inst.Op == MirOp.TypeOf) { return true; }
+                    if (inst.Op == MirOp.Call && (inst.Flags & MirInstFlags.DirectFuncId()) == 0 && inst.SymId > 0) {
+                        IntrinsicKind ik = IntrinsicCatalog.ResolveSymbol(this.mir.Symbols, this.mir.Interner, inst.SymId);
+                        if (IntrinsicCatalog.IsReflect(ik)) { return true; }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Pre-creates every mutable/non-duplicable global and shared site ID in the parent
+    /// before fork() so forked codegen units can skip lowering non-owned large functions
+    /// while keeping all module globals and site IDs identical across units.
+    private void PrepareShardedModuleState() {
+        this.EnsureMainArgGlobals();
+        this.EnsureSoftScratchGlobal();
+        if (this.mir == null || this.mir.Funcs == null) { return; }
+        int genStaticMask = MirInstFlags.StaticField() | MirInstFlags.GenericSpecObj();
+        bool usesAsync = false;
+        for (int f = 0; f < this.mir.Funcs.Count; f = f + 1) {
+            MirFunc fn = this.mir.Funcs[f];
+            if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+            if (!usesAsync && fn.ReturnTypeId > 0 && this.mir.Types.GetType(fn.ReturnTypeId).Kind == TypeKind.Task) {
+                usesAsync = true;
+            }
+            for (int l = 0; l < fn.Locals.Count; l = l + 1) {
+                int lTid = fn.Locals[l].TypeId;
+                if (lTid <= 0) { continue; }
+                TypeKind lk = this.mir.Types.GetType(lTid).Kind;
+                if (lk == TypeKind.InlineArray) {
+                    this.vtables.ExtraSiteId(lTid);
+                } else if (lk == TypeKind.Task) {
+                    usesAsync = true;
+                }
+            }
+            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                List<MirInst> insts = fn.Blocks[b].Insts;
+                for (int k = 0; k < insts.Count; k = k + 1) {
+                    MirInst inst = insts[k];
+                    MirOp op = inst.Op;
+                    if ((op == MirOp.GetField || op == MirOp.SetField || op == MirOp.FieldAddr) &&
+                        (inst.Flags & genStaticMask) == genStaticMask && inst.FieldIdx > 0) {
+                        int fTid = inst.TypeId;
+                        if (op == MirOp.FieldAddr) {
+                            SemaType ptrTi = this.mir.Types.GetType(inst.TypeId);
+                            fTid = ptrTi.ElemTypeId > 0 ? ptrTi.ElemTypeId : inst.TypeId;
+                        }
+                        this.GetOrCreateGenericStaticGlobal(inst.FieldIdx, inst.SymId, fTid);
+                    } else if (op == MirOp.NewObj && (inst.Flags & MirInstFlags.AdtObj()) != 0 && inst.SymId > 0) {
+                        this.AdtSiteIdFor(inst.TypeId, inst.SymId);
+                    } else if (op == MirOp.AsyncFrameAlloc || op == MirOp.AsyncSuspend || op == MirOp.AsyncComplete ||
+                               op == MirOp.Await || op == MirOp.AsyncWait || op == MirOp.BlockingStart) {
+                        usesAsync = true;
+                    }
+                    if (inst.TypeId > 0 && this.mir.Types.GetType(inst.TypeId).Kind == TypeKind.InlineArray) {
+                        this.vtables.ExtraSiteId(inst.TypeId);
+                    }
+                    if ((op == MirOp.IsInst || op == MirOp.Cast || op == MirOp.AsInst) &&
+                        inst.FieldIdx > 0 && this.mir.Types.GetType(inst.FieldIdx).Kind == TypeKind.InlineArray) {
+                        this.vtables.ExtraSiteId(inst.FieldIdx);
+                    }
+                }
+            }
+        }
+        if (usesAsync && this.asyncCg != null) {
+            this.asyncCg.PreCreateShardedGlobals(this.builder);
+        }
     }
 }

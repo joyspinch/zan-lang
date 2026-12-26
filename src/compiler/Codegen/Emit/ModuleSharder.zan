@@ -35,6 +35,7 @@ namespace Zan.Compiler.Codegen;
 public class ModuleSharder {
     private const int LinkExternal = 0;
     private const int LinkAvailableExternally = 1;
+    private const int LinkOnceOdr = 3;
     private const int LinkAppending = 7;
     private const int LinkInternal = 8;
     private const int LinkPrivate = 9;
@@ -45,12 +46,16 @@ public class ModuleSharder {
     private const int AutoMaxUnits = 8;
     /// Non-owned functions at or below this LLVM instruction count keep an inlinable copy.
     private const int InlineCopyMaxInsts = 24;
+    /// Non-owned MIR functions strictly above this non-Nop MIR instruction count are
+    /// guaranteed to exceed InlineCopyMaxInsts in LLVM IR and can skip lowering outright.
+    private const int SkipLowerMirInsts = 28;
     /// Dropped bodies are reclaimed in batches of this many functions.
     private const int DropBatch = 1024;
 
     private int units = 1;
     private int unit = -1;
     private bool keepCopies;
+    private bool skipNonOwned;
     private LlvmModule unitMod;
     private LlvmTargetMachine unitTm;
 
@@ -81,10 +86,46 @@ public class ModuleSharder {
         get { return this.units; }
     }
 
+    public void EnableSkipNonOwned(bool enabled) {
+        this.skipNonOwned = enabled;
+    }
+
     public bool Owns(int f) {
         if (this.unit < 0 || this.mirOwner == null) { return true; }
         if (f < 0 || f >= this.mirOwner.Length) { return true; }
         return this.mirOwner[f] == this.unit;
+    }
+
+    /// <summary>
+    /// True when this unit does not own MIR function <paramref name="f"/> and can skip
+    /// lowering its body entirely (either inline copies are disabled, or the function is
+    /// guaranteed to exceed InlineCopyMaxInsts after lowering).
+    /// </summary>
+    public bool ShouldSkipLowering(int f, MirFunc fn) {
+        if (!this.skipNonOwned || this.unit < 0 || this.mirOwner == null || f < 0 || f >= this.mirOwner.Length) {
+            return false;
+        }
+        if (this.mirOwner[f] == this.unit) {
+            return false;
+        }
+        if (!this.keepCopies) {
+            return true;
+        }
+        if (fn == null || fn.Blocks == null) {
+            return false;
+        }
+        int count = 0;
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            List<MirInst> insts = fn.Blocks[b].Insts;
+            if (insts == null) { continue; }
+            for (int k = 0; k < insts.Count; k = k + 1) {
+                if (insts[k].Op != MirOp.Nop) {
+                    count = count + 1;
+                    if (count > SkipLowerMirInsts) { return true; }
+                }
+            }
+        }
+        return false;
     }
 
     /// <summary>
@@ -250,6 +291,19 @@ public class ModuleSharder {
                 // so round-robin helperIdx stays identical across all units.
                 continue;
             }
+            if (this.skipNonOwned) {
+                int fnLink = NativeMemory.Invoke<int>(LlvmLib.FnGetLinkage, f);
+                if (!ModuleSharder.IsLocalLinkage(fnLink)) {
+                    if (this.unit != 0) {
+                        NativeMemory.InvokeVoid(LlvmLib.FnSetLinkage, f, LinkAvailableExternally);
+                        this.pendingDrops = this.pendingDrops + 1;
+                    }
+                    continue;
+                }
+                ModuleSharder.ExternalizeValueWithLinkage(f, "zan.cu.u" + this.unit.ToString() + ".h" + helperIdx.ToString(), LinkOnceOdr);
+                helperIdx = helperIdx + 1;
+                continue;
+            }
             ModuleSharder.ExternalizeValue(f, "zan.cu.h" + helperIdx.ToString());
             owner = helperIdx % this.units;
             helperIdx = helperIdx + 1;
@@ -402,6 +456,10 @@ public class ModuleSharder {
     /// <paramref name="fallback"/>), so units can reference it without clashing with
     /// symbols from other objects.
     private static void ExternalizeValue(nint v, string fallback) {
+        ModuleSharder.ExternalizeValueWithLinkage(v, fallback, LinkExternal);
+    }
+
+    private static void ExternalizeValueWithLinkage(nint v, string fallback, int targetLinkage) {
         int linkage = NativeMemory.Invoke<int>(LlvmLib.FnGetLinkage, v);
         if (!ModuleSharder.IsLocalLinkage(linkage)) { return; }
         string name = ModuleSharder.ValueName(v);
@@ -417,7 +475,7 @@ public class ModuleSharder {
                 LlvmLib.FreeCString(p);
             }
         }
-        NativeMemory.InvokeVoid(LlvmLib.FnSetLinkage, v, LinkExternal);
+        NativeMemory.InvokeVoid(LlvmLib.FnSetLinkage, v, targetLinkage);
         NativeMemory.InvokeVoid(LlvmLib.FnSetVisibility, v, VisHidden);
     }
 
