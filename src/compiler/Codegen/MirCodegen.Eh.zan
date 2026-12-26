@@ -38,9 +38,13 @@ public partial class MirCodegen {
     // MirInst.EhCleanup of the call being emitted, and its lazily built cleanup block.
     private int curInstEhCleanup;
     private nint curInstEhCleanupBb;
-    // Per-function hash-consed suffix chain cache for eh.cleanup blocks: (nextBbId, item) -> bb.
+    // Per-function hash-consed suffix chain cache for eh.cleanup blocks: (nextBbId, trieNode) -> bb.
     private Dictionary<long, int> curEhCleanupBbIds;
     private Dictionary<long, nint> curEhCleanupChain;
+    private bool curEhTrieBuilt;
+    private Dictionary<long, int> curEhTrieEdge;
+    private List<int> curEhTrieChildCount;
+    private List<bool> curEhTrieIsEntry;
     private HashSet<nint> nativeEhFns;
 
     private void ResetEhCodegenState() {
@@ -75,6 +79,10 @@ public partial class MirCodegen {
         this.curActiveUnwindBbs = new List<int>();
         this.curEhCleanupBbIds = new Dictionary<long, int>();
         this.curEhCleanupChain = new Dictionary<long, nint>();
+        this.curEhTrieBuilt = false;
+        this.curEhTrieEdge = new Dictionary<long, int>();
+        this.curEhTrieChildCount = new List<int>();
+        this.curEhTrieIsEntry = new List<bool>();
         this.nativeEhFns = new HashSet<nint>();
     }
 
@@ -1408,6 +1416,35 @@ public partial class MirCodegen {
         return id;
     }
 
+    private void EnsureEhCleanupTrie() {
+        if (this.curEhTrieBuilt) { return; }
+        this.curEhTrieBuilt = true;
+        this.curEhTrieEdge.Clear();
+        this.curEhTrieChildCount.Clear();
+        this.curEhTrieIsEntry.Clear();
+        this.curEhTrieChildCount.Add(0);
+        this.curEhTrieIsEntry.Add(false);
+        if (this.curFunc == null || this.curFunc.EhCleanups == null) { return; }
+        for (int c = 0; c < this.curFunc.EhCleanups.Count; c = c + 1) {
+            int[] items = this.curFunc.EhCleanups[c];
+            if (items == null || items.Length == 0) { continue; }
+            int node = 0;
+            for (int i = items.Length - 1; i >= 0; i = i - 1) {
+                long eKey = (((long)node) << 32) | (((long)items[i]) & 4294967295L);
+                int nextNode = 0;
+                if (!this.curEhTrieEdge.TryGetValue(eKey, out nextNode)) {
+                    nextNode = this.curEhTrieChildCount.Count;
+                    this.curEhTrieEdge[eKey] = nextNode;
+                    this.curEhTrieChildCount.Add(0);
+                    this.curEhTrieIsEntry.Add(false);
+                    this.curEhTrieChildCount[node] = this.curEhTrieChildCount[node] + 1;
+                }
+                node = nextNode;
+            }
+            this.curEhTrieIsEntry[node] = true;
+        }
+    }
+
     private nint GetCallUnwindLlvmBb() {
         nint target = this.GetActiveUnwindLlvmBb();
         if (this.curInstEhCleanup <= 0 || this.curFunc == null || this.curFunc.EhCleanups == null ||
@@ -1420,37 +1457,58 @@ public partial class MirCodegen {
             this.curInstEhCleanupBb = target;
             return target;
         }
+        this.EnsureEhCleanupTrie();
+        int m = items.Length;
+        int[] nodes = new int[m];
+        int node = 0;
+        for (int i = m - 1; i >= 0; i = i - 1) {
+            long eKey = (((long)node) << 32) | (((long)items[i]) & 4294967295L);
+            int nextNode = 0;
+            this.curEhTrieEdge.TryGetValue(eKey, out nextNode);
+            nodes[i] = nextNode;
+            node = nextNode;
+        }
         nint saved = this.builder.GetInsertBlock();
         nint curBb = target;
-        // Hash-consed suffix chain of single-item cleanup blocks keyed by (nextBbId, item)
-        // so calls sharing a scope suffix share O(N) total IR instead of O(N^2).
-        for (int i = items.Length - 1; i >= 0; i = i - 1) {
-            int it = items[i];
+        // Coalesced hash-consed suffix chain: contiguous unshared items fuse into one eh.cleanup BB
+        // while preserving 100% O(N) suffix sharing at every branch/entry point.
+        int segEnd = m - 1;
+        while (segEnd >= 0) {
+            int segStart = segEnd;
+            while (segStart > 0 && !this.curEhTrieIsEntry[nodes[segStart]] && this.curEhTrieChildCount[nodes[segStart]] == 1) {
+                segStart = segStart - 1;
+            }
+            int headNode = nodes[segStart];
             int nextId = this.GetEhCleanupBbId(curBb);
-            long chainKey = (((long)nextId) << 32) | (((long)it) & 4294967295L);
+            long chainKey = (((long)nextId) << 32) | (((long)headNode) & 4294967295L);
             nint cached = 0;
             if (this.curEhCleanupChain.TryGetValue(chainKey, out cached)) {
                 curBb = cached;
+                segEnd = segStart - 1;
                 continue;
             }
             nint bb = this.mod.AppendBasicBlock(this.curLlvmFn, "eh.cleanup");
             this.builder.PositionAtEnd(bb);
-            if (it >= 0) {
-                if (it < this.curFunc.Locals.Count) { this.EmitArcRelease(it); }
-            } else {
-                int wl = -(it + 1);
-                if (wl < this.curFunc.Locals.Count) {
-                    nint ptr = this.LoadLocal(wl);
-                    if (ptr != 0) {
-                        nint fnTy = 0;
-                        nint fnVal = this.rt.GetWeakRelease(out fnTy);
-                        this.builder.BuildCall2(fnTy, fnVal, ptr, "");
+            for (int k = segStart; k <= segEnd; k = k + 1) {
+                int it = items[k];
+                if (it >= 0) {
+                    if (it < this.curFunc.Locals.Count) { this.EmitArcRelease(it); }
+                } else {
+                    int wl = -(it + 1);
+                    if (wl < this.curFunc.Locals.Count) {
+                        nint ptr = this.LoadLocal(wl);
+                        if (ptr != 0) {
+                            nint fnTy = 0;
+                            nint fnVal = this.rt.GetWeakRelease(out fnTy);
+                            this.builder.BuildCall2(fnTy, fnVal, ptr, "");
+                        }
                     }
                 }
             }
             this.builder.BuildBr(curBb);
             this.curEhCleanupChain[chainKey] = bb;
             curBb = bb;
+            segEnd = segStart - 1;
         }
         if (saved != 0) {
             this.builder.PositionAtEnd(saved);

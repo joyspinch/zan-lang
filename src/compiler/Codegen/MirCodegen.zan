@@ -1185,12 +1185,25 @@ public partial class MirCodegen {
             this.debugInfo.BeginFunction(fn, dispName, decl.MangledName, this.curLlvmFn, isLocal, this.builder);
         }
 
+        this.curEhTrieBuilt = false;
+        this.BeginNullGuardFunc(fn);
         nint entryBb = this.mod.AppendBasicBlock(this.curLlvmFn, "entry");
         this.curEntryBb = entryBb;
         int blockCount = fn.Blocks.Count;
         this.EnsureLoweringBlockBuffers(blockCount);
-        for (int b = 0; b < blockCount; b = b + 1) {
-            this.curBlockHandles[b] = this.mod.AppendBasicBlock(this.curLlvmFn, "bb" + Convert.ToString(b));
+        bool useRpo = this.curRpo != null && this.curRpo.Length > 0 && this.curRpoPos != null;
+        if (useRpo) {
+            for (int b = 0; b < blockCount; b = b + 1) {
+                this.curBlockHandles[b] = 0;
+            }
+            for (int ri = 0; ri < this.curRpo.Length; ri = ri + 1) {
+                int rb = this.curRpo[ri];
+                this.curBlockHandles[rb] = this.mod.AppendBasicBlock(this.curLlvmFn, "bb" + Convert.ToString(rb));
+            }
+        } else {
+            for (int b = 0; b < blockCount; b = b + 1) {
+                this.curBlockHandles[b] = this.mod.AppendBasicBlock(this.curLlvmFn, "bb" + Convert.ToString(b));
+            }
         }
 
         // Entry block: allocate stack slots for every non-void local and store formal params.
@@ -1203,7 +1216,6 @@ public partial class MirCodegen {
         }
         int localCount = fn.Locals.Count;
         this.EnsureLoweringLocalBuffers(localCount);
-        this.BeginNullGuardFunc(fn);
         this.ComputeDirectSsaLocals(fn, emitDi);
         this.curFuncHasDynStackArr = false;
         bool[] stackObjHasDtor = this.cgStackObjHasDtor;
@@ -1320,8 +1332,10 @@ public partial class MirCodegen {
         pendingPhiInsts.Clear();
         pendingPhiNodes.Clear();
 
-        // Lower every MIR basic block in order.
-        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+        // Lower reachable MIR basic blocks in RPO order (falling back to raw index order).
+        int lowerCount = useRpo ? this.curRpo.Length : fn.Blocks.Count;
+        for (int bi = 0; bi < lowerCount; bi = bi + 1) {
+            int b = useRpo ? this.curRpo[bi] : bi;
             MirBlock blk = fn.Blocks[b];
             this.curBlockIdx = b;
             this.curActiveUnwindSlots = MirCodegen.CloneIntList(entryUnwindSlots[b]);
@@ -1541,6 +1555,9 @@ public partial class MirCodegen {
                 }
                 if (this.IsBuiltinIntrinsicSym(actualSymId)) {
                     IntrinsicKind ik = IntrinsicCatalog.ResolveSymbol(this.mir.Symbols, this.mir.Interner, actualSymId);
+                    if (IntrinsicCatalog.IsNativeMemoryCore(ik) || IntrinsicCatalog.IsNativeMemoryInvoke(ik)) {
+                        return true;
+                    }
                     switch (ik) {
                         case IntrinsicKind.CoreRtArrAt:
                         case IntrinsicKind.CoreRtArrRef:
@@ -1552,6 +1569,9 @@ public partial class MirCodegen {
                         case IntrinsicKind.CoreRtHashKey:
                         case IntrinsicKind.CoreRtHashKeyFast:
                         case IntrinsicKind.CoreRtArrGrowUnique:
+                        case IntrinsicKind.EnvArgCount:
+                        case IntrinsicKind.EnvArgAt:
+                        case IntrinsicKind.EnvExeDir:
                             return true;
                         default:
                             return false;
@@ -1570,13 +1590,19 @@ public partial class MirCodegen {
     private bool DirectSsaDefDominatesUse(int defBlk, int defIdx, int useBlk, int useIdx) {
         if (defBlk < 0 || useBlk < 0) { return false; }
         if (defBlk == useBlk) { return defIdx < useIdx; }
-        return defBlk < useBlk && this.BlockDominates(defBlk, useBlk);
+        bool before = this.curRpoPos != null
+            ? (this.curRpoPos[defBlk] >= 0 && this.curRpoPos[defBlk] < this.curRpoPos[useBlk])
+            : (defBlk < useBlk);
+        return before && this.BlockDominates(defBlk, useBlk);
     }
 
     private bool DirectSsaDefDominatesTerm(int defBlk, int useBlk) {
         if (defBlk < 0 || useBlk < 0) { return false; }
         if (defBlk == useBlk) { return true; }
-        return defBlk < useBlk && this.BlockDominates(defBlk, useBlk);
+        bool before = this.curRpoPos != null
+            ? (this.curRpoPos[defBlk] >= 0 && this.curRpoPos[defBlk] < this.curRpoPos[useBlk])
+            : (defBlk < useBlk);
+        return before && this.BlockDominates(defBlk, useBlk);
     }
 
     private void ComputeDirectSsaLocals(MirFunc fn, bool emitDi) {
@@ -1601,7 +1627,7 @@ public partial class MirCodegen {
             if (loc.DropFlag >= 0 && loc.DropFlag < n) {
                 bad[loc.DropFlag] = true;
             }
-            if (loc.TypeId <= 0 || loc.IsRef || loc.IsWeak ||
+            if (loc.TypeId <= 0 || loc.IsWeak ||
                 loc.StackPromoted || loc.DropFlag >= 0 || loc.AsyncFrameOffset >= 0) {
                 bad[i] = true;
                 continue;
@@ -1615,7 +1641,7 @@ public partial class MirCodegen {
                 continue;
             }
             SemaType ti = this.mir.Types.GetType(loc.TypeId);
-            if (ti.Kind == TypeKind.InlineArray || ti.Kind == TypeKind.SimdVec || ti.Kind == TypeKind.Ref ||
+            if (ti.Kind == TypeKind.InlineArray || ti.Kind == TypeKind.SimdVec ||
                 (ti.Kind == TypeKind.Nullable && this.mir.Types.IsValueType(ti.ElemTypeId))) {
                 bad[i] = true;
                 continue;
@@ -1627,6 +1653,7 @@ public partial class MirCodegen {
 
         int bc = fn.Blocks.Count;
         for (int b = 0; b < bc; b = b + 1) {
+            if (this.curRpoPos != null && this.curRpoPos[b] < 0) { continue; }
             MirBlock blk = fn.Blocks[b];
             List<MirInst> insts = blk.Insts;
             int ic = insts.Count;
@@ -1664,30 +1691,38 @@ public partial class MirCodegen {
                         int actualSymId = isDirectFid
                             ? (inst.SymId >= 0 && inst.SymId < this.mir.Funcs.Count ? this.mir.Funcs[inst.SymId].SymId : 0)
                             : inst.SymId;
-                        if (this.IsBuiltinIntrinsicSym(actualSymId)) {
+                        if (this.IsBuiltinConsoleSym(actualSymId)) {
+                            // Console.* only reads args via LoadLocal.
+                        } else if (this.IsBuiltinIntrinsicSym(actualSymId)) {
                             IntrinsicKind ik = IntrinsicCatalog.ResolveSymbol(this.mir.Symbols, this.mir.Interner, actualSymId);
-                            switch (ik) {
-                                case IntrinsicKind.CoreRtArrAt:
-                                case IntrinsicKind.CoreRtArrRef:
-                                case IntrinsicKind.CoreRtArrSet:
-                                case IntrinsicKind.CoreRtArrCopy:
-                                case IntrinsicKind.CoreRtArrMove:
-                                case IntrinsicKind.CoreRtArrClear:
-                                case IntrinsicKind.CoreRtArrDrop:
-                                case IntrinsicKind.CoreRtArrSwap:
-                                case IntrinsicKind.CoreRtArrRotateRight1:
-                                case IntrinsicKind.CoreRtArrTrySortStr:
-                                case IntrinsicKind.CoreRtBytesToStr:
-                                case IntrinsicKind.CoreRtObjIsUnique:
-                                case IntrinsicKind.CoreRtReadByte:
-                                case IntrinsicKind.CoreRtWriteByte:
-                                case IntrinsicKind.CoreRtReadI32:
-                                case IntrinsicKind.CoreRtWriteI32:
-                                case IntrinsicKind.CoreRtReadNInt:
-                                    break;
-                                default:
-                                    markAll = true;
-                                    break;
+                            if (!IntrinsicCatalog.IsNativeMemoryCore(ik) && !IntrinsicCatalog.IsNativeMemoryInvoke(ik)) {
+                                switch (ik) {
+                                    case IntrinsicKind.CoreRtArrAt:
+                                    case IntrinsicKind.CoreRtArrRef:
+                                    case IntrinsicKind.CoreRtArrSet:
+                                    case IntrinsicKind.CoreRtArrCopy:
+                                    case IntrinsicKind.CoreRtArrMove:
+                                    case IntrinsicKind.CoreRtArrClear:
+                                    case IntrinsicKind.CoreRtArrDrop:
+                                    case IntrinsicKind.CoreRtArrSwap:
+                                    case IntrinsicKind.CoreRtArrRotateRight1:
+                                    case IntrinsicKind.CoreRtArrTrySortStr:
+                                    case IntrinsicKind.CoreRtBytesToStr:
+                                    case IntrinsicKind.CoreRtObjIsUnique:
+                                    case IntrinsicKind.CoreRtReadByte:
+                                    case IntrinsicKind.CoreRtWriteByte:
+                                    case IntrinsicKind.CoreRtReadI32:
+                                    case IntrinsicKind.CoreRtWriteI32:
+                                    case IntrinsicKind.CoreRtReadNInt:
+                                    case IntrinsicKind.CoreRtArrGrowUnique:
+                                    case IntrinsicKind.EnvArgCount:
+                                    case IntrinsicKind.EnvArgAt:
+                                    case IntrinsicKind.EnvExeDir:
+                                        break;
+                                    default:
+                                        markAll = true;
+                                        break;
+                                }
                             }
                         } else {
                             int fid = isDirectFid ? inst.SymId : this.mir.LookupFuncBySym(inst.SymId);
@@ -1699,16 +1734,17 @@ public partial class MirCodegen {
                         }
                     }
                     for (int a = 0; a < inst.ArgLen; a = a + 1) {
-                        if (markAll || (pTids != null && a < pTids.Count && this.mapper.IsRefType(pTids[a]))) {
-                            int al = fn.ArgPool[inst.ArgStart + a];
-                            if (al >= 0 && al < n) { bad[al] = true; }
+                        int al = fn.ArgPool[inst.ArgStart + a];
+                        if (al < 0 || al >= n) { continue; }
+                        if (markAll || (pTids != null && a < pTids.Count && this.mapper.IsRefType(pTids[a]) && !this.mapper.IsRefType(fn.Locals[al].TypeId))) {
+                            bad[al] = true;
                         }
                     }
                 } else if (inst.Op == MirOp.CallVirtual && inst.ArgLen > 0) {
                     if ((inst.Flags & (MirInstFlags.PropGetterCall() | MirInstFlags.PropSetterCall())) != 0) {
                         if ((inst.Flags & MirInstFlags.PropSetterCall()) != 0 && inst.ArgLen >= 2 && this.mapper.IsRefType(inst.FieldIdx)) {
                             int al = fn.ArgPool[inst.ArgStart + 1];
-                            if (al >= 0 && al < n) { bad[al] = true; }
+                            if (al >= 0 && al < n && !this.mapper.IsRefType(fn.Locals[al].TypeId)) { bad[al] = true; }
                         }
                     } else {
                         int recvLoc = fn.ArgPool[inst.ArgStart];
@@ -1719,9 +1755,10 @@ public partial class MirCodegen {
                             : this.mir.LookupFuncBySym(inst.SymId);
                         List<int> pTids = (fid >= 0 && fid < this.funcDecls.Count) ? this.funcDecls[fid].ParamTypeIds : null;
                         for (int a = 0; a < inst.ArgLen; a = a + 1) {
-                            if (nonObjRecv || pTids == null || (a < pTids.Count && this.mapper.IsRefType(pTids[a]))) {
-                                int al = fn.ArgPool[inst.ArgStart + a];
-                                if (al >= 0 && al < n) { bad[al] = true; }
+                            int al = fn.ArgPool[inst.ArgStart + a];
+                            if (al < 0 || al >= n) { continue; }
+                            if (nonObjRecv || pTids == null || (a < pTids.Count && this.mapper.IsRefType(pTids[a]) && !this.mapper.IsRefType(fn.Locals[al].TypeId))) {
+                                bad[al] = true;
                             }
                         }
                     }
@@ -1737,6 +1774,7 @@ public partial class MirCodegen {
         }
 
         for (int b = 0; b < bc; b = b + 1) {
+            if (this.curRpoPos != null && this.curRpoPos[b] < 0) { continue; }
             MirBlock blk = fn.Blocks[b];
             List<MirInst> insts = blk.Insts;
             int ic = insts.Count;
@@ -1753,6 +1791,9 @@ public partial class MirCodegen {
                         for (int a = 0; a + 1 < inst.ArgLen; a = a + 2) {
                             int predBlk = fn.ArgPool[inst.ArgStart + a];
                             int inLoc = fn.ArgPool[inst.ArgStart + a + 1];
+                            if (this.curRpoPos != null && predBlk >= 0 && predBlk < bc && this.curRpoPos[predBlk] < 0) {
+                                continue;
+                            }
                             if (inLoc >= 0 && inLoc < n && !bad[inLoc] && !fn.Locals[inLoc].IsParam) {
                                 if (predBlk < 0 || predBlk >= bc || defBlk[inLoc] < 0 || !this.BlockDominates(defBlk[inLoc], predBlk)) {
                                     bad[inLoc] = true;
