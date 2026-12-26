@@ -825,11 +825,13 @@ public partial class MirCodegen {
         if (this.fnOobCheckThrow != 0) { return this.fnOobCheckThrow; }
         nint savedBb = this.builder.GetInsertBlock();
         nint ptrTy = this.ctx.PtrType();
-        this.fnOobCheckThrowTy = this.ctx.FunctionType(ptrTy, this.ctx.Int8Type(), false);
+        this.fnOobCheckThrowTy = this.ctx.FunctionType(ptrTy, this.ctx.Int8Type(), ptrTy, false);
         nint fn = this.mod.AddFunction("zan_rt_oob_check_throw", this.fnOobCheckThrowTy);
         this.mod.SetLinkage(fn, LlvmLinkage.Internal);
         this.mod.AddFunctionAttr(fn, "noinline");
         this.mod.AddFunctionAttr(fn, "cold");
+        this.mod.AddEnumAttr(fn, 2U, "nocapture", false);
+        this.mod.AddEnumAttr(fn, 2U, "writeonly", false);
         if (this.opts != null && (this.opts.Publish || this.opts.OptimizeForSize)) {
             this.mod.AddFunctionAttr(fn, "optsize");
             this.mod.AddFunctionAttr(fn, "minsize");
@@ -844,6 +846,7 @@ public partial class MirCodegen {
 
         this.builder.PositionAtEnd(entryBb);
         nint isNullArg = this.mod.GetParam(fn, 0U);
+        nint errOutArg = this.mod.GetParam(fn, 1U);
         nint inTry = this.eh.EmitCheckInTry(this.builder);
         this.builder.BuildCondBr(inTry, throwBb, retBb);
 
@@ -852,10 +855,10 @@ public partial class MirCodegen {
         this.builder.BuildCondBr(isNull, nreBb, iorBb);
 
         this.builder.PositionAtEnd(nreBb);
-        this.EmitThrowNamedBuiltinException("System.NullReferenceException", "Object reference not set to an instance of an object.");
+        this.EmitThrowNamedBuiltinException("System.NullReferenceException", "Object reference not set to an instance of an object.", fn, errOutArg);
 
         this.builder.PositionAtEnd(iorBb);
-        this.EmitThrowNamedBuiltinException("System.IndexOutOfRangeException", "array index out of bounds");
+        this.EmitThrowNamedBuiltinException("System.IndexOutOfRangeException", "array index out of bounds", fn, errOutArg);
 
         this.builder.PositionAtEnd(retBb);
         nint guardTy = 0;
@@ -924,9 +927,24 @@ public partial class MirCodegen {
         return excPtr;
     }
 
-    private void EmitThrowNamedBuiltinException(string fullName, string message) {
+    private void EmitThrowNamedBuiltinException(string fullName, string message, nint ownerFn, nint errOutParam) {
         nint excPtr = this.AllocNamedBuiltinException(fullName, message);
         this.EmitSetCurrentOnlyOwned(excPtr);
+        if (ownerFn != 0 && errOutParam != 0) {
+            nint hasOut = this.builder.BuildICmp(
+                LlvmIntPredicate.Ne,
+                errOutParam,
+                this.ctx.ConstPointerNull(this.ctx.PtrType()),
+                "err.has"
+            );
+            nint storeBb = this.mod.AppendBasicBlock(ownerFn, "err.store");
+            nint retBb = this.mod.AppendBasicBlock(ownerFn, "err.ret");
+            this.builder.BuildCondBr(hasOut, storeBb, retBb);
+            this.builder.PositionAtEnd(storeBb);
+            this.builder.BuildStore(excPtr, errOutParam);
+            this.builder.BuildBr(retBb);
+            this.builder.PositionAtEnd(retBb);
+        }
         this.builder.BuildRet(excPtr);
     }
 
@@ -944,11 +962,13 @@ public partial class MirCodegen {
         if (cachedFn != 0) { return cachedFn; }
         nint savedBb = this.builder.GetInsertBlock();
         nint ptrTy = this.ctx.PtrType();
-        cachedTy = this.ctx.FunctionType(ptrTy, false);
+        cachedTy = this.ctx.FunctionType(ptrTy, ptrTy, false);
         nint fn = this.mod.AddFunction(fnName, cachedTy);
         this.mod.SetLinkage(fn, LlvmLinkage.Internal);
         this.mod.AddFunctionAttr(fn, "cold");
         this.mod.AddFunctionAttr(fn, "noinline");
+        this.mod.AddEnumAttr(fn, 1U, "nocapture", false);
+        this.mod.AddEnumAttr(fn, 1U, "writeonly", false);
         if (this.opts != null && (this.opts.Publish || this.opts.OptimizeForSize)) {
             this.mod.AddFunctionAttr(fn, "optsize");
             this.mod.AddFunctionAttr(fn, "minsize");
@@ -964,7 +984,7 @@ public partial class MirCodegen {
         this.builder.BuildCondBr(inTry, throwBb, retBb);
 
         this.builder.PositionAtEnd(throwBb);
-        this.EmitThrowNamedBuiltinException(excFullName, excMsg);
+        this.EmitThrowNamedBuiltinException(excFullName, excMsg, fn, this.mod.GetParam(fn, 0U));
 
         this.builder.PositionAtEnd(retBb);
         if (guardMsg.Length > 0) {
@@ -987,11 +1007,11 @@ public partial class MirCodegen {
         if (isRemainder) {
             nint fn = this.GetOrCreateZeroArgGuardThrowFn("zan_rt_rem_zero_check_throw", exceptionType, message,
                 ref this.fnRemZeroCheckThrow, ref this.fnRemZeroCheckThrowTy, message);
-            exc = this.builder.BuildCall2(this.fnRemZeroCheckThrowTy, fn, "rem.ex");
+            exc = this.builder.BuildCall2(this.fnRemZeroCheckThrowTy, fn, this.curErrSlot, "rem.ex");
         } else {
             nint fn = this.GetOrCreateZeroArgGuardThrowFn("zan_rt_div_zero_check_throw", exceptionType, message,
                 ref this.fnDivZeroCheckThrow, ref this.fnDivZeroCheckThrowTy, message);
-            exc = this.builder.BuildCall2(this.fnDivZeroCheckThrowTy, fn, "div.ex");
+            exc = this.builder.BuildCall2(this.fnDivZeroCheckThrowTy, fn, this.curErrSlot, "div.ex");
         }
         this.EmitThrownExcCheck(exc);
     }
@@ -1005,7 +1025,7 @@ public partial class MirCodegen {
         nint fn = this.GetOrCreateZeroArgGuardThrowFn("zan_rt_int_overflow_check_throw",
             "System.OverflowException", message,
             ref this.fnIntOverflowCheckThrow, ref this.fnIntOverflowCheckThrowTy, message);
-        nint exc = this.builder.BuildCall2(this.fnIntOverflowCheckThrowTy, fn, "ovf.ex");
+        nint exc = this.builder.BuildCall2(this.fnIntOverflowCheckThrowTy, fn, this.curErrSlot, "ovf.ex");
         this.EmitThrownExcCheck(exc);
     }
 
@@ -1017,7 +1037,8 @@ public partial class MirCodegen {
             ref this.fnFp2IntOvfCheckThrow,
             ref this.fnFp2IntOvfCheckThrowTy
         );
-        nint exc = this.builder.BuildCall2(this.fnFp2IntOvfCheckThrowTy, fn, "fpovf.ex");
+        nint errOutArg = this.curErrSlot != 0 ? this.curErrSlot : this.ctx.ConstPointerNull(this.ctx.PtrType());
+        nint exc = this.builder.BuildCall2(this.fnFp2IntOvfCheckThrowTy, fn, errOutArg, "fpovf.ex");
         this.EmitThrownExcCheck(exc);
     }
 
@@ -1072,11 +1093,7 @@ public partial class MirCodegen {
         doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, tag + ".done");
 
         nint nullFrom = 0;
-        if (this.IsLocalNonNull(inst.SrcA)) {
-            nint chkBb = this.mod.AppendBasicBlock(this.curLlvmFn, tag + ".chk");
-            this.builder.BuildBr(chkBb);
-            this.builder.PositionAtEnd(chkBb);
-        } else {
+        if (!this.IsLocalNonNull(inst.SrcA)) {
             nint chkBb = this.mod.AppendBasicBlock(this.curLlvmFn, tag + ".chk");
             nint nn = this.builder.BuildICmp(LlvmIntPredicate.Ne, arrPtr, this.ctx.ConstPointerNull(this.ctx.PtrType()), tag + ".nn");
             nullFrom = this.builder.GetInsertBlock();
@@ -1229,11 +1246,7 @@ public partial class MirCodegen {
         nint invStoreBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.winvs");
         nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.wdone");
 
-        if (this.IsLocalNonNull(inst.SrcA)) {
-            nint chkBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.wchk");
-            this.builder.BuildBr(chkBb);
-            this.builder.PositionAtEnd(chkBb);
-        } else {
+        if (!this.IsLocalNonNull(inst.SrcA)) {
             nint nullBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.wnull");
             nint chkBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.wchk");
             nint nn = this.builder.BuildICmp(LlvmIntPredicate.Ne, strPtr, this.ctx.ConstPointerNull(this.ctx.PtrType()), "str.wnn");
@@ -1293,11 +1306,7 @@ public partial class MirCodegen {
         nint okBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.ok");
         nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.done");
 
-        if (this.IsLocalNonNull(inst.SrcA)) {
-            nint chkBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.chk");
-            this.builder.BuildBr(chkBb);
-            this.builder.PositionAtEnd(chkBb);
-        } else {
+        if (!this.IsLocalNonNull(inst.SrcA)) {
             nint nullBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.null");
             nint chkBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.chk");
             nint nn = this.builder.BuildICmp(LlvmIntPredicate.Ne, strPtr, this.ctx.ConstPointerNull(this.ctx.PtrType()), "str.nn");
@@ -1752,7 +1761,7 @@ public partial class MirCodegen {
             return;
         }
         nint fn = this.GetOrCreateOobCheckThrowFn();
-        nint exc = this.builder.BuildCall2(this.fnOobCheckThrowTy, fn, isNullVal, "oob.ex");
+        nint exc = this.builder.BuildCall2(this.fnOobCheckThrowTy, fn, isNullVal, this.curErrSlot, "oob.ex");
         this.EmitThrownExcCheck(exc);
     }
 
