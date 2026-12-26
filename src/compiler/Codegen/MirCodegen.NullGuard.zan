@@ -2072,7 +2072,7 @@ public partial class MirCodegen {
         nint recvVal = this.LoadLocal(recv);
         nint okBb = 0;
         nint stand = 0;
-        this.EmitNullRecvCold(recv, recvVal, 0, out okBb, out stand);
+        this.EmitNullRecvCold(recv, recvVal, 0, false, out okBb, out stand);
         nint skipBb = this.builder.GetInsertBlock();
         this.builder.PositionAtEnd(okBb);
         this.curNullGuardSkipDepth = this.curNullGuardSkipDepth + 1;
@@ -2285,10 +2285,11 @@ public partial class MirCodegen {
     }
 
     /// Emits the null test and its cold side, a single zan_rt_null_recv_soft
-    /// call (inside a try it then branches to the active unwind target). Leaves
-    /// the builder at the end of the cold side (not terminated); `okBb` is the
-    /// non-null continuation and `stand` the stand-in pointer.
-    private void EmitNullRecvCold(int recv, nint recvVal, int clsSym, out nint okBb, out nint stand) {
+    /// call (inside a try it then branches to a shared eh.store.tramp). When
+    /// `directJoinOk` is true, terminates `nullBb` directly to `okBb` (saving
+    /// both `recv.exc` and `recv.soft` blocks); otherwise leaves the builder at
+    /// the open soft-fail block for `EmitNullGuardBegin`.
+    private void EmitNullRecvCold(int recv, nint recvVal, int clsSym, bool directJoinOk, out nint okBb, out nint stand) {
         nint ptrTy = this.ctx.PtrType();
         nint isNull = this.builder.BuildICmp(LlvmIntPredicate.Eq, recvVal, this.ctx.ConstPointerNull(ptrTy), "recv.null");
         nint nullBb = this.mod.AppendBasicBlock(this.curLlvmFn, "recv.nul");
@@ -2329,12 +2330,16 @@ public partial class MirCodegen {
         }
         if (this.curFuncMayRunInTry && this.curErrSlot != 0) {
             nint thrown = this.builder.BuildICmp(LlvmIntPredicate.Eq, stand, this.ctx.ConstPointerNull(ptrTy), "recv.thrown");
-            nint thrownBb = this.mod.AppendBasicBlock(this.curLlvmFn, "recv.exc");
-            nint softBb = this.mod.AppendBasicBlock(this.curLlvmFn, "recv.soft");
-            this.builder.BuildCondBr(thrown, thrownBb, softBb);
-            this.builder.PositionAtEnd(thrownBb);
-            this.EmitStoreCurrentExcAndUnwind(this.GetCallUnwindLlvmBb());
-            this.builder.PositionAtEnd(softBb);
+            nint trampBb = this.GetOrCreateEhStoreTrampBb(this.GetCallUnwindLlvmBb());
+            if (directJoinOk) {
+                this.builder.BuildCondBr(thrown, trampBb, okBb);
+            } else {
+                nint softBb = this.mod.AppendBasicBlock(this.curLlvmFn, "recv.soft");
+                this.builder.BuildCondBr(thrown, trampBb, softBb);
+                this.builder.PositionAtEnd(softBb);
+            }
+        } else if (directJoinOk) {
+            this.builder.BuildBr(okBb);
         }
     }
 
@@ -2426,9 +2431,8 @@ public partial class MirCodegen {
         nint guardBb = this.builder.GetInsertBlock();
         nint okBb = 0;
         nint stand = 0;
-        this.EmitNullRecvCold(recv, recvVal, clsSym, out okBb, out stand);
+        this.EmitNullRecvCold(recv, recvVal, clsSym, true, out okBb, out stand);
         nint softEnd = this.builder.GetInsertBlock();
-        this.builder.BuildBr(okBb);
         this.builder.PositionAtEnd(okBb);
         nint phi = this.builder.BuildPhi(this.ctx.PtrType(), "recv.val");
         this.builder.AddIncoming(phi, recvVal, guardBb, stand, softEnd);
@@ -2604,22 +2608,17 @@ public partial class MirCodegen {
         }
         nint fn = this.GetOrCreateIndexAddrSoftFn();
         nint stand = this.builder.BuildCall2(this.fnIndexAddrSoftTy, fn, kind, "ia.stand");
-        nint softFrom = coldBb;
         if (this.curFuncMayRunInTry && this.curErrSlot != 0) {
             nint thrown = this.builder.BuildICmp(LlvmIntPredicate.Eq, stand, this.ctx.ConstPointerNull(ptrTy), "ia.thrown");
-            nint thrownBb = this.mod.AppendBasicBlock(this.curLlvmFn, "ia.exc");
-            nint softBb = this.mod.AppendBasicBlock(this.curLlvmFn, "ia.soft");
-            this.builder.BuildCondBr(thrown, thrownBb, softBb);
-            this.builder.PositionAtEnd(thrownBb);
-            this.EmitStoreCurrentExcAndUnwind(this.GetCallUnwindLlvmBb());
-            this.builder.PositionAtEnd(softBb);
-            softFrom = softBb;
+            nint trampBb = this.GetOrCreateEhStoreTrampBb(this.GetCallUnwindLlvmBb());
+            this.builder.BuildCondBr(thrown, trampBb, joinBb);
+        } else {
+            this.builder.BuildBr(joinBb);
         }
-        this.builder.BuildBr(joinBb);
 
         this.builder.PositionAtEnd(joinBb);
         nint phi = this.builder.BuildPhi(ptrTy, "ia.addr");
-        this.builder.AddIncoming(phi, ePtr, okBb, stand, softFrom);
+        this.builder.AddIncoming(phi, ePtr, okBb, stand, coldBb);
         this.StoreLocalRaw(inst.DstLocal, phi, inst.TypeId);
         return true;
     }
