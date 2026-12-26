@@ -161,20 +161,29 @@ public class RuntimeBuilder {
         return RuntimeBuilder.BuildObjectUnit("core", eff, opts, srcs, "-O2", false, defines, outPath);
     }
 
-    /// <summary>Builds or reuses a cached single-object pure-Zan runtime unit.</summary>
-    public static string EnsureUnitObj(string unitName, TargetSpec target, CompileOptions opts) {
-        TargetSpec eff = target != null ? target : TargetSpec.Host();
-        string rtRoot = RuntimeBuilder.FindRuntimeSourceRoot();
-        if (rtRoot.Length == 0) { return ""; }
-
-        string outDir = RuntimeBuilder.OutputDir(eff, opts);
-        string ext = eff.ObjectExt;
-        List<string> srcs = new List<string>();
-        List<string> defines = new List<string>();
-        string optFlag = "-Os";
+    private static bool DescribeSingleUnit(
+        string unitName,
+        string rtRoot,
+        string outDir,
+        string ext,
+        out string optFlag,
+        out bool noChecks,
+        out string outPath,
+        List<string> srcs,
+        List<string> defines
+    ) {
+        optFlag = "-Os";
+        noChecks = true;
+        outPath = "";
         string fileName = "";
 
-        if (unitName == "io_mt") {
+        if (unitName == "core") {
+            fileName = "zanc2_zanrt_core" + ext;
+            optFlag = "-O2";
+            noChecks = false;
+            List<string> coreSrcs = RuntimeBuilder.CollectSortedZanFiles(rtRoot + "/Core");
+            for (int i = 0; i < coreSrcs.Count; i = i + 1) { srcs.Add(coreSrcs[i]); }
+        } else if (unitName == "io_mt") {
             fileName = "zanrt_io_mt" + ext;
             optFlag = "-O2";
             defines.Add("ZAN_CO_DRIVER");
@@ -222,88 +231,280 @@ public class RuntimeBuilder {
             optFlag = "-Os";
             RuntimeBuilder.AddCrashSources(rtRoot, srcs);
         } else {
-            return "";
+            return false;
         }
 
-        if (srcs.Count == 0) { return ""; }
-        string outPath = outDir + "/" + fileName;
-        return RuntimeBuilder.BuildObjectUnit(unitName, eff, opts, srcs, optFlag, true, defines, outPath);
+        if (srcs.Count == 0) { return false; }
+        outPath = outDir + "/" + fileName;
+        return true;
     }
 
-    /// <summary>Builds or reuses the 5-way split pure-Zan timer static archive (libzantimer.a).</summary>
-    public static string EnsureTimerArchive(TargetSpec target, CompileOptions opts) {
+    private static void DescribeTimerMember(
+        int idx,
+        string rtRoot,
+        string outDir,
+        string ext,
+        out string unitName,
+        out string outPath,
+        List<string> unitSrcs
+    ) {
+        if (idx == 0) {
+            unitName = "timer_gc";
+            outPath = outDir + "/zanrt_timer_gc" + ext;
+            unitSrcs.Add(rtRoot + "/timer/RtAbi.zan");
+            unitSrcs.Add(rtRoot + "/timer/RtPlat.Extern.zan");
+            unitSrcs.Add(rtRoot + "/timer/RtPlat.Bridge.zan");
+            unitSrcs.Add(rtRoot + "/diag/RtTimerDiag.Bridge.zan");
+            unitSrcs.Add(rtRoot + "/diag/RtTimerGc.zan");
+            unitSrcs.Add(rtRoot + "/diag/RtTimerGc.Collect.zan");
+            unitSrcs.Add(rtRoot + "/diag/RtTimerLeak.zan");
+        } else if (idx == 1) {
+            unitName = "timer_sched";
+            outPath = outDir + "/zanrt_timer_sched" + ext;
+            unitSrcs.Add(rtRoot + "/timer/RtAbi.zan");
+            unitSrcs.Add(rtRoot + "/timer/RtPlat.Extern.zan");
+            unitSrcs.Add(rtRoot + "/timer/RtPlat.Bridge.zan");
+            unitSrcs.Add(rtRoot + "/diag/RtTimerDiag.Bridge.zan");
+            unitSrcs.Add(rtRoot + "/sched/RtTimerCore.zan");
+            unitSrcs.Add(rtRoot + "/sched/RtTimerCo.zan");
+            unitSrcs.Add(rtRoot + "/sched/RtTimerTask.zan");
+        } else if (idx == 2) {
+            unitName = "timer_diag";
+            outPath = outDir + "/zanrt_timer_diag" + ext;
+            unitSrcs.Add(rtRoot + "/timer/RtAbi.zan");
+            unitSrcs.Add(rtRoot + "/timer/RtPlat.Extern.zan");
+            unitSrcs.Add(rtRoot + "/timer/RtPlat.Bridge.zan");
+            unitSrcs.Add(rtRoot + "/diag/RtTimerDiag.zan");
+        } else if (idx == 3) {
+            unitName = "timer_base";
+            outPath = outDir + "/zanrt_timer_base" + ext;
+            unitSrcs.Add(rtRoot + "/timer/RtAbi.zan");
+            unitSrcs.Add(rtRoot + "/timer/RtPlat.Extern.zan");
+            unitSrcs.Add(rtRoot + "/timer/RtPlat.zan");
+            unitSrcs.Add(rtRoot + "/timer/RtTimerDefer.zan");
+            unitSrcs.Add(rtRoot + "/timer/RtTimerMisc.zan");
+        } else {
+            unitName = "timer_dbl";
+            outPath = outDir + "/zanrt_timer_dbl" + ext;
+            unitSrcs.Add(rtRoot + "/timer/RtTimerDbl.zan");
+        }
+    }
+
+    /// <summary>
+    /// Resolves a batch of runtime units (including multi-member timer/crypto archives) in a
+    /// single flat Parallel.ForRange over all leaf object compilations so nested archives never
+    /// serialize on a single worker thread.
+    /// </summary>
+    internal static string[] ResolveUnits(List<string> units, TargetSpec target, CompileOptions opts) {
+        int unitCount = units != null ? units.Count : 0;
+        string[] resolved = new string[unitCount];
+        if (unitCount == 0) { return resolved; }
+
+        TargetSpec eff = target != null ? target : TargetSpec.Host();
+        string rtRoot = RuntimeBuilder.FindRuntimeSourceRoot();
+        string accRoot = RuntimeBuilder.FindAccelSourceRoot();
+        string outDir = RuntimeBuilder.OutputDir(eff, opts);
+        if (outDir.Length > 0 && !Directory.Exists(outDir)) { Directory.CreateDirectory(outDir); }
+        string ext = eff.ObjectExt;
+
+        List<string> leafNames = new List<string>();
+        List<List<string>> leafSrcs = new List<List<string>>();
+        List<string> leafOpts = new List<string>();
+        List<bool> leafNoChecks = new List<bool>();
+        List<List<string>> leafDefs = new List<List<string>>();
+        List<string> leafOutPaths = new List<string>();
+        List<int> leafPrio = new List<int>();
+
+        int[] unitLeafStart = new int[unitCount];
+        int[] unitLeafCount = new int[unitCount];
+        string[] unitArchiveName = new string[unitCount];
+        string[] unitArchivePath = new string[unitCount];
+        for (int u = 0; u < unitCount; u = u + 1) {
+            unitLeafStart[u] = -1;
+            unitLeafCount[u] = 0;
+            unitArchiveName[u] = "";
+            unitArchivePath[u] = "";
+        }
+
+        string[] cryptoKernels = new string[] { "HwAes", "HwAsym", "HwBase64", "HwCpu", "HwCrc", "HwGcm", "HwHash", "HwPixel", "HwSm4" };
+
+        for (int u = 0; u < unitCount; u = u + 1) {
+            string unit = units[u];
+            if (unit == "timer") {
+                if (rtRoot.Length == 0) { continue; }
+                unitLeafStart[u] = leafNames.Count;
+                unitLeafCount[u] = 5;
+                unitArchiveName[u] = "libzantimer";
+                unitArchivePath[u] = outDir + "/libzantimer.a";
+                for (int m = 0; m < 5; m = m + 1) {
+                    List<string> srcs = new List<string>();
+                    string mName = "";
+                    string mOut = "";
+                    RuntimeBuilder.DescribeTimerMember(m, rtRoot, outDir, ext, out mName, out mOut, srcs);
+                    leafNames.Add(mName);
+                    leafSrcs.Add(srcs);
+                    leafOpts.Add("-Os");
+                    leafNoChecks.Add(true);
+                    leafDefs.Add(new List<string>());
+                    leafOutPaths.Add(mOut);
+                    leafPrio.Add(1);
+                }
+            } else if (unit == "crash") {
+                if (rtRoot.Length == 0) { continue; }
+                List<string> srcs = new List<string>();
+                List<string> defs = new List<string>();
+                string optFlag = "";
+                bool noChecks = true;
+                string mOut = "";
+                if (!RuntimeBuilder.DescribeSingleUnit("crash_obj", rtRoot, outDir, ext, out optFlag, out noChecks, out mOut, srcs, defs)) {
+                    continue;
+                }
+                unitLeafStart[u] = leafNames.Count;
+                unitLeafCount[u] = 1;
+                unitArchiveName[u] = "libzancrash";
+                unitArchivePath[u] = outDir + "/libzancrash.a";
+                leafNames.Add("crash_obj");
+                leafSrcs.Add(srcs);
+                leafOpts.Add(optFlag);
+                leafNoChecks.Add(noChecks);
+                leafDefs.Add(defs);
+                leafOutPaths.Add(mOut);
+                leafPrio.Add(1);
+            } else if (unit == "crypto") {
+                if (accRoot.Length == 0) { continue; }
+                bool allPresent = true;
+                for (int k = 0; k < cryptoKernels.Length; k = k + 1) {
+                    if (!File.Exists(accRoot + "/" + cryptoKernels[k] + ".zan")) {
+                        allPresent = false;
+                        break;
+                    }
+                }
+                if (!allPresent) { continue; }
+                List<string> srcs = RuntimeBuilder.CollectSortedZanFiles(accRoot);
+                if (srcs.Count == 0) { continue; }
+                unitLeafStart[u] = leafNames.Count;
+                unitLeafCount[u] = srcs.Count;
+                unitArchiveName[u] = "libzancrypto";
+                unitArchivePath[u] = outDir + "/libzancrypto.a";
+                for (int k = 0; k < srcs.Count; k = k + 1) {
+                    string srcPath = srcs[k];
+                    string fn = Path.GetFileName(srcPath);
+                    string stem = fn.EndsWith(".zan") ? fn.Substring(0, fn.Length - 4) : fn;
+                    List<string> singleSrc = new List<string>();
+                    singleSrc.Add(srcPath);
+                    leafNames.Add("crypto_" + stem);
+                    leafSrcs.Add(singleSrc);
+                    leafOpts.Add("-O2");
+                    leafNoChecks.Add(true);
+                    leafDefs.Add(new List<string>());
+                    leafOutPaths.Add(outDir + "/zanrt_crypto_" + stem + ext);
+                    // Schedule the heaviest crypto kernels first so long-pole units start at t=0.
+                    leafPrio.Add(stem == "HwGcm" ? 3 : 2);
+                }
+            } else {
+                if (rtRoot.Length == 0) { continue; }
+                List<string> srcs = new List<string>();
+                List<string> defs = new List<string>();
+                string optFlag = "";
+                bool noChecks = true;
+                string mOut = "";
+                if (!RuntimeBuilder.DescribeSingleUnit(unit, rtRoot, outDir, ext, out optFlag, out noChecks, out mOut, srcs, defs)) {
+                    continue;
+                }
+                unitLeafStart[u] = leafNames.Count;
+                unitLeafCount[u] = 1;
+                leafNames.Add(unit);
+                leafSrcs.Add(srcs);
+                leafOpts.Add(optFlag);
+                leafNoChecks.Add(noChecks);
+                leafDefs.Add(defs);
+                leafOutPaths.Add(mOut);
+                leafPrio.Add(unit == "core" || unit == "io_mt" || unit == "io" ? 2 : 1);
+            }
+        }
+
+        int leafCount = leafNames.Count;
+        int[] order = new int[leafCount];
+        int ordPos = 0;
+        for (int p = 3; p >= 1; p = p - 1) {
+            for (int i = 0; i < leafCount; i = i + 1) {
+                if (leafPrio[i] == p) {
+                    order[ordPos] = i;
+                    ordPos = ordPos + 1;
+                }
+            }
+        }
+
+        string[] leafResults = new string[leafCount];
+        if (leafCount == 1) {
+            int i = order[0];
+            leafResults[i] = RuntimeBuilder.BuildObjectUnit(
+                leafNames[i], eff, opts, leafSrcs[i], leafOpts[i], leafNoChecks[i], leafDefs[i], leafOutPaths[i]
+            );
+        } else if (leafCount > 1) {
+            int[] cursor = new int[1];
+            Parallel.ForRange(0, 64, (int _s, int _e) => {
+                while (true) {
+                    int slot = Atomic.FetchAdd<int>(ref cursor[0], 1, MemoryOrder.Relaxed);
+                    if (slot >= leafCount) { break; }
+                    int i = order[slot];
+                    leafResults[i] = RuntimeBuilder.BuildObjectUnit(
+                        leafNames[i], eff, opts, leafSrcs[i], leafOpts[i], leafNoChecks[i], leafDefs[i], leafOutPaths[i]
+                    );
+                }
+            });
+        }
+
+        for (int u = 0; u < unitCount; u = u + 1) {
+            int start = unitLeafStart[u];
+            int count = unitLeafCount[u];
+            if (start < 0 || count <= 0) {
+                resolved[u] = "";
+                continue;
+            }
+            if (unitArchiveName[u].Length == 0) {
+                resolved[u] = leafResults[start] != null ? leafResults[start] : "";
+                continue;
+            }
+            List<string> members = new List<string>();
+            bool ok = true;
+            for (int m = 0; m < count; m = m + 1) {
+                string mp = leafResults[start + m];
+                if (mp == null || mp.Length == 0) {
+                    ok = false;
+                    break;
+                }
+                members.Add(mp);
+            }
+            resolved[u] = ok ? RuntimeBuilder.BuildArchiveUnit(unitArchiveName[u], eff, opts, members, unitArchivePath[u]) : "";
+        }
+        return resolved;
+    }
+
+    /// <summary>Builds or reuses a cached single-object pure-Zan runtime unit.</summary>
+    public static string EnsureUnitObj(string unitName, TargetSpec target, CompileOptions opts) {
         TargetSpec eff = target != null ? target : TargetSpec.Host();
         string rtRoot = RuntimeBuilder.FindRuntimeSourceRoot();
         if (rtRoot.Length == 0) { return ""; }
 
         string outDir = RuntimeBuilder.OutputDir(eff, opts);
-        if (outDir.Length > 0 && !Directory.Exists(outDir)) { Directory.CreateDirectory(outDir); }
-        string ext = eff.ObjectExt;
-
-        string[] objs = new string[5];
-        int[] cursor = new int[1];
-        Parallel.ForRange(0, 64, (int _s, int _e) => {
-            while (true) {
-                int idx = Atomic.FetchAdd<int>(ref cursor[0], 1, MemoryOrder.Relaxed);
-                if (idx >= 5) { break; }
-                List<string> emptyDefs = new List<string>();
-                List<string> unitSrcs = new List<string>();
-                string unitName = "";
-                string outPath = "";
-                if (idx == 0) {
-                    unitName = "timer_base";
-                    outPath = outDir + "/zanrt_timer_base" + ext;
-                    unitSrcs.Add(rtRoot + "/timer/RtAbi.zan");
-                    unitSrcs.Add(rtRoot + "/timer/RtPlat.Extern.zan");
-                    unitSrcs.Add(rtRoot + "/timer/RtPlat.zan");
-                    unitSrcs.Add(rtRoot + "/timer/RtTimerDefer.zan");
-                    unitSrcs.Add(rtRoot + "/timer/RtTimerMisc.zan");
-                } else if (idx == 1) {
-                    unitName = "timer_diag";
-                    outPath = outDir + "/zanrt_timer_diag" + ext;
-                    unitSrcs.Add(rtRoot + "/timer/RtAbi.zan");
-                    unitSrcs.Add(rtRoot + "/timer/RtPlat.Extern.zan");
-                    unitSrcs.Add(rtRoot + "/timer/RtPlat.Bridge.zan");
-                    unitSrcs.Add(rtRoot + "/diag/RtTimerDiag.zan");
-                } else if (idx == 2) {
-                    unitName = "timer_sched";
-                    outPath = outDir + "/zanrt_timer_sched" + ext;
-                    unitSrcs.Add(rtRoot + "/timer/RtAbi.zan");
-                    unitSrcs.Add(rtRoot + "/timer/RtPlat.Extern.zan");
-                    unitSrcs.Add(rtRoot + "/timer/RtPlat.Bridge.zan");
-                    unitSrcs.Add(rtRoot + "/diag/RtTimerDiag.Bridge.zan");
-                    unitSrcs.Add(rtRoot + "/sched/RtTimerCore.zan");
-                    unitSrcs.Add(rtRoot + "/sched/RtTimerCo.zan");
-                    unitSrcs.Add(rtRoot + "/sched/RtTimerTask.zan");
-                } else if (idx == 3) {
-                    unitName = "timer_gc";
-                    outPath = outDir + "/zanrt_timer_gc" + ext;
-                    unitSrcs.Add(rtRoot + "/timer/RtAbi.zan");
-                    unitSrcs.Add(rtRoot + "/timer/RtPlat.Extern.zan");
-                    unitSrcs.Add(rtRoot + "/timer/RtPlat.Bridge.zan");
-                    unitSrcs.Add(rtRoot + "/diag/RtTimerDiag.Bridge.zan");
-                    unitSrcs.Add(rtRoot + "/diag/RtTimerGc.zan");
-                    unitSrcs.Add(rtRoot + "/diag/RtTimerGc.Collect.zan");
-                    unitSrcs.Add(rtRoot + "/diag/RtTimerLeak.zan");
-                } else {
-                    unitName = "timer_dbl";
-                    outPath = outDir + "/zanrt_timer_dbl" + ext;
-                    unitSrcs.Add(rtRoot + "/timer/RtTimerDbl.zan");
-                }
-                objs[idx] = RuntimeBuilder.BuildObjectUnit(unitName, eff, opts, unitSrcs, "-Os", true, emptyDefs, outPath);
-            }
-        });
-        for (int i = 0; i < 5; i = i + 1) {
-            if (objs[i] == null || objs[i].Length == 0) { return ""; }
+        List<string> srcs = new List<string>();
+        List<string> defines = new List<string>();
+        string optFlag = "";
+        bool noChecks = true;
+        string outPath = "";
+        if (!RuntimeBuilder.DescribeSingleUnit(unitName, rtRoot, outDir, eff.ObjectExt, out optFlag, out noChecks, out outPath, srcs, defines)) {
+            return "";
         }
+        return RuntimeBuilder.BuildObjectUnit(unitName, eff, opts, srcs, optFlag, noChecks, defines, outPath);
+    }
 
-        List<string> members = new List<string>();
-        members.Add(objs[3]);
-        members.Add(objs[2]);
-        members.Add(objs[1]);
-        members.Add(objs[0]);
-        members.Add(objs[4]);
-        return RuntimeBuilder.BuildArchiveUnit("libzantimer", eff, opts, members, outDir + "/libzantimer.a");
+    /// <summary>Builds or reuses the 5-way split pure-Zan timer static archive (libzantimer.a).</summary>
+    public static string EnsureTimerArchive(TargetSpec target, CompileOptions opts) {
+        List<string> single = new List<string>();
+        single.Add("timer");
+        string[] res = RuntimeBuilder.ResolveUnits(single, target, opts);
+        return res.Length > 0 && res[0] != null ? res[0] : "";
     }
 
     /// <summary>Builds or reuses the pure-Zan crash runtime static archive (libzancrash.a).</summary>
@@ -320,44 +521,10 @@ public class RuntimeBuilder {
 
     /// <summary>Builds or reuses the pure-Zan accel/crypto static archive (libzancrypto.a).</summary>
     public static string EnsureCryptoArchive(TargetSpec target, CompileOptions opts) {
-        TargetSpec eff = target != null ? target : TargetSpec.Host();
-        string accRoot = RuntimeBuilder.FindAccelSourceRoot();
-        if (accRoot.Length == 0) { return ""; }
-
-        List<string> srcs = RuntimeBuilder.CollectSortedZanFiles(accRoot);
-        string[] kernels = new string[] { "HwAes", "HwAsym", "HwBase64", "HwCpu", "HwCrc", "HwGcm", "HwHash", "HwPixel", "HwSm4" };
-        for (int i = 0; i < kernels.Length; i++) {
-            if (!File.Exists(accRoot + "/" + kernels[i] + ".zan")) { return ""; }
-        }
-
-        string outDir = RuntimeBuilder.OutputDir(eff, opts);
-        if (outDir.Length > 0 && !Directory.Exists(outDir)) { Directory.CreateDirectory(outDir); }
-        string ext = eff.ObjectExt;
-        int srcCount = srcs.Count;
-        string[] objs = new string[srcCount];
-        int[] cursor = new int[1];
-        Parallel.ForRange(0, 64, (int _s, int _e) => {
-            while (true) {
-                int i = Atomic.FetchAdd<int>(ref cursor[0], 1, MemoryOrder.Relaxed);
-                if (i >= srcCount) { break; }
-                string srcPath = srcs[i];
-                string fn = Path.GetFileName(srcPath);
-                string stem = fn.EndsWith(".zan") ? fn.Substring(0, fn.Length - 4) : fn;
-                List<string> singleSrc = new List<string>();
-                singleSrc.Add(srcPath);
-                List<string> emptyDefs = new List<string>();
-                string objPath = outDir + "/zanrt_crypto_" + stem + ext;
-                objs[i] = RuntimeBuilder.BuildObjectUnit("crypto_" + stem, eff, opts, singleSrc, "-O2", true, emptyDefs, objPath);
-            }
-        });
-
-        List<string> members = new List<string>();
-        for (int i = 0; i < srcCount; i = i + 1) {
-            if (objs[i] == null || objs[i].Length == 0) { return ""; }
-            members.Add(objs[i]);
-        }
-
-        return RuntimeBuilder.BuildArchiveUnit("libzancrypto", eff, opts, members, outDir + "/libzancrypto.a");
+        List<string> single = new List<string>();
+        single.Add("crypto");
+        string[] res = RuntimeBuilder.ResolveUnits(single, target, opts);
+        return res.Length > 0 && res[0] != null ? res[0] : "";
     }
 
     private static string BuildObjectUnit(

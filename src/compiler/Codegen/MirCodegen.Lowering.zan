@@ -1561,6 +1561,161 @@ public partial class MirCodegen {
         }
     }
 
+    private bool TryExtractConstReturnValue(int blkIdx, int retTid, nint retLlTy, bool retIsFloat, out nint outVal) {
+        outVal = 0;
+        if (blkIdx < 0 || blkIdx >= this.curFunc.Blocks.Count) { return false; }
+        MirBlock blk = this.curFunc.Blocks[blkIdx];
+        if (blk.Term.Kind != MirTermKind.Return) { return false; }
+        int retLoc = blk.Term.RetLocal;
+        if (retLoc < 0 || retLoc >= this.curFunc.Locals.Count) { return false; }
+        if (blk.Insts == null || blk.Insts.Count == 0 || blk.Insts.Count > 8) { return false; }
+        for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+            MirOp op = blk.Insts[i].Op;
+            if (op != MirOp.Nop && op != MirOp.ConstInt && op != MirOp.ConstFloat &&
+                op != MirOp.ConstBool && op != MirOp.Copy && op != MirOp.Move) {
+                return false;
+            }
+        }
+        int curLoc = retLoc;
+        int retBits = retIsFloat ? 0 : this.mapper.GetIntBitWidth(retTid);
+        bool retSigned = !retIsFloat && this.mapper.IsSignedIntType(retTid);
+        for (int i = blk.Insts.Count - 1; i >= 0; i = i - 1) {
+            MirInst inst = blk.Insts[i];
+            if (inst.DstLocal != curLoc) { continue; }
+            if (inst.Op == MirOp.Copy || inst.Op == MirOp.Move) {
+                if (inst.SrcA < 0 || inst.SrcA >= this.curFunc.Locals.Count) { return false; }
+                if (this.curFunc.Locals[inst.SrcA].TypeId != this.curFunc.Locals[curLoc].TypeId) { return false; }
+                curLoc = inst.SrcA;
+                continue;
+            }
+            if (inst.Op == MirOp.ConstFloat) {
+                if (!retIsFloat) { return false; }
+                outVal = this.ctx.ConstReal(retLlTy, inst.FloatVal);
+                return true;
+            }
+            if (inst.Op == MirOp.ConstInt) {
+                if (retIsFloat) {
+                    outVal = this.ctx.ConstReal(retLlTy, (double)inst.IntVal);
+                    return true;
+                }
+                if (retTid == this.mir.Types.TypeBool) {
+                    outVal = this.ctx.ConstInt(retLlTy, inst.IntVal != 0L ? 1UL : 0UL, false);
+                    return true;
+                }
+                if (!this.mapper.IsIntLikeType(inst.TypeId) || this.mapper.GetIntBitWidth(inst.TypeId) != retBits) {
+                    return false;
+                }
+                outVal = this.ctx.ConstInt(retLlTy, (ulong)inst.IntVal, retSigned);
+                return true;
+            }
+            if (inst.Op == MirOp.ConstBool) {
+                if (retTid != this.mir.Types.TypeBool) { return false; }
+                outVal = this.ctx.ConstInt(retLlTy, inst.IntVal != 0L ? 1UL : 0UL, false);
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    private bool TryEmitConstantReturnSwitch(MirTerm term) {
+        if (term.CaseLen < 16 || this.curFunc == null || this.curFunc.ReturnTypeId <= 0 || this.curFunc.EhFrameCount > 0) {
+            return false;
+        }
+        if (term.CondLocal < 0 || term.CondLocal >= this.curFunc.Locals.Count) { return false; }
+        int retTid = this.curFunc.ReturnTypeId;
+        bool retIsInt = this.mapper.IsIntLikeType(retTid);
+        bool retIsFloat = !retIsInt && this.mapper.IsFloatType(retTid);
+        if (!retIsInt && !retIsFloat) { return false; }
+        nint retLlTy = this.mapper.MapType(retTid);
+        if (retLlTy == 0 || retLlTy == this.ctx.VoidType()) { return false; }
+        int scrutTid = this.curFunc.Locals[term.CondLocal].TypeId;
+        if (!this.mapper.IsIntLikeType(scrutTid)) { return false; }
+        bool scrutSigned = this.mapper.IsSignedIntType(scrutTid);
+
+        long minS = 0L;
+        long maxS = 0L;
+        ulong minU = 0UL;
+        ulong maxU = 0UL;
+        for (int i = 0; i < term.CaseLen; i = i + 1) {
+            long cv = this.curFunc.SwitchCases[term.CaseStart + i].Value;
+            if (scrutSigned) {
+                if (i == 0 || cv < minS) { minS = cv; }
+                if (i == 0 || cv > maxS) { maxS = cv; }
+            } else {
+                ulong uv = (ulong)cv;
+                if (i == 0 || uv < minU) { minU = uv; }
+                if (i == 0 || uv > maxU) { maxU = uv; }
+            }
+        }
+        ulong uSpan = scrutSigned ? ((ulong)maxS - (ulong)minS) : (maxU - minU);
+        if (uSpan < 15UL || uSpan >= 4096UL) { return false; }
+        int span = (int)uSpan + 1;
+        if ((long)term.CaseLen * 2L < (long)span) { return false; }
+
+        nint[] elemVals = new nint[span];
+        bool[] filled = new bool[span];
+        int filledCount = 0;
+        for (int i = 0; i < term.CaseLen; i = i + 1) {
+            MirSwitchCase sc = this.curFunc.SwitchCases[term.CaseStart + i];
+            ulong offU = scrutSigned ? ((ulong)sc.Value - (ulong)minS) : ((ulong)sc.Value - minU);
+            if (offU >= (ulong)span) { return false; }
+            int slot = (int)offU;
+            if (filled[slot]) { continue; }
+            nint cVal = 0;
+            if (!this.TryExtractConstReturnValue(sc.TargetBlock, retTid, retLlTy, retIsFloat, out cVal)) {
+                return false;
+            }
+            elemVals[slot] = cVal;
+            filled[slot] = true;
+            filledCount = filledCount + 1;
+        }
+        if (filledCount < span) {
+            nint defVal = 0;
+            if (!this.TryExtractConstReturnValue(term.TargetA, retTid, retLlTy, retIsFloat, out defVal)) {
+                return false;
+            }
+            for (int s = 0; s < span; s = s + 1) {
+                if (!filled[s]) { elemVals[s] = defVal; }
+            }
+        }
+
+        nint arrTy = this.ctx.ArrayType(retLlTy, (ulong)span);
+        int lutId = this.switchLutCounter;
+        this.switchLutCounter = lutId + 1;
+        nint glob = this.mod.AddGlobal(arrTy, "zan.sw.lut." + Convert.ToString(lutId));
+        this.mod.SetInitializer(glob, this.ctx.ConstArray(retLlTy, elemVals));
+        this.mod.SetGlobalConstant(glob, true);
+        this.mod.SetLinkage(glob, LlvmLinkage.Private);
+        this.mod.SetUnnamedAddr(glob, LlvmUnnamedAddr.Global);
+        int align = this.mapper.GetTypeSizeBytes(retTid);
+        if (align > 1) { this.mod.SetAlignment(glob, (uint)align); }
+
+        nint scrut = this.LoadLocal(term.CondLocal);
+        nint i64Ty = this.ctx.Int64Type();
+        nint scrut64 = scrut;
+        int scrutBits = this.mapper.GetIntBitWidth(scrutTid);
+        if (scrutBits < 64) {
+            scrut64 = scrutSigned
+                ? this.builder.BuildSExt(scrut, i64Ty, "sw.s64")
+                : this.builder.BuildZExt(scrut, i64Ty, "sw.z64");
+        }
+        ulong baseKey = scrutSigned ? (ulong)minS : minU;
+        nint idx64 = baseKey == 0UL
+            ? scrut64
+            : this.builder.BuildSub(scrut64, this.ctx.ConstInt(i64Ty, baseKey, false), "sw.off");
+        nint inRange = this.builder.BuildICmp(LlvmIntPredicate.Ult, idx64, this.ctx.ConstInt(i64Ty, (ulong)span, false), "sw.ok");
+        nint hitBb = this.mod.AppendBasicBlock(this.curLlvmFn, "sw.lut");
+        this.curBlockExitBlocks[this.curBlockIdx] = this.builder.GetInsertBlock();
+        this.builder.BuildCondBr(inRange, hitBb, this.curBlockHandles[term.TargetA]);
+        this.builder.PositionAtEnd(hitBb);
+        nint gep = this.builder.BuildInBoundsGep2(retLlTy, glob, idx64, "sw.ep");
+        nint val = this.builder.BuildLoad2(retLlTy, gep, "sw.v");
+        this.MarkInvariantLoad(val);
+        this.builder.BuildRet(val);
+        return true;
+    }
+
     private void EmitTerm(MirTerm term) {
         switch (term.Kind) {
             case MirTermKind.Goto:
@@ -1584,6 +1739,9 @@ public partial class MirCodegen {
             }
 
             case MirTermKind.Switch: {
+                if (this.TryEmitConstantReturnSwitch(term)) {
+                    return;
+                }
                 nint scrut = this.LoadLocal(term.CondLocal);
                 int scrutTid = this.curFunc.Locals[term.CondLocal].TypeId;
                 nint scrutTy = this.mapper.MapType(scrutTid);
