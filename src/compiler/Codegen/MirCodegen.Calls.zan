@@ -70,7 +70,12 @@ public partial class MirCodegen {
             return;
         }
 
+        bool isVoid = decl.RetTypeId == this.mir.Types.TypeVoid || this.mapper.MapType(decl.RetTypeId) == this.ctx.VoidType();
+        int guardDst = isVoid ? -1 : dstLocal;
+        int guardDstTid = (!isVoid && dstLocal >= 0) ? this.curFunc.Locals[dstLocal].TypeId : 0;
         nint soft = 0;
+        nint preJoinBb = 0;
+        bool usedTailGoto = false;
         nint standRecv = 0;
         if (this.NullGuardInstanceCallee(symId, isDirectFuncId, argLen) >= 0) {
             int gRecv = this.curFunc.ArgPool[argStart];
@@ -78,7 +83,7 @@ public partial class MirCodegen {
             if (standCls > 0) {
                 standRecv = this.EmitNullGuardRecv(gRecv, standCls);
             } else {
-                soft = this.EmitNullGuardBegin(gRecv);
+                soft = this.EmitNullGuardBeginFor(gRecv, guardDst, guardDstTid, out preJoinBb, out usedTailGoto);
             }
         }
 
@@ -134,30 +139,45 @@ public partial class MirCodegen {
             this.EmitCAbiExternCall(fid, decl, callArgs, dstLocal);
             return;
         }
-        bool isVoid = decl.RetTypeId == this.mir.Types.TypeVoid || this.mapper.MapType(decl.RetTypeId) == this.ctx.VoidType();
         nint res = this.NeedsNativeInvoke(fid)
             ? this.EmitNativeInvoke(decl.FnTy, decl.FnVal, callArgs, isVoid)
             : this.builder.BuildCall2(decl.FnTy, decl.FnVal, callArgs, isVoid ? "" : "call");
         if (decl.CAbiSig != null && decl.CAbiSig.HasIntExts) {
             this.CAbiApplyDeclAttrs(res, decl.CAbiSig, true);
         }
+        bool preStoredDirectSsa = false;
+        if (!isVoid && dstLocal >= 0 && this.curLocalDirectSsa != null &&
+            dstLocal < this.curLocalDirectSsa.Length && this.curLocalDirectSsa[dstLocal] &&
+            decl.RetTypeId == guardDstTid) {
+            this.StoreLocalRaw(dstLocal, res, guardDstTid);
+            preStoredDirectSsa = true;
+        }
+        bool noPostStore = isVoid || dstLocal < 0 || preStoredDirectSsa;
+        nint ehContBb = 0;
+        if (noPostStore) {
+            if (soft != 0 && preJoinBb != 0) {
+                ehContBb = preJoinBb;
+            } else if (soft == 0 && this.curTailGotoBb != 0 && (isVoid || dstLocal < 0)) {
+                ehContBb = this.curTailGotoBb;
+            }
+        }
+        bool ehBranchedToCont = false;
         if (decl.UsesErrOut) {
             if (this.FuncAlwaysThrows(fid)) {
                 this.EmitAlwaysThrowErrOutUnwind();
-                this.EmitNullGuardEnd(soft, isVoid ? -1 : dstLocal, (!isVoid && dstLocal >= 0) ? this.curFunc.Locals[dstLocal].TypeId : 0);
+                this.EmitNullGuardEndWithJoin(soft, preJoinBb, usedTailGoto, guardDst, guardDstTid, false);
                 return;
             } else {
-                this.EmitPostCallErrOutCheck();
+                ehBranchedToCont = this.EmitPostCallErrOutCheckTo(ehContBb);
             }
         } else if (this.FuncMayThrow(fid)) {
-            this.EmitPostCallEhCheck();
+            ehBranchedToCont = this.EmitPostCallEhCheckTo(ehContBb);
         }
-        if (!isVoid && dstLocal >= 0) {
-            int dstTid = this.curFunc.Locals[dstLocal].TypeId;
-            res = this.CoerceValue(res, decl.RetTypeId, dstTid);
-            this.StoreLocalRaw(dstLocal, res, dstTid);
+        if (!preStoredDirectSsa && !isVoid && dstLocal >= 0) {
+            res = this.CoerceValue(res, decl.RetTypeId, guardDstTid);
+            this.StoreLocalRaw(dstLocal, res, guardDstTid);
         }
-        this.EmitNullGuardEnd(soft, isVoid ? -1 : dstLocal, (!isVoid && dstLocal >= 0) ? this.curFunc.Locals[dstLocal].TypeId : 0);
+        this.EmitNullGuardEndWithJoin(soft, preJoinBb, usedTailGoto, guardDst, guardDstTid, soft != 0 && ehContBb == preJoinBb && ehBranchedToCont);
     }
 
     // Dispatched property accessor (MirInstFlags.PropGetterCall/PropSetterCall): the slot is the
@@ -173,7 +193,11 @@ public partial class MirCodegen {
         int slot = isIface ? 0 : this.mir.Symbols.GetPropAccessorSlot(inst.SymId, kind);
         if (!isIface && slot < 0) { return; }
 
-        nint soft = this.EmitNullGuardBegin(recvLocal);
+        int guardDst = isSetter ? -1 : inst.DstLocal;
+        int dstTid = (!isSetter && inst.DstLocal >= 0) ? this.curFunc.Locals[inst.DstLocal].TypeId : 0;
+        nint preJoinBb = 0;
+        bool usedTailGoto = false;
+        nint soft = this.EmitNullGuardBeginFor(recvLocal, guardDst, dstTid, out preJoinBb, out usedTailGoto);
         nint objPtr = this.LoadLocal(recvLocal);
         nint fnPtr = isIface
             ? this.vtables.EmitLoadInterfaceMethodPtr(this.builder, objPtr, ps.ParentSymId, MirModule.EncodeIfacePropAccessor(inst.SymId, kind))
@@ -191,15 +215,30 @@ public partial class MirCodegen {
         nint retTy = isSetter ? this.ctx.VoidType() : propLlTy;
         nint fnTy = this.ctx.FunctionType(retTy, paramTys, false);
         nint res = this.builder.BuildCall2(fnTy, fnPtr, callArgs, isSetter ? "" : "pcall");
-        if (this.VirtualCallMayThrow(inst)) {
-            this.EmitPostCallEhCheck();
+        bool preStoredDirectSsa = false;
+        if (!isSetter && inst.DstLocal >= 0 && this.curLocalDirectSsa != null &&
+            inst.DstLocal < this.curLocalDirectSsa.Length && this.curLocalDirectSsa[inst.DstLocal] &&
+            propTy == dstTid) {
+            this.StoreLocalRaw(inst.DstLocal, res, dstTid);
+            preStoredDirectSsa = true;
         }
-        int dstTid = 0;
-        if (!isSetter && inst.DstLocal >= 0) {
-            dstTid = this.curFunc.Locals[inst.DstLocal].TypeId;
+        bool noPostStore = isSetter || inst.DstLocal < 0 || preStoredDirectSsa;
+        nint ehContBb = 0;
+        if (noPostStore) {
+            if (soft != 0 && preJoinBb != 0) {
+                ehContBb = preJoinBb;
+            } else if (soft == 0 && this.curTailGotoBb != 0 && (isSetter || inst.DstLocal < 0)) {
+                ehContBb = this.curTailGotoBb;
+            }
+        }
+        bool ehBranchedToCont = false;
+        if (this.VirtualCallMayThrow(inst)) {
+            ehBranchedToCont = this.EmitPostCallEhCheckTo(ehContBb);
+        }
+        if (!preStoredDirectSsa && !isSetter && inst.DstLocal >= 0) {
             this.StoreLocalRaw(inst.DstLocal, this.CoerceValue(res, propTy, dstTid), dstTid);
         }
-        this.EmitNullGuardEnd(soft, isSetter ? -1 : inst.DstLocal, dstTid);
+        this.EmitNullGuardEndWithJoin(soft, preJoinBb, usedTailGoto, guardDst, dstTid, soft != 0 && ehContBb == preJoinBb && ehBranchedToCont);
     }
 
     private FuncDeclInfo EnsureFuncDeclSignature(int fid) {
@@ -259,15 +298,20 @@ public partial class MirCodegen {
         if (this.TryEmitObjectVirtualCall(inst, recvLocal, ms)) {
             return;
         }
+        bool isVoid = decl.RetTypeId == this.mir.Types.TypeVoid || this.mapper.MapType(decl.RetTypeId) == this.ctx.VoidType();
+        int guardDst = isVoid ? -1 : inst.DstLocal;
+        int guardDstTid = (!isVoid && inst.DstLocal >= 0) ? this.curFunc.Locals[inst.DstLocal].TypeId : 0;
         bool isIface = (inst.Flags & MirInstFlags.InterfaceCall()) != 0;
         nint soft = 0;
+        nint preJoinBb = 0;
+        bool usedTailGoto = false;
         nint standRecv = 0;
         if (isIface || ms.SlotIndex >= 0) {
             int standCls = isIface ? 0 : this.NullGuardStandInClass(recvLocal);
             if (standCls > 0) {
                 standRecv = this.EmitNullGuardRecv(recvLocal, standCls);
             } else {
-                soft = this.EmitNullGuardBegin(recvLocal);
+                soft = this.EmitNullGuardBeginFor(recvLocal, guardDst, guardDstTid, out preJoinBb, out usedTailGoto);
             }
         }
         nint objPtr = standRecv != 0 ? standRecv : this.LoadLocal(recvLocal);
@@ -317,17 +361,32 @@ public partial class MirCodegen {
             }
         }
 
-        bool isVoid = decl.RetTypeId == this.mir.Types.TypeVoid || this.mapper.MapType(decl.RetTypeId) == this.ctx.VoidType();
         nint res = this.builder.BuildCall2(callFnTy, fnPtr, callArgs, isVoid ? "" : "vcall");
+        bool preStoredDirectSsa = false;
+        if (!isVoid && inst.DstLocal >= 0 && this.curLocalDirectSsa != null &&
+            inst.DstLocal < this.curLocalDirectSsa.Length && this.curLocalDirectSsa[inst.DstLocal] &&
+            decl.RetTypeId == guardDstTid) {
+            this.StoreLocalRaw(inst.DstLocal, res, guardDstTid);
+            preStoredDirectSsa = true;
+        }
+        bool noPostStore = isVoid || inst.DstLocal < 0 || preStoredDirectSsa;
+        nint ehContBb = 0;
+        if (noPostStore) {
+            if (soft != 0 && preJoinBb != 0) {
+                ehContBb = preJoinBb;
+            } else if (soft == 0 && this.curTailGotoBb != 0 && (isVoid || inst.DstLocal < 0)) {
+                ehContBb = this.curTailGotoBb;
+            }
+        }
+        bool ehBranchedToCont = false;
         if (usedLeaf ? this.FuncMayThrow(leafFid) : this.VirtualCallMayThrow(inst)) {
-            this.EmitPostCallEhCheck();
+            ehBranchedToCont = this.EmitPostCallEhCheckTo(ehContBb);
         }
-        if (!isVoid && inst.DstLocal >= 0) {
-            int dstTid = this.curFunc.Locals[inst.DstLocal].TypeId;
-            res = this.CoerceValue(res, decl.RetTypeId, dstTid);
-            this.StoreLocalRaw(inst.DstLocal, res, dstTid);
+        if (!preStoredDirectSsa && !isVoid && inst.DstLocal >= 0) {
+            res = this.CoerceValue(res, decl.RetTypeId, guardDstTid);
+            this.StoreLocalRaw(inst.DstLocal, res, guardDstTid);
         }
-        this.EmitNullGuardEnd(soft, isVoid ? -1 : inst.DstLocal, (!isVoid && inst.DstLocal >= 0) ? this.curFunc.Locals[inst.DstLocal].TypeId : 0);
+        this.EmitNullGuardEndWithJoin(soft, preJoinBb, usedTailGoto, guardDst, guardDstTid, soft != 0 && ehContBb == preJoinBb && ehBranchedToCont);
     }
 
     private void EmitMakeClosure(MirInst inst) {

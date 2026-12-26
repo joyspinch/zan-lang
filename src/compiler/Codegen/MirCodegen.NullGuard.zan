@@ -2094,7 +2094,38 @@ public partial class MirCodegen {
         nint recvVal = this.LoadLocal(recv);
         nint okBb = 0;
         nint stand = 0;
-        this.EmitNullRecvCold(recv, recvVal, 0, false, out okBb, out stand);
+        this.EmitNullRecvColdTo(recv, recvVal, 0, false, 0, out okBb, out stand);
+        nint skipBb = this.builder.GetInsertBlock();
+        this.builder.PositionAtEnd(okBb);
+        this.curNullGuardSkipDepth = this.curNullGuardSkipDepth + 1;
+        return skipBb;
+    }
+
+    /// Starts a guarded receiver use when the destination local/type is known up front.
+    /// When the null path needs no memory zero-store (void or DirectSSA dst), pre-creates
+    /// or reuses joinBb so recv.nul branches directly to joinBb without an empty recv.soft block.
+    private nint EmitNullGuardBeginFor(int recv, int dst, int dstTid, out nint preJoinBb, out bool usedTailGoto) {
+        preJoinBb = 0;
+        usedTailGoto = false;
+        if (!this.NullGuardApplies(recv)) { return 0; }
+        nint recvVal = this.LoadLocal(recv);
+        bool isDirectSsaDst = dst >= 0 && this.curLocalDirectSsa != null &&
+            dst < this.curLocalDirectSsa.Length && this.curLocalDirectSsa[dst];
+        bool needsSoftZeroStore = !isDirectSsaDst && dst >= 0 && dstTid > 0 &&
+            this.mapper.MapType(dstTid) != this.ctx.VoidType();
+        nint okBb = 0;
+        nint stand = 0;
+        if (!needsSoftZeroStore) {
+            if (this.curTailGotoBb != 0 && (dst < 0 || dstTid <= 0)) {
+                preJoinBb = this.curTailGotoBb;
+                usedTailGoto = true;
+            } else {
+                preJoinBb = this.mod.AppendBasicBlock(this.curLlvmFn, "recv.join");
+            }
+            this.EmitNullRecvColdTo(recv, recvVal, 0, false, preJoinBb, out okBb, out stand);
+        } else {
+            this.EmitNullRecvColdTo(recv, recvVal, 0, false, 0, out okBb, out stand);
+        }
         nint skipBb = this.builder.GetInsertBlock();
         this.builder.PositionAtEnd(okBb);
         this.curNullGuardSkipDepth = this.curNullGuardSkipDepth + 1;
@@ -2329,6 +2360,10 @@ public partial class MirCodegen {
     /// both `recv.exc` and `recv.soft` blocks); otherwise leaves the builder at
     /// the open soft-fail block for `EmitNullGuardBegin`.
     private void EmitNullRecvCold(int recv, nint recvVal, int clsSym, bool directJoinOk, out nint okBb, out nint stand) {
+        this.EmitNullRecvColdTo(recv, recvVal, clsSym, directJoinOk, 0, out okBb, out stand);
+    }
+
+    private void EmitNullRecvColdTo(int recv, nint recvVal, int clsSym, bool directJoinOk, nint directJoinTarget, out nint okBb, out nint stand) {
         nint ptrTy = this.ctx.PtrType();
         nint isNull = this.builder.BuildICmp(LlvmIntPredicate.Eq, recvVal, this.ctx.ConstPointerNull(ptrTy), "recv.null");
         nint nullBb = this.mod.AppendBasicBlock(this.curLlvmFn, "recv.nul");
@@ -2373,6 +2408,8 @@ public partial class MirCodegen {
             nint unwindBb = this.GetCallUnwindLlvmBb();
             if (directJoinOk) {
                 this.builder.BuildCondBr(thrown, unwindBb, okBb);
+            } else if (directJoinTarget != 0) {
+                this.builder.BuildCondBr(thrown, unwindBb, directJoinTarget);
             } else {
                 nint softBb = this.mod.AppendBasicBlock(this.curLlvmFn, "recv.soft");
                 this.builder.BuildCondBr(thrown, unwindBb, softBb);
@@ -2380,6 +2417,8 @@ public partial class MirCodegen {
             }
         } else if (directJoinOk) {
             this.builder.BuildBr(okBb);
+        } else if (directJoinTarget != 0) {
+            this.builder.BuildBr(directJoinTarget);
         }
     }
 
@@ -2554,6 +2593,10 @@ public partial class MirCodegen {
     /// Joins a guarded use: the null path stores the zero of <paramref name="dstTid"/>
     /// into <paramref name="dst"/> (when dst >= 0) and both paths continue at one block.
     private void EmitNullGuardEnd(nint softBb, int dst, int dstTid) {
+        this.EmitNullGuardEndWithJoin(softBb, 0, false, dst, dstTid, false);
+    }
+
+    private void EmitNullGuardEndWithJoin(nint softBb, nint preJoinBb, bool usedTailGoto, int dst, int dstTid, bool okAlreadyToJoin) {
         if (softBb == 0) { return; }
         if (this.curNullGuardSkipDepth > 0) {
             this.curNullGuardSkipDepth = this.curNullGuardSkipDepth - 1;
@@ -2561,18 +2604,23 @@ public partial class MirCodegen {
         bool isDirectSsaDst = dst >= 0 && this.curLocalDirectSsa != null &&
             dst < this.curLocalDirectSsa.Length && this.curLocalDirectSsa[dst];
         nint okVal = isDirectSsaDst ? this.curLocalSsaVals[dst] : 0;
-        nint joinBb = this.mod.AppendBasicBlock(this.curLlvmFn, "recv.join");
+        nint joinBb = preJoinBb != 0 ? preJoinBb : this.mod.AppendBasicBlock(this.curLlvmFn, "recv.join");
         nint okEnd = this.builder.GetInsertBlock();
-        bool okFlows = okEnd != 0 && this.mod.GetBasicBlockTerminator(okEnd) == 0;
-        if (okFlows) {
+        bool okFlows = okAlreadyToJoin || (okEnd != 0 && this.mod.GetBasicBlockTerminator(okEnd) == 0);
+        if (!okAlreadyToJoin && okFlows) {
             this.builder.BuildBr(joinBb);
         }
-        this.builder.PositionAtEnd(softBb);
-        if (!isDirectSsaDst && dst >= 0 && dstTid > 0) {
-            nint ty = this.mapper.MapType(dstTid);
-            if (ty != this.ctx.VoidType()) { this.StoreLocalRaw(dst, this.ctx.ConstNull(ty), dstTid); }
+        if (preJoinBb == 0) {
+            this.builder.PositionAtEnd(softBb);
+            if (!isDirectSsaDst && dst >= 0 && dstTid > 0) {
+                nint ty = this.mapper.MapType(dstTid);
+                if (ty != this.ctx.VoidType()) { this.StoreLocalRaw(dst, this.ctx.ConstNull(ty), dstTid); }
+            }
+            this.builder.BuildBr(joinBb);
         }
-        this.builder.BuildBr(joinBb);
+        if (usedTailGoto) {
+            return;
+        }
         this.builder.PositionAtEnd(joinBb);
         if (isDirectSsaDst && dstTid > 0) {
             nint locTy = this.mapper.MapType(this.curFunc.Locals[dst].TypeId);

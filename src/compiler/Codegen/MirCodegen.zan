@@ -118,6 +118,7 @@ public partial class MirCodegen {
     private bool isWindowsTarget;
     private int cachedSystemObjectSym;
     private int switchLutCounter;
+    private nint curTailGotoBb;
 
     public MirCodegen() {
         this.mir = null;
@@ -1151,6 +1152,7 @@ public partial class MirCodegen {
         this.curEhCleanupBbIds.Clear();
         this.curEhCleanupChain.Clear();
         this.curBlockIdx = -1;
+        this.curTailGotoBb = 0;
         bool isNoThrowZan = this.curFuncIdx >= 0 && this.funcCanThrow != null && this.curFuncIdx < this.funcCanThrow.Length &&
             !this.funcCanThrow[this.curFuncIdx] && !this.IsEhRuntimeSelfFunc(this.curFuncIdx);
         bool usesNativeInvoke = this.NativeEhEnabled() && MirNativeEh.FuncUsesInterop(this.mir, fn);
@@ -1196,17 +1198,79 @@ public partial class MirCodegen {
         int blockCount = fn.Blocks.Count;
         this.EnsureLoweringBlockBuffers(blockCount);
         bool useRpo = this.curRpo != null && this.curRpo.Length > 0 && this.curRpoPos != null;
+        bool[] blockHasPhi = new bool[blockCount];
+        int[] blockAlias = new int[blockCount];
+        for (int b = 0; b < blockCount; b = b + 1) {
+            blockAlias[b] = b;
+            List<MirInst> bInsts = fn.Blocks[b].Insts;
+            for (int k = 0; k < bInsts.Count; k = k + 1) {
+                MirOp op = bInsts[k].Op;
+                if (op == MirOp.Nop) { continue; }
+                if (op == MirOp.Phi) { blockHasPhi[b] = true; }
+                break;
+            }
+        }
+        if (!emitDi) {
+            int[] rawNext = new int[blockCount];
+            for (int b = 0; b < blockCount; b = b + 1) { rawNext[b] = -1; }
+            for (int b = 1; b < blockCount; b = b + 1) {
+                if (useRpo && this.curRpoPos[b] < 0) { continue; }
+                if (this.curBlockIsTryTarget != null && b < this.curBlockIsTryTarget.Length && this.curBlockIsTryTarget[b]) { continue; }
+                MirBlock blk0 = fn.Blocks[b];
+                if (blk0.Term.Kind != MirTermKind.Goto) { continue; }
+                int tgt = blk0.Term.TargetA;
+                if (tgt < 0 || tgt >= blockCount || tgt == b || blockHasPhi[tgt]) { continue; }
+                int uwB = (entryUnwindSlots != null && b < entryUnwindSlots.Length && entryUnwindSlots[b] != null) ? entryUnwindSlots[b].Count : 0;
+                int uwT = (entryUnwindSlots != null && tgt < entryUnwindSlots.Length && entryUnwindSlots[tgt] != null) ? entryUnwindSlots[tgt].Count : 0;
+                if (uwB != uwT) { continue; }
+                bool isEmpty = true;
+                List<MirInst> bInsts = blk0.Insts;
+                for (int k = 0; k < bInsts.Count; k = k + 1) {
+                    if (bInsts[k].Op != MirOp.Nop) { isEmpty = false; break; }
+                }
+                if (isEmpty) {
+                    rawNext[b] = tgt;
+                }
+            }
+            for (int b = 1; b < blockCount; b = b + 1) {
+                if (rawNext[b] < 0) { continue; }
+                int cur = rawNext[b];
+                int hops = 0;
+                while (hops < 16 && cur >= 0 && cur < blockCount && rawNext[cur] >= 0 && rawNext[cur] != b && rawNext[cur] != cur) {
+                    cur = rawNext[cur];
+                    hops = hops + 1;
+                }
+                if (cur >= 0 && cur < blockCount && cur != b && rawNext[cur] < 0 && !blockHasPhi[cur]) {
+                    blockAlias[b] = cur;
+                }
+            }
+        }
         if (useRpo) {
             for (int b = 0; b < blockCount; b = b + 1) {
                 this.curBlockHandles[b] = 0;
             }
             for (int ri = 0; ri < this.curRpo.Length; ri = ri + 1) {
                 int rb = this.curRpo[ri];
-                this.curBlockHandles[rb] = this.mod.AppendBasicBlock(this.curLlvmFn, "bb" + Convert.ToString(rb));
+                if (blockAlias[rb] == rb) {
+                    this.curBlockHandles[rb] = this.mod.AppendBasicBlock(this.curLlvmFn, "bb" + Convert.ToString(rb));
+                }
+            }
+            for (int ri = 0; ri < this.curRpo.Length; ri = ri + 1) {
+                int rb = this.curRpo[ri];
+                if (blockAlias[rb] != rb) {
+                    this.curBlockHandles[rb] = this.curBlockHandles[blockAlias[rb]];
+                }
             }
         } else {
             for (int b = 0; b < blockCount; b = b + 1) {
-                this.curBlockHandles[b] = this.mod.AppendBasicBlock(this.curLlvmFn, "bb" + Convert.ToString(b));
+                if (blockAlias[b] == b) {
+                    this.curBlockHandles[b] = this.mod.AppendBasicBlock(this.curLlvmFn, "bb" + Convert.ToString(b));
+                }
+            }
+            for (int b = 0; b < blockCount; b = b + 1) {
+                if (blockAlias[b] != b) {
+                    this.curBlockHandles[b] = this.curBlockHandles[blockAlias[b]];
+                }
             }
         }
 
@@ -1221,6 +1285,7 @@ public partial class MirCodegen {
         int localCount = fn.Locals.Count;
         this.EnsureLoweringLocalBuffers(localCount);
         this.ComputeDirectSsaLocals(fn, emitDi);
+        bool[] skipEntryZero = this.ComputeSkipEntryZeroLocals(fn, emitDi);
         this.curFuncHasDynStackArr = false;
         bool[] stackObjHasDtor = this.cgStackObjHasDtor;
         int[] stackObjBytes = this.cgStackObjBytes;
@@ -1268,7 +1333,7 @@ public partial class MirCodegen {
                 nint paramVal = this.mod.GetParam(this.curLlvmFn, (uint)paramIdx);
                 this.builder.BuildStore(paramVal, slot);
                 paramIdx = paramIdx + 1;
-            } else {
+            } else if (skipEntryZero == null || !skipEntryZero[i]) {
                 this.ZeroLocalSlot(slot, loc.TypeId, llTy);
             }
 
@@ -1340,6 +1405,7 @@ public partial class MirCodegen {
         int lowerCount = useRpo ? this.curRpo.Length : fn.Blocks.Count;
         for (int bi = 0; bi < lowerCount; bi = bi + 1) {
             int b = useRpo ? this.curRpo[bi] : bi;
+            if (blockAlias[b] != b) { continue; }
             MirBlock blk = fn.Blocks[b];
             this.curBlockIdx = b;
             this.curActiveUnwindSlots = MirCodegen.CloneIntList(entryUnwindSlots[b]);
@@ -1372,6 +1438,20 @@ public partial class MirCodegen {
                 this.NoteNullGuardDef(phiInst.DstLocal);
             }
 
+            int tailGotoLastIdx = -1;
+            nint tailGotoTargetBb = 0;
+            if (!emitDi && blk.Term.Kind == MirTermKind.Goto &&
+                blk.Term.TargetA >= 0 && blk.Term.TargetA < blockCount && !blockHasPhi[blk.Term.TargetA]) {
+                tailGotoTargetBb = this.curBlockHandles[blk.Term.TargetA];
+                for (int k = blk.Insts.Count - 1; k >= 0; k = k - 1) {
+                    MirOp opk = blk.Insts[k].Op;
+                    if (opk != MirOp.Nop && opk != MirOp.Phi) {
+                        tailGotoLastIdx = k;
+                        break;
+                    }
+                }
+            }
+
             for (int k = 0; k < blk.Insts.Count; k = k + 1) {
                 if (blk.Insts[k].Op == MirOp.Phi) { continue; }
                 if (emitDi) {
@@ -1379,7 +1459,9 @@ public partial class MirCodegen {
                 }
                 this.curInstEhCleanup = blk.Insts[k].EhCleanup;
                 this.curInstEhCleanupBb = 0;
+                this.curTailGotoBb = (k == tailGotoLastIdx) ? tailGotoTargetBb : 0;
                 this.EmitInst(blk.Insts[k]);
+                this.curTailGotoBb = 0;
                 this.curInstEhCleanup = 0;
                 this.curInstEhCleanupBb = 0;
                 this.NoteNullGuardDef(blk.Insts[k].DstLocal);
@@ -1593,6 +1675,64 @@ public partial class MirCodegen {
             default:
                 return false;
         }
+    }
+
+    /// Identifies non-param, non-ARC large-aggregate locals that are definitely overwritten
+    /// as a whole value in block 0 before any read, address-take, partial write, or try-entry,
+    /// so entry-block ZeroLocalSlot (llvm.memset) can be skipped safely.
+    private bool[] ComputeSkipEntryZeroLocals(MirFunc fn, bool emitDi) {
+        int n = fn.Locals.Count;
+        if (emitDi || n == 0 || fn.Blocks.Count == 0) { return null; }
+        bool anyLarge = false;
+        bool[] cand = new bool[n];
+        for (int i = 0; i < n; i = i + 1) {
+            MirLocal loc = fn.Locals[i];
+            if (loc.IsParam || loc.NeedsArc || loc.StackPromoted || loc.DropFlag >= 0 || loc.AsyncFrameOffset >= 0 ||
+                this.curLocalDirectSsa[i] || loc.TypeId <= 0) {
+                continue;
+            }
+            if (this.LargeAggregateBytes(loc.TypeId) <= 0L) { continue; }
+            if (this.mapper.StructNeedsArc(loc.TypeId) || this.FieldTypeNeedsArcOrDtor(loc.TypeId)) { continue; }
+            cand[i] = true;
+            anyLarge = true;
+        }
+        if (!anyLarge) { return null; }
+        bool[] dirty = new bool[n];
+        bool[] skip = new bool[n];
+        MirBlock blk0 = fn.Blocks[0];
+        List<MirInst> insts = blk0.Insts;
+        int ic = insts.Count;
+        for (int k = 0; k < ic; k = k + 1) {
+            MirInst inst = insts[k];
+            if (inst.SrcA >= 0 && inst.SrcA < n) { dirty[inst.SrcA] = true; }
+            if (inst.SrcB >= 0 && inst.SrcB < n) { dirty[inst.SrcB] = true; }
+            if (inst.SrcC >= 0 && inst.SrcC < n) { dirty[inst.SrcC] = true; }
+            for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                int argL = fn.ArgPool[inst.ArgStart + a];
+                if (argL >= 0 && argL < n) { dirty[argL] = true; }
+            }
+            int d = inst.DstLocal;
+            if (d >= 0 && d < n && cand[d] && !dirty[d]) {
+                switch (inst.Op) {
+                    case MirOp.Copy:
+                    case MirOp.Move:
+                    case MirOp.Load:
+                    case MirOp.ConstNull:
+                    case MirOp.Call:
+                    case MirOp.CallVirtual:
+                    case MirOp.CallIndirect:
+                    case MirOp.GetElem:
+                    case MirOp.GetField:
+                        skip[d] = true;
+                        dirty[d] = true;
+                        break;
+                    default:
+                        dirty[d] = true;
+                        break;
+                }
+            }
+        }
+        return skip;
     }
 
     private bool DirectSsaDefDominatesUse(int defBlk, int defIdx, int useBlk, int useIdx) {

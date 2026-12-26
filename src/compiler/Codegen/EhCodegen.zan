@@ -214,9 +214,13 @@ public class EhCodegen {
     }
 
     // Error-return channel check: reads caller's local %eh.err slot (no TLS lookup) and branches
-    // coldly to unwindBb if non-null; otherwise falls through to a fresh continuation block.
+    // coldly to unwindBb if non-null; otherwise falls through to contBb (or a fresh eh.ok block).
     public void EmitErrSlotCheck(LlvmBuilder builder, nint errSlot, nint curLlvmFn, nint unwindBb, nint unlikelyMd) {
-        if (errSlot == 0 || curLlvmFn == 0 || unwindBb == 0) { return; }
+        this.EmitErrSlotCheckTo(builder, errSlot, curLlvmFn, unwindBb, unlikelyMd, 0);
+    }
+
+    public bool EmitErrSlotCheckTo(LlvmBuilder builder, nint errSlot, nint curLlvmFn, nint unwindBb, nint unlikelyMd, nint contBb) {
+        if (errSlot == 0 || curLlvmFn == 0 || unwindBb == 0) { return false; }
         nint exc = builder.BuildLoad2(this.ctx.PtrType(), errSlot, "eh.err.v");
         nint hasErr = builder.BuildICmp(
             LlvmIntPredicate.Ne,
@@ -224,12 +228,18 @@ public class EhCodegen {
             this.ctx.ConstPointerNull(this.ctx.PtrType()),
             "eh.haserr"
         );
-        nint contBb = this.mod.AppendBasicBlock(curLlvmFn, "eh.ok");
+        bool createdCont = contBb == 0;
+        if (createdCont) {
+            contBb = this.mod.AppendBasicBlock(curLlvmFn, "eh.ok");
+        }
         nint br = builder.BuildCondBr(hasErr, unwindBb, contBb);
         if (unlikelyMd != 0 && br != 0) {
             builder.SetMetadata(br, this.GetProfMdKindId(), unlikelyMd);
         }
-        builder.PositionAtEnd(contBb);
+        if (createdCont) {
+            builder.PositionAtEnd(contBb);
+        }
+        return !createdCont;
     }
 
     // Bridge for calling a non-err_out throwing callee (extern / delegate / runtime) from a function:
@@ -242,7 +252,19 @@ public class EhCodegen {
         nint unwindBb,
         nint unlikelyMd
     ) {
-        if (tlsPtr == 0 || curLlvmFn == 0 || unwindBb == 0) { return; }
+        this.EmitPendingTransferToErrSlotTo(builder, tlsPtr, errSlot, curLlvmFn, unwindBb, unlikelyMd, 0);
+    }
+
+    public bool EmitPendingTransferToErrSlotTo(
+        LlvmBuilder builder,
+        nint tlsPtr,
+        nint errSlot,
+        nint curLlvmFn,
+        nint unwindBb,
+        nint unlikelyMd,
+        nint contBb
+    ) {
+        if (tlsPtr == 0 || curLlvmFn == 0 || unwindBb == 0) { return false; }
         nint pendPtr = builder.BuildInBoundsGep2(this.ctx.Int8Type(), tlsPtr, this.ctx.ConstInt(this.ctx.Int64Type(), OffPendingExc, false), "eh.chk.p");
         nint pend = builder.BuildLoad2(this.ctx.PtrType(), pendPtr, "eh.chk");
         this.TagTls(builder, pend);
@@ -252,15 +274,21 @@ public class EhCodegen {
             this.ctx.ConstPointerNull(this.ctx.PtrType()),
             "eh.err"
         );
-        nint contBb = this.mod.AppendBasicBlock(curLlvmFn, "eh.ok");
+        bool createdCont = contBb == 0;
+        if (createdCont) {
+            contBb = this.mod.AppendBasicBlock(curLlvmFn, "eh.ok");
+        }
         if (errSlot == 0) {
             nint br0 = builder.BuildCondBr(hasErr, unwindBb, contBb);
             if (unlikelyMd != 0 && br0 != 0) {
                 builder.SetMetadata(br0, this.GetProfMdKindId(), unlikelyMd);
             }
-            builder.PositionAtEnd(contBb);
-            return;
+            if (createdCont) {
+                builder.PositionAtEnd(contBb);
+            }
+            return !createdCont;
         }
+        nint fromBb = builder.GetInsertBlock();
         nint xferBb = this.mod.AppendBasicBlock(curLlvmFn, "eh.xfer");
         nint br = builder.BuildCondBr(hasErr, xferBb, contBb);
         if (unlikelyMd != 0 && br != 0) {
@@ -270,7 +298,12 @@ public class EhCodegen {
         this.TagTls(builder, builder.BuildStore(this.ctx.ConstPointerNull(this.ctx.PtrType()), pendPtr));
         builder.BuildStore(pend, errSlot);
         builder.BuildBr(unwindBb);
-        builder.PositionAtEnd(contBb);
+        if (createdCont) {
+            builder.PositionAtEnd(contBb);
+        } else if (fromBb != 0) {
+            builder.PositionAtEnd(fromBb);
+        }
+        return !createdCont;
     }
 
     // Returns i1 (tls->TryDepth > 0) for OOB/NRE soft-check inside try scopes.
