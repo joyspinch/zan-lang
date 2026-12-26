@@ -1212,35 +1212,40 @@ public static partial class IoReactor {
     internal static int PollShardEx(int shard, long timeoutMs, bool park) {
         if (s_shardArr == (nint)0 || shard < 0 || shard >= IoConst.ZAN_IO_MAXSHARD) return 0;
         nint sh = ShardAt(shard);
-        ShardLock(sh);
-        nint deadInit = DetachDeadLocked(sh);
-        if (deadInit != (nint)0) {
-            ShardUnlock(sh);
-            return WakeDeadList(deadInit);
-        }
         IoBuf1024 failedBuf = new IoBuf1024();
         nint fbp = NativeMemory.AddressOf(ref failedBuf);
-        if (Atomic.LoadAt<int>(sh + (nint)SH_RTO_CNT, MemoryOrder.Acquire) > 0) {
-            nint initFreeW = (nint)0;
-            nint initFreeR = (nint)0;
-            int initFailedCnt = 0;
-            nint initFailedHeap = (nint)0;
-            nint expInit = RtoDetachExpiredLocked(sh, ref initFreeW, ref initFreeR, fbp, 16, ref initFailedCnt, ref initFailedHeap);
-            if (expInit != (nint)0 || initFreeW != (nint)0 || initFreeR != (nint)0 || initFailedCnt > 0 || initFailedHeap != (nint)0) {
+        if (Atomic.Load(ref s_deadCount, MemoryOrder.Acquire) > 0 ||
+            Atomic.LoadAt<int>(sh + (nint)SH_RTO_CNT, MemoryOrder.Acquire) > 0) {
+            ShardLock(sh);
+            nint deadInit = DetachDeadLocked(sh);
+            if (deadInit != (nint)0) {
                 ShardUnlock(sh);
-                FreeWaiterList(initFreeW);
-                FreeRtoList(initFreeR);
-                int wr = WakeExpiredRtoList(expInit) + WakeFailedWaiters(fbp, initFailedCnt, initFailedHeap);
-                if (wr != 0) return wr;
-                ShardLock(sh);
+                return WakeDeadList(deadInit);
+            }
+            if (Atomic.LoadAt<int>(sh + (nint)SH_RTO_CNT, MemoryOrder.Acquire) > 0) {
+                nint initFreeW = (nint)0;
+                nint initFreeR = (nint)0;
+                int initFailedCnt = 0;
+                nint initFailedHeap = (nint)0;
+                nint expInit = RtoDetachExpiredLocked(sh, ref initFreeW, ref initFreeR, fbp, 16, ref initFailedCnt, ref initFailedHeap);
+                if (expInit != (nint)0 || initFreeW != (nint)0 || initFreeR != (nint)0 || initFailedCnt > 0 || initFailedHeap != (nint)0) {
+                    ShardUnlock(sh);
+                    FreeWaiterList(initFreeW);
+                    FreeRtoList(initFreeR);
+                    int wr = WakeExpiredRtoList(expInit) + WakeFailedWaiters(fbp, initFailedCnt, initFailedHeap);
+                    if (wr != 0) return wr;
+                } else {
+                    ShardUnlock(sh);
+                }
+            } else {
+                ShardUnlock(sh);
             }
         }
         bool empty = Atomic.Load(ref s_ioCount, MemoryOrder.Acquire) == 0 &&
                      Atomic.Load(ref IoDns.s_inflight, MemoryOrder.Acquire) == 0;
-        int pfd = NativeMemory.AsRef<int>((sh) + (nint)(SH_POLLFD));
-        int waker = NativeMemory.AsRef<int>((sh) + (nint)(SH_WAKER));
-        ShardUnlock(sh);
         if (empty && !park) return 0;
+        int pfd = Atomic.LoadAt<int>(sh + (nint)SH_POLLFD, MemoryOrder.Acquire);
+        int waker = Atomic.LoadAt<int>(sh + (nint)SH_WAKER, MemoryOrder.Acquire);
         if (pfd < 0) return -1;
 
         IoBuf4096 events = new IoBuf4096(); // 256 * 12 = 3072 bytes
@@ -1293,10 +1298,26 @@ public static partial class IoReactor {
                 n = UringDrainCqes(uring, evp, 256);
             } else {
                 n = IoPlat.PosixEpollWait(pfd, evp, 256, (int)wait);
+                if (n <= 0 && Atomic.LoadAt<int>(sh + (nint)SH_RTO_CNT, MemoryOrder.Acquire) <= 0) {
+                    if (Atomic.Load(ref IoDns.s_inflight, MemoryOrder.Acquire) > 0) {
+                        int w2 = IoDns.TimeoutScan();
+                        if (w2 != 0) return w2;
+                        return IoDns.Drain();
+                    }
+                    return 0;
+                }
                 ShardLock(sh);
             }
 #endif
 #if APPLE
+            if (n <= 0 && Atomic.LoadAt<int>(sh + (nint)SH_RTO_CNT, MemoryOrder.Acquire) <= 0) {
+                if (Atomic.Load(ref IoDns.s_inflight, MemoryOrder.Acquire) > 0) {
+                    int w2 = IoDns.TimeoutScan();
+                    if (w2 != 0) return w2;
+                    return IoDns.Drain();
+                }
+                return 0;
+            }
             ShardLock(sh);
 #endif
             if (n < 0) n = 0;
