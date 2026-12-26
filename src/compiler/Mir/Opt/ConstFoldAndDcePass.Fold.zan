@@ -1858,4 +1858,190 @@ public partial class ConstFoldAndDcePass {
                 return false;
         }
     }
+
+    private static bool IsCoalescableProducerOp(MirOp op) {
+        switch (op) {
+            case MirOp.Call:
+            case MirOp.CallVirtual:
+            case MirOp.CallIndirect:
+            case MirOp.GetField:
+            case MirOp.GetElem:
+            case MirOp.Load:
+            case MirOp.Cast:
+            case MirOp.AsInst:
+            case MirOp.Copy:
+            case MirOp.Move:
+            case MirOp.Binary:
+            case MirOp.Unary:
+            case MirOp.Cmp:
+            case MirOp.ConstInt:
+            case MirOp.ConstFloat:
+            case MirOp.ConstBool:
+            case MirOp.ConstString:
+            case MirOp.ConstNull:
+            case MirOp.SizeOf:
+            case MirOp.TypeOf:
+            case MirOp.IsInst:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static bool CoalesceInstMayThrow(MirInst inst) {
+        switch (inst.Op) {
+            case MirOp.Call:
+            case MirOp.CallVirtual:
+            case MirOp.CallIndirect:
+            case MirOp.GetField:
+            case MirOp.GetElem:
+            case MirOp.Load:
+            case MirOp.Cast:
+            case MirOp.Binary:
+            case MirOp.Unary:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static bool CoalesceInstRefsLocal(MirFunc fn, MirInst inst, int loc) {
+        if (inst.SrcA == loc || inst.SrcB == loc || inst.SrcC == loc) { return true; }
+        if (inst.ArgLen > 0) {
+            int step = inst.Op == MirOp.Phi ? 2 : 1;
+            int argEnd = inst.ArgStart + inst.ArgLen;
+            for (int a = inst.ArgStart + step - 1; a < argEnd; a = a + step) {
+                if (fn.ArgPool[a] == loc) { return true; }
+            }
+        }
+        if (inst.EhCleanup > 0 && fn.EhCleanups != null && inst.EhCleanup <= fn.EhCleanups.Count) {
+            int[] items = fn.EhCleanups[inst.EhCleanup - 1];
+            for (int e = 0; items != null && e < items.Length; e = e + 1) {
+                int c = items[e] >= 0 ? items[e] : -(items[e] + 1);
+                if (c == loc) { return true; }
+            }
+        }
+        return false;
+    }
+
+    private static int CoalesceSingleUseTempCopies(MirFunc fn, int[] defCount, bool[] addrTaken, DomGvnState ws) {
+        List<MirLocal> locals = fn.Locals;
+        List<MirBlock> blocks = fn.Blocks;
+        int nLocals = locals.Count;
+        int nBlocks = blocks.Count;
+        if (nLocals < 2 || nBlocks == 0) { return 0; }
+
+        bool anyCopy = false;
+        for (int b = 0; b < nBlocks && !anyCopy; b = b + 1) {
+            MirBlock blk = blocks[b];
+            if (blk.IsUnwind) { continue; }
+            List<MirInst> insts = blk.Insts;
+            for (int i = 0; i < insts.Count; i = i + 1) {
+                MirOp op = insts[i].Op;
+                if (op == MirOp.Copy || op == MirOp.Move) { anyCopy = true; break; }
+            }
+        }
+        if (!anyCopy) { return 0; }
+
+        ws.EnsureDceCapacity(nLocals, nBlocks);
+        int[] uses = ws.Uses;
+        for (int l = 0; l < nLocals; l = l + 1) {
+            MirLocal loc = locals[l];
+            defCount[l] = (loc.IsParam || loc.AsyncFrameOffset >= 0) ? 1 : 0;
+            uses[l] = 0;
+        }
+        for (int l = 0; l < nLocals; l = l + 1) {
+            int df = locals[l].DropFlag;
+            if (df >= 0 && df < nLocals) { uses[df] = uses[df] + 1; }
+        }
+
+        List<int> argPool = fn.ArgPool;
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            MirBlock blk = blocks[b];
+            List<MirInst> insts = blk.Insts;
+            int ic = insts.Count;
+            for (int i = 0; i < ic; i = i + 1) {
+                MirInst inst = insts[i];
+                MirOp op = inst.Op;
+                if (op == MirOp.Nop) { continue; }
+                int d = inst.DstLocal;
+                if (d >= 0 && d < nLocals) { defCount[d] = defCount[d] + 1; }
+                if (inst.SrcA >= 0 && inst.SrcA < nLocals) { uses[inst.SrcA] = uses[inst.SrcA] + 1; }
+                if (inst.SrcB >= 0 && inst.SrcB < nLocals) { uses[inst.SrcB] = uses[inst.SrcB] + 1; }
+                if (inst.SrcC >= 0 && inst.SrcC < nLocals) { uses[inst.SrcC] = uses[inst.SrcC] + 1; }
+                if (inst.ArgLen > 0) {
+                    int step = op == MirOp.Phi ? 2 : 1;
+                    int argEnd = inst.ArgStart + inst.ArgLen;
+                    for (int a = inst.ArgStart + step - 1; a < argEnd; a = a + step) {
+                        int al = argPool[a];
+                        if (al >= 0 && al < nLocals) { uses[al] = uses[al] + 1; }
+                    }
+                }
+                if (inst.EhCleanup > 0 && fn.EhCleanups != null && inst.EhCleanup <= fn.EhCleanups.Count) {
+                    int[] items = fn.EhCleanups[inst.EhCleanup - 1];
+                    for (int e = 0; items != null && e < items.Length; e = e + 1) {
+                        int c = items[e] >= 0 ? items[e] : -(items[e] + 1);
+                        if (c >= 0 && c < nLocals) { uses[c] = uses[c] + 1; }
+                    }
+                }
+            }
+            MirTerm t = blk.Term;
+            if ((t.Kind == MirTermKind.Branch || t.Kind == MirTermKind.Switch) && t.CondLocal >= 0 && t.CondLocal < nLocals) {
+                uses[t.CondLocal] = uses[t.CondLocal] + 1;
+            } else if ((t.Kind == MirTermKind.Return || t.Kind == MirTermKind.Throw) && t.RetLocal >= 0 && t.RetLocal < nLocals) {
+                uses[t.RetLocal] = uses[t.RetLocal] + 1;
+            } else if (t.Kind == MirTermKind.Invoke) {
+                if (t.RetLocal >= 0 && t.RetLocal < nLocals) { defCount[t.RetLocal] = defCount[t.RetLocal] + 1; }
+                int argEnd = t.ArgStart + t.ArgLen;
+                for (int a = t.ArgStart; a < argEnd; a = a + 1) {
+                    int al = argPool[a];
+                    if (al >= 0 && al < nLocals) { uses[al] = uses[al] + 1; }
+                }
+            }
+        }
+
+        int coalesced = 0;
+        bool hasEh = fn.EhFrameCount > 0;
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            MirBlock blk = blocks[b];
+            if (blk.IsUnwind) { continue; }
+            List<MirInst> insts = blk.Insts;
+            int ic = insts.Count;
+            int prevIdx = -1;
+            for (int j = 0; j < ic; j = j + 1) {
+                MirInst instJ = insts[j];
+                if (instJ.Op == MirOp.Nop) { continue; }
+                if (prevIdx >= 0 && (instJ.Op == MirOp.Copy || instJ.Op == MirOp.Move) && instJ.EhCleanup == 0) {
+                    int t = instJ.SrcA;
+                    int l = instJ.DstLocal;
+                    MirInst instI = insts[prevIdx];
+                    if (t >= 0 && t < nLocals && l >= 0 && l < nLocals && l != t &&
+                        instI.DstLocal == t && defCount[t] == 1 && uses[t] == 1 &&
+                        !addrTaken[t] && !addrTaken[l] &&
+                        ConstFoldAndDcePass.IsCoalescableProducerOp(instI.Op)) {
+                        MirLocal tLoc = locals[t];
+                        MirLocal lLoc = locals[l];
+                        if (!tLoc.IsParam && !tLoc.IsWeak && !tLoc.IsRef && !tLoc.StackPromoted &&
+                            tLoc.DropFlag < 0 && tLoc.AsyncFrameOffset < 0 &&
+                            !lLoc.IsWeak && !lLoc.IsRef && !lLoc.StackPromoted &&
+                            lLoc.DropFlag < 0 && lLoc.AsyncFrameOffset < 0 &&
+                            lLoc.TypeId == tLoc.TypeId && lLoc.TypeId == instJ.TypeId &&
+                            tLoc.NeedsArc == lLoc.NeedsArc &&
+                            !(hasEh && ConstFoldAndDcePass.CoalesceInstMayThrow(instI)) &&
+                            !ConstFoldAndDcePass.CoalesceInstRefsLocal(fn, instI, l)) {
+                            instI.DstLocal = l;
+                            insts[prevIdx] = instI;
+                            insts[j] = MirInst.MakeNop(instJ.Span);
+                            defCount[t] = 0;
+                            uses[t] = 0;
+                            coalesced = coalesced + 1;
+                            continue;
+                        }
+                    }
+                }
+                prevIdx = j;
+            }
+        }
+        return coalesced;
+    }
 }

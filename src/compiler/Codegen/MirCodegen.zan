@@ -120,6 +120,8 @@ public partial class MirCodegen {
     private int switchLutCounter;
     private nint curTailGotoBb;
     private nint curTailGotoSingleEdgeBb;
+    private bool curTailErrOutRet;
+    private int curTailErrOutRetLocal;
 
     public MirCodegen() {
         this.mir = null;
@@ -1129,7 +1131,10 @@ public partial class MirCodegen {
         this.curEhTlsPtr = 0;
         this.curErrSlot = 0;
         this.curUsesErrOut = false;
+        this.curErrSlotIsOutParam = false;
         this.curErrOutParamIdx = -1;
+        this.curTailErrOutRet = false;
+        this.curTailErrOutRetLocal = -1;
         this.curEhPropBb = 0;
         this.curEhCleanupBbIds.Clear();
         this.curEhCleanupChain.Clear();
@@ -1148,6 +1153,7 @@ public partial class MirCodegen {
         this.curEhTlsPtr = 0;
         this.curErrSlot = 0;
         this.curUsesErrOut = decl.UsesErrOut;
+        this.curErrSlotIsOutParam = false;
         this.curErrOutParamIdx = decl.UsesErrOut ? decl.ParamTypeIds.Count : -1;
         this.curEhPropBb = 0;
         this.curEhCleanupBbIds.Clear();
@@ -1155,6 +1161,8 @@ public partial class MirCodegen {
         this.curBlockIdx = -1;
         this.curTailGotoBb = 0;
         this.curTailGotoSingleEdgeBb = 0;
+        this.curTailErrOutRet = false;
+        this.curTailErrOutRetLocal = -1;
         bool isNoThrowZan = this.curFuncIdx >= 0 && this.funcCanThrow != null && this.curFuncIdx < this.funcCanThrow.Length &&
             !this.funcCanThrow[this.curFuncIdx] && !this.IsEhRuntimeSelfFunc(this.curFuncIdx);
         bool usesNativeInvoke = this.NativeEhEnabled() && MirNativeEh.FuncUsesInterop(this.mir, fn);
@@ -1363,7 +1371,10 @@ public partial class MirCodegen {
         this.ComputeStackOnlyAndSingleClosureLocals(fn, stackObjBytes, stackObjHasDtor);
         this.AllocateStackPromotedObjBuffers(fn, stackObjBytes);
 
-        if (fn.EhFrameCount > 0 || this.FuncMayThrow(this.curFuncIdx) || this.curUsesErrOut || this.FuncCallsUsesErrOut(fn)) {
+        if (this.curUsesErrOut && this.curErrOutParamIdx >= 0 && !this.FuncHasLocalTryOrInvoke(fn)) {
+            this.curErrSlot = this.mod.GetParam(this.curLlvmFn, (uint)this.curErrOutParamIdx);
+            this.curErrSlotIsOutParam = true;
+        } else if (fn.EhFrameCount > 0 || this.FuncMayThrow(this.curFuncIdx) || this.curUsesErrOut || this.FuncCallsUsesErrOut(fn)) {
             this.curErrSlot = this.builder.BuildAlloca(this.ctx.PtrType(), "eh.err");
             int errPtrSz = this.mir.Target != null ? this.mir.Target.PointerSize() : 8;
             this.builder.SetAlignment(this.curErrSlot, (uint)errPtrSz);
@@ -1427,6 +1438,7 @@ public partial class MirCodegen {
             int tailGotoLastIdx = !emitDi
                 ? this.ComputeTailGotoForBlock(fn, b, blk, blockCount, blockHasPhi, out tailGotoTargetBb, out tailGotoSingleEdgeBb)
                 : -1;
+            int tailErrOutIdx = !emitDi ? this.ComputeTailErrOutRetIdx(blk) : -1;
 
             for (int k = 0; k < blk.Insts.Count; k = k + 1) {
                 if (blk.Insts[k].Op == MirOp.Phi) { continue; }
@@ -1437,9 +1449,13 @@ public partial class MirCodegen {
                 this.curInstEhCleanupBb = 0;
                 this.curTailGotoBb = (k == tailGotoLastIdx) ? tailGotoTargetBb : 0;
                 this.curTailGotoSingleEdgeBb = (k == tailGotoLastIdx) ? tailGotoSingleEdgeBb : 0;
+                this.curTailErrOutRet = (k == tailErrOutIdx);
+                this.curTailErrOutRetLocal = (k == tailErrOutIdx) ? blk.Term.RetLocal : -1;
                 this.EmitInst(blk.Insts[k]);
                 this.curTailGotoBb = 0;
                 this.curTailGotoSingleEdgeBb = 0;
+                this.curTailErrOutRet = false;
+                this.curTailErrOutRetLocal = -1;
                 this.curInstEhCleanup = 0;
                 this.curInstEhCleanupBb = 0;
                 this.NoteNullGuardDef(blk.Insts[k].DstLocal);
@@ -1615,6 +1631,21 @@ public partial class MirCodegen {
         for (int k = blk.Insts.Count - 1; k >= 0; k = k - 1) {
             MirOp opk = blk.Insts[k].Op;
             if (opk != MirOp.Nop && opk != MirOp.Phi) { return k; }
+        }
+        return -1;
+    }
+
+    private int ComputeTailErrOutRetIdx(MirBlock blk) {
+        if (!this.curErrSlotIsOutParam || blk.Term.Kind != MirTermKind.Return) {
+            return -1;
+        }
+        for (int k = blk.Insts.Count - 1; k >= 0; k = k - 1) {
+            MirInst inst = blk.Insts[k];
+            if (inst.Op == MirOp.Nop || inst.Op == MirOp.Phi) { continue; }
+            if (inst.Op == MirOp.Call && inst.EhCleanup == 0) {
+                return k;
+            }
+            return -1;
         }
         return -1;
     }
