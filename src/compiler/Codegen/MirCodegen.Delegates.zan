@@ -1333,13 +1333,18 @@ public partial class MirCodegen {
     private void EmitSafeStringGetElem(MirInst inst) {
         nint strPtr = this.LoadLocal(inst.SrcA);
         nint dstTy = this.mapper.MapType(inst.TypeId);
-        this.StoreLocalRaw(inst.DstLocal, this.ctx.ConstNull(dstTy), inst.TypeId);
+        bool directSsa = inst.DstLocal >= 0 && inst.DstLocal < this.curLocalDirectSsa.Length && this.curLocalDirectSsa[inst.DstLocal];
+        nint zeroVal = this.ctx.ConstNull(dstTy);
+        if (!directSsa) {
+            this.StoreLocalRaw(inst.DstLocal, zeroVal, inst.TypeId);
+        }
 
         nint oobBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.oob");
         nint clampBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.clamp");
         nint okBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.ok");
         nint doneBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.done");
 
+        nint nullPredBb = 0;
         if (!this.IsLocalNonNull(inst.SrcA)) {
             nint nullBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.null");
             nint chkBb = this.mod.AppendBasicBlock(this.curLlvmFn, "str.chk");
@@ -1348,11 +1353,11 @@ public partial class MirCodegen {
 
             this.builder.PositionAtEnd(nullBb);
             this.CallOobCheckThrowTo(true, doneBb);
+            nullPredBb = nullBb;
 
             this.builder.PositionAtEnd(chkBb);
         }
         nint i64Ty = this.ctx.Int64Type();
-        nint i8Ty = this.ctx.Int8Type();
         nint idx64 = this.CoerceValue(this.LoadLocal(inst.SrcB), this.curFunc.Locals[inst.SrcB].TypeId, this.mir.Types.TypeI64);
         // Negative indexes fail the unsigned compare: the limit never exceeds long.MaxValue.
         nint lim = this.EmitStrIdxLimitCall(strPtr);
@@ -1363,22 +1368,40 @@ public partial class MirCodegen {
         this.CallOobCheckThrow(false);
         nint oobStrLen = this.EmitStrLenCall(strPtr, "str.ooblen");
         nint hasChars = this.builder.BuildICmp(LlvmIntPredicate.Sgt, oobStrLen, this.ctx.ConstInt(i64Ty, 0UL, false), "str.ne");
+        nint oobPredBb = this.builder.GetInsertBlock();
         this.builder.BuildCondBr(hasChars, clampBb, doneBb);
 
         this.builder.PositionAtEnd(clampBb);
         nint b0 = this.builder.BuildLoad2(this.ctx.Int8Type(), strPtr, "str.b0");
         nint c0 = dstTy == this.ctx.Int8Type() ? b0 : this.builder.BuildZExt(b0, dstTy, "str.ch0");
-        this.StoreLocalRaw(inst.DstLocal, c0, inst.TypeId);
+        if (!directSsa) {
+            this.StoreLocalRaw(inst.DstLocal, c0, inst.TypeId);
+        }
         this.builder.BuildBr(doneBb);
 
         this.builder.PositionAtEnd(okBb);
         nint bPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), strPtr, idx64, "str.bptr");
         nint bVal = this.builder.BuildLoad2(this.ctx.Int8Type(), bPtr, "str.b");
         nint val = dstTy == this.ctx.Int8Type() ? bVal : this.builder.BuildZExt(bVal, dstTy, "str.ch");
-        this.StoreLocalRaw(inst.DstLocal, val, inst.TypeId);
+        if (!directSsa) {
+            this.StoreLocalRaw(inst.DstLocal, val, inst.TypeId);
+        }
         this.builder.BuildBr(doneBb);
 
         this.builder.PositionAtEnd(doneBb);
+        if (directSsa) {
+            nint resPhi = this.builder.BuildPhi(dstTy, "str.res");
+            if (nullPredBb != 0) {
+                nint[] vals = new nint[] { zeroVal, zeroVal, c0, val };
+                nint[] bbs = new nint[] { nullPredBb, oobPredBb, clampBb, okBb };
+                this.builder.AddIncoming(resPhi, vals, bbs);
+            } else {
+                nint[] vals = new nint[] { zeroVal, c0, val };
+                nint[] bbs = new nint[] { oobPredBb, clampBb, okBb };
+                this.builder.AddIncoming(resPhi, vals, bbs);
+            }
+            this.StoreLocalRaw(inst.DstLocal, resPhi, inst.TypeId);
+        }
     }
 
     private void EmitMultiDimGetLength(MirInst inst) {

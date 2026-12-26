@@ -109,6 +109,13 @@ public partial class MirCodegen {
     private int[] curLocalMdDimVars;
     private nint[] curBlockHandles;
     private nint[] curBlockExitBlocks;
+    private int[] cgFuseLivePreds;
+    private int[] cgFusePred;
+    private int[] cgFuseNext;
+    private int[] cgFuseSelJoin;
+    private int[] cgFuseSelTruePred;
+    private int[] cgFuseSelFalsePred;
+    private bool[] cgFuseSkipBlock;
     private Dictionary<nint, string> targetFeatFnAttrs;
     private string cachedBaseTargetFeatures;
     private string cachedTargetTriple;
@@ -202,6 +209,13 @@ public partial class MirCodegen {
         this.curLocalMdDimVars = null;
         this.curBlockHandles = new nint[0];
         this.curBlockExitBlocks = new nint[0];
+        this.cgFuseLivePreds = new int[0];
+        this.cgFusePred = new int[0];
+        this.cgFuseNext = new int[0];
+        this.cgFuseSelJoin = new int[0];
+        this.cgFuseSelTruePred = new int[0];
+        this.cgFuseSelFalsePred = new int[0];
+        this.cgFuseSkipBlock = new bool[0];
     }
 
     public bool EmitObject(MirModule mir, CodegenOptions opts, DiagEngine diag) {
@@ -1263,7 +1277,17 @@ public partial class MirCodegen {
                 }
             }
         }
-        this.InitBlockHandles(fn, entryBb, useRpo, emitDi, blockHasPhi, blockAlias);
+        int[] fusePred = null;
+        int[] fuseNext = null;
+        int[] fuseSelJoin = null;
+        int[] fuseSelTruePred = null;
+        int[] fuseSelFalsePred = null;
+        bool[] skipBlock = null;
+        this.ComputeCodegenBlockFusions(
+            fn, emitDi, useRpo, blockAlias, blockHasPhi, entryUnwindSlots,
+            out fusePred, out fuseNext, out fuseSelJoin, out fuseSelTruePred, out fuseSelFalsePred, out skipBlock
+        );
+        this.InitBlockHandles(fn, entryBb, useRpo, emitDi, blockHasPhi, blockAlias, skipBlock, fusePred);
 
         // Entry block: allocate stack slots for every non-void local and store formal params.
         this.builder.PositionAtEnd(entryBb);
@@ -1409,77 +1433,13 @@ public partial class MirCodegen {
         for (int bi = 0; bi < lowerCount; bi = bi + 1) {
             int b = useRpo ? this.curRpo[bi] : bi;
             if (blockAlias[b] != b) { continue; }
-            MirBlock blk = fn.Blocks[b];
-            this.curBlockIdx = b;
-            this.curActiveUnwindSlots = MirCodegen.CloneIntList(entryUnwindSlots[b]);
-            this.curActiveUnwindBbs = MirCodegen.CloneIntList(entryUnwindBbs[b]);
-            this.builder.PositionAtEnd(this.curBlockHandles[b]);
-            this.BeginNullGuardBlock();
-
-            // Pass A: emit all leading LLVM PHINodes at the very start of the block before any store.
-            int blockPhiStart = pendingPhiNodes.Count;
-            for (int k = 0; k < blk.Insts.Count; k = k + 1) {
-                MirInst phiInst = blk.Insts[k];
-                if (phiInst.Op == MirOp.Nop) { continue; }
-                if (phiInst.Op != MirOp.Phi) { break; }
-                if (phiInst.DstLocal < 0 || phiInst.DstLocal >= this.curLocalPtrs.Length ||
-                    (!this.curLocalDirectSsa[phiInst.DstLocal] && this.curLocalPtrs[phiInst.DstLocal] == 0)) {
-                    continue;
-                }
-                int dstTid = fn.Locals[phiInst.DstLocal].TypeId;
-                nint phiTy = this.mapper.MapType(dstTid);
-                nint phiNode = this.builder.BuildPhi(phiTy, "phi" + Convert.ToString(phiInst.DstLocal));
-                pendingPhiBlocks.Add(b);
-                pendingPhiInsts.Add(k);
-                pendingPhiNodes.Add(phiNode);
-            }
-            // Pass B: materialize each phi value into its local slot before normal instructions execute.
-            for (int p = blockPhiStart; p < pendingPhiNodes.Count; p = p + 1) {
-                MirInst phiInst = blk.Insts[pendingPhiInsts[p]];
-                int dstTid = fn.Locals[phiInst.DstLocal].TypeId;
-                this.StoreLocalRaw(phiInst.DstLocal, pendingPhiNodes[p], dstTid);
-                this.NoteNullGuardDef(phiInst.DstLocal);
-            }
-
-            nint tailGotoTargetBb = 0;
-            nint tailGotoSingleEdgeBb = 0;
-            int tailGotoLastIdx = !emitDi
-                ? this.ComputeTailGotoForBlock(fn, b, blk, blockCount, blockHasPhi, out tailGotoTargetBb, out tailGotoSingleEdgeBb)
-                : -1;
-            int tailErrOutIdx = !emitDi ? this.ComputeTailErrOutRetIdx(blk) : -1;
-
-            for (int k = 0; k < blk.Insts.Count; k = k + 1) {
-                if (blk.Insts[k].Op == MirOp.Phi) { continue; }
-                if (emitDi) {
-                    this.debugInfo.SetLocation(blk.Insts[k].Span, this.builder);
-                }
-                this.curInstEhCleanup = blk.Insts[k].EhCleanup;
-                this.curInstEhCleanupBb = 0;
-                this.curTailGotoBb = (k == tailGotoLastIdx) ? tailGotoTargetBb : 0;
-                this.curTailGotoSingleEdgeBb = (k == tailGotoLastIdx) ? tailGotoSingleEdgeBb : 0;
-                this.curTailErrOutRet = (k == tailErrOutIdx);
-                this.curTailErrOutRetLocal = (k == tailErrOutIdx) ? blk.Term.RetLocal : -1;
-                this.EmitInst(blk.Insts[k]);
-                this.curTailGotoBb = 0;
-                this.curTailGotoSingleEdgeBb = 0;
-                this.curTailErrOutRet = false;
-                this.curTailErrOutRetLocal = -1;
-                this.curInstEhCleanup = 0;
-                this.curInstEhCleanupBb = 0;
-                this.NoteNullGuardDef(blk.Insts[k].DstLocal);
-                nint curBb = this.builder.GetInsertBlock();
-                if (curBb != 0 && this.mod.GetBasicBlockTerminator(curBb) != 0) {
-                    break;
-                }
-            }
-
-            nint activeBb = this.builder.GetInsertBlock();
-            if (activeBb != 0 && this.mod.GetBasicBlockTerminator(activeBb) == 0) {
-                if (emitDi) {
-                    this.debugInfo.SetLocation(blk.Term.Span, this.builder);
-                }
-                this.EmitTerm(blk.Term);
-            }
+            if (skipBlock != null && skipBlock[b]) { continue; }
+            if (fusePred != null && fusePred[b] >= 0) { continue; }
+            this.LowerBlockChain(
+                fn, b, blockCount, emitDi, blockHasPhi, entryUnwindSlots, entryUnwindBbs,
+                fuseNext, fuseSelJoin, fuseSelTruePred, fuseSelFalsePred,
+                pendingPhiBlocks, pendingPhiInsts, pendingPhiNodes
+            );
         }
 
         // Wire incoming values for every MIR phi now that all blocks and exit edges are lowered.
@@ -1574,7 +1534,461 @@ public partial class MirCodegen {
         return true;
     }
 
-    private void InitBlockHandles(MirFunc fn, nint entryBb, bool useRpo, bool emitDi, bool[] blockHasPhi, int[] blockAlias) {
+    private static bool SameUnwindSlots(List<int>[] slots, int a, int b) {
+        List<int> sa = (slots != null && a >= 0 && a < slots.Length) ? slots[a] : null;
+        List<int> sb = (slots != null && b >= 0 && b < slots.Length) ? slots[b] : null;
+        int ca = sa != null ? sa.Count : 0;
+        int cb = sb != null ? sb.Count : 0;
+        if (ca != cb) { return false; }
+        for (int i = 0; i < ca; i = i + 1) {
+            if (sa[i] != sb[i]) { return false; }
+        }
+        return true;
+    }
+
+    private static bool BlockHasEhBoundary(MirBlock blk) {
+        List<MirInst> insts = blk.Insts;
+        for (int i = 0; i < insts.Count; i = i + 1) {
+            MirOp op = insts[i].Op;
+            if (op == MirOp.LandingPad || op == MirOp.EhPop) { return true; }
+        }
+        return false;
+    }
+
+    private static bool IsEmptyMirBlock(MirBlock blk) {
+        List<MirInst> insts = blk.Insts;
+        for (int i = 0; i < insts.Count; i = i + 1) {
+            if (insts[i].Op != MirOp.Nop) { return false; }
+        }
+        return true;
+    }
+
+    private int ResolveUncondTarget(MirFunc fn, int b, int[] blockAlias) {
+        MirTerm t = fn.Blocks[b].Term;
+        int raw = -1;
+        if (t.Kind == MirTermKind.Goto) {
+            raw = t.TargetA;
+        } else if (t.Kind == MirTermKind.Branch &&
+                   this.curFoldedBranchTarget != null && b < this.curFoldedBranchTarget.Length &&
+                   this.curFoldedBranchTarget[b] >= 0) {
+            raw = this.curFoldedBranchTarget[b];
+        }
+        if (raw < 0 || raw >= fn.Blocks.Count) { return -1; }
+        return blockAlias[raw];
+    }
+
+    private static int FindPhiIncomingForPred(MirFunc fn, MirInst phiInst, int predBlk) {
+        for (int a = 0; a + 1 < phiInst.ArgLen; a = a + 2) {
+            if (fn.ArgPool[phiInst.ArgStart + a] == predBlk) {
+                return fn.ArgPool[phiInst.ArgStart + a + 1];
+            }
+        }
+        return -1;
+    }
+
+    private static bool CanFuseSinglePredPhis(MirFunc fn, int dstBlk, int predBlk) {
+        int nLocals = fn.Locals.Count;
+        List<MirInst> insts = fn.Blocks[dstBlk].Insts;
+        for (int k = 0; k < insts.Count; k = k + 1) {
+            MirInst inst = insts[k];
+            if (inst.Op == MirOp.Nop) { continue; }
+            if (inst.Op != MirOp.Phi) { break; }
+            int inLoc = MirCodegen.FindPhiIncomingForPred(fn, inst, predBlk);
+            if (inLoc < 0 || inLoc >= nLocals || inLoc == inst.DstLocal) { return false; }
+        }
+        return true;
+    }
+
+    private static bool CanFuseSelectDiamondPhis(MirFunc fn, int joinBlk, int truePred, int falsePred) {
+        int nLocals = fn.Locals.Count;
+        List<MirInst> insts = fn.Blocks[joinBlk].Insts;
+        int phiCount = 0;
+        for (int k = 0; k < insts.Count; k = k + 1) {
+            MirInst inst = insts[k];
+            if (inst.Op == MirOp.Nop) { continue; }
+            if (inst.Op != MirOp.Phi) { break; }
+            phiCount = phiCount + 1;
+            int inT = MirCodegen.FindPhiIncomingForPred(fn, inst, truePred);
+            int inF = MirCodegen.FindPhiIncomingForPred(fn, inst, falsePred);
+            if (inT < 0 || inT >= nLocals || inF < 0 || inF >= nLocals) { return false; }
+            if (inT == inst.DstLocal || inF == inst.DstLocal) { return false; }
+        }
+        return phiCount > 0;
+    }
+
+    private void ComputeCodegenBlockFusions(
+        MirFunc fn, bool emitDi, bool useRpo, int[] blockAlias, bool[] blockHasPhi, List<int>[] entryUnwindSlots,
+        out int[] fusePred, out int[] fuseNext, out int[] fuseSelJoin,
+        out int[] fuseSelTruePred, out int[] fuseSelFalsePred, out bool[] skipBlock
+    ) {
+        fusePred = null;
+        fuseNext = null;
+        fuseSelJoin = null;
+        fuseSelTruePred = null;
+        fuseSelFalsePred = null;
+        skipBlock = null;
+        int bc = fn.Blocks.Count;
+        if (emitDi || !useRpo || bc < 2) { return; }
+
+        this.EnsureLoweringBlockBuffers(bc);
+        int[] livePreds = this.cgFuseLivePreds;
+        for (int b = 0; b < bc; b = b + 1) { livePreds[b] = 0; }
+        livePreds[0] = 1;
+        for (int ri = 0; ri < this.curRpo.Length; ri = ri + 1) {
+            int b = this.curRpo[ri];
+            if (blockAlias[b] != b) { continue; }
+            MirTerm t = fn.Blocks[b].Term;
+            switch (t.Kind) {
+                case MirTermKind.Goto:
+                    if (t.TargetA >= 0 && t.TargetA < bc) {
+                        int rA = blockAlias[t.TargetA];
+                        livePreds[rA] = livePreds[rA] + 1;
+                    }
+                    break;
+                case MirTermKind.Branch:
+                    if (this.curFoldedBranchTarget != null && b < this.curFoldedBranchTarget.Length && this.curFoldedBranchTarget[b] >= 0) {
+                        int rF = blockAlias[this.curFoldedBranchTarget[b]];
+                        livePreds[rF] = livePreds[rF] + 1;
+                    } else {
+                        if (t.TargetA >= 0 && t.TargetA < bc) {
+                            int rA = blockAlias[t.TargetA];
+                            livePreds[rA] = livePreds[rA] + 1;
+                        }
+                        if (t.TargetB >= 0 && t.TargetB < bc) {
+                            int rB = blockAlias[t.TargetB];
+                            livePreds[rB] = livePreds[rB] + 1;
+                        }
+                    }
+                    break;
+                case MirTermKind.Invoke:
+                case MirTermKind.TryEnter:
+                    if (t.TargetA >= 0 && t.TargetA < bc) {
+                        int rA = blockAlias[t.TargetA];
+                        livePreds[rA] = livePreds[rA] + 2;
+                    }
+                    if (t.TargetB >= 0 && t.TargetB < bc) {
+                        int rB = blockAlias[t.TargetB];
+                        livePreds[rB] = livePreds[rB] + 2;
+                    }
+                    break;
+                case MirTermKind.Switch:
+                    if (t.TargetA >= 0 && t.TargetA < bc) {
+                        int rA = blockAlias[t.TargetA];
+                        livePreds[rA] = livePreds[rA] + 1;
+                    }
+                    for (int c = 0; c < t.CaseLen; c = c + 1) {
+                        if (t.CaseStart + c < fn.SwitchCases.Count) {
+                            int ct = fn.SwitchCases[t.CaseStart + c].TargetBlock;
+                            if (ct >= 0 && ct < bc) {
+                                int rC = blockAlias[ct];
+                                livePreds[rC] = livePreds[rC] + 1;
+                            }
+                        }
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        fusePred = this.cgFusePred;
+        fuseNext = this.cgFuseNext;
+        fuseSelJoin = this.cgFuseSelJoin;
+        fuseSelTruePred = this.cgFuseSelTruePred;
+        fuseSelFalsePred = this.cgFuseSelFalsePred;
+        skipBlock = this.cgFuseSkipBlock;
+        for (int b = 0; b < bc; b = b + 1) {
+            fusePred[b] = -1;
+            fuseNext[b] = -1;
+            fuseSelJoin[b] = -1;
+            fuseSelTruePred[b] = -1;
+            fuseSelFalsePred[b] = -1;
+            skipBlock[b] = false;
+        }
+
+        // Pass 1: Pure empty-arm select diamonds / triangles -> BuildSelect + fuse join block.
+        for (int ri = 0; ri < this.curRpo.Length; ri = ri + 1) {
+            int b = this.curRpo[ri];
+            if (blockAlias[b] != b || skipBlock[b]) { continue; }
+            MirBlock blk = fn.Blocks[b];
+            if (blk.IsUnwind || blk.Term.Kind != MirTermKind.Branch) { continue; }
+            if (this.curFoldedBranchTarget != null && b < this.curFoldedBranchTarget.Length && this.curFoldedBranchTarget[b] >= 0) {
+                continue;
+            }
+            int rawA = blk.Term.TargetA;
+            int rawB = blk.Term.TargetB;
+            if (rawA < 0 || rawA >= bc || rawB < 0 || rawB >= bc) { continue; }
+            int tBlk = blockAlias[rawA];
+            int fBlk = blockAlias[rawB];
+            if (tBlk == fBlk || tBlk <= 0 || fBlk <= 0 || tBlk == b || fBlk == b) { continue; }
+            if (skipBlock[tBlk] || skipBlock[fBlk]) { continue; }
+
+            int tGoto = (livePreds[tBlk] == 1 && !fn.Blocks[tBlk].IsUnwind &&
+                         !(this.curBlockIsTryTarget != null && tBlk < this.curBlockIsTryTarget.Length && this.curBlockIsTryTarget[tBlk]) &&
+                         MirCodegen.SameUnwindSlots(entryUnwindSlots, b, tBlk) &&
+                         MirCodegen.IsEmptyMirBlock(fn.Blocks[tBlk]))
+                ? this.ResolveUncondTarget(fn, tBlk, blockAlias) : -1;
+            int fGoto = (livePreds[fBlk] == 1 && !fn.Blocks[fBlk].IsUnwind &&
+                         !(this.curBlockIsTryTarget != null && fBlk < this.curBlockIsTryTarget.Length && this.curBlockIsTryTarget[fBlk]) &&
+                         MirCodegen.SameUnwindSlots(entryUnwindSlots, b, fBlk) &&
+                         MirCodegen.IsEmptyMirBlock(fn.Blocks[fBlk]))
+                ? this.ResolveUncondTarget(fn, fBlk, blockAlias) : -1;
+
+            int joinBlk = -1;
+            int truePred = -1;
+            int falsePred = -1;
+            int skipA = -1;
+            int skipB = -1;
+            if (tGoto > 0 && tGoto == fGoto && tGoto != b && tGoto != tBlk && tGoto != fBlk) {
+                joinBlk = tGoto;
+                truePred = tBlk;
+                falsePred = fBlk;
+                skipA = tBlk;
+                skipB = fBlk;
+            } else if (tGoto == fBlk && fBlk != b && fBlk != tBlk) {
+                joinBlk = fBlk;
+                truePred = tBlk;
+                falsePred = b;
+                skipA = tBlk;
+            } else if (fGoto == tBlk && tBlk != b && tBlk != fBlk) {
+                joinBlk = tBlk;
+                truePred = b;
+                falsePred = fBlk;
+                skipB = fBlk;
+            }
+            if (joinBlk <= 0 || !blockHasPhi[joinBlk] || livePreds[joinBlk] != 2) { continue; }
+            if (this.curRpoPos[b] >= this.curRpoPos[joinBlk]) { continue; }
+            if (skipBlock[joinBlk] || fusePred[joinBlk] >= 0 || fn.Blocks[joinBlk].IsUnwind) { continue; }
+            if (this.curBlockIsTryTarget != null && joinBlk < this.curBlockIsTryTarget.Length && this.curBlockIsTryTarget[joinBlk]) { continue; }
+            if (!MirCodegen.SameUnwindSlots(entryUnwindSlots, b, joinBlk) || MirCodegen.BlockHasEhBoundary(fn.Blocks[joinBlk])) { continue; }
+            if (!MirCodegen.CanFuseSelectDiamondPhis(fn, joinBlk, truePred, falsePred)) { continue; }
+
+            fuseSelJoin[b] = joinBlk;
+            fuseSelTruePred[b] = truePred;
+            fuseSelFalsePred[b] = falsePred;
+            fusePred[joinBlk] = b;
+            if (skipA >= 0) { skipBlock[skipA] = true; }
+            if (skipB >= 0) { skipBlock[skipB] = true; }
+        }
+
+        // Pass 2: Single-predecessor unconditional Goto / folded-Branch chain fusion.
+        for (int ri = 0; ri < this.curRpo.Length; ri = ri + 1) {
+            int a = this.curRpo[ri];
+            if (blockAlias[a] != a || skipBlock[a] || fuseSelJoin[a] >= 0 || fn.Blocks[a].IsUnwind) { continue; }
+            int b = this.ResolveUncondTarget(fn, a, blockAlias);
+            if (b <= 0 || b == a || livePreds[b] != 1 || skipBlock[b] || fusePred[b] >= 0) { continue; }
+            if (this.curRpoPos[a] >= this.curRpoPos[b]) { continue; }
+            if (fn.Blocks[b].IsUnwind) { continue; }
+            if (this.curBlockIsTryTarget != null && b < this.curBlockIsTryTarget.Length && this.curBlockIsTryTarget[b]) { continue; }
+            if (!MirCodegen.SameUnwindSlots(entryUnwindSlots, a, b) || MirCodegen.BlockHasEhBoundary(fn.Blocks[b])) { continue; }
+            if (blockHasPhi[b] && !MirCodegen.CanFuseSinglePredPhis(fn, b, a)) { continue; }
+            fuseNext[a] = b;
+            fusePred[b] = a;
+        }
+    }
+
+    private void EmitFusedSinglePredPhis(MirFunc fn, int dstBlk, int predBlk) {
+        List<MirInst> insts = fn.Blocks[dstBlk].Insts;
+        int phiCount = 0;
+        for (int k = 0; k < insts.Count; k = k + 1) {
+            MirOp op = insts[k].Op;
+            if (op == MirOp.Nop) { continue; }
+            if (op != MirOp.Phi) { break; }
+            phiCount = phiCount + 1;
+        }
+        if (phiCount == 0) { return; }
+        nint[] evalVals = new nint[phiCount];
+        int[] dstLocs = new int[phiCount];
+        int[] dstTids = new int[phiCount];
+        int idx = 0;
+        for (int k = 0; k < insts.Count; k = k + 1) {
+            MirInst phiInst = insts[k];
+            if (phiInst.Op == MirOp.Nop) { continue; }
+            if (phiInst.Op != MirOp.Phi) { break; }
+            int dst = phiInst.DstLocal;
+            if (dst >= 0 && dst < this.curLocalPtrs.Length &&
+                (this.curLocalDirectSsa[dst] || this.curLocalPtrs[dst] != 0)) {
+                int dstTid = fn.Locals[dst].TypeId;
+                int inLoc = MirCodegen.FindPhiIncomingForPred(fn, phiInst, predBlk);
+                nint v = 0;
+                if (inLoc >= 0 && inLoc < fn.Locals.Count && (this.curLocalDirectSsa[inLoc] || this.curLocalPtrs[inLoc] != 0)) {
+                    v = this.CoerceValue(this.LoadLocal(inLoc), fn.Locals[inLoc].TypeId, dstTid);
+                } else {
+                    v = this.ctx.ConstNull(this.mapper.MapType(dstTid));
+                }
+                evalVals[idx] = v;
+                dstLocs[idx] = dst;
+                dstTids[idx] = dstTid;
+                idx = idx + 1;
+            }
+        }
+        for (int i = 0; i < idx; i = i + 1) {
+            this.StoreLocalRaw(dstLocs[i], evalVals[i], dstTids[i]);
+            this.NoteNullGuardDef(dstLocs[i]);
+        }
+    }
+
+    private void EmitFusedSelectDiamondPhis(MirFunc fn, int condLocal, int joinBlk, int truePred, int falsePred) {
+        nint condI1 = 0;
+        if (condLocal >= 0 && condLocal < this.curLocalI1Vals.Length &&
+            this.curLocalDirectSsa[condLocal] && this.curLocalI1Vals[condLocal] != 0) {
+            condI1 = this.curLocalI1Vals[condLocal];
+        } else {
+            nint condVal = this.LoadLocal(condLocal);
+            int condTid = fn.Locals[condLocal].TypeId;
+            nint condI8 = this.CoerceValue(condVal, condTid, this.mir.Types.TypeBool);
+            condI1 = this.builder.BuildICmp(LlvmIntPredicate.Ne, condI8, this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false), "sel.c");
+        }
+        List<MirInst> insts = fn.Blocks[joinBlk].Insts;
+        int phiCount = 0;
+        for (int k = 0; k < insts.Count; k = k + 1) {
+            MirOp op = insts[k].Op;
+            if (op == MirOp.Nop) { continue; }
+            if (op != MirOp.Phi) { break; }
+            phiCount = phiCount + 1;
+        }
+        if (phiCount == 0) { return; }
+        nint[] selVals = new nint[phiCount];
+        int[] dstLocs = new int[phiCount];
+        int[] dstTids = new int[phiCount];
+        int idx = 0;
+        for (int k = 0; k < insts.Count; k = k + 1) {
+            MirInst phiInst = insts[k];
+            if (phiInst.Op == MirOp.Nop) { continue; }
+            if (phiInst.Op != MirOp.Phi) { break; }
+            int dst = phiInst.DstLocal;
+            if (dst < 0 || dst >= this.curLocalPtrs.Length ||
+                (!this.curLocalDirectSsa[dst] && this.curLocalPtrs[dst] == 0)) {
+                continue;
+            }
+            int dstTid = fn.Locals[dst].TypeId;
+            int inT = MirCodegen.FindPhiIncomingForPred(fn, phiInst, truePred);
+            int inF = MirCodegen.FindPhiIncomingForPred(fn, phiInst, falsePred);
+            nint valT = (inT >= 0 && inT < fn.Locals.Count && (this.curLocalDirectSsa[inT] || this.curLocalPtrs[inT] != 0))
+                ? this.CoerceValue(this.LoadLocal(inT), fn.Locals[inT].TypeId, dstTid)
+                : this.ctx.ConstNull(this.mapper.MapType(dstTid));
+            nint valF = (inF >= 0 && inF < fn.Locals.Count && (this.curLocalDirectSsa[inF] || this.curLocalPtrs[inF] != 0))
+                ? this.CoerceValue(this.LoadLocal(inF), fn.Locals[inF].TypeId, dstTid)
+                : this.ctx.ConstNull(this.mapper.MapType(dstTid));
+            nint res = (inT == inF) ? valT : this.builder.BuildSelect(condI1, valT, valF, "sel");
+            selVals[idx] = res;
+            dstLocs[idx] = dst;
+            dstTids[idx] = dstTid;
+            idx = idx + 1;
+        }
+        for (int i = 0; i < idx; i = i + 1) {
+            this.StoreLocalRaw(dstLocs[i], selVals[i], dstTids[i]);
+            this.NoteNullGuardDef(dstLocs[i]);
+        }
+    }
+
+    private void LowerBlockChain(
+        MirFunc fn, int headBlk, int blockCount, bool emitDi, bool[] blockHasPhi,
+        List<int>[] entryUnwindSlots, List<int>[] entryUnwindBbs,
+        int[] fuseNext, int[] fuseSelJoin, int[] fuseSelTruePred, int[] fuseSelFalsePred,
+        List<int> pendingPhiBlocks, List<int> pendingPhiInsts, List<nint> pendingPhiNodes
+    ) {
+        MirBlock headMir = fn.Blocks[headBlk];
+        this.curBlockIdx = headBlk;
+        this.curActiveUnwindSlots = MirCodegen.CloneIntList(entryUnwindSlots[headBlk]);
+        this.curActiveUnwindBbs = MirCodegen.CloneIntList(entryUnwindBbs[headBlk]);
+        this.builder.PositionAtEnd(this.curBlockHandles[headBlk]);
+        this.BeginNullGuardBlock();
+
+        // Pass A: emit all leading LLVM PHINodes at the very start of the head block before any store.
+        int blockPhiStart = pendingPhiNodes.Count;
+        for (int k = 0; k < headMir.Insts.Count; k = k + 1) {
+            MirInst phiInst = headMir.Insts[k];
+            if (phiInst.Op == MirOp.Nop) { continue; }
+            if (phiInst.Op != MirOp.Phi) { break; }
+            if (phiInst.DstLocal < 0 || phiInst.DstLocal >= this.curLocalPtrs.Length ||
+                (!this.curLocalDirectSsa[phiInst.DstLocal] && this.curLocalPtrs[phiInst.DstLocal] == 0)) {
+                continue;
+            }
+            int dstTid = fn.Locals[phiInst.DstLocal].TypeId;
+            nint phiTy = this.mapper.MapType(dstTid);
+            nint phiNode = this.builder.BuildPhi(phiTy, "phi" + Convert.ToString(phiInst.DstLocal));
+            pendingPhiBlocks.Add(headBlk);
+            pendingPhiInsts.Add(k);
+            pendingPhiNodes.Add(phiNode);
+        }
+        // Pass B: materialize each phi value into its local slot before normal instructions execute.
+        for (int p = blockPhiStart; p < pendingPhiNodes.Count; p = p + 1) {
+            MirInst phiInst = headMir.Insts[pendingPhiInsts[p]];
+            int dstTid = fn.Locals[phiInst.DstLocal].TypeId;
+            this.StoreLocalRaw(phiInst.DstLocal, pendingPhiNodes[p], dstTid);
+            this.NoteNullGuardDef(phiInst.DstLocal);
+        }
+
+        int cur = headBlk;
+        while (cur >= 0) {
+            MirBlock blk = fn.Blocks[cur];
+            if (cur != headBlk) {
+                this.curBlockIdx = cur;
+                this.curActiveUnwindSlots = MirCodegen.CloneIntList(entryUnwindSlots[cur]);
+                this.curActiveUnwindBbs = MirCodegen.CloneIntList(entryUnwindBbs[cur]);
+                this.BeginNullGuardBlock();
+            }
+            int nextFused = fuseNext != null ? fuseNext[cur] : -1;
+            int selJoin = fuseSelJoin != null ? fuseSelJoin[cur] : -1;
+            bool hasFusedSucc = nextFused >= 0 || selJoin >= 0;
+
+            nint tailGotoTargetBb = 0;
+            nint tailGotoSingleEdgeBb = 0;
+            int tailGotoLastIdx = (!emitDi && !hasFusedSucc)
+                ? this.ComputeTailGotoForBlock(fn, cur, blk, blockCount, blockHasPhi, out tailGotoTargetBb, out tailGotoSingleEdgeBb)
+                : -1;
+            int tailErrOutIdx = (!emitDi && !hasFusedSucc) ? this.ComputeTailErrOutRetIdx(blk) : -1;
+
+            for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                if (blk.Insts[k].Op == MirOp.Phi) { continue; }
+                if (emitDi) {
+                    this.debugInfo.SetLocation(blk.Insts[k].Span, this.builder);
+                }
+                this.curInstEhCleanup = blk.Insts[k].EhCleanup;
+                this.curInstEhCleanupBb = 0;
+                this.curTailGotoBb = (k == tailGotoLastIdx) ? tailGotoTargetBb : 0;
+                this.curTailGotoSingleEdgeBb = (k == tailGotoLastIdx) ? tailGotoSingleEdgeBb : 0;
+                this.curTailErrOutRet = (k == tailErrOutIdx);
+                this.curTailErrOutRetLocal = (k == tailErrOutIdx) ? blk.Term.RetLocal : -1;
+                this.EmitInst(blk.Insts[k]);
+                this.curTailGotoBb = 0;
+                this.curTailGotoSingleEdgeBb = 0;
+                this.curTailErrOutRet = false;
+                this.curTailErrOutRetLocal = -1;
+                this.curInstEhCleanup = 0;
+                this.curInstEhCleanupBb = 0;
+                this.NoteNullGuardDef(blk.Insts[k].DstLocal);
+                nint curBb = this.builder.GetInsertBlock();
+                if (curBb != 0 && this.mod.GetBasicBlockTerminator(curBb) != 0) {
+                    return;
+                }
+            }
+
+            nint activeBb = this.builder.GetInsertBlock();
+            if (activeBb == 0 || this.mod.GetBasicBlockTerminator(activeBb) != 0) {
+                return;
+            }
+            if (nextFused >= 0) {
+                this.EmitFusedSinglePredPhis(fn, nextFused, cur);
+                cur = nextFused;
+            } else if (selJoin >= 0) {
+                this.EmitFusedSelectDiamondPhis(fn, blk.Term.CondLocal, selJoin, fuseSelTruePred[cur], fuseSelFalsePred[cur]);
+                cur = selJoin;
+            } else {
+                if (emitDi) {
+                    this.debugInfo.SetLocation(blk.Term.Span, this.builder);
+                }
+                this.EmitTerm(blk.Term);
+                return;
+            }
+        }
+    }
+
+    private void InitBlockHandles(
+        MirFunc fn, nint entryBb, bool useRpo, bool emitDi, bool[] blockHasPhi, int[] blockAlias,
+        bool[] skipBlock, int[] fusePred
+    ) {
         int blockCount = fn.Blocks.Count;
         bool mergeBb0 = this.CanMergeEntryIntoBlock0(fn, emitDi, blockHasPhi);
         if (useRpo) {
@@ -1583,7 +1997,7 @@ public partial class MirCodegen {
             }
             for (int ri = 0; ri < this.curRpo.Length; ri = ri + 1) {
                 int rb = this.curRpo[ri];
-                if (blockAlias[rb] == rb) {
+                if (blockAlias[rb] == rb && (skipBlock == null || !skipBlock[rb]) && (fusePred == null || fusePred[rb] < 0)) {
                     this.curBlockHandles[rb] = (rb == 0 && mergeBb0)
                         ? entryBb
                         : this.mod.AppendBasicBlock(this.curLlvmFn, "bb" + Convert.ToString(rb));
@@ -1597,7 +2011,7 @@ public partial class MirCodegen {
             }
         } else {
             for (int b = 0; b < blockCount; b = b + 1) {
-                if (blockAlias[b] == b) {
+                if (blockAlias[b] == b && (skipBlock == null || !skipBlock[b]) && (fusePred == null || fusePred[b] < 0)) {
                     this.curBlockHandles[b] = (b == 0 && mergeBb0)
                         ? entryBb
                         : this.mod.AppendBasicBlock(this.curLlvmFn, "bb" + Convert.ToString(b));
@@ -1682,6 +2096,13 @@ public partial class MirCodegen {
             while (cap < blockCount) { cap = cap * 2; }
             this.curBlockHandles = new nint[cap];
             this.curBlockExitBlocks = new nint[cap];
+            this.cgFuseLivePreds = new int[cap];
+            this.cgFusePred = new int[cap];
+            this.cgFuseNext = new int[cap];
+            this.cgFuseSelJoin = new int[cap];
+            this.cgFuseSelTruePred = new int[cap];
+            this.cgFuseSelFalsePred = new int[cap];
+            this.cgFuseSkipBlock = new bool[cap];
         } else {
             for (int b = 0; b < blockCount; b = b + 1) {
                 this.curBlockExitBlocks[b] = 0;
@@ -1764,16 +2185,7 @@ public partial class MirCodegen {
             case MirOp.WeakLoad:
                 return true;
             case MirOp.GetElem: {
-                if ((inst.Flags & MirInstFlags.ArrayLength()) != 0) {
-                    return false;
-                }
-                if (inst.SrcA >= 0 && inst.SrcA < fn.Locals.Count) {
-                    int bTid = this.mir.Types.UnwrapNullable(fn.Locals[inst.SrcA].TypeId);
-                    if (bTid > 0 && this.mir.Types.GetType(bTid).Kind == TypeKind.String) {
-                        return false;
-                    }
-                }
-                return true;
+                return (inst.Flags & MirInstFlags.ArrayLength()) == 0;
             }
             case MirOp.Call: {
                 bool isDirectFid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0;

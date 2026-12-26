@@ -91,6 +91,16 @@ public partial class MirCodegen {
     private bool allowWholeProgramFieldFacts;
     private HashSet<int> nonNullFields;
     private Dictionary<int, HashSet<int>> fieldMayMutateFuncs;
+    private Dictionary<int, int> thisFieldBitBySym;
+    private Dictionary<int, int> thisFieldClassBySym;
+    private Dictionary<int, ulong> thisFieldClassAllMask;
+    private Dictionary<int, List<int>> thisFieldClassSyms;
+    private ulong[] thisFieldFuncMutMask;
+    private int[][] thisFieldFuncRpo;
+    private Dictionary<long, ulong>[] thisFieldCallSiteMasks;
+    private bool[] thisFieldAnalyzedCaller;
+    private ulong[] funcInvariantThisFieldNonNull;
+    private bool[][] funcFlowNonNullLocals;
     private int[] curFieldLoadBase;
     private int[] curFieldLoadSym;
     private HashSet<int> curFuncWrittenFields;
@@ -660,6 +670,16 @@ public partial class MirCodegen {
         this.allowWholeProgramFieldFacts = false;
         this.nonNullFields = null;
         this.fieldMayMutateFuncs = null;
+        this.thisFieldBitBySym = null;
+        this.thisFieldClassBySym = null;
+        this.thisFieldClassAllMask = null;
+        this.thisFieldClassSyms = null;
+        this.thisFieldFuncMutMask = null;
+        this.thisFieldFuncRpo = null;
+        this.thisFieldCallSiteMasks = null;
+        this.thisFieldAnalyzedCaller = null;
+        this.funcInvariantThisFieldNonNull = null;
+        this.funcFlowNonNullLocals = null;
         if (n == 0) { return; }
 
         bool allowParamSummaries = this.mir != null && this.mir.EntryFuncId >= 0 &&
@@ -1008,8 +1028,19 @@ public partial class MirCodegen {
                     }
                 }
             }
+            if (allowParamSummaries && this.thisFieldClassAllMask != null && this.thisFieldClassAllMask.Count > 0 &&
+                this.ComputeThisFieldFlowSummaries(
+                    round, dirty, paramCheckDirty,
+                    internalDirect, callCallers, callArgStarts, callArgLens, callBlks, callInstIdxs,
+                    extCallCount, roundNonNull, roundCopySrc, roundAddrTaken, cachedSingle, nextDirty)) {
+                changed = true;
+            }
             dirty = nextDirty;
         }
+        this.thisFieldFuncMutMask = null;
+        this.thisFieldFuncRpo = null;
+        this.thisFieldCallSiteMasks = null;
+        this.thisFieldAnalyzedCaller = null;
         if (allowParamSummaries) { this.ClearCallSiteSummaryCache(); }
         // Preserve the converged per-function null facts for FuncHasNullGuardSite and BeginNullGuardFunc.
         if (!changed && this.nullFactsNonNull != null && this.nullFactsNonNull.Length == n) {
@@ -1240,7 +1271,7 @@ public partial class MirCodegen {
             List<int> writers = kv.Value;
             if (writers.Count == 0 || writers.Count > 64) { continue; }
             Symbol fs = this.mir.Symbols.GetSymbol(fSym);
-            if (!fs.IsValid() || fs.Kind != SymbolKind.Field || fs.ParentSymId <= 0 || !this.IsNullGuardRecvType(fs.TypeId)) { continue; }
+            if (!fs.IsValid() || fs.Kind != SymbolKind.Field || fs.ParentSymId <= 0 || !this.IsNonNullRefType(fs.TypeId)) { continue; }
             Symbol ps = this.mir.Symbols.GetSymbol(fs.ParentSymId);
             if (!ps.IsValid() || ps.Kind != SymbolKind.Class) { continue; }
             if (hasLayoutAttrs && this.mir.Types.BeginLayout(fs.ParentSymId).IsExplicit) { continue; }
@@ -1279,6 +1310,444 @@ public partial class MirCodegen {
             }
             if (safe) {
                 this.fieldMayMutateFuncs[fSym] = visited;
+            }
+        }
+        this.InitThisFieldFlowTables(hasDerivedClass, addrTakenFields, hasLayoutAttrs);
+    }
+
+    private void InitThisFieldFlowTables(
+        HashSet<int> hasDerivedClass,
+        HashSet<int> addrTakenFields,
+        bool hasLayoutAttrs
+    ) {
+        if (this.fieldMayMutateFuncs == null || this.fieldMayMutateFuncs.Count == 0 || this.mir == null || this.mir.Funcs == null) {
+            return;
+        }
+        Dictionary<int, int> bitBySym = new Dictionary<int, int>();
+        Dictionary<int, int> clsBySym = new Dictionary<int, int>();
+        Dictionary<int, ulong> allMaskByCls = new Dictionary<int, ulong>();
+        Dictionary<int, List<int>> symsByCls = new Dictionary<int, List<int>>();
+        foreach (KeyValuePair<int, HashSet<int>> kv in this.fieldMayMutateFuncs) {
+            int fSym = kv.Key;
+            if (addrTakenFields.Contains(fSym)) { continue; }
+            Symbol fs = this.mir.Symbols.GetSymbol(fSym);
+            if (!fs.IsValid() || fs.Kind != SymbolKind.Field || fs.ParentSymId <= 0) { continue; }
+            int owner = fs.ParentSymId;
+            if (hasDerivedClass.Contains(owner)) { continue; }
+            if (hasLayoutAttrs && this.mir.Types.BeginLayout(owner).IsExplicit) { continue; }
+            List<int> list = null;
+            if (!symsByCls.TryGetValue(owner, out list)) {
+                list = new List<int>();
+                symsByCls[owner] = list;
+            }
+            int bit = list.Count;
+            if (bit >= 64) { continue; }
+            list.Add(fSym);
+            bitBySym[fSym] = bit;
+            clsBySym[fSym] = owner;
+            ulong curMask = 0UL;
+            allMaskByCls.TryGetValue(owner, out curMask);
+            allMaskByCls[owner] = curMask | (1UL << bit);
+        }
+        if (allMaskByCls.Count == 0) { return; }
+        int n = this.mir.Funcs.Count;
+        this.thisFieldBitBySym = bitBySym;
+        this.thisFieldClassBySym = clsBySym;
+        this.thisFieldClassAllMask = allMaskByCls;
+        this.thisFieldClassSyms = symsByCls;
+        ulong[] mutMask = new ulong[n];
+        for (int f = 0; f < n; f = f + 1) {
+            MirFunc fn = this.mir.Funcs[f];
+            if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+            if (fn.IsStatic || fn.IsClosure || fn.OwnerTypeSymId <= 0) { continue; }
+            List<int> fSyms = null;
+            if (!symsByCls.TryGetValue(fn.OwnerTypeSymId, out fSyms)) { continue; }
+            ulong mm = 0UL;
+            for (int bit = 0; bit < fSyms.Count; bit = bit + 1) {
+                HashSet<int> mutFuncs = null;
+                if (this.fieldMayMutateFuncs.TryGetValue(fSyms[bit], out mutFuncs) && mutFuncs.Contains(f)) {
+                    mm = mm | (1UL << bit);
+                }
+            }
+            mutMask[f] = mm;
+        }
+        this.thisFieldFuncMutMask = mutMask;
+        this.thisFieldFuncRpo = new int[n][];
+        this.thisFieldCallSiteMasks = new Dictionary<long, ulong>[n];
+        this.thisFieldAnalyzedCaller = new bool[n];
+        this.funcInvariantThisFieldNonNull = new ulong[n];
+        this.funcFlowNonNullLocals = new bool[n][];
+    }
+
+    private bool ComputeThisFieldFlowSummaries(
+        int round,
+        bool[] dirty,
+        bool[] paramCheckDirty,
+        bool[] internalDirect,
+        List<int>[] callCallers,
+        List<int>[] callArgStarts,
+        List<int>[] callArgLens,
+        List<int>[] callBlks,
+        List<int>[] callInstIdxs,
+        int[] extCallCount,
+        bool[][] roundNonNull,
+        int[][] roundCopySrc,
+        bool[][] roundAddrTaken,
+        bool[][] cachedSingle,
+        bool[] nextDirty
+    ) {
+        int n = this.mir.Funcs.Count;
+        ulong[] mutMask = this.thisFieldFuncMutMask;
+        Dictionary<long, ulong>[] callSiteMasks = this.thisFieldCallSiteMasks;
+        bool[] analyzedCaller = this.thisFieldAnalyzedCaller;
+        if (mutMask == null || callSiteMasks == null || analyzedCaller == null) { return false; }
+
+        bool anyChanged = false;
+        for (int f = 0; f < n; f = f + 1) {
+            if (mutMask[f] == 0UL) { continue; }
+            if (round > 1 && !dirty[f]) { continue; }
+            MirFunc fn = this.mir.Funcs[f];
+            if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 || fn.Blocks.Count > 1024) { continue; }
+            if (fn.IsStatic || fn.IsClosure || fn.OwnerTypeSymId <= 0 || fn.Locals.Count == 0 || !fn.Locals[0].IsParam) { continue; }
+            if (roundNonNull[f] == null || roundCopySrc[f] == null || roundAddrTaken[f] == null || roundAddrTaken[f][0]) { continue; }
+            ulong allMask = 0UL;
+            if (!this.thisFieldClassAllMask.TryGetValue(fn.OwnerTypeSymId, out allMask) || allMask == 0UL) { continue; }
+            if (cachedSingle[f] == null) { cachedSingle[f] = MirCodegen.ComputeSingleDefMask(fn, roundAddrTaken[f]); }
+            if (!cachedSingle[f][0]) { continue; }
+            Dictionary<long, ulong> siteMasks = callSiteMasks[f];
+            if (siteMasks == null) {
+                siteMasks = new Dictionary<long, ulong>();
+                callSiteMasks[f] = siteMasks;
+            } else {
+                siteMasks.Clear();
+            }
+            if (this.AnalyzeMutatingThisFieldFunc(
+                    f, fn, fn.OwnerTypeSymId, allMask, mutMask[f],
+                    internalDirect, roundNonNull[f], roundCopySrc[f], cachedSingle[f], siteMasks, nextDirty)) {
+                anyChanged = true;
+            }
+            analyzedCaller[f] = true;
+        }
+
+        for (int f = 0; f < n; f = f + 1) {
+            if (round > 1 && paramCheckDirty != null && !paramCheckDirty[f]) { continue; }
+            if (internalDirect == null || !internalDirect[f] || extCallCount[f] <= 0 || callCallers[f] == null) { continue; }
+            MirFunc fn = this.mir.Funcs[f];
+            if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+            if (fn.IsStatic || fn.IsClosure || fn.OwnerTypeSymId <= 0 || fn.Locals.Count == 0 || !fn.Locals[0].IsParam) { continue; }
+            ulong allMask = 0UL;
+            if (!this.thisFieldClassAllMask.TryGetValue(fn.OwnerTypeSymId, out allMask) || allMask == 0UL) { continue; }
+            ulong candidate = allMask & ~mutMask[f];
+            if (candidate == 0UL) { continue; }
+            ulong entryMask = candidate;
+            List<int> cs = callCallers[f];
+            List<int> aStarts = callArgStarts[f];
+            List<int> aLens = callArgLens[f];
+            List<int> cBlks = callBlks[f];
+            List<int> cInsts = callInstIdxs[f];
+            for (int ci = 0; ci < cs.Count && entryMask != 0UL; ci = ci + 1) {
+                int cFid = cs[ci];
+                if (aLens[ci] <= 0) { entryMask = 0UL; break; }
+                MirFunc cfn = this.mir.Funcs[cFid];
+                if (cfn == null || cfn.IsStatic || cfn.IsClosure || cfn.OwnerTypeSymId != fn.OwnerTypeSymId ||
+                    cfn.Locals.Count == 0 || !cfn.Locals[0].IsParam || roundCopySrc[cFid] == null || roundAddrTaken[cFid] == null) {
+                    entryMask = 0UL;
+                    break;
+                }
+                if (cachedSingle[cFid] == null) { cachedSingle[cFid] = MirCodegen.ComputeSingleDefMask(cfn, roundAddrTaken[cFid]); }
+                int arg0 = cfn.ArgPool[aStarts[ci]];
+                if (MirCodegen.CanonSingleCopyLocal(arg0, roundCopySrc[cFid], cachedSingle[cFid]) != 0) {
+                    entryMask = 0UL;
+                    break;
+                }
+                if (cFid == f) { continue; }
+                if (analyzedCaller[cFid]) {
+                    long key = ((long)cBlks[ci] << 32) | (long)(uint)cInsts[ci];
+                    ulong sMask = 0UL;
+                    if (!callSiteMasks[cFid].TryGetValue(key, out sMask)) { continue; }
+                    entryMask = entryMask & sMask;
+                } else if (mutMask[cFid] == 0UL) {
+                    entryMask = entryMask & this.funcInvariantThisFieldNonNull[cFid];
+                } else {
+                    entryMask = 0UL;
+                    break;
+                }
+            }
+            if (entryMask != this.funcInvariantThisFieldNonNull[f]) {
+                this.funcInvariantThisFieldNonNull[f] = entryMask;
+                nextDirty[f] = true;
+                anyChanged = true;
+            }
+        }
+        return anyChanged;
+    }
+
+    private bool AnalyzeMutatingThisFieldFunc(
+        int fid,
+        MirFunc fn,
+        int owner,
+        ulong allMask,
+        ulong funcMutMask,
+        bool[] internalDirect,
+        bool[] nonNull,
+        int[] copySrc,
+        bool[] singleDef,
+        Dictionary<long, ulong> siteMasks,
+        bool[] nextDirty
+    ) {
+        int nBlocks = fn.Blocks.Count;
+        int[] rpo = this.thisFieldFuncRpo[fid];
+        if (rpo == null) {
+            int[] rpoPos = null;
+            int[] idom = null;
+            int[] predEdgeCount = null;
+            MirCodegen.BuildRpoAndIdom(fn, nBlocks, null, out rpo, out rpoPos, out idom, out predEdgeCount);
+            this.thisFieldFuncRpo[fid] = rpo;
+        }
+        int nRpo = rpo.Length;
+        if (nRpo == 0) { return false; }
+
+        List<int> fSyms = this.thisFieldClassSyms[owner];
+        ulong entryMask = this.funcInvariantThisFieldNonNull[fid] & allMask;
+        ulong[] inMask = new ulong[nBlocks];
+        bool[] hasIn = new bool[nBlocks];
+        inMask[0] = entryMask;
+        hasIn[0] = true;
+
+        ulong catchClearMask = ~funcMutMask;
+        bool changed = true;
+        for (int iter = 0; changed && iter < 8; iter = iter + 1) {
+            changed = false;
+            for (int ri = 0; ri < nRpo; ri = ri + 1) {
+                int b = rpo[ri];
+                if (!hasIn[b]) { continue; }
+                ulong cur = inMask[b];
+                MirBlock blk = fn.Blocks[b];
+                for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                    MirInst inst = blk.Insts[k];
+                    MirOp op = inst.Op;
+                    if (op == MirOp.SetField && inst.SymId > 0) {
+                        int bit = 0;
+                        int fOwner = 0;
+                        if (this.thisFieldBitBySym.TryGetValue(inst.SymId, out bit) &&
+                            this.thisFieldClassBySym.TryGetValue(inst.SymId, out fOwner) && fOwner == owner) {
+                            ulong bm = 1UL << bit;
+                            bool valNn = inst.SrcB >= 0 && inst.SrcB < nonNull.Length && nonNull[inst.SrcB];
+                            if (valNn) {
+                                if (MirCodegen.CanonSingleCopyLocal(inst.SrcA, copySrc, singleDef) == 0) {
+                                    cur = cur | bm;
+                                }
+                            } else {
+                                cur = cur & ~bm;
+                            }
+                        }
+                    } else if (op == MirOp.Call) {
+                        int cf = this.ResolveCalleeFid(inst.SymId, (inst.Flags & MirInstFlags.DirectFuncId()) != 0);
+                        cur = this.ClearMutatedBitsForCall(cur, cf, fSyms);
+                    }
+                }
+                if (blk.Term.Kind == MirTermKind.Invoke) {
+                    int cf = this.ResolveCalleeFid(blk.Term.CallSymId, (blk.Term.Flags & MirInstFlags.DirectFuncId()) != 0);
+                    cur = this.ClearMutatedBitsForCall(cur, cf, fSyms);
+                }
+                MirTerm t = blk.Term;
+                switch (t.Kind) {
+                    case MirTermKind.Goto:
+                        if (MirCodegen.PropagateFieldMask(t.TargetA, cur, inMask, hasIn)) { changed = true; }
+                        break;
+                    case MirTermKind.Branch:
+                        if (MirCodegen.PropagateFieldMask(t.TargetA, cur, inMask, hasIn)) { changed = true; }
+                        if (MirCodegen.PropagateFieldMask(t.TargetB, cur, inMask, hasIn)) { changed = true; }
+                        break;
+                    case MirTermKind.Invoke:
+                        if (MirCodegen.PropagateFieldMask(t.TargetA, cur, inMask, hasIn)) { changed = true; }
+                        if (MirCodegen.PropagateFieldMask(t.TargetB, cur, inMask, hasIn)) { changed = true; }
+                        break;
+                    case MirTermKind.TryEnter:
+                        if (MirCodegen.PropagateFieldMask(t.TargetA, cur, inMask, hasIn)) { changed = true; }
+                        if (MirCodegen.PropagateFieldMask(t.TargetB, cur & catchClearMask, inMask, hasIn)) { changed = true; }
+                        break;
+                    case MirTermKind.Switch:
+                        if (MirCodegen.PropagateFieldMask(t.TargetA, cur, inMask, hasIn)) { changed = true; }
+                        for (int c = 0; c < t.CaseLen; c = c + 1) {
+                            if (t.CaseStart + c < fn.SwitchCases.Count) {
+                                if (MirCodegen.PropagateFieldMask(fn.SwitchCases[t.CaseStart + c].TargetBlock, cur, inMask, hasIn)) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                        break;
+                    default:
+                        break;
+                }
+            }
+        }
+
+        bool flowChanged = false;
+        bool[] flowLocs = this.funcFlowNonNullLocals[fid];
+        for (int ri = 0; ri < nRpo; ri = ri + 1) {
+            int b = rpo[ri];
+            if (!hasIn[b]) { continue; }
+            ulong cur = inMask[b];
+            MirBlock blk = fn.Blocks[b];
+            for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                MirInst inst = blk.Insts[k];
+                MirOp op = inst.Op;
+                if (op == MirOp.GetField && inst.DstLocal >= 0 && inst.DstLocal < singleDef.Length &&
+                    singleDef[inst.DstLocal] && inst.SymId > 0 && MirCodegen.IsNullGuardFieldFlags(inst.Flags)) {
+                    int bit = 0;
+                    int fOwner = 0;
+                    if (this.thisFieldBitBySym.TryGetValue(inst.SymId, out bit) &&
+                        this.thisFieldClassBySym.TryGetValue(inst.SymId, out fOwner) && fOwner == owner &&
+                        (cur & (1UL << bit)) != 0UL &&
+                        MirCodegen.CanonSingleCopyLocal(inst.SrcA, copySrc, singleDef) == 0) {
+                        if (flowLocs == null) {
+                            flowLocs = new bool[fn.Locals.Count];
+                            this.funcFlowNonNullLocals[fid] = flowLocs;
+                        }
+                        if (!flowLocs[inst.DstLocal]) {
+                            flowLocs[inst.DstLocal] = true;
+                            nextDirty[fid] = true;
+                            flowChanged = true;
+                        }
+                    }
+                } else if (op == MirOp.SetField && inst.SymId > 0) {
+                    int bit = 0;
+                    int fOwner = 0;
+                    if (this.thisFieldBitBySym.TryGetValue(inst.SymId, out bit) &&
+                        this.thisFieldClassBySym.TryGetValue(inst.SymId, out fOwner) && fOwner == owner) {
+                        ulong bm = 1UL << bit;
+                        bool valNn = inst.SrcB >= 0 && inst.SrcB < nonNull.Length && nonNull[inst.SrcB];
+                        if (valNn) {
+                            if (MirCodegen.CanonSingleCopyLocal(inst.SrcA, copySrc, singleDef) == 0) {
+                                cur = cur | bm;
+                            }
+                        } else {
+                            cur = cur & ~bm;
+                        }
+                    }
+                } else if (op == MirOp.Call) {
+                    int cf = this.ResolveCalleeFid(inst.SymId, (inst.Flags & MirInstFlags.DirectFuncId()) != 0);
+                    if (cf >= 0 && internalDirect != null && internalDirect[cf] && inst.ArgLen > 0) {
+                        MirFunc cfn = this.mir.Funcs[cf];
+                        if (cfn != null && !cfn.IsStatic && !cfn.IsClosure && cfn.OwnerTypeSymId == owner &&
+                            MirCodegen.CanonSingleCopyLocal(fn.ArgPool[inst.ArgStart], copySrc, singleDef) == 0) {
+                            long key = ((long)b << 32) | (long)(uint)k;
+                            siteMasks[key] = cur;
+                        }
+                    }
+                    cur = this.ClearMutatedBitsForCall(cur, cf, fSyms);
+                }
+            }
+            if (blk.Term.Kind == MirTermKind.Invoke) {
+                int cf = this.ResolveCalleeFid(blk.Term.CallSymId, (blk.Term.Flags & MirInstFlags.DirectFuncId()) != 0);
+                if (cf >= 0 && internalDirect != null && internalDirect[cf] && blk.Term.ArgLen > 0) {
+                    MirFunc cfn = this.mir.Funcs[cf];
+                    if (cfn != null && !cfn.IsStatic && !cfn.IsClosure && cfn.OwnerTypeSymId == owner &&
+                        MirCodegen.CanonSingleCopyLocal(fn.ArgPool[blk.Term.ArgStart], copySrc, singleDef) == 0) {
+                        long key = ((long)b << 32) | (long)(uint)(-1);
+                        siteMasks[key] = cur;
+                    }
+                }
+            }
+        }
+        return flowChanged;
+    }
+
+    private ulong ClearMutatedBitsForCall(ulong cur, int cf, List<int> fSyms) {
+        if (cur == 0UL || cf < 0) { return cur; }
+        for (int bit = 0; bit < fSyms.Count; bit = bit + 1) {
+            ulong bm = 1UL << bit;
+            if ((cur & bm) == 0UL) { continue; }
+            HashSet<int> mutFuncs = null;
+            if (this.fieldMayMutateFuncs.TryGetValue(fSyms[bit], out mutFuncs) && mutFuncs.Contains(cf)) {
+                cur = cur & ~bm;
+            }
+        }
+        return cur;
+    }
+
+    private static bool PropagateFieldMask(int dst, ulong val, ulong[] inMask, bool[] hasIn) {
+        if (dst < 0 || dst >= inMask.Length) { return false; }
+        if (!hasIn[dst]) {
+            hasIn[dst] = true;
+            inMask[dst] = val;
+            return true;
+        }
+        ulong merged = inMask[dst] & val;
+        if (merged != inMask[dst]) {
+            inMask[dst] = merged;
+            return true;
+        }
+        return false;
+    }
+
+    private bool IsTrackedInvariantThisField(int fid, MirFunc fn, int fieldSym) {
+        if (this.funcInvariantThisFieldNonNull == null || fid < 0 || fid >= this.funcInvariantThisFieldNonNull.Length) {
+            return false;
+        }
+        ulong invMask = this.funcInvariantThisFieldNonNull[fid];
+        if (invMask == 0UL || fn.IsStatic || fn.IsClosure || fn.OwnerTypeSymId <= 0 || this.thisFieldBitBySym == null) {
+            return false;
+        }
+        int bit = 0;
+        int fOwner = 0;
+        if (!this.thisFieldBitBySym.TryGetValue(fieldSym, out bit) ||
+            !this.thisFieldClassBySym.TryGetValue(fieldSym, out fOwner) || fOwner != fn.OwnerTypeSymId) {
+            return false;
+        }
+        return (invMask & (1UL << bit)) != 0UL;
+    }
+
+    private static bool[] ComputeSingleDefMask(MirFunc fn, bool[] addrTaken) {
+        int[] fDefs = MirCfgUtil.CountDefs(fn);
+        int n = fn.Locals.Count;
+        bool[] fSingle = new bool[n];
+        for (int li = 0; li < n; li = li + 1) {
+            fSingle[li] = fDefs[li] == 1 && (addrTaken == null || !addrTaken[li]);
+        }
+        return fSingle;
+    }
+
+    private void ApplyThisFieldNonNullSeeds(
+        int fid,
+        MirFunc fn,
+        int[] defs,
+        bool[] addrTaken,
+        int[] copySrc,
+        bool[] nonNull,
+        List<int> invFieldDst,
+        List<int> invFieldSrc,
+        ref List<int> depCallDst,
+        ref List<int> depCallRecv,
+        ref List<bool> depCallDone
+    ) {
+        int n = fn.Locals.Count;
+        if (this.funcFlowNonNullLocals != null && fid >= 0 && fid < this.funcFlowNonNullLocals.Length) {
+            bool[] flowLocs = this.funcFlowNonNullLocals[fid];
+            if (flowLocs != null) {
+                int flen = flowLocs.Length < n ? flowLocs.Length : n;
+                for (int i = 0; i < flen; i = i + 1) {
+                    if (flowLocs[i] && defs[i] == 1 && !addrTaken[i] && !fn.Locals[i].IsParam) {
+                        nonNull[i] = true;
+                    }
+                }
+            }
+        }
+        if (invFieldDst != null) {
+            bool[] singleDefLocal = new bool[n];
+            for (int i = 0; i < n; i = i + 1) { singleDefLocal[i] = defs[i] == 1 && !addrTaken[i]; }
+            for (int fi = 0; fi < invFieldDst.Count; fi = fi + 1) {
+                if (MirCodegen.CanonSingleCopyLocal(invFieldSrc[fi], copySrc, singleDefLocal) == 0) {
+                    if (depCallDst == null) {
+                        depCallDst = new List<int>();
+                        depCallRecv = new List<int>();
+                        depCallDone = new List<bool>();
+                    }
+                    depCallDst.Add(invFieldDst[fi]);
+                    depCallRecv.Add(0);
+                    depCallDone.Add(false);
+                }
             }
         }
     }
@@ -2365,6 +2834,8 @@ public partial class MirCodegen {
         List<int> depCallDst = null;
         List<int> depCallRecv = null;
         List<bool> depCallDone = null;
+        List<int> invFieldDst = null;
+        List<int> invFieldSrc = null;
         List<int> elemCallDst = null;
         List<int> elemCallRecv = null;
         List<int> newArrLocs = null;
@@ -2426,16 +2897,24 @@ public partial class MirCodegen {
                     goodDefs[d] = goodDefs[d] + 1;
                     copySrc[d] = copySrc[d] == -1 || copySrc[d] == inst.SrcA ? inst.SrcA : -2;
                 } else if (op == MirOp.GetField && inst.SymId > 0 && inst.SrcA >= 0 && inst.SrcA < n &&
-                           MirCodegen.IsNullGuardFieldFlags(inst.Flags) &&
-                           this.nonNullFields != null && this.nonNullFields.Contains(inst.SymId)) {
-                    if (depCallDst == null) {
-                        depCallDst = new List<int>();
-                        depCallRecv = new List<int>();
-                        depCallDone = new List<bool>();
+                           MirCodegen.IsNullGuardFieldFlags(inst.Flags)) {
+                    if (this.nonNullFields != null && this.nonNullFields.Contains(inst.SymId)) {
+                        if (depCallDst == null) {
+                            depCallDst = new List<int>();
+                            depCallRecv = new List<int>();
+                            depCallDone = new List<bool>();
+                        }
+                        depCallDst.Add(d);
+                        depCallRecv.Add(inst.SrcA);
+                        depCallDone.Add(false);
+                    } else if (this.IsTrackedInvariantThisField(fid, fn, inst.SymId)) {
+                        if (invFieldDst == null) {
+                            invFieldDst = new List<int>();
+                            invFieldSrc = new List<int>();
+                        }
+                        invFieldDst.Add(d);
+                        invFieldSrc.Add(inst.SrcA);
                     }
-                    depCallDst.Add(d);
-                    depCallRecv.Add(inst.SrcA);
-                    depCallDone.Add(false);
                 } else if (op == MirOp.GetElem && hasAnyRefElemArr && defs[d] == 1 &&
                            inst.SrcA >= 0 && inst.SrcA < n &&
                            (inst.Flags & (MirInstFlags.SoftBoundsCheck() | MirInstFlags.MultiDimArray())) == 0 &&
@@ -2554,6 +3033,9 @@ public partial class MirCodegen {
                 pi = pi + 1;
             }
         }
+        this.ApplyThisFieldNonNullSeeds(
+            fid, fn, defs, addrTaken, copySrc, nonNull, invFieldDst, invFieldSrc,
+            ref depCallDst, ref depCallRecv, ref depCallDone);
 
         bool hasElemNonNullSource = elemCallDst != null || newArrLocs != null;
         if (!hasElemNonNullSource && hasAnyRefElemArr && pElemNonNull != null) {
@@ -3303,32 +3785,101 @@ public partial class MirCodegen {
         }
 
         if (this.curNonNull != null) {
-            bool anyAsPromoted = false;
+            this.PromoteDomProvenNonNullLocals(fn, rpo, singleDef, canon);
+        }
+
+        this.InitDomGuardAndFieldCaches(nBlocks, hasAnyInstGetField && this.allowWholeProgramFieldFacts);
+    }
+
+    private void PromoteDomProvenNonNullLocals(MirFunc fn, int[] rpo, bool[] singleDef, int[] canon) {
+        int nLocals = fn.Locals.Count;
+        int postCount = rpo.Length;
+        for (int pass = 0; pass < 4; pass = pass + 1) {
+            bool anyPromoted = false;
             for (int i = 0; i < postCount; i = i + 1) {
                 int b = rpo[i];
                 MirBlock blk = fn.Blocks[b];
                 for (int k = 0; k < blk.Insts.Count; k = k + 1) {
                     MirInst inst = blk.Insts[k];
                     int d = inst.DstLocal;
-                    if (d >= 0 && d < nLocals && !this.curNonNull[d] && singleDef[d] &&
-                        inst.Op == MirOp.AsInst && (inst.Flags & MirInstFlags.GctxSlot()) == 0 &&
+                    if (d < 0 || d >= nLocals || this.curNonNull[d] || !singleDef[d]) { continue; }
+                    MirOp op = inst.Op;
+                    bool promoted = false;
+                    if (op == MirOp.AsInst && (inst.Flags & MirInstFlags.GctxSlot()) == 0 &&
                         inst.SrcA >= 0 && this.IsNullGuardRecvType(inst.TypeId) &&
                         this.IsDomProvenIsInst(b, inst.SrcA, inst.TypeId)) {
+                        promoted = true;
+                    } else if ((op == MirOp.Copy || op == MirOp.Move) && inst.SrcA >= 0 && inst.SrcA < nLocals &&
+                               (this.curNonNull[inst.SrcA] || this.IsDomProvenNonNull(b, inst.SrcA))) {
+                        promoted = true;
+                    } else if (op == MirOp.GetField && inst.SymId > 0 && inst.SrcA >= 0 && inst.SrcA < nLocals &&
+                               MirCodegen.IsNullGuardFieldFlags(inst.Flags) &&
+                               this.nonNullFields != null && this.nonNullFields.Contains(inst.SymId) &&
+                               (this.curNonNull[inst.SrcA] || this.IsDomProvenNonNull(b, inst.SrcA))) {
+                        promoted = true;
+                    } else if (op == MirOp.Call) {
+                        bool dfid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0;
+                        if (this.ResolveNonNullCallee(inst.SymId, dfid) >= 0) {
+                            int instCallee = this.NullGuardInstanceCallee(inst.SymId, dfid, inst.ArgLen);
+                            if (instCallee < 0) {
+                                promoted = true;
+                            } else if (inst.ArgLen > 0) {
+                                int recvLoc = fn.ArgPool[inst.ArgStart];
+                                if (recvLoc >= 0 && recvLoc < nLocals &&
+                                    (this.curNonNull[recvLoc] || this.IsDomProvenNonNull(b, recvLoc))) {
+                                    promoted = true;
+                                }
+                            }
+                        }
+                    } else if (op == MirOp.Phi && inst.ArgLen >= 2 && this.curRpoPos != null) {
+                        bool allOk = true;
+                        bool anyNonSelf = false;
+                        for (int a = 0; a + 1 < inst.ArgLen; a = a + 2) {
+                            int predBlk = fn.ArgPool[inst.ArgStart + a];
+                            int inLoc = fn.ArgPool[inst.ArgStart + a + 1];
+                            if (predBlk < 0 || predBlk >= this.curRpoPos.Length || this.curRpoPos[predBlk] < 0) { continue; }
+                            if (inLoc == d) { continue; }
+                            anyNonSelf = true;
+                            if (inLoc < 0 || inLoc >= nLocals || (!this.curNonNull[inLoc] && !this.IsDomProvenNonNull(predBlk, inLoc))) {
+                                allOk = false;
+                                break;
+                            }
+                        }
+                        if (allOk && anyNonSelf) { promoted = true; }
+                    }
+                    if (promoted) {
                         this.curNonNull[d] = true;
-                        anyAsPromoted = true;
+                        anyPromoted = true;
+                    }
+                }
+                MirTerm t = blk.Term;
+                if (t.Kind == MirTermKind.Invoke) {
+                    int rd = t.RetLocal;
+                    if (rd >= 0 && rd < nLocals && !this.curNonNull[rd] && singleDef[rd]) {
+                        bool dfid = (t.Flags & MirInstFlags.DirectFuncId()) != 0;
+                        if (this.ResolveNonNullCallee(t.CallSymId, dfid) >= 0) {
+                            int instCallee = this.NullGuardInstanceCallee(t.CallSymId, dfid, t.ArgLen);
+                            bool ok = instCallee < 0;
+                            if (!ok && t.ArgLen > 0) {
+                                int recvLoc = fn.ArgPool[t.ArgStart];
+                                ok = recvLoc >= 0 && recvLoc < nLocals &&
+                                    (this.curNonNull[recvLoc] || this.IsDomProvenNonNull(b, recvLoc));
+                            }
+                            if (ok) {
+                                this.curNonNull[rd] = true;
+                                anyPromoted = true;
+                            }
+                        }
                     }
                 }
             }
-            if (anyAsPromoted) {
-                for (int l = 0; l < nLocals; l = l + 1) {
-                    if (!this.curNonNull[l] && singleDef[l] && this.curNonNull[canon[l]]) {
-                        this.curNonNull[l] = true;
-                    }
+            if (!anyPromoted) { break; }
+            for (int l = 0; l < nLocals; l = l + 1) {
+                if (!this.curNonNull[l] && singleDef[l] && this.curNonNull[canon[l]]) {
+                    this.curNonNull[l] = true;
                 }
             }
         }
-
-        this.InitDomGuardAndFieldCaches(nBlocks, hasAnyInstGetField && this.allowWholeProgramFieldFacts);
     }
 
     private static bool TryFindNullCmpBranch(
