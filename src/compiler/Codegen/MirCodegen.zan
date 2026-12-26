@@ -81,6 +81,7 @@ public partial class MirCodegen {
     private nint[] curLocalSsaVals;
     private nint[] curLocalI1Vals;
     private bool[] curLocalBoolI1Only;
+    private int[] curLocalBoolI1UseCount;
     private int[] cgSsaDefBlk;
     private int[] cgSsaDefIdx;
     private int[] cgSsaDefCount;
@@ -127,6 +128,8 @@ public partial class MirCodegen {
     private int switchLutCounter;
     private nint curTailGotoBb;
     private nint curTailGotoSingleEdgeBb;
+    private nint curTailStrBrTrueBb;
+    private nint curTailStrBrFalseBb;
     private bool curTailErrOutRet;
     private int curTailErrOutRetLocal;
 
@@ -181,6 +184,7 @@ public partial class MirCodegen {
         this.curLocalSsaVals = new nint[0];
         this.curLocalI1Vals = new nint[0];
         this.curLocalBoolI1Only = new bool[0];
+        this.curLocalBoolI1UseCount = new int[0];
         this.cgSsaDefBlk = new int[0];
         this.cgSsaDefIdx = new int[0];
         this.cgSsaDefCount = new int[0];
@@ -1175,6 +1179,8 @@ public partial class MirCodegen {
         this.curBlockIdx = -1;
         this.curTailGotoBb = 0;
         this.curTailGotoSingleEdgeBb = 0;
+        this.curTailStrBrTrueBb = 0;
+        this.curTailStrBrFalseBb = 0;
         this.curTailErrOutRet = false;
         this.curTailErrOutRetLocal = -1;
         bool isNoThrowZan = this.curFuncIdx >= 0 && this.funcCanThrow != null && this.curFuncIdx < this.funcCanThrow.Length &&
@@ -1938,6 +1944,11 @@ public partial class MirCodegen {
             int tailGotoLastIdx = (!emitDi && !hasFusedSucc)
                 ? this.ComputeTailGotoForBlock(fn, cur, blk, blockCount, blockHasPhi, out tailGotoTargetBb, out tailGotoSingleEdgeBb)
                 : -1;
+            nint tailStrBrTrueBb = 0;
+            nint tailStrBrFalseBb = 0;
+            int tailStrBrIdx = (!emitDi && !hasFusedSucc)
+                ? this.ComputeTailStrBrForBlock(fn, cur, blk, blockCount, blockHasPhi, out tailStrBrTrueBb, out tailStrBrFalseBb)
+                : -1;
             int tailErrOutIdx = (!emitDi && !hasFusedSucc) ? this.ComputeTailErrOutRetIdx(blk) : -1;
 
             for (int k = 0; k < blk.Insts.Count; k = k + 1) {
@@ -1949,11 +1960,15 @@ public partial class MirCodegen {
                 this.curInstEhCleanupBb = 0;
                 this.curTailGotoBb = (k == tailGotoLastIdx) ? tailGotoTargetBb : 0;
                 this.curTailGotoSingleEdgeBb = (k == tailGotoLastIdx) ? tailGotoSingleEdgeBb : 0;
+                this.curTailStrBrTrueBb = (k == tailStrBrIdx) ? tailStrBrTrueBb : 0;
+                this.curTailStrBrFalseBb = (k == tailStrBrIdx) ? tailStrBrFalseBb : 0;
                 this.curTailErrOutRet = (k == tailErrOutIdx);
                 this.curTailErrOutRetLocal = (k == tailErrOutIdx) ? blk.Term.RetLocal : -1;
                 this.EmitInst(blk.Insts[k]);
                 this.curTailGotoBb = 0;
                 this.curTailGotoSingleEdgeBb = 0;
+                this.curTailStrBrTrueBb = 0;
+                this.curTailStrBrFalseBb = 0;
                 this.curTailErrOutRet = false;
                 this.curTailErrOutRetLocal = -1;
                 this.curInstEhCleanup = 0;
@@ -2057,6 +2072,66 @@ public partial class MirCodegen {
         return -1;
     }
 
+    private int ComputeTailStrBrForBlock(
+        MirFunc fn, int b, MirBlock blk, int blockCount, bool[] blockHasPhi,
+        out nint outTrueBb, out nint outFalseBb
+    ) {
+        outTrueBb = 0;
+        outFalseBb = 0;
+        if (blk.Term.Kind != MirTermKind.Branch) { return -1; }
+        if (this.curFoldedBranchTarget != null && b < this.curFoldedBranchTarget.Length &&
+            this.curFoldedBranchTarget[b] >= 0) {
+            return -1;
+        }
+        int tgtA = blk.Term.TargetA;
+        int tgtB = blk.Term.TargetB;
+        if (tgtA < 0 || tgtA >= blockCount || tgtB < 0 || tgtB >= blockCount) { return -1; }
+        if (blockHasPhi[tgtA] || blockHasPhi[tgtB]) { return -1; }
+        nint trueBb = this.curBlockHandles[tgtA];
+        nint falseBb = this.curBlockHandles[tgtB];
+        if (trueBb == 0 || falseBb == 0) { return -1; }
+        int nLocals = fn.Locals.Count;
+        int condLoc = blk.Term.CondLocal;
+        if (condLoc < 0 || condLoc >= nLocals || condLoc >= this.curLocalBoolI1Only.Length ||
+            !this.curLocalBoolI1Only[condLoc] || this.curLocalBoolI1UseCount[condLoc] != 1) {
+            return -1;
+        }
+        int k = blk.Insts.Count - 1;
+        while (k >= 0 && (blk.Insts[k].Op == MirOp.Nop || blk.Insts[k].Op == MirOp.Phi)) {
+            k = k - 1;
+        }
+        if (k < 0) { return -1; }
+        MirInst last = blk.Insts[k];
+        if (last.Op == MirOp.Unary && last.TokenOp == TokenKind.Bang && last.DstLocal == condLoc && last.EhCleanup == 0) {
+            int inner = last.SrcA;
+            if (inner < 0 || inner >= nLocals || inner >= this.curLocalBoolI1Only.Length ||
+                !this.curLocalBoolI1Only[inner] || this.curLocalBoolI1UseCount[inner] != 1) {
+                return -1;
+            }
+            nint tmpBb = trueBb;
+            trueBb = falseBb;
+            falseBb = tmpBb;
+            condLoc = inner;
+            k = k - 1;
+            while (k >= 0 && (blk.Insts[k].Op == MirOp.Nop || blk.Insts[k].Op == MirOp.Phi)) {
+                k = k - 1;
+            }
+            if (k < 0) { return -1; }
+            last = blk.Insts[k];
+        }
+        if (last.Op != MirOp.Cmp || last.DstLocal != condLoc ||
+            (last.TokenOp != TokenKind.EqEq && last.TokenOp != TokenKind.BangEq)) {
+            return -1;
+        }
+        int typeStr = this.mir.Types.TypeString;
+        int lhsTid = (last.SrcA >= 0 && last.SrcA < nLocals) ? fn.Locals[last.SrcA].TypeId : 0;
+        int rhsTid = (last.SrcB >= 0 && last.SrcB < nLocals) ? fn.Locals[last.SrcB].TypeId : 0;
+        if (lhsTid != typeStr && rhsTid != typeStr) { return -1; }
+        outTrueBb = trueBb;
+        outFalseBb = falseBb;
+        return k;
+    }
+
     private int ComputeTailErrOutRetIdx(MirBlock blk) {
         if (!this.curErrSlotIsOutParam || blk.Term.Kind != MirTermKind.Return) {
             return -1;
@@ -2119,6 +2194,7 @@ public partial class MirCodegen {
             this.curLocalSsaVals = new nint[cap];
             this.curLocalI1Vals = new nint[cap];
             this.curLocalBoolI1Only = new bool[cap];
+            this.curLocalBoolI1UseCount = new int[cap];
             this.cgSsaDefBlk = new int[cap];
             this.cgSsaDefIdx = new int[cap];
             this.cgSsaDefCount = new int[cap];
@@ -2139,6 +2215,7 @@ public partial class MirCodegen {
                 this.curLocalSsaVals[k] = 0;
                 this.curLocalI1Vals[k] = 0;
                 this.curLocalBoolI1Only[k] = false;
+                this.curLocalBoolI1UseCount[k] = 0;
                 this.curStackObjBufs[k] = 0;
                 this.curStackArrBufs[k] = 0;
                 this.curStackArrLens[k] = 0L;
@@ -2754,6 +2831,7 @@ public partial class MirCodegen {
                 }
             }
             this.curLocalBoolI1Only[i] = candI1;
+            this.curLocalBoolI1UseCount[i] = 0;
             if (candI1) { anyBoolI1 = true; }
         }
         if (anyBoolI1) {
@@ -2765,7 +2843,11 @@ public partial class MirCodegen {
                     if (inst.SrcA >= 0 && inst.SrcA < n && this.curLocalBoolI1Only[inst.SrcA]) {
                         bool canUseI1 = inst.Op == MirOp.Unary && inst.TokenOp == TokenKind.Bang &&
                             fn.Locals[inst.SrcA].TypeId == typeBool;
-                        if (!canUseI1) { this.curLocalBoolI1Only[inst.SrcA] = false; }
+                        if (canUseI1) {
+                            this.curLocalBoolI1UseCount[inst.SrcA] = this.curLocalBoolI1UseCount[inst.SrcA] + 1;
+                        } else {
+                            this.curLocalBoolI1Only[inst.SrcA] = false;
+                        }
                     }
                     if (inst.SrcB >= 0 && inst.SrcB < n) { this.curLocalBoolI1Only[inst.SrcB] = false; }
                     if (inst.SrcC >= 0 && inst.SrcC < n) { this.curLocalBoolI1Only[inst.SrcC] = false; }
@@ -2794,8 +2876,14 @@ public partial class MirCodegen {
                     }
                 }
                 MirTerm term = blk.Term;
-                if (term.CondLocal >= 0 && term.CondLocal < n && term.Kind != MirTermKind.Branch) {
-                    this.curLocalBoolI1Only[term.CondLocal] = false;
+                if (term.CondLocal >= 0 && term.CondLocal < n) {
+                    if (term.Kind == MirTermKind.Branch) {
+                        if (this.curLocalBoolI1Only[term.CondLocal]) {
+                            this.curLocalBoolI1UseCount[term.CondLocal] = this.curLocalBoolI1UseCount[term.CondLocal] + 1;
+                        }
+                    } else {
+                        this.curLocalBoolI1Only[term.CondLocal] = false;
+                    }
                 }
                 if (term.Kind != MirTermKind.Invoke && term.RetLocal >= 0 && term.RetLocal < n) {
                     this.curLocalBoolI1Only[term.RetLocal] = false;

@@ -244,13 +244,29 @@ public partial class MirCodegen {
             nint lhs = this.LoadLocal(inst.SrcA);
             nint rhs = this.LoadLocal(inst.SrcB);
             if (inst.TokenOp == TokenKind.EqEq || inst.TokenOp == TokenKind.BangEq) {
+                nint tailTrueBb = this.curTailStrBrTrueBb;
+                nint tailFalseBb = this.curTailStrBrFalseBb;
+                bool fuseBr = tailTrueBb != 0 && tailFalseBb != 0;
                 // `s == null` / `s != null` (reference semantics): a pointer test, not a runtime call.
                 if ((inst.Flags & MirInstFlags.StrValueEq()) == 0 &&
                     (lhsTid == this.mir.Types.TypeNull || rhsTid == this.mir.Types.TypeNull ||
                      this.IsSingleConstNullLocal(inst.SrcA) || this.IsSingleConstNullLocal(inst.SrcB))) {
                     int npred = inst.TokenOp == TokenKind.EqEq ? LlvmIntPredicate.Eq : LlvmIntPredicate.Ne;
                     nint nullCmp = this.builder.BuildICmp(npred, lhs, rhs, "strnull.b");
+                    if (fuseBr) {
+                        this.builder.BuildCondBr(nullCmp, tailTrueBb, tailFalseBb);
+                        return;
+                    }
                     this.StoreLocalBoolI1(inst.DstLocal, nullCmp, "strnull.i8");
+                    return;
+                }
+                if (fuseBr) {
+                    nint eqTrueBb = inst.TokenOp == TokenKind.EqEq ? tailTrueBb : tailFalseBb;
+                    nint eqFalseBb = inst.TokenOp == TokenKind.EqEq ? tailFalseBb : tailTrueBb;
+                    if (this.mapper.ObfuscateStrings ||
+                        !this.TryEmitConstStringEqBranch(inst.SrcA, lhs, inst.SrcB, rhs, inst.Flags, eqTrueBb, eqFalseBb)) {
+                        this.EmitStringEqBranch(lhs, rhs, inst.Flags, eqTrueBb, eqFalseBb);
+                    }
                     return;
                 }
                 nint constEq = 0;
@@ -394,6 +410,77 @@ public partial class MirCodegen {
         nint eq32 = this.EmitStrEqCall(lhs, rhs, "str.eq");
         nint cmp1 = this.builder.BuildICmp(LlvmIntPredicate.Ne, eq32, this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false), "streq.b");
         return this.MergeValue(eqDoneBb, entryBb, this.ctx.ConstInt(this.ctx.Int1Type(), 1UL, false), cmp1);
+    }
+
+    private void EmitStringEqBranch(nint lhs, nint rhs, int flags, nint trueBb, nint falseBb) {
+        nint eqSlowBb = this.mod.AppendBasicBlock(this.curLlvmFn, "streq.slow");
+        nint ptrEq = this.builder.BuildICmp(LlvmIntPredicate.Eq, lhs, rhs, "streq.ptreq");
+        this.builder.BuildCondBr(ptrEq, trueBb, eqSlowBb);
+
+        this.builder.PositionAtEnd(eqSlowBb);
+        if ((flags & MirInstFlags.StrValueEq()) != 0) {
+            lhs = this.EmitStrNonNull(lhs);
+            rhs = this.EmitStrNonNull(rhs);
+        }
+        nint eq32 = this.EmitStrEqCall(lhs, rhs, "str.eq");
+        nint cmp1 = this.builder.BuildICmp(LlvmIntPredicate.Ne, eq32, this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false), "streq.b");
+        this.builder.BuildCondBr(cmp1, trueBb, falseBb);
+    }
+
+    private bool TryEmitConstStringEqBranch(int srcA, nint lhs, int srcB, nint rhs, int flags, nint trueBb, nint falseBb) {
+        string lit = null;
+        nint sPtr = 0;
+        int strLoc = -1;
+        if (this.TryFindSingleConstStringLit(srcB, out lit) && lit != null && lit.Length <= 32) {
+            sPtr = lhs;
+            strLoc = srcA;
+        } else if (this.TryFindSingleConstStringLit(srcA, out lit) && lit != null && lit.Length <= 32) {
+            sPtr = rhs;
+            strLoc = srcB;
+        } else {
+            return false;
+        }
+        for (int k = 0; k < lit.Length; k = k + 1) {
+            if (lit[k] == '\0') { return false; }
+        }
+
+        int byteLen = lit.Length;
+        bool valEq = (flags & MirInstFlags.StrValueEq()) != 0;
+        bool sNonNull = this.IsLocalNonNull(strLoc);
+        nint i64Ty = this.ctx.Int64Type();
+        nint nullPtr = this.ctx.ConstPointerNull(this.ctx.PtrType());
+
+        if (byteLen == 0) {
+            if (sNonNull) {
+                nint slen0 = this.EmitStrLenCall(sPtr, "cseq0.l");
+                nint isZero0 = this.builder.BuildICmp(LlvmIntPredicate.Eq, slen0, this.ctx.ConstInt(i64Ty, 0UL, false), "cseq0.z");
+                this.builder.BuildCondBr(isZero0, trueBb, falseBb);
+                return true;
+            }
+            nint lenBb0 = this.mod.AppendBasicBlock(this.curLlvmFn, "cseq0.len");
+            nint nn0 = this.builder.BuildICmp(LlvmIntPredicate.Ne, sPtr, nullPtr, "cseq0.nn");
+            this.builder.BuildCondBr(nn0, lenBb0, valEq ? trueBb : falseBb);
+            this.builder.PositionAtEnd(lenBb0);
+            nint slen0 = this.EmitStrLenCall(sPtr, "cseq0.l");
+            nint isZero = this.builder.BuildICmp(LlvmIntPredicate.Eq, slen0, this.ctx.ConstInt(i64Ty, 0UL, false), "cseq0.z");
+            this.builder.BuildCondBr(isZero, trueBb, falseBb);
+            return true;
+        }
+
+        if ((flags & MirInstFlags.StrSwitchSameLen()) != 0) {
+            nint eqSame = this.EmitInlineBytesEq(sPtr, lit, byteLen);
+            this.builder.BuildCondBr(eqSame, trueBb, falseBb);
+            return true;
+        }
+
+        nint cmpBb = this.mod.AppendBasicBlock(this.curLlvmFn, "cseq.cmp");
+        nint slen = this.EmitStrLenCall(sPtr, "cseq.l");
+        nint eqLen = this.builder.BuildICmp(LlvmIntPredicate.Eq, slen, this.ctx.ConstInt(i64Ty, (ulong)byteLen, false), "cseq.eql");
+        this.builder.BuildCondBr(eqLen, cmpBb, falseBb);
+        this.builder.PositionAtEnd(cmpBb);
+        nint bytesEq = this.EmitInlineBytesEq(sPtr, lit, byteLen);
+        this.builder.BuildCondBr(bytesEq, trueBb, falseBb);
+        return true;
     }
 
     private bool TryEmitConstStringEq(int srcA, nint lhs, int srcB, nint rhs, int flags, out nint outEq1) {
