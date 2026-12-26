@@ -86,6 +86,7 @@ public partial class MirCodegen {
     private int[] curBlockNonNullLoc;
     private int[] curBlockIsInstLoc;
     private int[] curBlockIsInstType;
+    private int[] curFoldedBranchTarget;
     private int curNullGuardSkipDepth;
     private bool allowWholeProgramFieldFacts;
     private HashSet<int> nonNullFields;
@@ -2530,8 +2531,12 @@ public partial class MirCodegen {
             }
         }
 
-        // `this` of an instance method: receivers are guarded at every call site.
-        if (n > 0 && !fn.IsStatic && fn.OwnerTypeSymId > 0 && fn.Locals[0].IsParam && defs[0] == 1 && !addrTaken[0]) {
+        // `this` of an instance method: receivers are guarded at every call site
+        // (classes/interfaces, excluding string and builtin intrinsic methods that handle null `this`).
+        if (n > 0 && !fn.IsStatic && !fn.IsClosure && fn.OwnerTypeSymId > 0 &&
+            fn.Locals[0].IsParam && defs[0] == 1 && !addrTaken[0] &&
+            fn.Locals[0].TypeId != this.mir.Types.TypeString &&
+            !this.IsBuiltinIntrinsicSym(fn.SymId)) {
             nonNull[0] = true;
         }
         // Interprocedural parameter non-null summaries.
@@ -2867,6 +2872,7 @@ public partial class MirCodegen {
         this.curBlockNonNullLoc = null;
         this.curBlockIsInstLoc = null;
         this.curBlockIsInstType = null;
+        this.curFoldedBranchTarget = null;
     }
 
     private bool FuncHasNullGuardSite(int fid, MirFunc fn) {
@@ -2891,6 +2897,7 @@ public partial class MirCodegen {
         this.ComputeNullDomFacts(fn, false);
         bool found = false;
         for (int b = 0; b < fn.Blocks.Count && !found; b = b + 1) {
+            if (this.curRpoPos != null && b < this.curRpoPos.Length && this.curRpoPos[b] < 0) { continue; }
             MirBlock blk = fn.Blocks[b];
             for (int k = 0; k < blk.Insts.Count; k = k + 1) {
                 MirInst inst = blk.Insts[k];
@@ -2985,6 +2992,7 @@ public partial class MirCodegen {
         this.curBlockNonNullLoc = null;
         this.curBlockIsInstLoc = null;
         this.curBlockIsInstType = null;
+        this.curFoldedBranchTarget = null;
         this.curFieldLoadBase = null;
         this.curFieldLoadSym = null;
         this.curFuncWrittenFields = null;
@@ -3151,7 +3159,228 @@ public partial class MirCodegen {
             return;
         }
 
-        // Iterative DFS from block 0 to compute reverse-postorder and reachable predecessors.
+        bool allowFold = !this.curNullGuardOff && (this.debugInfo == null || !this.debugInfo.IsEnabled);
+        int[] foldedBranch = null;
+        if (allowFold && this.curNonNull != null) {
+            for (int b = 0; b < nBlocks; b = b + 1) {
+                int tested = -1;
+                bool nonNullOnTrue = false;
+                if (!MirCodegen.TryFindNullCmpBranch(fn, b, nLocals, isConstNull, out tested, out nonNullOnTrue)) { continue; }
+                int cLoc = canon[tested];
+                bool proven = (tested < this.curNonNull.Length && this.curNonNull[tested]) ||
+                    (singleDef[cLoc] && cLoc < this.curNonNull.Length && this.curNonNull[cLoc]);
+                if (proven && this.mapper.IsPointerLikeType(fn.Locals[tested].TypeId)) {
+                    int tgt = nonNullOnTrue ? fn.Blocks[b].Term.TargetA : fn.Blocks[b].Term.TargetB;
+                    if (tgt >= 0 && tgt < nBlocks) {
+                        if (foldedBranch == null) {
+                            foldedBranch = new int[nBlocks];
+                            for (int j = 0; j < nBlocks; j = j + 1) { foldedBranch[j] = -1; }
+                        }
+                        foldedBranch[b] = tgt;
+                    }
+                }
+            }
+        }
+
+        int[] rpo = null;
+        int[] rpoPos = null;
+        int[] idom = null;
+        int[] predEdgeCount = null;
+        MirCodegen.BuildRpoAndIdom(fn, nBlocks, foldedBranch, out rpo, out rpoPos, out idom, out predEdgeCount);
+        int postCount = rpo.Length;
+
+        this.curIdom = idom;
+        this.curRpo = rpo;
+        this.curRpoPos = rpoPos;
+        this.curFoldedBranchTarget = foldedBranch;
+        if (!hasNullOrIsInst) { return; }
+        this.curSingleDef = singleDef;
+        this.curDefBlock = defBlock;
+        this.curCanonLocal = canon;
+        this.curConstNull = isConstNull;
+
+        // Detect `if (x != null)` / `if (x == null) return;` and `if (x is T)` / `switch` pattern blocks.
+        int[] blockNonNull = new int[nBlocks];
+        int[] blockIsInstLoc = new int[nBlocks];
+        int[] blockIsInstType = new int[nBlocks];
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            blockNonNull[b] = -1;
+            blockIsInstLoc[b] = -1;
+        }
+        for (int i = 0; i < postCount; i = i + 1) {
+            int b = rpo[i];
+            if (foldedBranch != null && foldedBranch[b] >= 0) { continue; }
+            MirBlock blk = fn.Blocks[b];
+            if (blk.Term.Kind != MirTermKind.Branch) { continue; }
+            int cond = blk.Term.CondLocal;
+            if (cond < 0 || cond >= nLocals) { continue; }
+            bool invert = false;
+            for (int k = blk.Insts.Count - 1; k >= 0; k = k - 1) {
+                MirInst inst = blk.Insts[k];
+                if (inst.DstLocal != cond) { continue; }
+                if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) && inst.SrcA >= 0 && inst.SrcA < nLocals) {
+                    cond = inst.SrcA;
+                    continue;
+                }
+                if (inst.Op == MirOp.Unary && inst.TokenOp == TokenKind.Bang && inst.SrcA >= 0 && inst.SrcA < nLocals) {
+                    cond = inst.SrcA;
+                    invert = !invert;
+                    continue;
+                }
+                if ((inst.Op == MirOp.Binary || inst.Op == MirOp.Cmp) &&
+                    (inst.TokenOp == TokenKind.EqEq || inst.TokenOp == TokenKind.BangEq) &&
+                    (inst.Flags & MirInstFlags.StrValueEq()) == 0) {
+                    int lhs = inst.SrcA;
+                    int rhs = inst.SrcB;
+                    int tested = -1;
+                    if (lhs >= 0 && lhs < nLocals && rhs >= 0 && rhs < nLocals) {
+                        if (isConstNull[lhs] && !isConstNull[rhs]) { tested = rhs; }
+                        else if (isConstNull[rhs] && !isConstNull[lhs]) { tested = lhs; }
+                    }
+                    if (tested >= 0) {
+                        int cLoc = canon[tested];
+                        if (singleDef[cLoc] && this.IsNullGuardRecvType(fn.Locals[cLoc].TypeId) &&
+                            (fn.Locals[cLoc].IsParam || defBlock[cLoc] == b || this.BlockDominates(defBlock[cLoc], b))) {
+                            bool nonNullOnTrue = (inst.TokenOp == TokenKind.BangEq) ? !invert : invert;
+                            int target = nonNullOnTrue ? blk.Term.TargetA : blk.Term.TargetB;
+                            if (target > 0 && target < nBlocks && target != b && predEdgeCount[target] == 1) {
+                                blockNonNull[target] = cLoc;
+                            }
+                        }
+                    }
+                } else if (inst.Op == MirOp.IsInst && (inst.Flags & MirInstFlags.GctxSlot()) == 0 && inst.FieldIdx > 0) {
+                    int tested = inst.SrcA;
+                    if (tested >= 0 && tested < nLocals) {
+                        int cLoc = canon[tested];
+                        if (singleDef[cLoc] &&
+                            (fn.Locals[cLoc].IsParam || defBlock[cLoc] == b || this.BlockDominates(defBlock[cLoc], b))) {
+                            int target = !invert ? blk.Term.TargetA : blk.Term.TargetB;
+                            if (target > 0 && target < nBlocks && target != b && predEdgeCount[target] == 1) {
+                                if (this.IsNullGuardRecvType(fn.Locals[cLoc].TypeId)) {
+                                    blockNonNull[target] = cLoc;
+                                }
+                                blockIsInstLoc[target] = cLoc;
+                                blockIsInstType[target] = inst.FieldIdx;
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        this.curBlockNonNullLoc = blockNonNull;
+        this.curBlockIsInstLoc = blockIsInstLoc;
+        this.curBlockIsInstType = blockIsInstType;
+
+        if (allowFold) {
+            bool anyNewFold = false;
+            for (int i = 0; i < postCount; i = i + 1) {
+                int b = rpo[i];
+                if (foldedBranch != null && foldedBranch[b] >= 0) { continue; }
+                int tested = -1;
+                bool nonNullOnTrue = false;
+                if (!MirCodegen.TryFindNullCmpBranch(fn, b, nLocals, isConstNull, out tested, out nonNullOnTrue)) { continue; }
+                if (this.mapper.IsPointerLikeType(fn.Locals[tested].TypeId) && this.IsDomProvenNonNull(b, tested)) {
+                    int tgt = nonNullOnTrue ? fn.Blocks[b].Term.TargetA : fn.Blocks[b].Term.TargetB;
+                    if (tgt >= 0 && tgt < nBlocks) {
+                        if (foldedBranch == null) {
+                            foldedBranch = new int[nBlocks];
+                            for (int j = 0; j < nBlocks; j = j + 1) { foldedBranch[j] = -1; }
+                        }
+                        foldedBranch[b] = tgt;
+                        anyNewFold = true;
+                    }
+                }
+            }
+            if (anyNewFold) {
+                MirCodegen.BuildRpoAndIdom(fn, nBlocks, foldedBranch, out rpo, out rpoPos, out idom, out predEdgeCount);
+                postCount = rpo.Length;
+                this.curIdom = idom;
+                this.curRpo = rpo;
+                this.curRpoPos = rpoPos;
+                this.curFoldedBranchTarget = foldedBranch;
+            }
+        }
+
+        if (this.curNonNull != null) {
+            bool anyAsPromoted = false;
+            for (int i = 0; i < postCount; i = i + 1) {
+                int b = rpo[i];
+                MirBlock blk = fn.Blocks[b];
+                for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                    MirInst inst = blk.Insts[k];
+                    int d = inst.DstLocal;
+                    if (d >= 0 && d < nLocals && !this.curNonNull[d] && singleDef[d] &&
+                        inst.Op == MirOp.AsInst && (inst.Flags & MirInstFlags.GctxSlot()) == 0 &&
+                        inst.SrcA >= 0 && this.IsNullGuardRecvType(inst.TypeId) &&
+                        this.IsDomProvenIsInst(b, inst.SrcA, inst.TypeId)) {
+                        this.curNonNull[d] = true;
+                        anyAsPromoted = true;
+                    }
+                }
+            }
+            if (anyAsPromoted) {
+                for (int l = 0; l < nLocals; l = l + 1) {
+                    if (!this.curNonNull[l] && singleDef[l] && this.curNonNull[canon[l]]) {
+                        this.curNonNull[l] = true;
+                    }
+                }
+            }
+        }
+
+        this.InitDomGuardAndFieldCaches(nBlocks, hasAnyInstGetField && this.allowWholeProgramFieldFacts);
+    }
+
+    private static bool TryFindNullCmpBranch(
+        MirFunc fn, int b, int nLocals, bool[] isConstNull,
+        out int outTested, out bool outNonNullOnTrue
+    ) {
+        outTested = -1;
+        outNonNullOnTrue = false;
+        MirBlock blk = fn.Blocks[b];
+        if (blk.Term.Kind != MirTermKind.Branch) { return false; }
+        int cond = blk.Term.CondLocal;
+        if (cond < 0 || cond >= nLocals) { return false; }
+        bool invert = false;
+        for (int k = blk.Insts.Count - 1; k >= 0; k = k - 1) {
+            MirInst inst = blk.Insts[k];
+            if (inst.DstLocal != cond) { continue; }
+            if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) && inst.SrcA >= 0 && inst.SrcA < nLocals) {
+                cond = inst.SrcA;
+                continue;
+            }
+            if (inst.Op == MirOp.Unary && inst.TokenOp == TokenKind.Bang && inst.SrcA >= 0 && inst.SrcA < nLocals) {
+                cond = inst.SrcA;
+                invert = !invert;
+                continue;
+            }
+            if ((inst.Op == MirOp.Binary || inst.Op == MirOp.Cmp) &&
+                (inst.TokenOp == TokenKind.EqEq || inst.TokenOp == TokenKind.BangEq) &&
+                (inst.Flags & MirInstFlags.StrValueEq()) == 0) {
+                int lhs = inst.SrcA;
+                int rhs = inst.SrcB;
+                if (lhs >= 0 && lhs < nLocals && rhs >= 0 && rhs < nLocals) {
+                    if (isConstNull[lhs] && !isConstNull[rhs]) {
+                        outTested = rhs;
+                        outNonNullOnTrue = (inst.TokenOp == TokenKind.BangEq) ? !invert : invert;
+                        return true;
+                    }
+                    if (isConstNull[rhs] && !isConstNull[lhs]) {
+                        outTested = lhs;
+                        outNonNullOnTrue = (inst.TokenOp == TokenKind.BangEq) ? !invert : invert;
+                        return true;
+                    }
+                }
+            }
+            break;
+        }
+        return false;
+    }
+
+    private static void BuildRpoAndIdom(
+        MirFunc fn, int nBlocks, int[] foldedBranch,
+        out int[] outRpo, out int[] outRpoPos, out int[] outIdom, out int[] outPredEdgeCount
+    ) {
         int[] succHead = new int[nBlocks];
         for (int b = 0; b < nBlocks; b = b + 1) { succHead[b] = -1; }
         List<int> succTo = new List<int>();
@@ -3163,6 +3392,13 @@ public partial class MirCodegen {
                     MirCodegen.AddCfgEdge(b, t.TargetA, nBlocks, succHead, succTo, succNext);
                     break;
                 case MirTermKind.Branch:
+                    if (foldedBranch != null && foldedBranch[b] >= 0) {
+                        MirCodegen.AddCfgEdge(b, foldedBranch[b], nBlocks, succHead, succTo, succNext);
+                    } else {
+                        MirCodegen.AddCfgEdge(b, t.TargetB, nBlocks, succHead, succTo, succNext);
+                        MirCodegen.AddCfgEdge(b, t.TargetA, nBlocks, succHead, succTo, succNext);
+                    }
+                    break;
                 case MirTermKind.Invoke:
                 case MirTermKind.TryEnter:
                     MirCodegen.AddCfgEdge(b, t.TargetB, nBlocks, succHead, succTo, succNext);
@@ -3263,113 +3499,10 @@ public partial class MirCodegen {
             }
         }
         idom[0] = -1;
-
-        this.curIdom = idom;
-        this.curRpo = rpo;
-        this.curRpoPos = rpoPos;
-        if (!hasNullOrIsInst) { return; }
-        this.curSingleDef = singleDef;
-        this.curDefBlock = defBlock;
-        this.curCanonLocal = canon;
-        this.curConstNull = isConstNull;
-
-        // Detect `if (x != null)` / `if (x == null) return;` and `if (x is T)` / `switch` pattern blocks.
-        int[] blockNonNull = new int[nBlocks];
-        int[] blockIsInstLoc = new int[nBlocks];
-        int[] blockIsInstType = new int[nBlocks];
-        for (int b = 0; b < nBlocks; b = b + 1) {
-            blockNonNull[b] = -1;
-            blockIsInstLoc[b] = -1;
-        }
-        for (int i = 0; i < postCount; i = i + 1) {
-            int b = rpo[i];
-            MirBlock blk = fn.Blocks[b];
-            if (blk.Term.Kind != MirTermKind.Branch) { continue; }
-            int cond = blk.Term.CondLocal;
-            if (cond < 0 || cond >= nLocals) { continue; }
-            bool invert = false;
-            for (int k = blk.Insts.Count - 1; k >= 0; k = k - 1) {
-                MirInst inst = blk.Insts[k];
-                if (inst.DstLocal != cond) { continue; }
-                if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) && inst.SrcA >= 0 && inst.SrcA < nLocals) {
-                    cond = inst.SrcA;
-                    continue;
-                }
-                if (inst.Op == MirOp.Unary && inst.TokenOp == TokenKind.Bang && inst.SrcA >= 0 && inst.SrcA < nLocals) {
-                    cond = inst.SrcA;
-                    invert = !invert;
-                    continue;
-                }
-                if (inst.Op == MirOp.Binary && (inst.TokenOp == TokenKind.EqEq || inst.TokenOp == TokenKind.BangEq)) {
-                    int lhs = inst.SrcA;
-                    int rhs = inst.SrcB;
-                    int tested = -1;
-                    if (lhs >= 0 && lhs < nLocals && rhs >= 0 && rhs < nLocals) {
-                        if (isConstNull[lhs] && !isConstNull[rhs]) { tested = rhs; }
-                        else if (isConstNull[rhs] && !isConstNull[lhs]) { tested = lhs; }
-                    }
-                    if (tested >= 0) {
-                        int cLoc = canon[tested];
-                        if (singleDef[cLoc] && this.IsNullGuardRecvType(fn.Locals[cLoc].TypeId) &&
-                            (fn.Locals[cLoc].IsParam || defBlock[cLoc] == b || this.BlockDominates(defBlock[cLoc], b))) {
-                            bool nonNullOnTrue = (inst.TokenOp == TokenKind.BangEq) ? !invert : invert;
-                            int target = nonNullOnTrue ? blk.Term.TargetA : blk.Term.TargetB;
-                            if (target > 0 && target < nBlocks && target != b && predEdgeCount[target] == 1) {
-                                blockNonNull[target] = cLoc;
-                            }
-                        }
-                    }
-                } else if (inst.Op == MirOp.IsInst && (inst.Flags & MirInstFlags.GctxSlot()) == 0 && inst.FieldIdx > 0) {
-                    int tested = inst.SrcA;
-                    if (tested >= 0 && tested < nLocals) {
-                        int cLoc = canon[tested];
-                        if (singleDef[cLoc] &&
-                            (fn.Locals[cLoc].IsParam || defBlock[cLoc] == b || this.BlockDominates(defBlock[cLoc], b))) {
-                            int target = !invert ? blk.Term.TargetA : blk.Term.TargetB;
-                            if (target > 0 && target < nBlocks && target != b && predEdgeCount[target] == 1) {
-                                if (this.IsNullGuardRecvType(fn.Locals[cLoc].TypeId)) {
-                                    blockNonNull[target] = cLoc;
-                                }
-                                blockIsInstLoc[target] = cLoc;
-                                blockIsInstType[target] = inst.FieldIdx;
-                            }
-                        }
-                    }
-                }
-                break;
-            }
-        }
-        this.curBlockNonNullLoc = blockNonNull;
-        this.curBlockIsInstLoc = blockIsInstLoc;
-        this.curBlockIsInstType = blockIsInstType;
-
-        if (this.curNonNull != null) {
-            bool anyAsPromoted = false;
-            for (int i = 0; i < postCount; i = i + 1) {
-                int b = rpo[i];
-                MirBlock blk = fn.Blocks[b];
-                for (int k = 0; k < blk.Insts.Count; k = k + 1) {
-                    MirInst inst = blk.Insts[k];
-                    int d = inst.DstLocal;
-                    if (d >= 0 && d < nLocals && !this.curNonNull[d] && singleDef[d] &&
-                        inst.Op == MirOp.AsInst && (inst.Flags & MirInstFlags.GctxSlot()) == 0 &&
-                        inst.SrcA >= 0 && this.IsNullGuardRecvType(inst.TypeId) &&
-                        this.IsDomProvenIsInst(b, inst.SrcA, inst.TypeId)) {
-                        this.curNonNull[d] = true;
-                        anyAsPromoted = true;
-                    }
-                }
-            }
-            if (anyAsPromoted) {
-                for (int l = 0; l < nLocals; l = l + 1) {
-                    if (!this.curNonNull[l] && singleDef[l] && this.curNonNull[canon[l]]) {
-                        this.curNonNull[l] = true;
-                    }
-                }
-            }
-        }
-
-        this.InitDomGuardAndFieldCaches(nBlocks, hasAnyInstGetField && this.allowWholeProgramFieldFacts);
+        outRpo = rpo;
+        outRpoPos = rpoPos;
+        outIdom = idom;
+        outPredEdgeCount = predEdgeCount;
     }
 
     private static void AddCfgEdge(int from, int to, int nBlocks, int[] head, List<int> toList, List<int> nextList) {

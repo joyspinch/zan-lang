@@ -1287,6 +1287,7 @@ public partial class MirCodegen {
         int localCount = fn.Locals.Count;
         this.EnsureLoweringLocalBuffers(localCount);
         this.ComputeDirectSsaLocals(fn, emitDi);
+        bool[] usedLocals = this.ComputeUsedLocals(fn, emitDi, entryUnwindSlots);
         bool[] skipEntryZero = this.ComputeSkipEntryZeroLocals(fn, emitDi, entryUnwindSlots);
         this.curFuncHasDynStackArr = false;
         bool[] stackObjHasDtor = this.cgStackObjHasDtor;
@@ -1297,6 +1298,11 @@ public partial class MirCodegen {
             MirLocal loc = fn.Locals[i];
             nint llTy = this.mapper.MapType(loc.TypeId);
             if (llTy == this.ctx.VoidType()) {
+                this.curLocalPtrs[i] = 0;
+                this.curLocalDirectSsa[i] = false;
+                continue;
+            }
+            if (!emitDi && !loc.IsParam && loc.AsyncFrameOffset < 0 && usedLocals != null && !usedLocals[i]) {
                 this.curLocalPtrs[i] = 0;
                 this.curLocalDirectSsa[i] = false;
                 continue;
@@ -1367,6 +1373,7 @@ public partial class MirCodegen {
         }
 
         for (int i = 0; i < localCount; i = i + 1) {
+            if (usedLocals != null && !usedLocals[i]) { continue; }
             MirLocal loc = fn.Locals[i];
             if (loc.StackPromoted && !this.mapper.IsStructValueType(loc.TypeId)) {
                 SemaType objTi = this.mir.Types.GetType(loc.TypeId);
@@ -1493,7 +1500,7 @@ public partial class MirCodegen {
                 if (predBlk < 0 || predBlk >= fn.Blocks.Count) { continue; }
                 nint predLlBb = this.curBlockExitBlocks[predBlk];
                 if (predLlBb == 0) { continue; }
-                int edgeCount = this.CountMirTermEdges(fn, fn.Blocks[predBlk].Term, phiBlk);
+                int edgeCount = this.CountMirTermEdges(fn, predBlk, fn.Blocks[predBlk].Term, phiBlk);
                 if (edgeCount <= 0) { continue; }
                 nint predTerm = this.mod.GetBasicBlockTerminator(predLlBb);
                 if (predTerm == 0) { continue; }
@@ -1752,6 +1759,76 @@ public partial class MirCodegen {
     /// whole-slot write strictly dominates every use (including address-takes, partial writes,
     /// terminators, and phi incoming edges), so entry-block ZeroLocalSlot (llvm.memset or
     /// store zeroinitializer) can be skipped safely.
+    private bool[] ComputeUsedLocals(MirFunc fn, bool emitDi, List<int>[] entryUnwindSlots) {
+        int n = fn.Locals.Count;
+        if (emitDi || n == 0) { return null; }
+        bool[] used = new bool[n];
+        int bc = fn.Blocks.Count;
+        bool useRpo = this.curRpo != null && this.curRpo.Length > 0 && this.curRpoPos != null;
+        int lowerCount = useRpo ? this.curRpo.Length : bc;
+        for (int bi = 0; bi < lowerCount; bi = bi + 1) {
+            int b = useRpo ? this.curRpo[bi] : bi;
+            MirBlock blk = fn.Blocks[b];
+            List<MirInst> insts = blk.Insts;
+            int ic = insts.Count;
+            for (int k = 0; k < ic; k = k + 1) {
+                MirInst inst = insts[k];
+                if (inst.Op == MirOp.Nop) { continue; }
+                if (inst.DstLocal >= 0 && inst.DstLocal < n) { used[inst.DstLocal] = true; }
+                if (inst.SrcA >= 0 && inst.SrcA < n) { used[inst.SrcA] = true; }
+                if (inst.SrcB >= 0 && inst.SrcB < n) { used[inst.SrcB] = true; }
+                if (inst.SrcC >= 0 && inst.SrcC < n) { used[inst.SrcC] = true; }
+                if (inst.ArgLen > 0) {
+                    if (inst.Op == MirOp.Phi) {
+                        for (int a = 0; a + 1 < inst.ArgLen; a = a + 2) {
+                            int predBlk = fn.ArgPool[inst.ArgStart + a];
+                            int inLoc = fn.ArgPool[inst.ArgStart + a + 1];
+                            if (useRpo && predBlk >= 0 && predBlk < bc && this.curRpoPos[predBlk] < 0) { continue; }
+                            if (inLoc >= 0 && inLoc < n) { used[inLoc] = true; }
+                        }
+                    } else {
+                        for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                            int al = fn.ArgPool[inst.ArgStart + a];
+                            if (al >= 0 && al < n) { used[al] = true; }
+                        }
+                    }
+                }
+                if (inst.EhCleanup > 0 && fn.EhCleanups != null && inst.EhCleanup <= fn.EhCleanups.Count) {
+                    int[] ehItems = fn.EhCleanups[inst.EhCleanup - 1];
+                    if (ehItems != null) {
+                        for (int ei = 0; ei < ehItems.Length; ei = ei + 1) {
+                            int it = ehItems[ei];
+                            int locId = it >= 0 ? it : -(it + 1);
+                            if (locId >= 0 && locId < n) { used[locId] = true; }
+                        }
+                    }
+                }
+            }
+            if (blk.Term.CondLocal >= 0 && blk.Term.CondLocal < n) { used[blk.Term.CondLocal] = true; }
+            if (blk.Term.RetLocal >= 0 && blk.Term.RetLocal < n) { used[blk.Term.RetLocal] = true; }
+            if (blk.Term.Kind == MirTermKind.Invoke) {
+                for (int a = 0; a < blk.Term.ArgLen; a = a + 1) {
+                    int al = fn.ArgPool[blk.Term.ArgStart + a];
+                    if (al >= 0 && al < n) { used[al] = true; }
+                }
+            }
+            if (entryUnwindSlots != null && b < entryUnwindSlots.Length && entryUnwindSlots[b] != null) {
+                List<int> slots = entryUnwindSlots[b];
+                for (int si = 0; si < slots.Count; si = si + 1) {
+                    int sl = slots[si];
+                    if (sl >= 0 && sl < n) { used[sl] = true; }
+                }
+            }
+        }
+        for (int i = 0; i < n; i = i + 1) {
+            if (used[i]) {
+                int df = fn.Locals[i].DropFlag;
+                if (df >= 0 && df < n) { used[df] = true; }
+            }
+        }
+        return used;
+    }
+
     private bool[] ComputeSkipEntryZeroLocals(MirFunc fn, bool emitDi, List<int>[] entryUnwindSlots) {
         int n = fn.Locals.Count;
         int bc = fn.Blocks.Count;
