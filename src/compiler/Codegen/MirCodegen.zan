@@ -1285,7 +1285,7 @@ public partial class MirCodegen {
         int localCount = fn.Locals.Count;
         this.EnsureLoweringLocalBuffers(localCount);
         this.ComputeDirectSsaLocals(fn, emitDi);
-        bool[] skipEntryZero = this.ComputeSkipEntryZeroLocals(fn, emitDi);
+        bool[] skipEntryZero = this.ComputeSkipEntryZeroLocals(fn, emitDi, entryUnwindSlots);
         this.curFuncHasDynStackArr = false;
         bool[] stackObjHasDtor = this.cgStackObjHasDtor;
         int[] stackObjBytes = this.cgStackObjBytes;
@@ -1677,62 +1677,164 @@ public partial class MirCodegen {
         }
     }
 
-    /// Identifies non-param, non-ARC large-aggregate locals that are definitely overwritten
-    /// as a whole value in block 0 before any read, address-take, partial write, or try-entry,
-    /// so entry-block ZeroLocalSlot (llvm.memset) can be skipped safely.
-    private bool[] ComputeSkipEntryZeroLocals(MirFunc fn, bool emitDi) {
+    private bool IsWholeSlotWriteOp(MirOp op) {
+        switch (op) {
+            case MirOp.ConstInt:
+            case MirOp.ConstFloat:
+            case MirOp.ConstBool:
+            case MirOp.ConstString:
+            case MirOp.ConstNull:
+            case MirOp.Copy:
+            case MirOp.Move:
+            case MirOp.Load:
+            case MirOp.Unary:
+            case MirOp.Binary:
+            case MirOp.Cmp:
+            case MirOp.Cast:
+            case MirOp.SizeOf:
+            case MirOp.GetElem:
+            case MirOp.GetField:
+            case MirOp.Call:
+            case MirOp.CallVirtual:
+            case MirOp.CallIndirect:
+            case MirOp.AddrOfLocal:
+            case MirOp.FieldAddr:
+            case MirOp.IndexAddr:
+            case MirOp.IsInst:
+            case MirOp.AsInst:
+            case MirOp.TypeOf:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /// Identifies non-param, non-ARC, non-dtor stack-allocated locals whose earliest RPO
+    /// whole-slot write strictly dominates every use (including address-takes, partial writes,
+    /// terminators, and phi incoming edges), so entry-block ZeroLocalSlot (llvm.memset or
+    /// store zeroinitializer) can be skipped safely.
+    private bool[] ComputeSkipEntryZeroLocals(MirFunc fn, bool emitDi, List<int>[] entryUnwindSlots) {
         int n = fn.Locals.Count;
-        if (emitDi || n == 0 || fn.Blocks.Count == 0) { return null; }
-        bool anyLarge = false;
+        int bc = fn.Blocks.Count;
+        if (emitDi || n == 0 || bc == 0) { return null; }
+        bool anyCand = false;
         bool[] cand = new bool[n];
+        int[] defBlk = new int[n];
+        int[] defIdx = new int[n];
+        bool[] defInTry = new bool[n];
+        nint voidTy = this.ctx.VoidType();
         for (int i = 0; i < n; i = i + 1) {
+            defBlk[i] = -1;
+            defIdx[i] = -1;
             MirLocal loc = fn.Locals[i];
             if (loc.IsParam || loc.NeedsArc || loc.StackPromoted || loc.DropFlag >= 0 || loc.AsyncFrameOffset >= 0 ||
                 this.curLocalDirectSsa[i] || loc.TypeId <= 0) {
                 continue;
             }
-            if (this.LargeAggregateBytes(loc.TypeId) <= 0L) { continue; }
+            if (this.mapper.MapType(loc.TypeId) == voidTy) { continue; }
+            if (this.mir.Types.GetType(loc.TypeId).Kind == TypeKind.InlineArray) { continue; }
             if (this.mapper.StructNeedsArc(loc.TypeId) || this.FieldTypeNeedsArcOrDtor(loc.TypeId)) { continue; }
             cand[i] = true;
-            anyLarge = true;
+            anyCand = true;
         }
-        if (!anyLarge) { return null; }
-        bool[] dirty = new bool[n];
-        bool[] skip = new bool[n];
-        MirBlock blk0 = fn.Blocks[0];
-        List<MirInst> insts = blk0.Insts;
-        int ic = insts.Count;
-        for (int k = 0; k < ic; k = k + 1) {
-            MirInst inst = insts[k];
-            if (inst.SrcA >= 0 && inst.SrcA < n) { dirty[inst.SrcA] = true; }
-            if (inst.SrcB >= 0 && inst.SrcB < n) { dirty[inst.SrcB] = true; }
-            if (inst.SrcC >= 0 && inst.SrcC < n) { dirty[inst.SrcC] = true; }
-            for (int a = 0; a < inst.ArgLen; a = a + 1) {
-                int argL = fn.ArgPool[inst.ArgStart + a];
-                if (argL >= 0 && argL < n) { dirty[argL] = true; }
-            }
-            int d = inst.DstLocal;
-            if (d >= 0 && d < n && cand[d] && !dirty[d]) {
-                switch (inst.Op) {
-                    case MirOp.Copy:
-                    case MirOp.Move:
-                    case MirOp.Load:
-                    case MirOp.ConstNull:
-                    case MirOp.Call:
-                    case MirOp.CallVirtual:
-                    case MirOp.CallIndirect:
-                    case MirOp.GetElem:
-                    case MirOp.GetField:
-                        skip[d] = true;
-                        dirty[d] = true;
-                        break;
-                    default:
-                        dirty[d] = true;
-                        break;
+        if (!anyCand) { return null; }
+
+        // Pass 1: record the earliest (in RPO order) whole-slot write for each candidate.
+        bool useRpo = this.curRpo != null && this.curRpo.Length > 0 && this.curRpoPos != null;
+        int lowerCount = useRpo ? this.curRpo.Length : bc;
+        for (int bi = 0; bi < lowerCount; bi = bi + 1) {
+            int b = useRpo ? this.curRpo[bi] : bi;
+            MirBlock blk = fn.Blocks[b];
+            List<MirInst> insts = blk.Insts;
+            int ic = insts.Count;
+            bool inTry = fn.EhFrameCount > 0 && entryUnwindSlots != null && b < entryUnwindSlots.Length &&
+                entryUnwindSlots[b] != null && entryUnwindSlots[b].Count > 0;
+            for (int k = 0; k < ic; k = k + 1) {
+                MirInst inst = insts[k];
+                int d = inst.DstLocal;
+                if (d >= 0 && d < n && cand[d] && defBlk[d] < 0) {
+                    if (this.IsWholeSlotWriteOp(inst.Op)) {
+                        defBlk[d] = b;
+                        defIdx[d] = k;
+                        defInTry[d] = inTry;
+                    } else {
+                        cand[d] = false;
+                    }
                 }
             }
         }
-        return skip;
+
+        bool anyWithDef = false;
+        for (int i = 0; i < n; i = i + 1) {
+            if (cand[i] && defBlk[i] < 0) {
+                cand[i] = false;
+            } else if (cand[i]) {
+                anyWithDef = true;
+            }
+        }
+        if (!anyWithDef) { return null; }
+
+        // Pass 2: verify every use of each candidate is strictly dominated by (defBlk[u], defIdx[u]).
+        for (int bi = 0; bi < lowerCount; bi = bi + 1) {
+            int b = useRpo ? this.curRpo[bi] : bi;
+            MirBlock blk = fn.Blocks[b];
+            List<MirInst> insts = blk.Insts;
+            int ic = insts.Count;
+            for (int k = 0; k < ic; k = k + 1) {
+                MirInst inst = insts[k];
+                if (inst.Op == MirOp.Phi) {
+                    for (int a = 0; a + 1 < inst.ArgLen; a = a + 2) {
+                        int predBlk = fn.ArgPool[inst.ArgStart + a];
+                        int inLoc = fn.ArgPool[inst.ArgStart + a + 1];
+                        if (inLoc >= 0 && inLoc < n && cand[inLoc]) {
+                            if (defInTry[inLoc] || !this.DirectSsaDefDominatesTerm(defBlk[inLoc], predBlk)) {
+                                cand[inLoc] = false;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if (inst.SrcA >= 0 && inst.SrcA < n && cand[inst.SrcA]) {
+                    int u = inst.SrcA;
+                    if ((defInTry[u] && defBlk[u] != b) || !this.DirectSsaDefDominatesUse(defBlk[u], defIdx[u], b, k)) {
+                        cand[u] = false;
+                    }
+                }
+                if (inst.SrcB >= 0 && inst.SrcB < n && cand[inst.SrcB]) {
+                    int u = inst.SrcB;
+                    if ((defInTry[u] && defBlk[u] != b) || !this.DirectSsaDefDominatesUse(defBlk[u], defIdx[u], b, k)) {
+                        cand[u] = false;
+                    }
+                }
+                if (inst.SrcC >= 0 && inst.SrcC < n && cand[inst.SrcC]) {
+                    int u = inst.SrcC;
+                    if ((defInTry[u] && defBlk[u] != b) || !this.DirectSsaDefDominatesUse(defBlk[u], defIdx[u], b, k)) {
+                        cand[u] = false;
+                    }
+                }
+                for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                    int argL = fn.ArgPool[inst.ArgStart + a];
+                    if (argL >= 0 && argL < n && cand[argL]) {
+                        if ((defInTry[argL] && defBlk[argL] != b) || !this.DirectSsaDefDominatesUse(defBlk[argL], defIdx[argL], b, k)) {
+                            cand[argL] = false;
+                        }
+                    }
+                }
+            }
+            int tCond = blk.Term.CondLocal;
+            if (tCond >= 0 && tCond < n && cand[tCond]) {
+                if ((defInTry[tCond] && defBlk[tCond] != b) || !this.DirectSsaDefDominatesTerm(defBlk[tCond], b)) {
+                    cand[tCond] = false;
+                }
+            }
+            int tRet = blk.Term.RetLocal;
+            if (tRet >= 0 && tRet < n && cand[tRet]) {
+                if ((defInTry[tRet] && defBlk[tRet] != b) || !this.DirectSsaDefDominatesTerm(defBlk[tRet], b)) {
+                    cand[tRet] = false;
+                }
+            }
+        }
+        return cand;
     }
 
     private bool DirectSsaDefDominatesUse(int defBlk, int defIdx, int useBlk, int useIdx) {
