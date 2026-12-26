@@ -1817,7 +1817,7 @@ public class ArcNeutralCallPass {
                     if (x < 0 || x >= nLocals || !fn.Locals[x].NeedsArc || fn.Locals[x].IsRef) { continue; }
                     if (!haveAnalysis) {
                         ArcNeutralCallPass.ComputePureAliasesAndRefs(fn, work);
-                        ArcNeutralCallPass.ComputePinOwners(fn, work);
+                        ArcNeutralCallPass.ComputePinOwners(fn, funcIdx, work);
                         haveAnalysis = true;
                     }
                     if (work.IsPinOwner[x]) { continue; }
@@ -2032,7 +2032,7 @@ public class ArcNeutralCallPass {
                 }
                 case MirOp.SetField:
                     if (pinned && pinFieldSym > 0) {
-                        if ((inst.Flags & MirInstFlags.RawByteOffset()) != 0 ||
+                        if (((inst.Flags & MirInstFlags.RawByteOffset()) != 0 && !ArcNeutralCallPass.IsNamedInstanceFieldSym(mod, inst.SymId)) ||
                             ((inst.Flags & MirInstFlags.StaticField()) == 0 && inst.SymId == pinFieldSym)) {
                             return -1;
                         }
@@ -2235,7 +2235,7 @@ public class ArcNeutralCallPass {
                 if (step == 1) { rel = k; }
             }
             if (rel >= 0) {
-                if (relBlks.Count >= 8) { return false; }
+                if (relBlks.Count >= 32) { return false; }
                 frontierIdx[cur] = rel;
                 relBlks.Add(cur);
                 relIdxs.Add(rel);
@@ -2633,8 +2633,14 @@ public class ArcNeutralCallPass {
         return defs == 1 && uses == 1;
     }
 
+    private static bool IsNamedInstanceFieldSym(MirModule mod, int symId) {
+        if (symId <= 0 || mod == null || mod.Symbols == null) { return false; }
+        Symbol sym = mod.Symbols.GetSymbol(symId);
+        return sym.IsValid() && !sym.IsStatic() && (sym.Kind == SymbolKind.Field || sym.Kind == SymbolKind.Property);
+    }
+
     // Whole-program closed-world analysis of class instance fields that are only written
-    // inside non-escaping constructors (never mutated post-construction, never FieldAddr-taken).
+    // inside non-escaping constructors (or in bb0 before `this` escapes) and never FieldAddr-taken.
     private static void ComputeImmutableFields(MirModule mod, ArcNeutralWork work) {
         if (mod == null || mod.EntryFuncId < 0 || mod.KeepUserDeclarations ||
             mod.UsesReflectCreateInstance || mod.UsesReflectCreateInstanceDynamic ||
@@ -2650,6 +2656,7 @@ public class ArcNeutralCallPass {
             if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
             bool isCtor = fn.SymId > 0 && mod.Symbols.GetSymbol(fn.SymId).Kind == SymbolKind.Ctor;
             bool ctorEscapes = isCtor && ArcNeutralCallPass.CtorMayEscapeThis(fn);
+            int ctorPreEscape = (isCtor && ctorEscapes) ? ArcNeutralCallPass.CtorPreEscapeLimit(fn) : -1;
             for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
                 List<MirInst> insts = fn.Blocks[b].Insts;
                 for (int i = 0; i < insts.Count; i = i + 1) {
@@ -2674,7 +2681,7 @@ public class ArcNeutralCallPass {
                         } else if (inst.SymId > 0 && inst.SymId < symCap) {
                             if ((inst.Flags & MirInstFlags.StaticField()) != 0) {
                                 mutated[inst.SymId] = true;
-                            } else if (!(isCtor && !ctorEscapes && inst.SrcA == 0)) {
+                            } else if (!(isCtor && inst.SrcA == 0 && (!ctorEscapes || (b == 0 && i < ctorPreEscape)))) {
                                 mutated[inst.SymId] = true;
                             }
                         }
@@ -2749,12 +2756,17 @@ public class ArcNeutralCallPass {
             int baseOff = f * words;
             bool any = false;
             for (int b = 0; b < fn.Blocks.Count && !any; b = b + 1) {
+                if (fn.Blocks[b].Term.Kind == MirTermKind.Invoke) {
+                    any = true;
+                    break;
+                }
                 List<MirInst> insts = fn.Blocks[b].Insts;
                 for (int i = 0; i < insts.Count; i = i + 1) {
                     MirInst inst = insts[i];
                     MirOp op = inst.Op;
                     if (op == MirOp.SetField) {
-                        if ((inst.Flags & MirInstFlags.RawByteOffset()) != 0) {
+                        if ((inst.Flags & MirInstFlags.RawByteOffset()) != 0 &&
+                            !ArcNeutralCallPass.IsNamedInstanceFieldSym(mod, inst.SymId)) {
                             any = true;
                             break;
                         }
@@ -2763,6 +2775,10 @@ public class ArcNeutralCallPass {
                             if (bit >= 0) {
                                 bits[baseOff + (bit >> 6)] = bits[baseOff + (bit >> 6)] | ((ulong)1 << (bit & 63));
                             }
+                        }
+                    } else if (op == MirOp.SetElem || op == MirOp.Store) {
+                        if (!ArcNeutralCallPass.IsScalarOrStringType(work, inst.TypeId)) {
+                            hasObjRelease[f] = true;
                         }
                     } else if (op == MirOp.FieldAddr) {
                         int bit = work.GetMutFieldBit(inst.SymId);
@@ -3060,9 +3076,75 @@ public class ArcNeutralCallPass {
         return false;
     }
 
-    // Identifies locals loaded from an immutable-after-ctor class field whose base object
-    // is pinned alive (either an immortal param/chain = -2, or a local owner >= 0).
-    private static void ComputePinOwners(MirFunc fn, ArcNeutralWork work) {
+    // Returns the first instruction index in bb0 where `this` (local 0) or any alias may escape,
+    // or -1 if bb0 has any incoming CFG edge. Writes to `this.<field>` in bb0 before this index
+    // execute at most once on a fresh unescaped object.
+    private static int CtorPreEscapeLimit(MirFunc fn) {
+        int nLocs = fn.Locals.Count;
+        if (nLocs == 0 || fn.Blocks.Count == 0) { return -1; }
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirTerm t = fn.Blocks[b].Term;
+            if ((t.Kind == MirTermKind.Goto || t.Kind == MirTermKind.Branch || t.Kind == MirTermKind.Switch || t.Kind == MirTermKind.Invoke) && t.TargetA == 0) {
+                return -1;
+            }
+            if ((t.Kind == MirTermKind.Branch || t.Kind == MirTermKind.Invoke) && t.TargetB == 0) { return -1; }
+            if (t.Kind == MirTermKind.Switch) {
+                for (int c = 0; c < t.CaseLen; c = c + 1) {
+                    if (fn.SwitchCases[t.CaseStart + c].TargetBlock == 0) { return -1; }
+                }
+            }
+        }
+        bool[] isThis = new bool[nLocs];
+        isThis[0] = true;
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                List<MirInst> insts = fn.Blocks[b].Insts;
+                for (int i = 0; i < insts.Count; i = i + 1) {
+                    MirInst inst = insts[i];
+                    int d = inst.DstLocal;
+                    if (d >= 0 && d < nLocs && !isThis[d]) {
+                        if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move || inst.Op == MirOp.Cast || inst.Op == MirOp.AsInst) &&
+                            inst.SrcA >= 0 && inst.SrcA < nLocs && isThis[inst.SrcA]) {
+                            isThis[d] = true;
+                            changed = true;
+                        } else if (inst.Op == MirOp.Phi) {
+                            for (int a = 1; a < inst.ArgLen; a = a + 2) {
+                                int al = fn.ArgPool[inst.ArgStart + a];
+                                if (al >= 0 && al < nLocs && isThis[al]) { isThis[d] = true; changed = true; break; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        List<MirInst> bb0 = fn.Blocks[0].Insts;
+        for (int i = 0; i < bb0.Count; i = i + 1) {
+            MirInst inst = bb0[i];
+            MirOp op = inst.Op;
+            if (op == MirOp.Call || op == MirOp.CallVirtual || op == MirOp.CallIndirect || op == MirOp.MakeClosure) {
+                for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                    int al = fn.ArgPool[inst.ArgStart + a];
+                    if (al >= 0 && al < nLocs && isThis[al]) { return i; }
+                }
+            }
+            if (op == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < nLocs && isThis[inst.SrcA]) {
+                return i;
+            }
+            if ((op == MirOp.SetField || op == MirOp.Store) && inst.SrcB >= 0 && inst.SrcB < nLocs && isThis[inst.SrcB]) {
+                return i;
+            }
+            if (op == MirOp.SetElem && inst.SrcC >= 0 && inst.SrcC < nLocs && isThis[inst.SrcC]) {
+                return i;
+            }
+        }
+        return bb0.Count;
+    }
+
+    // Identifies locals loaded from an immutable-after-ctor (or locally-unwritten tracked mutable)
+    // class field whose base object is pinned alive (immortal = -2, or local owner >= 0).
+    private static void ComputePinOwners(MirFunc fn, int funcIdx, ArcNeutralWork work) {
         int nLocals = fn.Locals.Count;
         work.EnsureLocals(nLocals);
         int[] pinOwner = work.PinOwner;
@@ -3167,11 +3249,14 @@ public class ArcNeutralCallPass {
                 if (defOp[l] == MirOp.Copy || defOp[l] == MirOp.Move) {
                     immortal[l] = true;
                     changed = true;
-                } else if (defOp[l] == MirOp.GetField && (defFlags[l] & badFieldFlags) == 0 &&
-                           work.IsImmutableField(defSym[l]) &&
-                           (fnWritten == null || !fnWritten.Contains(defSym[l]))) {
-                    immortal[l] = true;
-                    changed = true;
+                } else if (defOp[l] == MirOp.GetField && (defFlags[l] & badFieldFlags) == 0) {
+                    int mutBit = work.GetMutFieldBit(defSym[l]);
+                    bool isEffImm = (work.IsImmutableField(defSym[l]) && (fnWritten == null || !fnWritten.Contains(defSym[l]))) ||
+                                    (mutBit >= 0 && !work.FuncMayWriteField(funcIdx, mutBit));
+                    if (isEffImm) {
+                        immortal[l] = true;
+                        changed = true;
+                    }
                 }
             }
         }
@@ -3198,12 +3283,13 @@ public class ArcNeutralCallPass {
             if (defs[l] != 1 || addrTaken[l]) { continue; }
             MirLocal loc = fn.Locals[l];
             if (!loc.NeedsArc || loc.IsParam || loc.IsRef || loc.AsyncFrameOffset >= 0 || loc.DropFlag >= 0) { continue; }
+            int mutBit = (defOp[l] == MirOp.GetField && (defFlags[l] & badFieldFlags) == 0) ? work.GetMutFieldBit(defSym[l]) : -1;
             bool isImmField = defOp[l] == MirOp.GetField && (defFlags[l] & badFieldFlags) == 0 &&
-                              work.IsImmutableField(defSym[l]) &&
-                              (fnWritten == null || !fnWritten.Contains(defSym[l]));
+                              ((work.IsImmutableField(defSym[l]) && (fnWritten == null || !fnWritten.Contains(defSym[l]))) ||
+                               (mutBit >= 0 && !work.FuncMayWriteField(funcIdx, mutBit)));
             bool isTrackedMutField = !isImmField && defOp[l] == MirOp.GetField &&
                                      (defFlags[l] & badFieldFlags) == 0 &&
-                                     work.GetMutFieldBit(defSym[l]) >= 0;
+                                     mutBit >= 0;
             if (isImmField || isTrackedMutField || defOp[l] == MirOp.Copy) {
                 int bLoc = defSrcA[l];
                 if (bLoc >= 0 && bLoc < nLocals && bLoc != l) {
@@ -3225,17 +3311,30 @@ public class ArcNeutralCallPass {
                 }
             }
         }
-        for (int l = 0; l < nLocals; l = l + 1) {
-            if (pinOwner[l] != -1 || defs[l] != 1 || addrTaken[l]) { continue; }
-            MirLocal loc = fn.Locals[l];
-            if (!loc.NeedsArc || loc.IsParam || loc.IsRef || loc.AsyncFrameOffset >= 0 || loc.DropFlag >= 0) { continue; }
-            int sa = defSrcA[l];
-            if ((defOp[l] == MirOp.Copy || defOp[l] == MirOp.Move) &&
-                sa >= 0 && sa < nLocals && pinOwner[sa] != -1) {
-                pinOwner[l] = pinOwner[sa];
-                pinDefBlk[l] = pinDefBlk[sa];
-                pinDefIdx[l] = pinDefIdx[sa];
-                pinFieldSym[l] = pinFieldSym[sa];
+        bool pChanged = true;
+        int pPass = 0;
+        while (pChanged && pPass < 6) {
+            pChanged = false;
+            pPass = pPass + 1;
+            for (int l = 0; l < nLocals; l = l + 1) {
+                if (pinOwner[l] != -1 || defs[l] != 1 || addrTaken[l]) { continue; }
+                MirLocal loc = fn.Locals[l];
+                if (!loc.NeedsArc || loc.IsParam || loc.IsRef || loc.AsyncFrameOffset >= 0 || loc.DropFlag >= 0) { continue; }
+                int sa = defSrcA[l];
+                if (sa < 0 || sa >= nLocals || pinOwner[sa] == -1) { continue; }
+                bool canProp = defOp[l] == MirOp.Copy || defOp[l] == MirOp.Move;
+                if (!canProp && defOp[l] == MirOp.GetField && (defFlags[l] & badFieldFlags) == 0) {
+                    int mutBit = work.GetMutFieldBit(defSym[l]);
+                    canProp = (work.IsImmutableField(defSym[l]) && (fnWritten == null || !fnWritten.Contains(defSym[l]))) ||
+                              (mutBit >= 0 && !work.FuncMayWriteField(funcIdx, mutBit));
+                }
+                if (canProp) {
+                    pinOwner[l] = pinOwner[sa];
+                    pinDefBlk[l] = pinDefBlk[sa];
+                    pinDefIdx[l] = pinDefIdx[sa];
+                    pinFieldSym[l] = pinFieldSym[sa];
+                    pChanged = true;
+                }
             }
         }
     }
@@ -3272,7 +3371,7 @@ public class ArcNeutralCallPass {
             }
             if (fSym > 0) {
                 if (inst.Op == MirOp.SetField) {
-                    if ((inst.Flags & MirInstFlags.RawByteOffset()) != 0 ||
+                    if (((inst.Flags & MirInstFlags.RawByteOffset()) != 0 && !ArcNeutralCallPass.IsNamedInstanceFieldSym(mod, inst.SymId)) ||
                         ((inst.Flags & MirInstFlags.StaticField()) == 0 && inst.SymId == fSym)) {
                         return -1;
                     }
