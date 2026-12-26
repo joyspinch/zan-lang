@@ -1950,7 +1950,8 @@ public partial class BoundsCheckOptPass {
                                 nonNeg[il] ||
                                 (localKinds[il] == tk && inSet[il]) ||
                                 (hasConstInt[il] && constIntVal[il] >= 0L && MirCfgUtil.IntValueFitsKind(localKinds[il], constIntVal[il], ptrSize)) ||
-                                (defs[il] <= 1 && BoundsCheckOptPass.HasDominatingNonNegGuard(fn, work, il, pb))
+                                (defs[il] <= 1 && (BoundsCheckOptPass.HasDominatingNonNegGuard(fn, work, il, pb) ||
+                                    BoundsCheckOptPass.EdgeMinConstGuard(fn, work, il, pb, singleDefBlk[l], ptrSize) >= 0L))
                             );
                             if (!edgeOk) { keep = false; break; }
                         }
@@ -2292,6 +2293,9 @@ public partial class BoundsCheckOptPass {
             }
             if (defs[cur] <= 1) {
                 long domMin = BoundsCheckOptPass.DominatingMinConstGuard(fn, work, cur, predBlk);
+                if (domMin < 0L) {
+                    domMin = BoundsCheckOptPass.EdgeMinConstGuard(fn, work, cur, predBlk, phiBlk, ptrSize);
+                }
                 if (domMin >= 0L) {
                     hasBaseEdge = true;
                     if (domMin < minBase) { minBase = domMin; }
@@ -2308,6 +2312,71 @@ public partial class BoundsCheckOptPass {
             return -1L;
         }
         return hasBaseEdge ? minBase : -1L;
+    }
+
+    /// Proves a non-negative lower bound on `local` along the direct branch edge
+    /// `predBlk -> targetBlk` (e.g. clamp patterns `if (x < 0) x = ...;` or `x >= 0 ? x : ...`).
+    private static long EdgeMinConstGuard(
+        MirFunc fn,
+        BceWorkState work,
+        int local,
+        int predBlk,
+        int targetBlk,
+        int ptrSize
+    ) {
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        if (predBlk < 0 || predBlk >= nBlocks || targetBlk < 0 || targetBlk >= nBlocks ||
+            local < 0 || local >= nLocals || work.AddrTaken[local] ||
+            !BoundsCheckOptPass.IsSignedWordKind(work.LocalKinds[local])) {
+            return -1L;
+        }
+        MirTerm term = fn.Blocks[predBlk].Term;
+        if (term.Kind != MirTermKind.Branch || term.TargetA == term.TargetB) { return -1L; }
+        bool onTrue = term.TargetA == targetBlk;
+        bool onFalse = term.TargetB == targetBlk;
+        if (!onTrue && !onFalse) { return -1L; }
+        int condLoc = term.CondLocal;
+        if (condLoc < 0 || condLoc >= nLocals) { return -1L; }
+        int condBlk = work.SingleDefBlk[condLoc];
+        if (condBlk < 0 || !work.Dominates(condBlk, predBlk, nBlocks)) { return -1L; }
+        MirInst cmp = fn.Blocks[condBlk].Insts[work.SingleDefIdx[condLoc]];
+        if (cmp.Op == MirOp.Unary && cmp.TokenOp == TokenKind.Bang && cmp.SrcA >= 0 && cmp.SrcA < nLocals) {
+            int innerBlk = work.SingleDefBlk[cmp.SrcA];
+            if (innerBlk < 0 || !work.Dominates(innerBlk, predBlk, nBlocks)) { return -1L; }
+            condBlk = innerBlk;
+            cmp = fn.Blocks[innerBlk].Insts[work.SingleDefIdx[cmp.SrcA]];
+            onTrue = !onTrue;
+        }
+        if (cmp.Op != MirOp.Cmp) { return -1L; }
+        int locDefBlk = work.SingleDefBlk[local];
+        if (locDefBlk >= 0 && !work.Dominates(locDefBlk, condBlk, nBlocks)) { return -1L; }
+        int a = cmp.SrcA;
+        int b = cmp.SrcB;
+        if (a < 0 || a >= nLocals || b < 0 || b >= nLocals) { return -1L; }
+        if (work.LocalKinds[a] != work.LocalKinds[b]) { return -1L; }
+        int[] copySrc = work.CopySrc;
+        for (int h = 0; h < 4 && a != local && copySrc[a] >= 0 && !work.AddrTaken[copySrc[a]]; h = h + 1) { a = copySrc[a]; }
+        for (int h = 0; h < 4 && b != local && copySrc[b] >= 0 && !work.AddrTaken[copySrc[b]]; h = h + 1) { b = copySrc[b]; }
+        TokenKind op = cmp.TokenOp;
+        if (a == local && work.HasConstInt[b] && MirCfgUtil.IntValueFitsKind(work.LocalKinds[b], work.ConstIntVal[b], ptrSize)) {
+            long k = work.ConstIntVal[b];
+            if ((onTrue && op == TokenKind.GreaterEq) || (!onTrue && op == TokenKind.Less) || (onTrue && op == TokenKind.EqEq)) {
+                return k >= 0L ? k : -1L;
+            }
+            if ((onTrue && op == TokenKind.Greater) || (!onTrue && op == TokenKind.LessEq)) {
+                return (k >= -1L && k < 9223372036854775807L) ? (k + 1L) : -1L;
+            }
+        } else if (b == local && work.HasConstInt[a] && MirCfgUtil.IntValueFitsKind(work.LocalKinds[a], work.ConstIntVal[a], ptrSize)) {
+            long k = work.ConstIntVal[a];
+            if ((onTrue && op == TokenKind.LessEq) || (!onTrue && op == TokenKind.Greater) || (onTrue && op == TokenKind.EqEq)) {
+                return k >= 0L ? k : -1L;
+            }
+            if ((onTrue && op == TokenKind.Less) || (!onTrue && op == TokenKind.GreaterEq)) {
+                return (k >= -1L && k < 9223372036854775807L) ? (k + 1L) : -1L;
+            }
+        }
+        return -1L;
     }
 
     private static long DominatingMinConstGuard(
