@@ -79,6 +79,8 @@ public partial class MirCodegen {
     private nint[] curLocalPtrs;
     private bool[] curLocalDirectSsa;
     private nint[] curLocalSsaVals;
+    private nint[] curLocalI1Vals;
+    private bool[] curLocalBoolI1Only;
     private int[] cgSsaDefBlk;
     private int[] cgSsaDefIdx;
     private int[] cgSsaDefCount;
@@ -166,6 +168,8 @@ public partial class MirCodegen {
         this.curLocalPtrs = new nint[0];
         this.curLocalDirectSsa = new bool[0];
         this.curLocalSsaVals = new nint[0];
+        this.curLocalI1Vals = new nint[0];
+        this.curLocalBoolI1Only = new bool[0];
         this.cgSsaDefBlk = new int[0];
         this.cgSsaDefIdx = new int[0];
         this.cgSsaDefCount = new int[0];
@@ -1467,6 +1471,8 @@ public partial class MirCodegen {
             this.curLocalPtrs = new nint[cap];
             this.curLocalDirectSsa = new bool[cap];
             this.curLocalSsaVals = new nint[cap];
+            this.curLocalI1Vals = new nint[cap];
+            this.curLocalBoolI1Only = new bool[cap];
             this.cgSsaDefBlk = new int[cap];
             this.cgSsaDefIdx = new int[cap];
             this.cgSsaDefCount = new int[cap];
@@ -1485,6 +1491,8 @@ public partial class MirCodegen {
             for (int k = 0; k < localCount; k = k + 1) {
                 this.curLocalDirectSsa[k] = false;
                 this.curLocalSsaVals[k] = 0;
+                this.curLocalI1Vals[k] = 0;
+                this.curLocalBoolI1Only[k] = false;
                 this.curStackObjBufs[k] = 0;
                 this.curStackArrBufs[k] = 0;
                 this.curStackArrLens[k] = 0L;
@@ -1829,8 +1837,86 @@ public partial class MirCodegen {
             }
         }
 
+        int typeBool = this.mir.Types.TypeBool;
+        bool anyBoolI1 = false;
         for (int i = 0; i < n; i = i + 1) {
-            this.curLocalDirectSsa[i] = !bad[i] && (defCount[i] == 0 || (defCount[i] == 1 && defBlk[i] >= 0));
+            bool isDirect = !bad[i] && (defCount[i] == 0 || (defCount[i] == 1 && defBlk[i] >= 0));
+            this.curLocalDirectSsa[i] = isDirect;
+            bool candI1 = false;
+            if (isDirect && defCount[i] == 1 && defBlk[i] >= 0 && !fn.Locals[i].IsParam && fn.Locals[i].TypeId == typeBool) {
+                MirInst dInst = fn.Blocks[defBlk[i]].Insts[defIdx[i]];
+                if (dInst.Op == MirOp.ConstBool) {
+                    candI1 = true;
+                } else if (dInst.Op == MirOp.Cmp) {
+                    int lTid = dInst.SrcA >= 0 && dInst.SrcA < n ? fn.Locals[dInst.SrcA].TypeId : 0;
+                    int rTid = dInst.SrcB >= 0 && dInst.SrcB < n ? fn.Locals[dInst.SrcB].TypeId : 0;
+                    bool isDelEq = this.IsDelegateType(lTid) && this.IsDelegateType(rTid) &&
+                        (dInst.TokenOp == TokenKind.EqEq || dInst.TokenOp == TokenKind.BangEq);
+                    candI1 = !isDelEq;
+                } else if (dInst.Op == MirOp.Unary && dInst.TokenOp == TokenKind.Bang &&
+                           dInst.SrcA >= 0 && dInst.SrcA < n) {
+                    int uElem = 0;
+                    candI1 = !this.IsValueNullableType(fn.Locals[dInst.SrcA].TypeId, out uElem);
+                } else if (dInst.Op == MirOp.GetField && (dInst.Flags & MirInstFlags.NullableHasValue()) != 0 &&
+                           dInst.SrcA >= 0 && dInst.SrcA < n) {
+                    int gElem = 0;
+                    candI1 = !this.IsValueNullableType(fn.Locals[dInst.SrcA].TypeId, out gElem);
+                }
+            }
+            this.curLocalBoolI1Only[i] = candI1;
+            if (candI1) { anyBoolI1 = true; }
+        }
+        if (anyBoolI1) {
+            for (int b = 0; b < bc; b = b + 1) {
+                if (this.curRpoPos != null && this.curRpoPos[b] < 0) { continue; }
+                MirBlock blk = fn.Blocks[b];
+                for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                    MirInst inst = blk.Insts[k];
+                    if (inst.SrcA >= 0 && inst.SrcA < n && this.curLocalBoolI1Only[inst.SrcA]) {
+                        bool canUseI1 = inst.Op == MirOp.Unary && inst.TokenOp == TokenKind.Bang &&
+                            fn.Locals[inst.SrcA].TypeId == typeBool;
+                        if (!canUseI1) { this.curLocalBoolI1Only[inst.SrcA] = false; }
+                    }
+                    if (inst.SrcB >= 0 && inst.SrcB < n) { this.curLocalBoolI1Only[inst.SrcB] = false; }
+                    if (inst.SrcC >= 0 && inst.SrcC < n) { this.curLocalBoolI1Only[inst.SrcC] = false; }
+                    if (inst.ArgLen > 0) {
+                        if (inst.Op == MirOp.Phi) {
+                            for (int a = 0; a + 1 < inst.ArgLen; a = a + 2) {
+                                int inLoc = fn.ArgPool[inst.ArgStart + a + 1];
+                                if (inLoc >= 0 && inLoc < n) { this.curLocalBoolI1Only[inLoc] = false; }
+                            }
+                        } else {
+                            for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                                int al = fn.ArgPool[inst.ArgStart + a];
+                                if (al >= 0 && al < n) { this.curLocalBoolI1Only[al] = false; }
+                            }
+                        }
+                    }
+                    if (inst.EhCleanup > 0 && fn.EhCleanups != null && inst.EhCleanup <= fn.EhCleanups.Count) {
+                        int[] ehItems = fn.EhCleanups[inst.EhCleanup - 1];
+                        if (ehItems != null) {
+                            for (int ei = 0; ei < ehItems.Length; ei = ei + 1) {
+                                int it = ehItems[ei];
+                                int locId = it >= 0 ? it : -(it + 1);
+                                if (locId >= 0 && locId < n) { this.curLocalBoolI1Only[locId] = false; }
+                            }
+                        }
+                    }
+                }
+                MirTerm term = blk.Term;
+                if (term.CondLocal >= 0 && term.CondLocal < n && term.Kind != MirTermKind.Branch) {
+                    this.curLocalBoolI1Only[term.CondLocal] = false;
+                }
+                if (term.Kind != MirTermKind.Invoke && term.RetLocal >= 0 && term.RetLocal < n) {
+                    this.curLocalBoolI1Only[term.RetLocal] = false;
+                }
+                if (term.Kind == MirTermKind.Invoke && term.ArgLen > 0) {
+                    for (int a = 0; a < term.ArgLen; a = a + 1) {
+                        int al = fn.ArgPool[term.ArgStart + a];
+                        if (al >= 0 && al < n) { this.curLocalBoolI1Only[al] = false; }
+                    }
+                }
+            }
         }
     }
 
@@ -1847,8 +1933,8 @@ public partial class MirCodegen {
                 return;
 
             case MirOp.ConstBool: {
-                nint val = this.ctx.ConstInt(this.ctx.Int8Type(), inst.IntVal != 0L ? 1UL : 0UL, false);
-                this.StoreLocalRaw(inst.DstLocal, val, this.mir.Types.TypeBool);
+                nint val1 = this.ctx.ConstInt(this.ctx.Int1Type(), inst.IntVal != 0L ? 1UL : 0UL, false);
+                this.StoreLocalBoolI1(inst.DstLocal, val1, "cb.i8");
                 return;
             }
 

@@ -72,6 +72,7 @@ public partial class MirCodegen {
     // block reuses the value; a redefinition of the local or a new block drops it.
     private nint[] curGuardedVal;
     private int[] curGuardedEpoch;
+    private int[] curGuardedClsSym;
     private int curGuardEpoch;
     private bool[] curAddrTaken;
     // Per-function dominator & non-null branch narrowing state (built in BeginNullGuardFunc).
@@ -91,6 +92,7 @@ public partial class MirCodegen {
     private List<nint> curDomGuardVal;
     private List<int> curDomGuardTryDepth;
     private List<int> curDomGuardUnwindBb;
+    private List<int> curDomGuardClsSym;
 
     private bool IsNullGuardRecvType(int tid) {
         int inner = (tid > 0 && this.mir != null && this.mir.Types != null)
@@ -1636,6 +1638,7 @@ public partial class MirCodegen {
             int cap = nLoc < 64 ? 64 : nLoc;
             this.curGuardedVal = new nint[cap];
             this.curGuardedEpoch = new int[cap];
+            this.curGuardedClsSym = new int[cap];
             this.curGuardEpoch = 1;
         } else if (this.curGuardEpoch >= 2000000000) {
             for (int i = 0; i < this.curGuardedEpoch.Length; i = i + 1) {
@@ -1665,6 +1668,7 @@ public partial class MirCodegen {
         this.curDomGuardVal = null;
         this.curDomGuardTryDepth = null;
         this.curDomGuardUnwindBb = null;
+        this.curDomGuardClsSym = null;
 
         if (fn == null) { return; }
         int nBlocks = fn.Blocks.Count;
@@ -1955,6 +1959,7 @@ public partial class MirCodegen {
         this.curDomGuardVal = new List<nint>();
         this.curDomGuardTryDepth = new List<int>();
         this.curDomGuardUnwindBb = new List<int>();
+        this.curDomGuardClsSym = new List<int>();
     }
 
     private static void AddCfgEdge(int from, int to, int nBlocks, int[] head, List<int> toList, List<int> nextList) {
@@ -2063,6 +2068,12 @@ public partial class MirCodegen {
         }
         if (this.curGuardedEpoch != null && local >= 0 && local < this.curGuardedEpoch.Length) {
             this.curGuardedEpoch[local] = 0;
+            if (this.curCanonLocal != null && local < this.curCanonLocal.Length) {
+                int cDef = this.curCanonLocal[local];
+                if (cDef >= 0 && cDef < this.curGuardedEpoch.Length) {
+                    this.curGuardedEpoch[cDef] = 0;
+                }
+            }
         }
         if (this.curDomGuardHead != null && this.curBlockIdx >= 0 && this.curBlockIdx < this.curDomGuardHead.Length &&
             local >= 0 && this.curCanonLocal != null && local < this.curCanonLocal.Length) {
@@ -2420,17 +2431,26 @@ public partial class MirCodegen {
     /// local itself stays null. Returns 0 when no check is needed.
     private nint EmitNullGuardRecv(int recv, int clsSym) {
         if (!this.NullGuardApplies(recv)) { return 0; }
-        if (this.curGuardedEpoch[recv] == this.curGuardEpoch && this.curGuardedVal[recv] != 0) {
-            return this.curGuardedVal[recv];
-        }
-        // Reuse a guarded pointer already emitted in a strictly dominating block (d < curBlockIdx)
-        // within the exact same active try scope (tryDepth & top unwind target match):
-        // - at tryDepth == 0: valid for clsSym == 0 (field access);
-        // - at tryDepth > 0: the dominating guard already threw on null, so the receiver is
-        //   genuinely non-null here and valid for both clsSym == 0 and clsSym > 0.
         int curTryDepth = this.curActiveUnwindBbs != null ? this.curActiveUnwindBbs.Count : 0;
         int curTopUnwind = curTryDepth > 0 ? this.curActiveUnwindBbs[curTryDepth - 1] : -1;
-        if ((clsSym == 0 || curTryDepth > 0) && this.curIdom != null && this.curDomGuardHead != null &&
+        int cacheKey = recv;
+        if (this.curCanonLocal != null && this.curSingleDef != null &&
+            recv >= 0 && recv < this.curCanonLocal.Length) {
+            int c0 = this.curCanonLocal[recv];
+            if (c0 >= 0 && c0 < this.curGuardedEpoch.Length && this.curSingleDef[c0]) {
+                cacheKey = c0;
+            }
+        }
+        if (this.curGuardedEpoch[cacheKey] == this.curGuardEpoch && this.curGuardedVal[cacheKey] != 0 &&
+            (clsSym == 0 || curTryDepth > 0 || this.curGuardedClsSym[cacheKey] == clsSym)) {
+            return this.curGuardedVal[cacheKey];
+        }
+        // Reuse a guarded pointer already emitted in a strictly dominating block (RPO order)
+        // within the exact same active try scope (tryDepth & top unwind target match):
+        // - at tryDepth == 0: valid when clsSym == 0 (field access) or clsSym matches the guard's stand-in;
+        // - at tryDepth > 0: the dominating guard already threw on null, so the receiver is
+        //   genuinely non-null here and valid for both clsSym == 0 and clsSym > 0.
+        if (this.curIdom != null && this.curDomGuardHead != null &&
             this.curCanonLocal != null && this.curSingleDef != null &&
             this.curBlockIdx >= 0 && this.curBlockIdx < this.curIdom.Length &&
             recv >= 0 && recv < this.curCanonLocal.Length) {
@@ -2445,11 +2465,13 @@ public partial class MirCodegen {
                         for (int idx = this.curDomGuardHead[d]; idx >= 0; idx = this.curDomGuardNext[idx]) {
                             if (this.curDomGuardLocal[idx] == canon && this.curDomGuardVal[idx] != 0 &&
                                 this.curDomGuardTryDepth[idx] == curTryDepth &&
-                                this.curDomGuardUnwindBb[idx] == curTopUnwind) {
+                                this.curDomGuardUnwindBb[idx] == curTopUnwind &&
+                                (clsSym == 0 || curTryDepth > 0 || this.curDomGuardClsSym[idx] == clsSym)) {
                                 nint reused = this.curDomGuardVal[idx];
                                 if (!this.curAddrTaken[recv]) {
-                                    this.curGuardedVal[recv] = reused;
-                                    this.curGuardedEpoch[recv] = this.curGuardEpoch;
+                                    this.curGuardedVal[cacheKey] = reused;
+                                    this.curGuardedEpoch[cacheKey] = this.curGuardEpoch;
+                                    this.curGuardedClsSym[cacheKey] = this.curDomGuardClsSym[idx];
                                 }
                                 return reused;
                             }
@@ -2469,8 +2491,9 @@ public partial class MirCodegen {
         nint phi = this.builder.BuildPhi(this.ctx.PtrType(), "recv.val");
         this.builder.AddIncoming(phi, recvVal, guardBb, stand, softEnd);
         if (!this.curAddrTaken[recv]) {
-            this.curGuardedVal[recv] = phi;
-            this.curGuardedEpoch[recv] = this.curGuardEpoch;
+            this.curGuardedVal[cacheKey] = phi;
+            this.curGuardedEpoch[cacheKey] = this.curGuardEpoch;
+            this.curGuardedClsSym[cacheKey] = clsSym;
         }
         if (this.curNullGuardSkipDepth == 0 && this.curDomGuardHead != null &&
             this.curCanonLocal != null && this.curSingleDef != null && this.curDefBlock != null &&
@@ -2485,6 +2508,7 @@ public partial class MirCodegen {
                 this.curDomGuardVal.Add(phi);
                 this.curDomGuardTryDepth.Add(curTryDepth);
                 this.curDomGuardUnwindBb.Add(curTopUnwind);
+                this.curDomGuardClsSym.Add(clsSym);
                 this.curDomGuardNext.Add(this.curDomGuardHead[this.curBlockIdx]);
                 this.curDomGuardHead[this.curBlockIdx] = entryIdx;
             }

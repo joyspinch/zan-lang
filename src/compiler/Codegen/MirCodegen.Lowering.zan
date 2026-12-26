@@ -156,7 +156,7 @@ public partial class MirCodegen {
             } else {
                 nint ptr = this.LoadLocal(inst.SrcA);
                 nint cmp = this.builder.BuildICmp(LlvmIntPredicate.Ne, ptr, this.ctx.ConstPointerNull(this.ctx.PtrType()), "nul.ne");
-                this.StoreLocalRaw(inst.DstLocal, this.builder.BuildZExt(cmp, this.ctx.Int8Type(), "nul.b"), this.mir.Types.TypeBool);
+                this.StoreLocalBoolI1(inst.DstLocal, cmp, "nul.b");
             }
             return;
         }
@@ -1724,15 +1724,21 @@ public partial class MirCodegen {
                 return;
 
             case MirTermKind.Branch: {
-                nint condVal = this.LoadLocal(term.CondLocal);
-                int condTid = this.curFunc.Locals[term.CondLocal].TypeId;
-                nint condI8 = this.CoerceValue(condVal, condTid, this.mir.Types.TypeBool);
-                nint condI1 = this.builder.BuildICmp(
-                    LlvmIntPredicate.Ne,
-                    condI8,
-                    this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false),
-                    "br.c"
-                );
+                nint condI1 = 0;
+                if (term.CondLocal >= 0 && term.CondLocal < this.curLocalI1Vals.Length &&
+                    this.curLocalDirectSsa[term.CondLocal] && this.curLocalI1Vals[term.CondLocal] != 0) {
+                    condI1 = this.curLocalI1Vals[term.CondLocal];
+                } else {
+                    nint condVal = this.LoadLocal(term.CondLocal);
+                    int condTid = this.curFunc.Locals[term.CondLocal].TypeId;
+                    nint condI8 = this.CoerceValue(condVal, condTid, this.mir.Types.TypeBool);
+                    condI1 = this.builder.BuildICmp(
+                        LlvmIntPredicate.Ne,
+                        condI8,
+                        this.ctx.ConstInt(this.ctx.Int8Type(), 0UL, false),
+                        "br.c"
+                    );
+                }
                 this.curBlockExitBlocks[this.curBlockIdx] = this.builder.GetInsertBlock();
                 this.builder.BuildCondBr(condI1, this.curBlockHandles[term.TargetA], this.curBlockHandles[term.TargetB]);
                 return;
@@ -2143,6 +2149,12 @@ public partial class MirCodegen {
         }
         int srcType = this.curFunc.Locals[src].TypeId;
         int dstType = this.curFunc.Locals[dst].TypeId;
+        if (srcType == this.mir.Types.TypeBool && dstType == this.mir.Types.TypeBool &&
+            this.curLocalDirectSsa[dst] && this.curLocalDirectSsa[src] &&
+            src < this.curLocalI1Vals.Length && this.curLocalI1Vals[src] != 0) {
+            this.StoreLocalBoolI1(dst, this.curLocalI1Vals[src], "b.cp");
+            return;
+        }
         if (srcType == dstType && !this.curLocalDirectSsa[dst] && !this.curLocalDirectSsa[src]) {
             long bytes = this.LargeAggregateBytes(srcType);
             if (bytes > 0) {
@@ -2162,6 +2174,9 @@ public partial class MirCodegen {
         if (this.curLocalDirectSsa[localId]) {
             nint ssaVal = this.curLocalSsaVals[localId];
             if (ssaVal != 0) { return ssaVal; }
+            if (localId < this.curLocalI1Vals.Length && this.curLocalI1Vals[localId] != 0) {
+                return this.builder.BuildZExt(this.curLocalI1Vals[localId], this.ctx.Int8Type(), "b.zext");
+            }
             int ssaTid = this.curFunc.Locals[localId].TypeId;
             nint ssaTy = this.mapper.MapType(ssaTid);
             return ssaTy == this.ctx.VoidType() ? 0 : this.ctx.ConstNull(ssaTy);
@@ -2180,11 +2195,32 @@ public partial class MirCodegen {
         return ld;
     }
 
+    private void StoreLocalBoolI1(int localId, nint i1Val, string zextName) {
+        if (localId < 0 || localId >= this.curLocalPtrs.Length || i1Val == 0) {
+            return;
+        }
+        if (this.curLocalDirectSsa[localId] && this.curFunc.Locals[localId].TypeId == this.mir.Types.TypeBool) {
+            if (localId < this.curLocalI1Vals.Length) {
+                this.curLocalI1Vals[localId] = i1Val;
+            }
+            if (localId < this.curLocalBoolI1Only.Length && this.curLocalBoolI1Only[localId]) {
+                this.curLocalSsaVals[localId] = 0;
+            } else {
+                this.curLocalSsaVals[localId] = this.builder.BuildZExt(i1Val, this.ctx.Int8Type(), zextName);
+            }
+            return;
+        }
+        this.StoreLocalRaw(localId, this.builder.BuildZExt(i1Val, this.ctx.Int8Type(), zextName), this.mir.Types.TypeBool);
+    }
+
     private void StoreLocalRaw(int localId, nint val, int valTypeId) {
         if (localId < 0 || localId >= this.curLocalPtrs.Length || val == 0) {
             return;
         }
         if (this.curLocalDirectSsa[localId]) {
+            if (localId < this.curLocalI1Vals.Length) {
+                this.curLocalI1Vals[localId] = 0;
+            }
             int ssaDstTid = this.curFunc.Locals[localId].TypeId;
             this.curLocalSsaVals[localId] = this.CoerceValue(val, valTypeId, ssaDstTid);
             return;
