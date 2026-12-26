@@ -1203,6 +1203,7 @@ public partial class MirCodegen {
         }
         int localCount = fn.Locals.Count;
         this.EnsureLoweringLocalBuffers(localCount);
+        this.BeginNullGuardFunc(fn);
         this.ComputeDirectSsaLocals(fn, emitDi);
         this.curFuncHasDynStackArr = false;
         bool[] stackObjHasDtor = this.cgStackObjHasDtor;
@@ -1308,7 +1309,6 @@ public partial class MirCodegen {
         if (this.FuncNeedsTlsPtr(fn)) {
             this.curEhTlsPtr = this.eh.EmitGetTlsPtr(this.builder);
         }
-        this.BeginNullGuardFunc(fn);
         this.ComputeMultiDimInvariantDims(fn);
 
         this.builder.BuildBr(this.curBlockHandles[0]);
@@ -1336,7 +1336,7 @@ public partial class MirCodegen {
                 if (phiInst.Op == MirOp.Nop) { continue; }
                 if (phiInst.Op != MirOp.Phi) { break; }
                 if (phiInst.DstLocal < 0 || phiInst.DstLocal >= this.curLocalPtrs.Length ||
-                    this.curLocalPtrs[phiInst.DstLocal] == 0) {
+                    (!this.curLocalDirectSsa[phiInst.DstLocal] && this.curLocalPtrs[phiInst.DstLocal] == 0)) {
                     continue;
                 }
                 int dstTid = fn.Locals[phiInst.DstLocal].TypeId;
@@ -1505,6 +1505,7 @@ public partial class MirCodegen {
             case MirOp.NewObj:
             case MirOp.NewArray:
             case MirOp.StrConcat:
+            case MirOp.Phi:
                 return true;
             case MirOp.IndexAddr:
                 return (inst.Flags & MirInstFlags.SoftBoundsCheck()) == 0;
@@ -1553,6 +1554,18 @@ public partial class MirCodegen {
             default:
                 return false;
         }
+    }
+
+    private bool DirectSsaDefDominatesUse(int defBlk, int defIdx, int useBlk, int useIdx) {
+        if (defBlk < 0 || useBlk < 0) { return false; }
+        if (defBlk == useBlk) { return defIdx < useIdx; }
+        return defBlk < useBlk && this.BlockDominates(defBlk, useBlk);
+    }
+
+    private bool DirectSsaDefDominatesTerm(int defBlk, int useBlk) {
+        if (defBlk < 0 || useBlk < 0) { return false; }
+        if (defBlk == useBlk) { return true; }
+        return defBlk < useBlk && this.BlockDominates(defBlk, useBlk);
     }
 
     private void ComputeDirectSsaLocals(MirFunc fn, bool emitDi) {
@@ -1638,11 +1651,6 @@ public partial class MirCodegen {
                         bad[inst.SrcA] = true;
                         bad[inst.SrcB] = true;
                     }
-                } else if (inst.Op == MirOp.Phi) {
-                    for (int a = 1; a < inst.ArgLen; a = a + 2) {
-                        int inLoc = fn.ArgPool[inst.ArgStart + a];
-                        if (inLoc >= 0 && inLoc < n && !fn.Locals[inLoc].IsParam) { bad[inLoc] = true; }
-                    }
                 } else if (inst.Op == MirOp.CallIndirect) {
                     for (int a = 0; a < inst.ArgLen; a = a + 1) {
                         int al = fn.ArgPool[inst.ArgStart + a];
@@ -1712,23 +1720,35 @@ public partial class MirCodegen {
             for (int k = 0; k < ic; k = k + 1) {
                 MirInst inst = insts[k];
                 int sa = inst.SrcA;
-                if (sa >= 0 && sa < n && !bad[sa] && !fn.Locals[sa].IsParam && (defBlk[sa] != b || k <= defIdx[sa])) { bad[sa] = true; }
+                if (sa >= 0 && sa < n && !bad[sa] && !fn.Locals[sa].IsParam && !this.DirectSsaDefDominatesUse(defBlk[sa], defIdx[sa], b, k)) { bad[sa] = true; }
                 int sb = inst.SrcB;
-                if (sb >= 0 && sb < n && !bad[sb] && !fn.Locals[sb].IsParam && (defBlk[sb] != b || k <= defIdx[sb])) { bad[sb] = true; }
+                if (sb >= 0 && sb < n && !bad[sb] && !fn.Locals[sb].IsParam && !this.DirectSsaDefDominatesUse(defBlk[sb], defIdx[sb], b, k)) { bad[sb] = true; }
                 int sc = inst.SrcC;
-                if (sc >= 0 && sc < n && !bad[sc] && !fn.Locals[sc].IsParam && (defBlk[sc] != b || k <= defIdx[sc])) { bad[sc] = true; }
-                if (inst.ArgLen > 0 && inst.Op != MirOp.Phi) {
-                    for (int a = 0; a < inst.ArgLen; a = a + 1) {
-                        int al = fn.ArgPool[inst.ArgStart + a];
-                        if (al >= 0 && al < n && !bad[al] && !fn.Locals[al].IsParam && (defBlk[al] != b || k <= defIdx[al])) { bad[al] = true; }
+                if (sc >= 0 && sc < n && !bad[sc] && !fn.Locals[sc].IsParam && !this.DirectSsaDefDominatesUse(defBlk[sc], defIdx[sc], b, k)) { bad[sc] = true; }
+                if (inst.ArgLen > 0) {
+                    if (inst.Op == MirOp.Phi) {
+                        for (int a = 0; a + 1 < inst.ArgLen; a = a + 2) {
+                            int predBlk = fn.ArgPool[inst.ArgStart + a];
+                            int inLoc = fn.ArgPool[inst.ArgStart + a + 1];
+                            if (inLoc >= 0 && inLoc < n && !bad[inLoc] && !fn.Locals[inLoc].IsParam) {
+                                if (predBlk < 0 || predBlk >= bc || defBlk[inLoc] < 0 || !this.BlockDominates(defBlk[inLoc], predBlk)) {
+                                    bad[inLoc] = true;
+                                }
+                            }
+                        }
+                    } else {
+                        for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                            int al = fn.ArgPool[inst.ArgStart + a];
+                            if (al >= 0 && al < n && !bad[al] && !fn.Locals[al].IsParam && !this.DirectSsaDefDominatesUse(defBlk[al], defIdx[al], b, k)) { bad[al] = true; }
+                        }
                     }
                 }
             }
             int cl = blk.Term.CondLocal;
-            if (cl >= 0 && cl < n && !bad[cl] && !fn.Locals[cl].IsParam && defBlk[cl] != b) { bad[cl] = true; }
+            if (cl >= 0 && cl < n && !bad[cl] && !fn.Locals[cl].IsParam && !this.DirectSsaDefDominatesTerm(defBlk[cl], b)) { bad[cl] = true; }
             if (blk.Term.Kind != MirTermKind.Invoke) {
                 int rl = blk.Term.RetLocal;
-                if (rl >= 0 && rl < n && !bad[rl] && !fn.Locals[rl].IsParam && defBlk[rl] != b) { bad[rl] = true; }
+                if (rl >= 0 && rl < n && !bad[rl] && !fn.Locals[rl].IsParam && !this.DirectSsaDefDominatesTerm(defBlk[rl], b)) { bad[rl] = true; }
             }
         }
 
