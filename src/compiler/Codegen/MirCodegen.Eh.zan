@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using Zan.Compiler.Mir;
 using Zan.Compiler.Sema;
 
@@ -14,6 +15,13 @@ public partial class MirCodegen {
     private bool[] funcUsesErrOut;
     private bool[] funcAlwaysThrows;
     private bool[] funcMayRunInTry;
+    private int[] ehRuntimeSelfCache;
+    private bool[] cachedInternalDirect;
+    private Dictionary<long, List<int>> closedWorldVirtualCache;
+    private Dictionary<int, List<int>> closedWorldIndirectCache;
+    private Dictionary<int, List<int>> ehVirtualFuncsBySlot;
+    private Dictionary<int, List<int>> ehVirtualFuncsByName;
+    private bool ehVirtualIndexBuilt;
     private int closedWorldClosuresState;
     private bool curFuncMayRunInTry;
     private int curFuncIdx;
@@ -40,12 +48,20 @@ public partial class MirCodegen {
         this.funcUsesErrOut = new bool[0];
         this.funcAlwaysThrows = new bool[0];
         this.funcMayRunInTry = new bool[0];
+        this.ehRuntimeSelfCache = null;
+        this.cachedInternalDirect = null;
+        this.closedWorldVirtualCache = null;
+        this.closedWorldIndirectCache = null;
+        this.ehVirtualFuncsBySlot = null;
+        this.ehVirtualFuncsByName = null;
+        this.ehVirtualIndexBuilt = false;
         this.closedWorldClosuresState = 0;
         this.curFuncMayRunInTry = true;
         this.funcReturnsNonNull = null;
         this.funcReturnsElemNonNull = null;
         this.funcParamNonNull = null;
         this.funcParamElemNonNull = null;
+        this.funcRefParamState = null;
         this.curFuncIdx = -1;
         this.curRetTypeId = 0;
         this.curEhTlsPtr = 0;
@@ -91,31 +107,43 @@ public partial class MirCodegen {
     }
 
     private bool IsEhRuntimeSelfFunc(int fid) {
-        if (this.mir != null && this.mir.Funcs != null && fid >= 0 && fid < this.mir.Funcs.Count &&
-            this.mir.Funcs[fid] != null && (this.mir.RuntimeSourceFlagsOf(this.mir.Funcs[fid]) & RuntimeSourceFlags.NoChecks) != 0) {
-            return true;
+        if (this.mir == null || this.mir.Funcs == null || fid < 0 || fid >= this.mir.Funcs.Count) {
+            return false;
         }
-        string m = "";
-        if (this.funcDecls != null && fid >= 0 && fid < this.funcDecls.Count) {
-            m = this.funcDecls[fid].MangledName;
-        } else if (this.mir != null && this.mir.Funcs != null && fid >= 0 && fid < this.mir.Funcs.Count && this.mir.Funcs[fid] != null) {
-            m = this.ComputeMangledName(this.mir.Funcs[fid]);
+        if (this.ehRuntimeSelfCache == null || this.ehRuntimeSelfCache.Length < this.mir.Funcs.Count) {
+            this.ehRuntimeSelfCache = new int[this.mir.Funcs.Count];
         }
-        if (m == null || m.Length == 0) { return false; }
-        if (m.Contains("Zan_Runtime_") || m.Contains("ZanCrashRuntime_") || m.Contains("CoreEh_") ||
-            m.Contains("ZanMemRuntime_")) {
-            return true;
+        int cached = this.ehRuntimeSelfCache[fid];
+        if (cached != 0) {
+            return cached == 2;
         }
-        if (m.StartsWith("zan_eh_") || m.StartsWith("zan_arc_") || m.StartsWith("zan_arr_") ||
-            m.StartsWith("zan_core_") || m.StartsWith("zan_io_") || m.StartsWith("zan_list_") ||
-            m.StartsWith("zan_sb_") || m.StartsWith("zan_str_") || m.StartsWith("zan_rt_") ||
-            m.StartsWith("zan_print_") || m.StartsWith("zan_sync_") || m.StartsWith("zan_co_") ||
-            m.StartsWith("zan_crash_") || m.StartsWith("zan_timer_") || m.StartsWith("zan_hw_") ||
-            m.StartsWith("zan_mem_") || m.StartsWith("__wrap_") || m.StartsWith("__zan_mem_") ||
-            m.StartsWith("__zan_zz_")) {
-            return true;
+        bool res = false;
+        MirFunc fn = this.mir.Funcs[fid];
+        if (fn != null && (this.mir.RuntimeSourceFlagsOf(fn) & RuntimeSourceFlags.NoChecks) != 0) {
+            res = true;
+        } else {
+            string m = "";
+            if (this.funcDecls != null && fid < this.funcDecls.Count) {
+                m = this.funcDecls[fid].MangledName;
+            } else if (fn != null) {
+                m = this.ComputeMangledName(fn);
+            }
+            if (m != null && m.Length > 0) {
+                if (m.Contains("Zan_Runtime_") || m.Contains("ZanCrashRuntime_") || m.Contains("CoreEh_") ||
+                    m.Contains("ZanMemRuntime_") ||
+                    m.StartsWith("zan_eh_") || m.StartsWith("zan_arc_") || m.StartsWith("zan_arr_") ||
+                    m.StartsWith("zan_core_") || m.StartsWith("zan_io_") || m.StartsWith("zan_list_") ||
+                    m.StartsWith("zan_sb_") || m.StartsWith("zan_str_") || m.StartsWith("zan_rt_") ||
+                    m.StartsWith("zan_print_") || m.StartsWith("zan_sync_") || m.StartsWith("zan_co_") ||
+                    m.StartsWith("zan_crash_") || m.StartsWith("zan_timer_") || m.StartsWith("zan_hw_") ||
+                    m.StartsWith("zan_mem_") || m.StartsWith("__wrap_") || m.StartsWith("__zan_mem_") ||
+                    m.StartsWith("__zan_zz_")) {
+                    res = true;
+                }
+            }
         }
-        return false;
+        this.ehRuntimeSelfCache[fid] = res ? 2 : 1;
+        return res;
     }
 
     private bool CastInstMayThrow(MirFunc fn, MirInst inst, bool mayRunInTry) {
@@ -311,13 +339,24 @@ public partial class MirCodegen {
     private void ComputeFuncCanThrow() {
         int n = this.mir != null && this.mir.Funcs != null ? this.mir.Funcs.Count : 0;
         this.funcCanThrow = new bool[n];
+        bool profEh = Environment.GetEnvironmentVariable("ZAN_CODEGEN_TIME") == "1";
+        long tE0 = profEh ? Stopwatch.GetTimestamp() : 0L;
         this.ComputeFuncMayRunInTry();
+        double msMayTry = profEh ? Stopwatch.GetElapsedTimeMilliseconds(tE0) : 0.0;
+        long tE1 = profEh ? Stopwatch.GetTimestamp() : 0L;
         this.CanResolveClosuresClosedWorld();
+        double msClos = profEh ? Stopwatch.GetElapsedTimeMilliseconds(tE1) : 0.0;
+        long tE2 = profEh ? Stopwatch.GetTimestamp() : 0L;
         bool[] internalDirect = this.ComputeInternalDirectOnly();
+        this.cachedInternalDirect = internalDirect;
+        double msIntDir = profEh ? Stopwatch.GetElapsedTimeMilliseconds(tE2) : 0.0;
+        long tE3 = profEh ? Stopwatch.GetTimestamp() : 0L;
         this.nullFactsNonNull = new bool[n][];
         this.nullFactsCopySrc = new int[n][];
         this.nullFactsAddrTaken = new bool[n][];
         this.ComputeNonNullSummaries(internalDirect);
+        double msNonNull = profEh ? Stopwatch.GetElapsedTimeMilliseconds(tE3) : 0.0;
+        long tE4 = profEh ? Stopwatch.GetTimestamp() : 0L;
 
         for (int f = 0; f < n; f = f + 1) {
             MirFunc fn = this.mir.Funcs[f];
@@ -374,12 +413,13 @@ public partial class MirCodegen {
             if (!direct && this.NativeEhEnabled() && MirNativeEh.FuncUsesInterop(this.mir, fn)) {
                 direct = true;
             }
-            bool hasNullGuard = this.FuncHasNullGuardSite(f, fn);
-            if (!direct && mayInTry && hasNullGuard) {
+            if (!direct && mayInTry && this.FuncHasNullGuardSite(f, fn)) {
                 direct = true;
             }
             this.funcCanThrow[f] = direct;
         }
+        double msDirect = profEh ? Stopwatch.GetElapsedTimeMilliseconds(tE4) : 0.0;
+        long tE5 = profEh ? Stopwatch.GetTimestamp() : 0L;
 
         bool changed = true;
         int iter = 0;
@@ -444,6 +484,10 @@ public partial class MirCodegen {
                 }
             }
         }
+        if (profEh) {
+            double msFp = Stopwatch.GetElapsedTimeMilliseconds(tE5);
+            Console.ErrorWriteLine("[codegen-eh] mayTry=" + msMayTry.ToString("F1") + "ms clos=" + msClos.ToString("F1") + "ms intDir=" + msIntDir.ToString("F1") + "ms nonNull=" + msNonNull.ToString("F1") + "ms direct=" + msDirect.ToString("F1") + "ms fp=" + msFp.ToString("F1") + "ms");
+        }
     }
 
     private bool EhTypeDerivesFromOrEq(int subSymId, int baseSymId) {
@@ -476,6 +520,38 @@ public partial class MirCodegen {
         return false;
     }
 
+    private void EnsureEhVirtualIndex() {
+        if (this.ehVirtualIndexBuilt) { return; }
+        this.ehVirtualIndexBuilt = true;
+        this.ehVirtualFuncsBySlot = new Dictionary<int, List<int>>();
+        this.ehVirtualFuncsByName = new Dictionary<int, List<int>>();
+        if (this.mir == null || this.mir.Funcs == null || this.mir.Symbols == null) { return; }
+        int nFuncs = this.mir.Funcs.Count;
+        for (int tf = 0; tf < nFuncs; tf = tf + 1) {
+            MirFunc tfn = this.mir.Funcs[tf];
+            if (tfn == null || tfn.IsPruned || tfn.IsStatic) { continue; }
+            if (tfn.SymId <= 0) { continue; }
+            Symbol tms = this.mir.Symbols.GetSymbol(tfn.SymId);
+            if (!tms.IsValid() || tms.Kind != SymbolKind.Method || tms.IsStatic()) { continue; }
+            if (tms.SlotIndex >= 0) {
+                List<int> bucket = null;
+                if (!this.ehVirtualFuncsBySlot.TryGetValue(tms.SlotIndex, out bucket)) {
+                    bucket = new List<int>();
+                    this.ehVirtualFuncsBySlot[tms.SlotIndex] = bucket;
+                }
+                bucket.Add(tf);
+            }
+            if (tms.NameId > 0) {
+                List<int> nbucket = null;
+                if (!this.ehVirtualFuncsByName.TryGetValue(tms.NameId, out nbucket)) {
+                    nbucket = new List<int>();
+                    this.ehVirtualFuncsByName[tms.NameId] = nbucket;
+                }
+                nbucket.Add(tf);
+            }
+        }
+    }
+
     private bool TryResolveClosedWorldVirtualTargets(MirInst inst, out List<int> targets) {
         targets = null;
         if (this.mir == null || this.mir.KeepUserDeclarations || this.mir.EntryFuncId < 0 ||
@@ -483,41 +559,95 @@ public partial class MirCodegen {
             this.mir.Symbols == null || this.mir.Types == null || inst.SymId <= 0) {
             return false;
         }
-        if (this.mir.Symbols.GetTypeParamCount(inst.SymId) != 0) { return false; }
-        Symbol ms = this.mir.Symbols.GetSymbol(inst.SymId);
-        if (!ms.IsValid() || ms.ParentSymId <= 0 || ms.NameId <= 0) { return false; }
         bool isIface = (inst.Flags & MirInstFlags.InterfaceCall()) != 0;
         int accKind = (inst.Flags & MirInstFlags.PropGetterCall()) != 0
             ? 1
             : ((inst.Flags & MirInstFlags.PropSetterCall()) != 0 ? 2 : 0);
-        if (!isIface && accKind == 0 && ms.SlotIndex < 0) { return false; }
+        long cacheKey = (((long)inst.SymId) << 4) | (isIface ? 8L : 0L) | (long)accKind;
+        if (this.closedWorldVirtualCache == null) {
+            this.closedWorldVirtualCache = new Dictionary<long, List<int>>();
+        }
+        List<int> cached = null;
+        if (this.closedWorldVirtualCache.TryGetValue(cacheKey, out cached)) {
+            if (cached == null) { return false; }
+            targets = cached;
+            return true;
+        }
+        if (this.mir.Symbols.GetTypeParamCount(inst.SymId) != 0) {
+            this.closedWorldVirtualCache[cacheKey] = null;
+            return false;
+        }
+        Symbol ms = this.mir.Symbols.GetSymbol(inst.SymId);
+        if (!ms.IsValid() || ms.ParentSymId <= 0 || ms.NameId <= 0) {
+            this.closedWorldVirtualCache[cacheKey] = null;
+            return false;
+        }
+        if (!isIface && accKind == 0 && ms.SlotIndex < 0) {
+            this.closedWorldVirtualCache[cacheKey] = null;
+            return false;
+        }
 
         for (int s = 0; s < this.mir.GenericSpecs.Count; s = s + 1) {
             MirGenericSpec sp = this.mir.GenericSpecs[s];
             if (!this.mir.IsGenericSpecReachable(sp.SpecId) || sp.TemplateSymId <= 0) { continue; }
             if (isIface) {
-                if (this.EhTypeImplementsIface(sp.TemplateSymId, ms.ParentSymId)) { return false; }
+                if (this.EhTypeImplementsIface(sp.TemplateSymId, ms.ParentSymId)) {
+                    this.closedWorldVirtualCache[cacheKey] = null;
+                    return false;
+                }
             } else {
-                if (this.EhTypeDerivesFromOrEq(sp.TemplateSymId, ms.ParentSymId)) { return false; }
+                if (this.EhTypeDerivesFromOrEq(sp.TemplateSymId, ms.ParentSymId)) {
+                    this.closedWorldVirtualCache[cacheKey] = null;
+                    return false;
+                }
             }
         }
 
         List<int> res = new List<int>();
         int expectedParams = accKind == 0 ? this.mir.Symbols.GetParamCount(inst.SymId) : 0;
-        int nFuncs = this.mir.Funcs.Count;
-        for (int tf = 0; tf < nFuncs; tf = tf + 1) {
-            MirFunc tfn = this.mir.Funcs[tf];
-            if (tfn == null || tfn.IsPruned || tfn.IsStatic) { continue; }
-            int ownerSym = tfn.OwnerTypeSymId > 0
-                ? tfn.OwnerTypeSymId
-                : (tfn.SymId > 0 ? this.mir.Symbols.GetSymbol(tfn.SymId).ParentSymId : 0);
-            if (ownerSym <= 0) { continue; }
+        if (accKind == 0) {
+            this.EnsureEhVirtualIndex();
+            List<int> cands = null;
             if (isIface) {
-                if (!this.EhTypeImplementsIface(ownerSym, ms.ParentSymId)) { continue; }
+                this.ehVirtualFuncsByName.TryGetValue(ms.NameId, out cands);
             } else {
-                if (!this.EhTypeDerivesFromOrEq(ownerSym, ms.ParentSymId)) { continue; }
+                this.ehVirtualFuncsBySlot.TryGetValue(ms.SlotIndex, out cands);
             }
-            if (accKind > 0) {
+            if (cands != null) {
+                for (int ci = 0; ci < cands.Count; ci = ci + 1) {
+                    int tf = cands[ci];
+                    MirFunc tfn = this.mir.Funcs[tf];
+                    int ownerSym = tfn.OwnerTypeSymId > 0
+                        ? tfn.OwnerTypeSymId
+                        : this.mir.Symbols.GetSymbol(tfn.SymId).ParentSymId;
+                    if (ownerSym <= 0) { continue; }
+                    if (isIface) {
+                        if (this.mir.Symbols.GetParamCount(tfn.SymId) != expectedParams) { continue; }
+                        if (!this.EhTypeImplementsIface(ownerSym, ms.ParentSymId)) { continue; }
+                    } else {
+                        if (!this.EhTypeDerivesFromOrEq(ownerSym, ms.ParentSymId)) { continue; }
+                    }
+                    if (tfn.IsExtern || tfn.Blocks.Count == 0) {
+                        this.closedWorldVirtualCache[cacheKey] = null;
+                        return false;
+                    }
+                    res.Add(tf);
+                }
+            }
+        } else {
+            int nFuncs = this.mir.Funcs.Count;
+            for (int tf = 0; tf < nFuncs; tf = tf + 1) {
+                MirFunc tfn = this.mir.Funcs[tf];
+                if (tfn == null || tfn.IsPruned || tfn.IsStatic) { continue; }
+                int ownerSym = tfn.OwnerTypeSymId > 0
+                    ? tfn.OwnerTypeSymId
+                    : (tfn.SymId > 0 ? this.mir.Symbols.GetSymbol(tfn.SymId).ParentSymId : 0);
+                if (ownerSym <= 0) { continue; }
+                if (isIface) {
+                    if (!this.EhTypeImplementsIface(ownerSym, ms.ParentSymId)) { continue; }
+                } else {
+                    if (!this.EhTypeDerivesFromOrEq(ownerSym, ms.ParentSymId)) { continue; }
+                }
                 int mc = this.mir.Symbols.GetMemberCount(ownerSym);
                 bool matchedProp = false;
                 for (int m = 0; m < mc; m = m + 1) {
@@ -530,22 +660,18 @@ public partial class MirCodegen {
                     }
                 }
                 if (!matchedProp) { continue; }
-            } else {
-                if (tfn.SymId <= 0) { continue; }
-                Symbol tms = this.mir.Symbols.GetSymbol(tfn.SymId);
-                if (!tms.IsValid() || tms.Kind != SymbolKind.Method || tms.IsStatic()) { continue; }
-                if (isIface) {
-                    if (tms.NameId != ms.NameId || this.mir.Symbols.GetParamCount(tfn.SymId) != expectedParams) {
-                        continue;
-                    }
-                } else {
-                    if (tms.SlotIndex != ms.SlotIndex) { continue; }
+                if (tfn.IsExtern || tfn.Blocks.Count == 0) {
+                    this.closedWorldVirtualCache[cacheKey] = null;
+                    return false;
                 }
+                res.Add(tf);
             }
-            if (tfn.IsExtern || tfn.Blocks.Count == 0) { return false; }
-            res.Add(tf);
         }
-        if (res.Count == 0) { return false; }
+        if (res.Count == 0) {
+            this.closedWorldVirtualCache[cacheKey] = null;
+            return false;
+        }
+        this.closedWorldVirtualCache[cacheKey] = res;
         targets = res;
         return true;
     }
@@ -688,6 +814,14 @@ public partial class MirCodegen {
         if (!this.CanResolveClosuresClosedWorld()) {
             return false;
         }
+        if (this.closedWorldIndirectCache == null) {
+            this.closedWorldIndirectCache = new Dictionary<int, List<int>>();
+        }
+        List<int> cached = null;
+        if (this.closedWorldIndirectCache.TryGetValue(inst.ArgLen, out cached)) {
+            targets = cached;
+            return true;
+        }
         List<int> res = new List<int>();
         for (int c = 0; c < this.mir.Closures.Count; c = c + 1) {
             MirClosureInfo ci = this.mir.Closures[c];
@@ -705,6 +839,7 @@ public partial class MirCodegen {
                 }
             }
         }
+        this.closedWorldIndirectCache[inst.ArgLen] = res;
         targets = res;
         return true;
     }
@@ -861,7 +996,9 @@ public partial class MirCodegen {
         this.funcUsesErrOut = new bool[n];
         this.funcAlwaysThrows = new bool[n];
         if (n == 0) { return; }
-        bool[] internalDirect = this.ComputeInternalDirectOnly();
+        bool[] internalDirect = (this.cachedInternalDirect != null && this.cachedInternalDirect.Length == n)
+            ? this.cachedInternalDirect
+            : this.ComputeInternalDirectOnly();
         bool[] zeroReturnCand = new bool[n];
         for (int f = 0; f < n; f = f + 1) {
             bool usesOut = this.funcCanThrow[f] && internalDirect[f];
