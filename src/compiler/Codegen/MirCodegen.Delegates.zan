@@ -669,6 +669,9 @@ public partial class MirCodegen {
         nint mergeBb = this.mod.AppendBasicBlock(this.curLlvmFn, "ic.merge");
         this.builder.BuildCondBr(isCls, clsBb, rawBb);
 
+        int dstOutTid = (!isVoid && inst.DstLocal >= 0) ? this.curFunc.Locals[inst.DstLocal].TypeId : 0;
+        nint dstOutTy = dstOutTid > 0 ? this.mapper.MapType(dstOutTid) : 0;
+
         // Bit 0 == 1: untag heap closure env, load wrapper fn ptr at [+0], pass (env, userArgs...).
         this.builder.PositionAtEnd(clsBb);
         nint envPtr = 0;
@@ -684,11 +687,11 @@ public partial class MirCodegen {
         this.MarkInvariantLoad(clsFnPtr);
         clsArgVals[0] = envPtr;
         nint clsRes = this.builder.BuildCall2(clsFnTy, clsFnPtr, clsArgVals, isVoid ? "" : "ic.cres");
-        if (!isVoid && inst.DstLocal >= 0) {
-            int dstTid = this.curFunc.Locals[inst.DstLocal].TypeId;
-            nint coercedCls = this.CoerceValue(clsRes, retTid, dstTid);
-            this.StoreLocalRaw(inst.DstLocal, coercedCls, dstTid);
+        nint coercedCls = 0;
+        if (dstOutTid > 0) {
+            coercedCls = this.CoerceValue(clsRes, retTid, dstOutTid);
         }
+        nint clsEndBb = this.builder.GetInsertBlock();
         this.builder.BuildBr(mergeBb);
 
         // Bit 0 == 0: direct native / static function pointer call (userArgs...).
@@ -705,18 +708,22 @@ public partial class MirCodegen {
             }
             this.builder.SetMetadata(rawRes, this.mdKindZanDelegate, this.mdInvariantLoad);
         }
-        if (!isVoid && inst.DstLocal >= 0) {
-            int dstTid = this.curFunc.Locals[inst.DstLocal].TypeId;
-            nint coercedRaw = this.CoerceValue(rawRes, retTid, dstTid);
-            this.StoreLocalRaw(inst.DstLocal, coercedRaw, dstTid);
+        nint coercedRaw = 0;
+        if (dstOutTid > 0) {
+            coercedRaw = this.CoerceValue(rawRes, retTid, dstOutTid);
         }
+        nint rawEndBb = this.builder.GetInsertBlock();
         this.builder.BuildBr(mergeBb);
 
         this.builder.PositionAtEnd(mergeBb);
+        if (dstOutTid > 0 && dstOutTy != 0 && dstOutTy != this.ctx.VoidType()) {
+            nint resPhi = this.builder.BuildPhi(dstOutTy, "ic.res");
+            this.builder.AddIncoming(resPhi, coercedCls, clsEndBb, coercedRaw, rawEndBb);
+            this.StoreLocalRaw(inst.DstLocal, resPhi, dstOutTid);
+        }
         if (this.IndirectCallMayThrow(inst)) {
             this.EmitPostCallEhCheck();
         }
-        int dstOutTid = (!isVoid && inst.DstLocal >= 0) ? this.curFunc.Locals[inst.DstLocal].TypeId : 0;
         this.EmitNullGuardEnd(softDelegate, isVoid ? -1 : inst.DstLocal, dstOutTid);
     }
 
@@ -1085,7 +1092,7 @@ public partial class MirCodegen {
         this.StoreLocalRaw(inst.DstLocal, arrPtr, inst.TypeId);
     }
 
-    private nint EmitArrayGuardAndComputePtr(MirInst inst, nint elemTy, string tag, out nint doneBb) {
+    private nint EmitArrayGuardAndComputePtr(MirInst inst, nint elemTy, string tag, out nint doneBb, out nint oobEndBb) {
         bool isMd = (inst.Flags & MirInstFlags.MultiDimArray()) != 0;
         nint arrPtr = this.LoadLocal(inst.SrcA);
         nint oobBb = this.mod.AppendBasicBlock(this.curLlvmFn, tag + ".oob");
@@ -1116,6 +1123,7 @@ public partial class MirCodegen {
         } else {
             this.CallOobCheckThrow(false);
         }
+        oobEndBb = this.builder.GetInsertBlock();
         this.builder.BuildBr(doneBb);
 
         this.builder.PositionAtEnd(okBb);
@@ -1181,15 +1189,28 @@ public partial class MirCodegen {
             this.StoreLocalRaw(inst.DstLocal, loadedMd, inst.TypeId);
             return;
         }
-        this.StoreLocalRaw(inst.DstLocal, this.ctx.ConstNull(elemTy2), inst.TypeId);
+        bool isDirectSsaDst = inst.DstLocal >= 0 && this.curLocalDirectSsa != null &&
+            inst.DstLocal < this.curLocalDirectSsa.Length && this.curLocalDirectSsa[inst.DstLocal];
+        if (!isDirectSsaDst) {
+            this.StoreLocalRaw(inst.DstLocal, this.ctx.ConstNull(elemTy2), inst.TypeId);
+        }
         nint doneBb = 0;
-        nint ePtr2 = this.EmitArrayGuardAndComputePtr(inst, elemTy2, "arr.r", out doneBb);
+        nint oobEndBb = 0;
+        nint ePtr2 = this.EmitArrayGuardAndComputePtr(inst, elemTy2, "arr.r", out doneBb, out oobEndBb);
         nint loaded = this.builder.BuildLoad2(elemTy2, ePtr2, "arr.ld");
         if (this.tbaa != null) { this.tbaa.AttachArrayElem(this.builder, loaded, inst.TypeId); }
-        this.StoreLocalRaw(inst.DstLocal, loaded, inst.TypeId);
+        nint okEndBb = this.builder.GetInsertBlock();
+        if (!isDirectSsaDst) {
+            this.StoreLocalRaw(inst.DstLocal, loaded, inst.TypeId);
+        }
         this.builder.BuildBr(doneBb);
 
         this.builder.PositionAtEnd(doneBb);
+        if (isDirectSsaDst) {
+            nint phi = this.builder.BuildPhi(elemTy2, "arr.res");
+            this.builder.AddIncoming(phi, this.ctx.ConstNull(elemTy2), oobEndBb, loaded, okEndBb);
+            this.StoreLocalRaw(inst.DstLocal, phi, inst.TypeId);
+        }
     }
 
     private void EmitSafeSetElem(MirInst inst) {
@@ -1223,7 +1244,8 @@ public partial class MirCodegen {
             return;
         }
         nint doneBb = 0;
-        nint ePtr2 = this.EmitArrayGuardAndComputePtr(inst, elemTy, "arr.w", out doneBb);
+        nint oobEndBb = 0;
+        nint ePtr2 = this.EmitArrayGuardAndComputePtr(inst, elemTy, "arr.w", out doneBb, out oobEndBb);
         this.EmitStoreArrayElemValue(ePtr2, elemTy, inst.TypeId, inst.SrcC);
         this.builder.BuildBr(doneBb);
 

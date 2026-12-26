@@ -1493,6 +1493,9 @@ public partial class MirCodegen {
             case MirOp.Move:
             case MirOp.Load:
             case MirOp.AddrOfLocal:
+            case MirOp.FieldAddr:
+            case MirOp.GetField:
+            case MirOp.IndexAddr:
             case MirOp.Unary:
             case MirOp.Binary:
             case MirOp.Cmp:
@@ -1506,22 +1509,24 @@ public partial class MirCodegen {
             case MirOp.NewArray:
             case MirOp.StrConcat:
             case MirOp.Phi:
+            case MirOp.CallVirtual:
+            case MirOp.MakeClosure:
+            case MirOp.CallIndirect:
+            case MirOp.GetException:
+            case MirOp.WeakRetain:
+            case MirOp.WeakLoad:
                 return true;
-            case MirOp.IndexAddr:
-                return (inst.Flags & MirInstFlags.SoftBoundsCheck()) == 0;
-            case MirOp.GetElem:
-                return (inst.Flags & (MirInstFlags.SoftBoundsCheck() | MirInstFlags.MultiDimArray())) == 0;
-            case MirOp.GetField: {
-                if (!MirCodegen.IsNullGuardFieldFlags(inst.Flags)) {
-                    return true;
+            case MirOp.GetElem: {
+                if ((inst.Flags & MirInstFlags.ArrayLength()) != 0) {
+                    return false;
                 }
-                if (inst.SrcA >= 0 && inst.SrcA < fn.Locals.Count &&
-                    this.mapper.IsStructValueType(fn.Locals[inst.SrcA].TypeId)) {
-                    return true;
+                if (inst.SrcA >= 0 && inst.SrcA < fn.Locals.Count) {
+                    int bTid = this.mir.Types.UnwrapNullable(fn.Locals[inst.SrcA].TypeId);
+                    if (bTid > 0 && this.mir.Types.GetType(bTid).Kind == TypeKind.String) {
+                        return false;
+                    }
                 }
-                int gfOff = this.mapper.GetFieldByteOffset(inst.SymId, inst.FieldIdx);
-                int gfSz = inst.TypeId > 0 ? this.mapper.GetTypeSizeBytes(inst.TypeId) : 8;
-                return gfOff >= 0 && gfOff + (gfSz > 0 ? gfSz : 8) <= 65536;
+                return true;
             }
             case MirOp.Call: {
                 bool isDirectFid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0;
@@ -1531,25 +1536,31 @@ public partial class MirCodegen {
                 int actualSymId = isDirectFid
                     ? (inst.SymId >= 0 && inst.SymId < this.mir.Funcs.Count ? this.mir.Funcs[inst.SymId].SymId : 0)
                     : inst.SymId;
-                if (this.IsBuiltinConsoleSym(actualSymId) || this.IsBuiltinIntrinsicSym(actualSymId)) {
+                if (this.IsBuiltinConsoleSym(actualSymId)) {
                     return false;
+                }
+                if (this.IsBuiltinIntrinsicSym(actualSymId)) {
+                    IntrinsicKind ik = IntrinsicCatalog.ResolveSymbol(this.mir.Symbols, this.mir.Interner, actualSymId);
+                    switch (ik) {
+                        case IntrinsicKind.CoreRtArrAt:
+                        case IntrinsicKind.CoreRtArrRef:
+                        case IntrinsicKind.CoreRtBytesToStr:
+                        case IntrinsicKind.CoreRtArrTrySortStr:
+                        case IntrinsicKind.CoreRtReadByte:
+                        case IntrinsicKind.CoreRtReadI32:
+                        case IntrinsicKind.CoreRtReadNInt:
+                        case IntrinsicKind.CoreRtHashKey:
+                        case IntrinsicKind.CoreRtHashKeyFast:
+                        case IntrinsicKind.CoreRtArrGrowUnique:
+                            return true;
+                        default:
+                            return false;
+                    }
                 }
                 int fid = isDirectFid ? inst.SymId : this.mir.LookupFuncBySym(inst.SymId);
                 if (fid < 0 || fid >= this.funcDecls.Count) { return false; }
                 FuncDeclInfo decl = this.funcDecls[fid];
-                if (decl == null || decl.FnVal == 0 || (decl.CAbiSig != null && decl.CAbiSig.HasAggregates)) {
-                    return false;
-                }
-                if (this.NullGuardInstanceCallee(inst.SymId, isDirectFid, inst.ArgLen) < 0) {
-                    return true;
-                }
-                if (inst.ArgLen > 0) {
-                    int recvLoc = fn.ArgPool[inst.ArgStart];
-                    if (recvLoc >= 0 && recvLoc < fn.Locals.Count) {
-                        return this.NullGuardStandInClass(recvLoc) > 0;
-                    }
-                }
-                return false;
+                return decl != null && decl.FnVal != 0 && (decl.CAbiSig == null || !decl.CAbiSig.HasAggregates);
             }
             default:
                 return false;
@@ -1613,17 +1624,6 @@ public partial class MirCodegen {
                 bad[i] = true;
             }
         }
-        if (fn.EhCleanups != null) {
-            for (int ci = 0; ci < fn.EhCleanups.Count; ci = ci + 1) {
-                int[] items = fn.EhCleanups[ci];
-                if (items == null) { continue; }
-                for (int ii = 0; ii < items.Length; ii = ii + 1) {
-                    int it = items[ii];
-                    int locId = it >= 0 ? it : -(it + 1);
-                    if (locId >= 0 && locId < n) { bad[locId] = true; }
-                }
-            }
-        }
 
         int bc = fn.Blocks.Count;
         for (int b = 0; b < bc; b = b + 1) {
@@ -1665,7 +1665,30 @@ public partial class MirCodegen {
                             ? (inst.SymId >= 0 && inst.SymId < this.mir.Funcs.Count ? this.mir.Funcs[inst.SymId].SymId : 0)
                             : inst.SymId;
                         if (this.IsBuiltinIntrinsicSym(actualSymId)) {
-                            markAll = true;
+                            IntrinsicKind ik = IntrinsicCatalog.ResolveSymbol(this.mir.Symbols, this.mir.Interner, actualSymId);
+                            switch (ik) {
+                                case IntrinsicKind.CoreRtArrAt:
+                                case IntrinsicKind.CoreRtArrRef:
+                                case IntrinsicKind.CoreRtArrSet:
+                                case IntrinsicKind.CoreRtArrCopy:
+                                case IntrinsicKind.CoreRtArrMove:
+                                case IntrinsicKind.CoreRtArrClear:
+                                case IntrinsicKind.CoreRtArrDrop:
+                                case IntrinsicKind.CoreRtArrSwap:
+                                case IntrinsicKind.CoreRtArrRotateRight1:
+                                case IntrinsicKind.CoreRtArrTrySortStr:
+                                case IntrinsicKind.CoreRtBytesToStr:
+                                case IntrinsicKind.CoreRtObjIsUnique:
+                                case IntrinsicKind.CoreRtReadByte:
+                                case IntrinsicKind.CoreRtWriteByte:
+                                case IntrinsicKind.CoreRtReadI32:
+                                case IntrinsicKind.CoreRtWriteI32:
+                                case IntrinsicKind.CoreRtReadNInt:
+                                    break;
+                                default:
+                                    markAll = true;
+                                    break;
+                            }
                         } else {
                             int fid = isDirectFid ? inst.SymId : this.mir.LookupFuncBySym(inst.SymId);
                             if (fid < 0 || fid >= this.funcDecls.Count || this.funcDecls[fid].ParamTypeIds == null) {
@@ -1676,7 +1699,7 @@ public partial class MirCodegen {
                         }
                     }
                     for (int a = 0; a < inst.ArgLen; a = a + 1) {
-                        if (markAll || (a < pTids.Count && this.mapper.IsRefType(pTids[a]))) {
+                        if (markAll || (pTids != null && a < pTids.Count && this.mapper.IsRefType(pTids[a]))) {
                             int al = fn.ArgPool[inst.ArgStart + a];
                             if (al >= 0 && al < n) { bad[al] = true; }
                         }
@@ -1740,6 +1763,19 @@ public partial class MirCodegen {
                         for (int a = 0; a < inst.ArgLen; a = a + 1) {
                             int al = fn.ArgPool[inst.ArgStart + a];
                             if (al >= 0 && al < n && !bad[al] && !fn.Locals[al].IsParam && !this.DirectSsaDefDominatesUse(defBlk[al], defIdx[al], b, k)) { bad[al] = true; }
+                        }
+                    }
+                }
+                if (inst.EhCleanup > 0 && fn.EhCleanups != null && inst.EhCleanup <= fn.EhCleanups.Count) {
+                    int[] ehItems = fn.EhCleanups[inst.EhCleanup - 1];
+                    if (ehItems != null) {
+                        for (int ei = 0; ei < ehItems.Length; ei = ei + 1) {
+                            int it = ehItems[ei];
+                            int locId = it >= 0 ? it : -(it + 1);
+                            if (locId >= 0 && locId < n && !bad[locId] && !fn.Locals[locId].IsParam &&
+                                !this.DirectSsaDefDominatesUse(defBlk[locId], defIdx[locId], b, k)) {
+                                bad[locId] = true;
+                            }
                         }
                     }
                 }
