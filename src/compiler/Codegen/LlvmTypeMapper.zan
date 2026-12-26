@@ -24,6 +24,7 @@ public class LlvmTypeMapper {
     private nint[] typeCacheArr;
     private int[] sizeCacheArr;
     private sbyte[] ptrLikeCacheArr;
+    private sbyte[] directSsaStructCacheArr;
     private nint[] strGepIdx;
     private Dictionary<string, nint> strGlobalCache;
     private Dictionary<string, nint> strStructTyCache;
@@ -54,6 +55,7 @@ public class LlvmTypeMapper {
         this.typeCacheArr = new nint[initCap];
         this.sizeCacheArr = new int[initCap];
         this.ptrLikeCacheArr = new sbyte[initCap];
+        this.directSsaStructCacheArr = new sbyte[initCap];
         this.strGepIdx = new nint[3];
         if (ctx != null) {
             nint i32Ty = ctx.Int32Type();
@@ -126,6 +128,22 @@ public class LlvmTypeMapper {
         this.ptrLikeCacheArr[typeId] = val;
     }
 
+    private void SetDirectSsaStructCache(int typeId, sbyte val) {
+        if (typeId <= 0) { return; }
+        if (typeId >= this.directSsaStructCacheArr.Length) {
+            long capL = (long)this.directSsaStructCacheArr.Length * 2L;
+            if (capL < 16L) { capL = 16L; }
+            while (capL <= (long)typeId) { capL = capL * 2L; }
+            int newCap = capL > (long)int.MaxValue ? int.MaxValue : (int)capL;
+            sbyte[] next = new sbyte[newCap];
+            for (int i = 0; i < this.directSsaStructCacheArr.Length; i = i + 1) {
+                next[i] = this.directSsaStructCacheArr[i];
+            }
+            this.directSsaStructCacheArr = next;
+        }
+        this.directSsaStructCacheArr[typeId] = val;
+    }
+
     public int GetObfKeyByte(int idx) {
         return this.obfKey[idx & 15];
     }
@@ -135,6 +153,7 @@ public class LlvmTypeMapper {
             this.mirMod = mirMod;
             this.sizeCacheArr = new int[this.typeCacheArr.Length];
             this.ptrLikeCacheArr = new sbyte[this.typeCacheArr.Length];
+            this.directSsaStructCacheArr = new sbyte[this.typeCacheArr.Length];
         }
     }
 
@@ -322,6 +341,91 @@ public class LlvmTypeMapper {
         // Packed struct with explicit pad arrays reproduces SemaType offsets byte-for-byte.
         this.ctx.StructSetBody(st, arr, true);
         return st;
+    }
+
+    public bool CanDirectSsaStruct(int typeId) {
+        if (typeId <= 0 || this.types == null) { return false; }
+        if (typeId < this.directSsaStructCacheArr.Length) {
+            sbyte hit = this.directSsaStructCacheArr[typeId];
+            if (hit != 0) { return hit > 0; }
+        }
+        bool ok = this.ComputeCanDirectSsaStructUncached(typeId);
+        this.SetDirectSsaStructCache(typeId, ok ? (sbyte)1 : (sbyte)(-1));
+        return ok;
+    }
+
+    private bool ComputeCanDirectSsaStructUncached(int typeId) {
+        if (!this.IsStructValueType(typeId) || this.StructNeedsArc(typeId)) { return false; }
+        int sz = this.GetTypeSizeBytes(typeId);
+        if (sz <= 0 || sz > 128) { return false; }
+        SemaType ti = this.types.GetType(typeId);
+        MirGenericSpec spec = (ti.Kind == TypeKind.GenericInst && this.mirMod != null)
+            ? this.mirMod.FindGenericSpec(typeId)
+            : null;
+        if (ti.Kind == TypeKind.GenericInst && spec == null) { return false; }
+        int totalSize = spec != null ? spec.PayloadSize : ti.SizeBytes;
+        if (totalSize < 1) { totalSize = 1; }
+        int count = spec != null ? spec.FieldOrder.Count :
+            (ti.SymId > 0 && this.symbols != null ? this.symbols.GetMemberCount(ti.SymId) : 0);
+        int curOffset = 0;
+        int elemCount = 0;
+        for (int i = 0; i < count; i = i + 1) {
+            int fieldOff = 0;
+            int fieldTid = 0;
+            if (!this.TryGetStoredField(ti.SymId, spec, i, out fieldOff, out fieldTid)) { continue; }
+            if (fieldOff < curOffset) { return false; }
+            if (fieldTid > 0 && this.types.GetType(fieldTid).Kind == TypeKind.InlineArray) { return false; }
+            if (fieldOff > curOffset) { elemCount = elemCount + 1; }
+            elemCount = elemCount + 1;
+            int fSize = this.GetTypeSizeBytes(fieldTid);
+            curOffset = fieldOff + (fSize > 0 ? fSize : 1);
+        }
+        if (totalSize > curOffset) { elemCount = elemCount + 1; }
+        return elemCount > 0 && elemCount <= 32;
+    }
+
+    public bool TryGetStructFieldLlvmIndex(
+        int structTypeId, int fieldSymId, int fieldIdx, int flags, int fieldTypeId, out uint outLlvmIdx
+    ) {
+        outLlvmIdx = 0U;
+        if (structTypeId <= 0 || fieldTypeId <= 0 || this.types == null) { return false; }
+        if ((flags & MirInstFlags.StaticField()) != 0) { return false; }
+        if (!this.IsStructValueType(structTypeId)) { return false; }
+        nint wantTy = this.MapType(fieldTypeId);
+        if (wantTy == 0 || wantTy == this.ctx.VoidType()) { return false; }
+        int targetOff = (flags & MirInstFlags.RawByteOffset()) != 0
+            ? (fieldIdx >= 0 ? fieldIdx : 0)
+            : this.GetFieldByteOffset(fieldSymId, fieldIdx);
+        SemaType ti = this.types.GetType(structTypeId);
+        MirGenericSpec spec = (ti.Kind == TypeKind.GenericInst && this.mirMod != null)
+            ? this.mirMod.FindGenericSpec(structTypeId)
+            : null;
+        if (ti.Kind == TypeKind.GenericInst && spec == null) { return false; }
+        int count = spec != null ? spec.FieldOrder.Count :
+            (ti.SymId > 0 && this.symbols != null ? this.symbols.GetMemberCount(ti.SymId) : 0);
+        int curOffset = 0;
+        uint llvmIdx = 0U;
+        bool found = false;
+        uint foundIdx = 0U;
+        for (int i = 0; i < count; i = i + 1) {
+            int fieldOff = 0;
+            int fieldTid = 0;
+            if (!this.TryGetStoredField(ti.SymId, spec, i, out fieldOff, out fieldTid)) { continue; }
+            if (fieldOff < curOffset) { return false; }
+            if (fieldOff > curOffset) { llvmIdx = llvmIdx + 1U; }
+            nint fTy = this.MapType(fieldTid);
+            if (fTy == this.ctx.VoidType()) { fTy = this.ctx.Int8Type(); }
+            if (fieldOff == targetOff && fTy == wantTy) {
+                found = true;
+                foundIdx = llvmIdx;
+            }
+            llvmIdx = llvmIdx + 1U;
+            int fSize = this.GetTypeSizeBytes(fieldTid);
+            curOffset = fieldOff + (fSize > 0 ? fSize : 1);
+        }
+        if (!found) { return false; }
+        outLlvmIdx = foundIdx;
+        return true;
     }
 
     public const uint NullableValueIndex = 2U;

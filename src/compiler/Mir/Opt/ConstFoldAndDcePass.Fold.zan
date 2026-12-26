@@ -1370,6 +1370,150 @@ public partial class ConstFoldAndDcePass {
         return merged;
     }
 
+    private static bool CanThreadEmptyGotoIntoTargetPhis(
+        MirFunc fn, int tgt, int emptyBlk, int predBlk, bool predAlreadyTargetsTgt
+    ) {
+        MirBlock tBlk = fn.Blocks[tgt];
+        for (int i = 0; i < tBlk.Insts.Count; i = i + 1) {
+            MirInst inst = tBlk.Insts[i];
+            if (inst.Op == MirOp.Nop) { continue; }
+            if (inst.Op != MirOp.Phi) { break; }
+            int valFromB = -1;
+            int valFromP = -1;
+            for (int pi = 0; pi + 1 < inst.ArgLen; pi = pi + 2) {
+                int pb = fn.ArgPool[inst.ArgStart + pi];
+                int vl = fn.ArgPool[inst.ArgStart + pi + 1];
+                if (pb == emptyBlk) { valFromB = vl; }
+                else if (pb == predBlk) { valFromP = vl; }
+            }
+            if (valFromB < 0) { return false; }
+            if (predAlreadyTargetsTgt && (valFromP < 0 || valFromP != valFromB)) { return false; }
+        }
+        return true;
+    }
+
+    private static int ThreadEmptyGotoBlocksRound(MirFunc fn, DomGvnState ws, ref bool cfgChanged, ref int copyCount) {
+        int nBlocks = fn.Blocks.Count;
+        if (nBlocks < 3) { return 0; }
+        ConstFoldAndDcePass.ComputeReachFast(fn, ws);
+        bool[] reach = ws.Reachable;
+        ws.EnsurePredEdgesCapacity(nBlocks);
+        int[] predCount = ws.PredEdges;
+        int[] predBlk = new int[nBlocks];
+        bool[] touched = new bool[nBlocks];
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            predCount[b] = 0;
+            predBlk[b] = -1;
+        }
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            if (!reach[b]) { continue; }
+            MirTerm t = fn.Blocks[b].Term;
+            switch (t.Kind) {
+                case MirTermKind.Goto:
+                    if (t.TargetA >= 0 && t.TargetA < nBlocks) {
+                        if (predCount[t.TargetA] == 0) { predBlk[t.TargetA] = b; }
+                        predCount[t.TargetA] = predCount[t.TargetA] + 1;
+                    }
+                    break;
+                case MirTermKind.Branch:
+                    if (t.TargetA >= 0 && t.TargetA < nBlocks) {
+                        if (predCount[t.TargetA] == 0) { predBlk[t.TargetA] = b; }
+                        predCount[t.TargetA] = predCount[t.TargetA] + 1;
+                    }
+                    if (t.TargetB >= 0 && t.TargetB < nBlocks) {
+                        if (predCount[t.TargetB] == 0) { predBlk[t.TargetB] = b; }
+                        predCount[t.TargetB] = predCount[t.TargetB] + 1;
+                    }
+                    break;
+                case MirTermKind.Switch:
+                    if (t.TargetA >= 0 && t.TargetA < nBlocks) {
+                        if (predCount[t.TargetA] == 0) { predBlk[t.TargetA] = b; }
+                        predCount[t.TargetA] = predCount[t.TargetA] + 1;
+                    }
+                    for (int c = 0; c < t.CaseLen; c = c + 1) {
+                        if (t.CaseStart + c < fn.SwitchCases.Count) {
+                            int ct = fn.SwitchCases[t.CaseStart + c].TargetBlock;
+                            if (ct >= 0 && ct < nBlocks) {
+                                if (predCount[ct] == 0) { predBlk[ct] = b; }
+                                predCount[ct] = predCount[ct] + 1;
+                            }
+                        }
+                    }
+                    break;
+                case MirTermKind.Invoke:
+                case MirTermKind.TryEnter:
+                    if (t.TargetA >= 0 && t.TargetA < nBlocks) { predCount[t.TargetA] = predCount[t.TargetA] + 2; }
+                    if (t.TargetB >= 0 && t.TargetB < nBlocks) { predCount[t.TargetB] = predCount[t.TargetB] + 2; }
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        int threaded = 0;
+        for (int b = 1; b < nBlocks; b = b + 1) {
+            if (!reach[b] || predCount[b] != 1 || touched[b]) { continue; }
+            MirBlock blkB = fn.Blocks[b];
+            if (blkB.IsUnwind || blkB.Term.Kind != MirTermKind.Goto) { continue; }
+            int tgt = blkB.Term.TargetA;
+            if (tgt < 0 || tgt >= nBlocks || tgt == b || touched[tgt] || fn.Blocks[tgt].IsUnwind) { continue; }
+            bool isEmpty = true;
+            for (int i = 0; i < blkB.Insts.Count; i = i + 1) {
+                if (blkB.Insts[i].Op != MirOp.Nop) { isEmpty = false; break; }
+            }
+            if (!isEmpty) { continue; }
+            int p = predBlk[b];
+            if (p < 0 || p == b || p == tgt || touched[p] || fn.Blocks[p].IsUnwind) { continue; }
+            MirBlock blkP = fn.Blocks[p];
+            MirTerm pTerm = blkP.Term;
+            if (pTerm.Kind != MirTermKind.Goto && pTerm.Kind != MirTermKind.Branch && pTerm.Kind != MirTermKind.Switch) {
+                continue;
+            }
+            bool pAlreadyTargetsTgt = ConstFoldAndDcePass.TermTargetsBlock(fn, pTerm, tgt);
+            if (!ConstFoldAndDcePass.CanThreadEmptyGotoIntoTargetPhis(fn, tgt, b, p, pAlreadyTargetsTgt)) {
+                continue;
+            }
+
+            if (pTerm.Kind == MirTermKind.Goto) {
+                pTerm.TargetA = tgt;
+                blkP.Term = pTerm;
+            } else if (pTerm.Kind == MirTermKind.Branch) {
+                if (pTerm.TargetA == b) { pTerm.TargetA = tgt; }
+                if (pTerm.TargetB == b) { pTerm.TargetB = tgt; }
+                if (pTerm.TargetA == pTerm.TargetB) {
+                    blkP.SetTerm(MirTerm.MakeGoto(tgt, pTerm.Span));
+                } else {
+                    blkP.Term = pTerm;
+                }
+            } else {
+                if (pTerm.TargetA == b) { pTerm.TargetA = tgt; }
+                blkP.Term = pTerm;
+                for (int c = 0; c < pTerm.CaseLen; c = c + 1) {
+                    int idx = pTerm.CaseStart + c;
+                    if (idx < fn.SwitchCases.Count && fn.SwitchCases[idx].TargetBlock == b) {
+                        MirSwitchCase sc = fn.SwitchCases[idx];
+                        sc.TargetBlock = tgt;
+                        fn.SwitchCases[idx] = sc;
+                    }
+                }
+            }
+            if (pAlreadyTargetsTgt) {
+                ConstFoldAndDcePass.RemovePhiPredFromBlock(fn, tgt, b, ref copyCount);
+            } else {
+                ConstFoldAndDcePass.ReplacePhiPredInBlock(fn, tgt, b, p);
+            }
+            blkB.Insts.Clear();
+            blkB.SetTerm(MirTerm.MakeUnreachable(blkB.Term.Span));
+            reach[b] = false;
+            touched[p] = true;
+            touched[b] = true;
+            touched[tgt] = true;
+            cfgChanged = true;
+            threaded = threaded + 1;
+        }
+        return threaded;
+    }
+
     private static int ThreadBooleanPhisAndMergeGotos(
         MirFunc fn, TypeInterner types, DomGvnState ws, ref bool cfgChanged, ref int copyCount, ref bool hasPhi
     ) {
@@ -1379,7 +1523,7 @@ public partial class ConstFoldAndDcePass {
         for (int b = 0; b < nBlocks && !hasCand; b = b + 1) {
             MirBlock blk = fn.Blocks[b];
             if (blk.IsUnwind) { continue; }
-            if (blk.Term.Kind == MirTermKind.Goto && blk.Term.TargetA > 0 && blk.Term.TargetA != b) {
+            if (blk.Term.Kind == MirTermKind.Goto && blk.Term.TargetA >= 0 && blk.Term.TargetA != b) {
                 hasCand = true;
             } else if (b > 0 && blk.Term.Kind == MirTermKind.Branch) {
                 for (int i = 0; i < blk.Insts.Count; i = i + 1) {
@@ -1396,7 +1540,8 @@ public partial class ConstFoldAndDcePass {
         for (int round = 0; round < 12; round = round + 1) {
             int t = hasPhi ? ConstFoldAndDcePass.ThreadBooleanPhisRound(fn, types, ws, ref cfgChanged, ref copyCount) : 0;
             int m = ConstFoldAndDcePass.MergeSinglePredGotosRound(fn, ws, round == 0 && t == 0, ref cfgChanged, ref copyCount);
-            int step = t + m;
+            int e = ConstFoldAndDcePass.ThreadEmptyGotoBlocksRound(fn, ws, ref cfgChanged, ref copyCount);
+            int step = t + m + e;
             if (step == 0) { break; }
             total = total + step;
         }
