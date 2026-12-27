@@ -105,11 +105,13 @@ for (const line of html.split('\n')) {
 const root = new EventTarget();
 root.querySelectorAll = () => Object.values(elements);
 // Count actual bridge calls without requiring debug instrumentation in the host.
-let reads = 0, batches = 0;
+let reads = 0, batches = 0, starts = 0;
 const instantiate = WebAssembly.instantiate;
 WebAssembly.instantiate = async (...args) => {
   const {instance: {exports: wasm}} = await instantiate(...args);
   return {instance: {exports: {...wasm,
+    __wasm_call_ctors() { starts++; return wasm.__wasm_call_ctors(); },
+    main(...args) { assert.equal(starts, 1); return wasm.main(...args); },
     zan_read() { reads++; return wasm.zan_read(); },
     zan_next() { const slot = wasm.zan_next(); if (!slot) batches++; return slot; },
   }}};
@@ -208,6 +210,7 @@ assert.equal(republish('--pwa'), worker);
 assert.match(republish(), /const files = \[\s*\]/);
 assert.deepEqual(read('zan-web.js'), js);
 assert.equal(readFileSync(unrelated, 'utf8'), 'not a source asset');
+assert.equal(starts, 1);
 console.log('Zan static DOM and WebAssembly bindings passed');
 
 const components = join(dirname(dest), 'web-component');

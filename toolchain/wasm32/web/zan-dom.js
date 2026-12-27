@@ -70,6 +70,8 @@ async function instantiate(bytes) {
     ? await WebAssembly.instantiateStreaming(bytes, imports)
     : await WebAssembly.instantiate(response ? await bytes.arrayBuffer() : bytes, imports);
   app = (result.instance || result).exports;
+  // Initialize once per instance, after WASI callbacks can access its memory.
+  app.__wasm_call_ctors();
   const code = app.main(0, 0);
   if (code !== 0 || app.zan_length() === -2) throw new Error('Zan Main did not show a Form');
   return app;
