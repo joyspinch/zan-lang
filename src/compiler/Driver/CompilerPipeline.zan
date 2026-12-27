@@ -45,6 +45,12 @@ public class CompilerPipeline {
     private bool wholeBuildManifestEligible = false;
     private string wholeBuildCacheDir = "";
     private string wholeBuildManifestKey = "";
+    private string frontendCacheDir = "";
+    private string frontendCompilerSig = "";
+    private int headerCacheHits = 0;
+    private int headerCacheMisses = 0;
+    private int astCacheHits = 0;
+    private int astCacheMisses = 0;
 
     public static CompileResult Run(CompileOptions opts) {
         CompilerPipeline pipeline = new CompilerPipeline();
@@ -217,7 +223,17 @@ public class CompilerPipeline {
             this.diag.SuppressCode("W2216");
         }
 
-        // Stage 3 build cache: whole-build dependency manifest short-circuit before ModuleLoader/Parse/Sema.
+        // Stage 3 build cache: resolve frontend cache dir (3.1 manifest, 3.2 AST cache, 3.3 header cache).
+        bool feCacheDisabled = false;
+        string feCacheDir = CompilerPipeline.ResolveCacheDir(opts, this.entryFiles, out feCacheDisabled);
+        bool feCacheEnabled = !feCacheDisabled && feCacheDir.Length > 0 && opts.InternalUnitIndex < 0 &&
+            Environment.GetEnvironmentVariable("ZAN_FRONTEND_CACHE") != "0";
+        if (feCacheEnabled) {
+            this.frontendCacheDir = feCacheDir;
+            this.frontendCompilerSig = BuildCache.ComputeCompilerBinarySig(CacheSchemaVersion);
+        }
+
+        // Stage 3.1: whole-build dependency manifest short-circuit before ModuleLoader/Parse/Sema.
         string earlyEmitKind = (opts.EmitKind != null && opts.EmitKind.Length > 0) ? opts.EmitKind : "exe";
         if (this.target.IsBareMetal && (earlyEmitKind == "exe" || earlyEmitKind == "dll" || earlyEmitKind == "lib")) {
             earlyEmitKind = "obj";
@@ -233,31 +249,26 @@ public class CompilerPipeline {
             (opts.EmbedSpecs == null || opts.EmbedSpecs.Count == 0) &&
             (opts.ZmodInputs == null || opts.ZmodInputs.Count == 0) &&
             (opts.LinkObjects == null || opts.LinkObjects.Count == 0) &&
-            opts.InternalUnitIndex < 0 &&
-            Environment.GetEnvironmentVariable("ZAN_FRONTEND_CACHE") != "0";
+            feCacheEnabled;
         if (earlyKindOk && earlyFlagsOk) {
-            bool earlyCacheDisabled = false;
-            string earlyCacheDir = CompilerPipeline.ResolveCacheDir(opts, this.entryFiles, out earlyCacheDisabled);
-            if (!earlyCacheDisabled && earlyCacheDir.Length > 0) {
-                string earlyOutPath = CompilerPipeline.ResolveOutputPath(opts, this.target, earlyEmitKind);
-                string earlyCanonOut = CompilerPipeline.NormalizeCanonicalPath(earlyOutPath);
-                string mKey = BuildCache.ComputeManifestKey(CacheSchemaVersion, this.target, opts, this.entryFiles, earlyCanonOut);
-                this.wholeBuildManifestEligible = true;
-                this.wholeBuildCacheDir = earlyCacheDir;
-                this.wholeBuildManifestKey = mKey;
-                List<string> cachedDeps = new List<string>();
-                if (BuildCache.TryValidateWholeBuildManifest(earlyCacheDir, mKey, earlyCanonOut, this.entryFiles, cachedDeps)) {
-                    if (opts.EmitDepsPath != null && opts.EmitDepsPath.Length > 0) {
-                        CompilerPipeline.EmitDependencies(opts.EmitDepsPath, cachedDeps);
-                    }
-                    this.metrics.CacheKey = mKey;
-                    this.metrics.CacheHit = true;
-                    this.metrics.LoadedFileCount = cachedDeps.Count;
-                    if (opts.ShowTimings) {
-                        Console.ErrorWriteLine("build cache: object 1 hit/0 miss (manifest short-circuit)");
-                    }
-                    return this.Finish(earlyOutPath, earlyEmitKind == "obj" ? earlyOutPath : "", earlyEmitKind, earlyEmitKind != "obj", "", MirOptStats.Zero());
+            string earlyOutPath = CompilerPipeline.ResolveOutputPath(opts, this.target, earlyEmitKind);
+            string earlyCanonOut = CompilerPipeline.NormalizeCanonicalPath(earlyOutPath);
+            string mKey = BuildCache.ComputeManifestKey(CacheSchemaVersion, this.target, opts, this.entryFiles, earlyCanonOut);
+            this.wholeBuildManifestEligible = true;
+            this.wholeBuildCacheDir = feCacheDir;
+            this.wholeBuildManifestKey = mKey;
+            List<string> cachedDeps = new List<string>();
+            if (BuildCache.TryValidateWholeBuildManifest(feCacheDir, mKey, earlyCanonOut, this.entryFiles, cachedDeps)) {
+                if (opts.EmitDepsPath != null && opts.EmitDepsPath.Length > 0) {
+                    CompilerPipeline.EmitDependencies(opts.EmitDepsPath, cachedDeps);
                 }
+                this.metrics.CacheKey = mKey;
+                this.metrics.CacheHit = true;
+                this.metrics.LoadedFileCount = cachedDeps.Count;
+                if (opts.ShowTimings) {
+                    Console.ErrorWriteLine("build cache: object 1 hit/0 miss (manifest short-circuit)");
+                }
+                return this.Finish(earlyOutPath, earlyEmitKind == "obj" ? earlyOutPath : "", earlyEmitKind, earlyEmitKind != "obj", "", MirOptStats.Zero());
             }
         }
 
@@ -274,6 +285,10 @@ public class CompilerPipeline {
             this.logVerbose,
             indexedTexts,
             packageRoots,
+            this.frontendCacheDir,
+            this.frontendCompilerSig,
+            out this.headerCacheHits,
+            out this.headerCacheMisses,
             out searchRoots,
             out missingNamespacesFound
         );
@@ -493,6 +508,20 @@ public class CompilerPipeline {
                     }
                 }
             }
+            bool useAstCache = this.frontendCacheDir.Length > 0 && !opts.DumpTokens;
+            string astKey = useAstCache
+                ? AstCache.ComputeKey(this.frontendCompilerSig, this.target.Triple, opts.Defines, "", text)
+                : "";
+            int unitId = -1;
+            if (useAstCache && AstCache.TryLoadUnit(this.frontendCacheDir, astKey, fileId, this.arena, this.interner, out unitId)) {
+                this.astCacheHits = this.astCacheHits + 1;
+                this.unitRoots.Add(unitId);
+                continue;
+            }
+            int nodeBase = this.arena.Nodes.Count;
+            int childBase = this.arena.ChildPool.Count;
+            int errBefore = this.diag.ErrorCount();
+            int warnBefore = this.diag.WarningCount();
             Lexer lexer = new Lexer(fileId, text, this.interner, this.diag, this.target);
             if (opts.Defines != null) {
                 for (int d = 0; d < opts.Defines.Count; d = d + 1) {
@@ -504,7 +533,13 @@ public class CompilerPipeline {
                 FrontendDumper.DumpTokens(tokens, this.sourceMap.GetFile(fileId), this.interner);
                 continue;
             }
-            int unitId = parser.ParseUnit(fileId, tokens);
+            unitId = parser.ParseUnit(fileId, tokens);
+            if (useAstCache) {
+                this.astCacheMisses = this.astCacheMisses + 1;
+                if (this.diag.ErrorCount() == errBefore && this.diag.WarningCount() == warnBefore) {
+                    AstCache.TryStoreUnit(this.frontendCacheDir, astKey, fileId, unitId, nodeBase, childBase, this.arena, this.interner);
+                }
+            }
             this.unitRoots.Add(unitId);
         }
 
@@ -628,16 +663,37 @@ public class CompilerPipeline {
                 int rf = rtFlags[i - programFileCount];
                 rtFileFlags[fileId] = rf;
                 if ((rf & RuntimeSourceFlags.NoChecks) != 0) { noCheckFileIds.Add(fileId); }
+                string rd = rtDefines[i - programFileCount];
+                bool useAstCache = this.frontendCacheDir.Length > 0;
+                string astKey = useAstCache
+                    ? AstCache.ComputeKey(this.frontendCompilerSig, this.target.Triple, opts.Defines, rd, text)
+                    : "";
+                int rtUnitId = -1;
+                if (useAstCache && AstCache.TryLoadUnit(this.frontendCacheDir, astKey, fileId, this.arena, this.interner, out rtUnitId)) {
+                    this.astCacheHits = this.astCacheHits + 1;
+                    rtUnits.Add(rtUnitId);
+                    continue;
+                }
+                int nodeBase = this.arena.Nodes.Count;
+                int childBase = this.arena.ChildPool.Count;
+                int errBefore = this.diag.ErrorCount();
+                int warnBefore = this.diag.WarningCount();
                 Lexer lexer = new Lexer(fileId, text, this.interner, this.diag, this.target);
                 if (opts.Defines != null) {
                     for (int d = 0; d < opts.Defines.Count; d = d + 1) {
                         lexer.Define(opts.Defines[d]);
                     }
                 }
-                string rd = rtDefines[i - programFileCount];
                 if (rd.Length > 0) { lexer.Define(rd); }
                 List<Token> tokens = lexer.Tokenize();
-                rtUnits.Add(parser.ParseUnit(fileId, tokens));
+                rtUnitId = parser.ParseUnit(fileId, tokens);
+                if (useAstCache) {
+                    this.astCacheMisses = this.astCacheMisses + 1;
+                    if (this.diag.ErrorCount() == errBefore && this.diag.WarningCount() == warnBefore) {
+                        AstCache.TryStoreUnit(this.frontendCacheDir, astKey, fileId, rtUnitId, nodeBase, childBase, this.arena, this.interner);
+                    }
+                }
+                rtUnits.Add(rtUnitId);
             }
             MacroExpander.ExpandAll(this.arena, this.interner, this.diag, this.target, this.sourceMap, parser, rtUnits);
             for (int i = 0; i < rtUnits.Count; i = i + 1) {
@@ -1102,6 +1158,13 @@ public class CompilerPipeline {
             string action = linked ? "built" : "emitted " + emitKind;
             Console.WriteLine("[done] " + action + " " + outPath + " (" + PipelineMetrics.FormatBytes(this.metrics.BinarySizeBytes) + ")");
         }
+        if (this.opts.ShowTimings && !this.metrics.CacheHit && this.frontendCacheDir.Length > 0) {
+            Console.ErrorWriteLine(
+                "frontend cache: header " + Convert.ToString(this.headerCacheHits) + " hit/" +
+                Convert.ToString(this.headerCacheMisses) + " miss, ast " +
+                Convert.ToString(this.astCacheHits) + " hit/" + Convert.ToString(this.astCacheMisses) + " miss"
+            );
+        }
         if (!this.quietStdout && (this.opts.Verbose || this.opts.ShowTimings)) {
             this.metrics.PrintTimings(linked);
         }
@@ -1319,9 +1382,15 @@ public class CompilerPipeline {
         bool logVerbose,
         List<string> indexedTexts,
         List<string> packageRoots,
+        string frontendCacheDir,
+        string frontendCompilerSig,
+        out int headerCacheHits,
+        out int headerCacheMisses,
         out List<string> discoveredSearchRoots,
         out bool missingNamespacesFound
     ) {
+        headerCacheHits = 0;
+        headerCacheMisses = 0;
         discoveredSearchRoots = new List<string>();
         missingNamespacesFound = false;
         for (int i = 0; i < opts.SearchRoots.Count; i = i + 1) {
@@ -1356,6 +1425,8 @@ public class CompilerPipeline {
         }
 
         ModuleLoader loader = new ModuleLoader(target, opts != null ? opts.Defines : null);
+        loader.HeaderCacheDir = frontendCacheDir;
+        loader.HeaderCacheSig = frontendCompilerSig;
         if (target.IsWeb) {
             WebPublisher.ProvideNamespaces(loader.ProvidedNamespaces, opts != null && opts.WebCanvas);
         }
@@ -1390,6 +1461,8 @@ public class CompilerPipeline {
         NamespaceIndex index = new NamespaceIndex();
         List<string> reachable = loader.CollectExactReachableFiles(loadEntries, searchRoots, index);
         metrics.IndexedFileCount = index.FileHeaders.Count;
+        headerCacheHits = loader.HeaderCacheHits;
+        headerCacheMisses = loader.HeaderCacheMisses;
 
         if (loader.MissingNamespaces.Count > 0 &&
             ((opts.PackageProject != null && opts.PackageProject.Length > 0) ||

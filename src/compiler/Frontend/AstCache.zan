@@ -1,0 +1,300 @@
+using System;
+using System.Collections.Generic;
+using System.Interop;
+using System.IO;
+using Zan.Compiler.Base;
+
+namespace Zan.Compiler.Frontend;
+
+/// <summary>
+/// Stage 3.2 per-file relocatable AST cache (ZAST v1).
+/// Stores a file's flat POD AstNode slice, ChildPool slice, and local string table
+/// keyed by (compiler binary sig, target triple, sorted preprocessor defines, file text).
+/// </summary>
+public class AstCache {
+    private const int Magic0 = 90; // 'Z'
+    private const int Magic1 = 65; // 'A'
+    private const int Magic2 = 83; // 'S'
+    private const int Magic3 = 84; // 'T'
+    private const int FormatVersion = 1;
+    private const int HeaderBytes = 24;
+    private const int NodeBytes = 68;
+
+    public static string ComputeKey(
+        string compilerSig,
+        string targetTriple,
+        List<string> defines,
+        string extraDefine,
+        string fileText
+    ) {
+        ulong hA = CompilerHash.FnvOffsetA;
+        ulong hB = CompilerHash.FnvOffsetB;
+        CompilerHash.MixString(ref hA, ref hB, "ZAN_AST_V1");
+        CompilerHash.MixString(ref hA, ref hB, compilerSig != null ? compilerSig : "");
+        CompilerHash.MixString(ref hA, ref hB, targetTriple != null ? targetTriple : "");
+        int defCount = (defines != null ? defines.Count : 0) + ((extraDefine != null && extraDefine.Length > 0) ? 1 : 0);
+        if (defCount > 0) {
+            string[] sorted = new string[defCount];
+            int k = 0;
+            if (defines != null) {
+                for (int i = 0; i < defines.Count; i = i + 1) {
+                    sorted[k] = defines[i] != null ? defines[i] : "";
+                    k = k + 1;
+                }
+            }
+            if (extraDefine != null && extraDefine.Length > 0) {
+                sorted[k] = extraDefine;
+                k = k + 1;
+            }
+            for (int i = 1; i < k; i = i + 1) {
+                string cur = sorted[i];
+                int j = i - 1;
+                while (j >= 0 && string.CompareOrdinal(sorted[j], cur) > 0) {
+                    sorted[j + 1] = sorted[j];
+                    j = j - 1;
+                }
+                sorted[j + 1] = cur;
+            }
+            CompilerHash.MixInt(ref hA, ref hB, k);
+            for (int i = 0; i < k; i = i + 1) {
+                if (i > 0 && sorted[i] == sorted[i - 1]) { continue; }
+                CompilerHash.MixString(ref hA, ref hB, sorted[i]);
+            }
+        } else {
+            CompilerHash.MixInt(ref hA, ref hB, 0);
+        }
+        string txt = fileText != null ? fileText : "";
+        CompilerHash.MixInt(ref hA, ref hB, txt.Length);
+        CompilerHash.MixString(ref hA, ref hB, txt);
+        return CompilerHash.ToHex128(hA, hB);
+    }
+
+    private static string CacheFilePath(string cacheDir, string key) {
+        string norm = cacheDir.Replace("\\", "/");
+        while (norm.Length > 1 && norm.EndsWith("/")) {
+            norm = norm.Substring(0, norm.Length - 1);
+        }
+        return norm + "/frontend/ast/" + key + ".zast";
+    }
+
+    public static bool TryLoadUnit(
+        string cacheDir,
+        string key,
+        int fileId,
+        AstArena arena,
+        StringInterner interner,
+        out int outUnitId
+    ) {
+        outUnitId = -1;
+        if (cacheDir == null || cacheDir.Length == 0 || key == null || key.Length == 0) { return false; }
+        if (arena == null || interner == null) { return false; }
+        string path = AstCache.CacheFilePath(cacheDir, key);
+        if (!File.Exists(path)) { return false; }
+        byte[] data = null;
+        try {
+            data = File.ReadAllBytes(path);
+        } catch (Exception) {
+            return false;
+        }
+        if (data == null || data.Length < HeaderBytes) { return false; }
+        if ((data[0] & 255) != Magic0 || (data[1] & 255) != Magic1 ||
+            (data[2] & 255) != Magic2 || (data[3] & 255) != Magic3) {
+            return false;
+        }
+        nint basePtr = (nint)data;
+        int ver = NativeMemory.ReadUnaligned<int>(basePtr + (nint)4);
+        int rootRel = NativeMemory.ReadUnaligned<int>(basePtr + (nint)8);
+        int nodeCount = NativeMemory.ReadUnaligned<int>(basePtr + (nint)12);
+        int childCount = NativeMemory.ReadUnaligned<int>(basePtr + (nint)16);
+        int strCount = NativeMemory.ReadUnaligned<int>(basePtr + (nint)20);
+        if (ver != FormatVersion || nodeCount <= 0 || rootRel < 0 || rootRel >= nodeCount ||
+            childCount < 0 || strCount < 0 || nodeCount > 4194304 || childCount > 8388608 || strCount > 2097152) {
+            return false;
+        }
+
+        int pos = HeaderBytes;
+        int dataLen = data.Length;
+        int[] strMap = new int[strCount + 1];
+        strMap[0] = 0;
+        for (int s = 1; s <= strCount; s = s + 1) {
+            if (pos + 4 > dataLen) { return false; }
+            int slen = NativeMemory.ReadUnaligned<int>(basePtr + (nint)pos);
+            pos = pos + 4;
+            if (slen < 0 || pos + slen > dataLen) { return false; }
+            strMap[s] = slen > 0 ? interner.Intern(data.ToStr(pos, slen)) : 0;
+            pos = pos + slen;
+        }
+
+        long payloadBytes = (long)childCount * 4L + (long)nodeCount * (long)NodeBytes;
+        if ((long)pos + payloadBytes != (long)dataLen) { return false; }
+
+        int nodeBase = arena.Nodes.Count;
+        int childBase = arena.ChildPool.Count;
+
+        for (int c = 0; c < childCount; c = c + 1) {
+            int rel = NativeMemory.ReadUnaligned<int>(basePtr + (nint)pos);
+            pos = pos + 4;
+            arena.ChildPool.Add(rel < 0 ? -1 : (nodeBase + rel));
+        }
+
+        for (int i = 0; i < nodeCount; i = i + 1) {
+            nint p = basePtr + (nint)pos;
+            pos = pos + NodeBytes;
+            AstKind kind = (AstKind)NativeMemory.ReadUnaligned<int>(p);
+            int spanFileFlag = NativeMemory.ReadUnaligned<int>(p + (nint)4);
+            int spanStart = NativeMemory.ReadUnaligned<int>(p + (nint)8);
+            int spanLen = NativeMemory.ReadUnaligned<int>(p + (nint)12);
+            int flags = NativeMemory.ReadUnaligned<int>(p + (nint)16);
+            int localName = NativeMemory.ReadUnaligned<int>(p + (nint)20);
+            TokenKind op = (TokenKind)NativeMemory.ReadUnaligned<int>(p + (nint)24);
+            long intVal = NativeMemory.ReadUnaligned<long>(p + (nint)28);
+            long floatBits = NativeMemory.ReadUnaligned<long>(p + (nint)36);
+            int relA = NativeMemory.ReadUnaligned<int>(p + (nint)44);
+            int relB = NativeMemory.ReadUnaligned<int>(p + (nint)48);
+            int relC = NativeMemory.ReadUnaligned<int>(p + (nint)52);
+            int relD = NativeMemory.ReadUnaligned<int>(p + (nint)56);
+            int relListStart = NativeMemory.ReadUnaligned<int>(p + (nint)60);
+            int listLen = NativeMemory.ReadUnaligned<int>(p + (nint)64);
+
+            AstNode node = new AstNode(kind, new SourceSpan(spanFileFlag < 0 ? -1 : fileId, spanStart, spanLen));
+            node.Flags = flags;
+            node.NameId = (localName > 0 && localName <= strCount) ? strMap[localName] : 0;
+            node.Op = op;
+            node.IntVal = intVal;
+            node.FloatVal = BitConverter.Int64BitsToDouble(floatBits);
+            node.A = kind == AstKind.Unit ? fileId : (relA < 0 ? -1 : (nodeBase + relA));
+            node.B = relB < 0 ? -1 : (nodeBase + relB);
+            node.C = relC < 0 ? -1 : (nodeBase + relC);
+            node.D = relD < 0 ? -1 : (nodeBase + relD);
+            node.ListLen = listLen;
+            node.ListStart = listLen > 0 ? (childBase + relListStart) : 0;
+            arena.AllocNode(node);
+        }
+
+        outUnitId = nodeBase + rootRel;
+        return true;
+    }
+
+    public static void TryStoreUnit(
+        string cacheDir,
+        string key,
+        int fileId,
+        int unitId,
+        int nodeBase,
+        int childBase,
+        AstArena arena,
+        StringInterner interner
+    ) {
+        if (cacheDir == null || cacheDir.Length == 0 || key == null || key.Length == 0) { return; }
+        if (arena == null || interner == null) { return; }
+        int nodeEnd = arena.Nodes.Count;
+        int childEnd = arena.ChildPool.Count;
+        int nodeCount = nodeEnd - nodeBase;
+        int childCount = childEnd - childBase;
+        if (nodeCount <= 0 || childCount < 0 || unitId < nodeBase || unitId >= nodeEnd) { return; }
+
+        // Soundness pass: ensure every reference is strictly relocatable and collect local string table.
+        Dictionary<int, int> globalToLocalStr = new Dictionary<int, int>();
+        List<string> localStrings = new List<string>();
+        int strPayloadBytes = 0;
+
+        for (int i = nodeBase; i < nodeEnd; i = i + 1) {
+            AstNode n = arena.Nodes[i];
+            if (n.Span.FileId != -1 && n.Span.FileId != fileId) { return; }
+            if (n.Kind == AstKind.Unit) {
+                if (n.A != fileId) { return; }
+            } else {
+                if (n.A >= 0 && (n.A < nodeBase || n.A >= nodeEnd)) { return; }
+            }
+            if (n.B >= 0 && (n.B < nodeBase || n.B >= nodeEnd)) { return; }
+            if (n.C >= 0 && (n.C < nodeBase || n.C >= nodeEnd)) { return; }
+            if (n.D >= 0 && (n.D < nodeBase || n.D >= nodeEnd)) { return; }
+            if (n.ListLen < 0) { return; }
+            if (n.ListLen > 0 && (n.ListStart < childBase || n.ListStart + n.ListLen > childEnd)) { return; }
+            if (n.NameId > 0 && !globalToLocalStr.ContainsKey(n.NameId)) {
+                string text = interner.Get(n.NameId);
+                // Anonymous types embed fileId in their synthesized name ($Anonymous<fileId>$...); skip caching those units.
+                if (text != null && text.StartsWith("$Anonymous")) { return; }
+                int localId = localStrings.Count + 1;
+                globalToLocalStr[n.NameId] = localId;
+                string s = text != null ? text : "";
+                localStrings.Add(s);
+                strPayloadBytes = strPayloadBytes + 4 + s.Length;
+            }
+        }
+        for (int c = childBase; c < childEnd; c = c + 1) {
+            int cid = arena.ChildPool[c];
+            if (cid >= 0 && (cid < nodeBase || cid >= nodeEnd)) { return; }
+        }
+
+        long totalLong = (long)HeaderBytes + (long)strPayloadBytes + (long)childCount * 4L + (long)nodeCount * (long)NodeBytes;
+        if (totalLong <= 0L || totalLong > 67108864L) { return; }
+        byte[] buf = new byte[(int)totalLong];
+        nint basePtr = (nint)buf;
+        buf[0] = (byte)Magic0;
+        buf[1] = (byte)Magic1;
+        buf[2] = (byte)Magic2;
+        buf[3] = (byte)Magic3;
+        NativeMemory.WriteUnaligned<int>(basePtr + (nint)4, FormatVersion);
+        NativeMemory.WriteUnaligned<int>(basePtr + (nint)8, unitId - nodeBase);
+        NativeMemory.WriteUnaligned<int>(basePtr + (nint)12, nodeCount);
+        NativeMemory.WriteUnaligned<int>(basePtr + (nint)16, childCount);
+        NativeMemory.WriteUnaligned<int>(basePtr + (nint)20, localStrings.Count);
+
+        int pos = HeaderBytes;
+        for (int s = 0; s < localStrings.Count; s = s + 1) {
+            string str = localStrings[s];
+            int slen = str.Length;
+            NativeMemory.WriteUnaligned<int>(basePtr + (nint)pos, slen);
+            pos = pos + 4;
+            if (slen > 0) {
+                NativeMemory.Copy(basePtr + (nint)pos, (nint)str, slen);
+                pos = pos + slen;
+            }
+        }
+
+        for (int c = childBase; c < childEnd; c = c + 1) {
+            int cid = arena.ChildPool[c];
+            NativeMemory.WriteUnaligned<int>(basePtr + (nint)pos, cid < 0 ? -1 : (cid - nodeBase));
+            pos = pos + 4;
+        }
+
+        for (int i = nodeBase; i < nodeEnd; i = i + 1) {
+            AstNode n = arena.Nodes[i];
+            nint p = basePtr + (nint)pos;
+            pos = pos + NodeBytes;
+            int localName = 0;
+            if (n.NameId > 0) {
+                globalToLocalStr.TryGetValue(n.NameId, out localName);
+            }
+            NativeMemory.WriteUnaligned<int>(p, (int)n.Kind);
+            NativeMemory.WriteUnaligned<int>(p + (nint)4, n.Span.FileId < 0 ? -1 : 0);
+            NativeMemory.WriteUnaligned<int>(p + (nint)8, n.Span.Start);
+            NativeMemory.WriteUnaligned<int>(p + (nint)12, n.Span.Length);
+            NativeMemory.WriteUnaligned<int>(p + (nint)16, n.Flags);
+            NativeMemory.WriteUnaligned<int>(p + (nint)20, localName);
+            NativeMemory.WriteUnaligned<int>(p + (nint)24, (int)n.Op);
+            NativeMemory.WriteUnaligned<long>(p + (nint)28, n.IntVal);
+            NativeMemory.WriteUnaligned<long>(p + (nint)36, BitConverter.DoubleToInt64Bits(n.FloatVal));
+            NativeMemory.WriteUnaligned<int>(p + (nint)44, n.Kind == AstKind.Unit ? 0 : (n.A < 0 ? -1 : (n.A - nodeBase)));
+            NativeMemory.WriteUnaligned<int>(p + (nint)48, n.B < 0 ? -1 : (n.B - nodeBase));
+            NativeMemory.WriteUnaligned<int>(p + (nint)52, n.C < 0 ? -1 : (n.C - nodeBase));
+            NativeMemory.WriteUnaligned<int>(p + (nint)56, n.D < 0 ? -1 : (n.D - nodeBase));
+            NativeMemory.WriteUnaligned<int>(p + (nint)60, n.ListLen > 0 ? (n.ListStart - childBase) : 0);
+            NativeMemory.WriteUnaligned<int>(p + (nint)64, n.ListLen);
+        }
+
+        string path = AstCache.CacheFilePath(cacheDir, key);
+        string dir = Path.GetDirectoryName(path);
+        if (dir != null && dir.Length > 0 && !Directory.Exists(dir)) {
+            Directory.CreateDirectory(dir);
+        }
+        string tmp = path + ".tmp." + Convert.ToString(Environment.ProcessId);
+        try {
+            File.WriteAllBytes(tmp, buf);
+            File.Move(tmp, path, true);
+        } catch (Exception) {
+            if (File.Exists(tmp)) { File.Delete(tmp); }
+        }
+    }
+}

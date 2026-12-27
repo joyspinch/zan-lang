@@ -1,6 +1,6 @@
 # 构建缓存
 
-状态：**纯 Zan 主干已落地阶段 1–2 与阶段 3.1 整构建依赖清单短路**（CLI 与环境变量语义见 [`ZANC_CLI.md`](ZANC_CLI.md) 的 `--no-build-cache`、`ZAN_CACHE_*`、`ZAN_PARTITION` 与 `ZAN_FRONTEND_CACHE=0`）。纯 Zan 编译器（`src/compiler/`）已落地内容寻址对象缓存（`BuildCache.zan`）、多进程分片并行 Codegen，以及前置整构建依赖清单短路（`manifests/*.manifest`）；逐文件 AST 缓存与 `.zmod` 接口摘要缓存仍为后续演进项。
+状态：**纯 Zan 主干已完整落地阶段 1–3**（CLI 与环境变量语义见 [`ZANC_CLI.md`](ZANC_CLI.md) 的 `--no-build-cache`、`ZAN_CACHE_*`、`ZAN_PARTITION` 与 `ZAN_FRONTEND_CACHE=0`）。纯 Zan 编译器（`src/compiler/`）已落地内容寻址对象缓存（`BuildCache.zan`）、多进程分片并行 Codegen、阶段 3.1 前置整构建依赖清单短路（`manifests/*.manifest`）、阶段 3.2 逐文件可重定位 AST 缓存（`AstCache.zan`，`frontend/ast/*.zast`）与阶段 3.3 目录级头文件摘要缓存（`HeaderCache.zan`，`frontend/headers/*.zhdr`）。
 
 ## 1. 设计原则：缓存只认结果，不重做决策
 
@@ -33,11 +33,12 @@ zanc 是整程序编译器，与 C/C++ 按包预编译存在三处根本冲突�
 - **并行与裁剪**：单元在工作线程上各自运行完整优化并按规范 bitcode + TargetMachine + 优化级存取；剩余模块将各单元仍引用的符号挂入 `llvm.compiler.used`，保证外部库裁剪与 GlobalDCE 仍可见全程序引用。
 - **范围**：本机原生、非 `--publish`、`-O1` 及以上且单元函数体合计 ≥ 20000 条指令的构建；`--publish` 保持整模块；`ZAN_PARTITION=0` 可关闭用于 A/B 对比。
 
-## 4. 阶段 3：前端缓存（3.1 已落地，3.2–3.3 待演进）
+## 4. 阶段 3：前端缓存（3.1–3.3 已全部落地）
 
-1. **整构建依赖清单短路（已落地）**：在 `ModuleLoader` 之前校验 `<cacheDir>/manifests/<key>.manifest`（`ZAN_MANIFEST_V1`，记录输出文件大小/mtime 与全部可达源文件及按需源码内核的大小/mtime/128 位内容哈希；对入口文件及 2 秒窗口内变动文件强制核验内容哈希以免疫 1 秒级文件系统时间粒度），全未变时跳过模块扫描、词法/语法分析、语义检查、MIR、LLVM 与链接直出（支持 `--emit-deps` 复现，可用 `ZAN_FRONTEND_CACHE=0` 或 `--no-build-cache` 关闭）。
-2. **逐文件解析缓存（待演进）**：按文件内容哈希缓存可重定位的 token 流或 AST。
-3. **包接口元数据（待演进）**：基于 `genmeta` / `.zmod` 契约摘要缓存声明面，缩短拉入闭包计算。
+1. **3.1 整构建依赖清单短路（`BuildCache.zan`）**：在 `ModuleLoader` 之前校验 `<cacheDir>/manifests/<key>.manifest`（`ZAN_MANIFEST_V1`，记录输出文件大小/mtime 与全部可达源文件及按需源码内核的大小/mtime/128 位内容哈希；对入口文件及 2 秒窗口内变动文件强制核验内容哈希以免疫 1 秒级文件系统时间粒度），全未变时跳过模块扫描、词法/语法分析、语义检查、MIR、LLVM 与链接直出（支持 `--emit-deps` 复现）。
+2. **3.2 逐文件可重定位 AST 缓存（`AstCache.zan`）**：以 `(编译器签名, target triple, 排序后的 -D 宏定义, 文件文本)` 的 128 位内容哈希为键，将单文件的平铺 POD `AstNode` 切片、`ChildPool` 相对索引与局部字符串表写入 `<cacheDir>/frontend/ast/<key>.zast`（`ZAST` v1 二进制格式）。加载时直接按 `fileId`、`nodeBase`、`childBase` 重定位回 `AstArena` 并保持全部 `AstArena.Has*` 标志位；含 `$Anonymous<fileId>$...` 匿名类型的单元自动跳过缓存以确保跨文件次序声音性。单文件修改或 `--check-only` 时仅重解析变动文件，未变文件直接命中。
+3. **3.3 目录/包级头文件摘要缓存（`HeaderCache.zan` + `ModuleLoader.zan`）**：按 `(编译器签名, 活跃宏定义, 目录路径, 是否递归)` 缓存目录内各 `.zan` 文件的声明命名空间、`using`、静态导入、顶层类型名及 128 位内容哈希到 `<cacheDir>/frontend/headers/<dirKey>.zhdr`（`ZHDR` v1 二进制格式）。文件 `size + mtime` 匹配且早于缓存写入时间 2 秒以上时零磁盘读取直出；2 秒窗口内自动核验内容哈希防同秒编辑误命中。
+4. **开关与清理**：`--time` 输出 `frontend cache: header <H> hit/<HM> miss, ast <A> hit/<AM> miss`；`ZAN_FRONTEND_CACHE=0`、`--no-build-cache` 或 `ZAN_BUILD_CACHE=0` 可关闭；`BuildCache.PruneIfNeeded` 自动按 `ZAN_CACHE_MAX_MB` / `ZAN_CACHE_MAX_FILES` 清理 `frontend/ast` 与 `frontend/headers`，损坏条目自动回退重算。
 
 ## 5. 信任边界
 

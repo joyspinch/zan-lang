@@ -25,6 +25,11 @@ public class ModuleLoader {
     public HashSet<string> ProvidedNamespaces = new HashSet<string>();
     // Long-lived indexes (e.g. editor queries) keep headers only by default.
     internal int RemainingSourceBytes;
+    // Stage 3.3 optional directory/package header summary cache.
+    public string HeaderCacheDir;
+    public string HeaderCacheSig;
+    public int HeaderCacheHits;
+    public int HeaderCacheMisses;
 
     public ModuleLoader() {
         this.InitTargetDefines(TargetSpec.Host(), null);
@@ -41,6 +46,10 @@ public class ModuleLoader {
         this.MissingNamespaces = new List<string>();
         this.NamespaceRoots = new Dictionary<string, string>();
         this.DirectoryLayoutRoots = new HashSet<string>();
+        this.HeaderCacheDir = "";
+        this.HeaderCacheSig = "";
+        this.HeaderCacheHits = 0;
+        this.HeaderCacheMisses = 0;
 
         List<string> defs = this.target.DefaultDefines();
         for (int i = 0; i < defs.Count; i = i + 1) {
@@ -155,12 +164,71 @@ public class ModuleLoader {
 
     private void IndexExistingDirectory(NamespaceIndex index, string rootKey, string dir, bool recursive, HashSet<string> seenFiles) {
         List<string> files = Directory.GetFiles(dir, "*.zan", recursive);
+        bool useCache = this.HeaderCacheDir != null && this.HeaderCacheDir.Length > 0;
+        string dirKey = "";
+        Dictionary<string, CachedHeaderEntry> cached = null;
+        List<CachedHeaderEntry> nextEntries = null;
+        long cacheMtime = 0L;
+        bool cacheLoaded = false;
+        bool dirty = false;
+        if (useCache) {
+            dirKey = HeaderCache.ComputeDirKey(this.HeaderCacheSig, this.activeDefinesList, dir, recursive);
+            cached = new Dictionary<string, CachedHeaderEntry>();
+            nextEntries = new List<CachedHeaderEntry>();
+            cacheLoaded = HeaderCache.TryLoadDirectory(this.HeaderCacheDir, dirKey, cached, out cacheMtime);
+            if (!cacheLoaded) { dirty = true; }
+        }
         for (int i = 0; i < files.Count; i = i + 1) {
             string norm = ModuleLoader.NormalizePath(files[i]);
-            if (!seenFiles.Add(ModuleLoader.CanonicalPathKey(norm))) { continue; }
-            string text = ModuleLoader.ReadTextIfPresent(files[i]);
-            if (text == null) { continue; }
-            ModuleLoader.RegisterHeader(index, rootKey, this.ExtractHeader(norm, text));
+            string canon = ModuleLoader.CanonicalPathKey(norm);
+            if (!seenFiles.Add(canon)) { continue; }
+            if (useCache) {
+                long curSize = FileInfo.GetLength(files[i]);
+                long curMtime = FileInfo.GetLastWriteTime(files[i]);
+                CachedHeaderEntry ce = null;
+                if (cacheLoaded && cached.TryGetValue(canon, out ce) && ce != null &&
+                    ce.Size == curSize && ce.Mtime == curMtime) {
+                    if (curMtime < cacheMtime - 2L) {
+                        ModuleLoader.RegisterHeader(index, rootKey, ce.ToFileHeaderInfo(norm));
+                        nextEntries.Add(ce);
+                        this.HeaderCacheHits = this.HeaderCacheHits + 1;
+                        continue;
+                    }
+                    string recentText = ModuleLoader.ReadTextIfPresent(files[i]);
+                    if (recentText != null && HeaderCache.HashText(recentText) == ce.ContentHash) {
+                        FileHeaderInfo hi = ce.ToFileHeaderInfo(norm);
+                        if (this.RemainingSourceBytes > 0 && recentText.Length <= this.RemainingSourceBytes) {
+                            hi.SourceText = recentText;
+                            this.RemainingSourceBytes -= recentText.Length;
+                        }
+                        ModuleLoader.RegisterHeader(index, rootKey, hi);
+                        nextEntries.Add(ce);
+                        this.HeaderCacheHits = this.HeaderCacheHits + 1;
+                        continue;
+                    }
+                    if (recentText == null) { continue; }
+                    FileHeaderInfo freshInfo = this.ExtractHeader(norm, recentText);
+                    ModuleLoader.RegisterHeader(index, rootKey, freshInfo);
+                    nextEntries.Add(CachedHeaderEntry.FromFileHeaderInfo(freshInfo, curSize, curMtime, HeaderCache.HashText(recentText)));
+                    this.HeaderCacheMisses = this.HeaderCacheMisses + 1;
+                    dirty = true;
+                    continue;
+                }
+                string text = ModuleLoader.ReadTextIfPresent(files[i]);
+                if (text == null) { continue; }
+                FileHeaderInfo info = this.ExtractHeader(norm, text);
+                ModuleLoader.RegisterHeader(index, rootKey, info);
+                nextEntries.Add(CachedHeaderEntry.FromFileHeaderInfo(info, curSize, curMtime, HeaderCache.HashText(text)));
+                this.HeaderCacheMisses = this.HeaderCacheMisses + 1;
+                dirty = true;
+                continue;
+            }
+            string rawText = ModuleLoader.ReadTextIfPresent(files[i]);
+            if (rawText == null) { continue; }
+            ModuleLoader.RegisterHeader(index, rootKey, this.ExtractHeader(norm, rawText));
+        }
+        if (useCache && (dirty || nextEntries.Count != cached.Count)) {
+            HeaderCache.StoreDirectory(this.HeaderCacheDir, dirKey, nextEntries);
         }
     }
 

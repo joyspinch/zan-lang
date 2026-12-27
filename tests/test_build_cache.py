@@ -156,6 +156,86 @@ def main():
     st, off, _ = run_build(zanc, src, obj1, cache, ("-c",), dict(env_base, ZAN_BUILD_CACHE="0"))
     check(off and st is None, f"ZAN_BUILD_CACHE=0 must report off, got off={off} st={st}")
 
+    # 8. Stage 3.2 (AST cache) & Stage 3.3 (Header cache) via --check-only and 1-file edit
+    fe_stat = re.compile(r"frontend cache: header (\d+) hit/(\d+) miss, ast (\d+) hit/(\d+) miss")
+    fe_cache = work / "fe_cache"
+    fe_dir = work / "fe_proj"
+    fe_lib = fe_dir / "MyLib"
+    fe_lib.mkdir(parents=True, exist_ok=True)
+    fe_helper = fe_lib / "Helper.zan"
+    fe_main = fe_dir / "Main.zan"
+    fe_helper.write_text(
+        "namespace MyLib;\npublic class Helper {\n    public static int Value() { return 100; }\n}\n",
+        encoding="utf-8",
+    )
+    fe_main.write_text(
+        "using System;\nusing MyLib;\nclass App {\n    static int Main() {\n"
+        "#if EXTRA_ONE\n        Console.WriteLine(Helper.Value() + 1);\n"
+        "#else\n        Console.WriteLine(Helper.Value());\n#endif\n        return 0;\n    }\n}\n",
+        encoding="utf-8",
+    )
+
+    def run_check(extra=(), env_extra=None):
+        env = os.environ.copy()
+        env.pop("ZAN_BUILD_CACHE", None)
+        env.pop("ZAN_FRONTEND_CACHE", None)
+        env["ZAN_CACHE_DIR"] = str(fe_cache)
+        if env_extra:
+            env.update(env_extra)
+        cmd = [str(zanc), str(fe_main), "-I", str(fe_dir), "--auto-stdlib", "--check-only", "--time", *extra]
+        r = subprocess.run(cmd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        err = r.stderr or ""
+        if r.returncode != 0:
+            raise RuntimeError(f"check-only failed ({r.returncode}): {cmd}\n{r.stdout}\n{err}")
+        m = fe_stat.search(err)
+        return (tuple(int(g) for g in m.groups()) if m else None), err
+
+    # 8a. Cold --check-only populates header + AST cache
+    fst, ferr = run_check()
+    check(fst is not None and fst[0] == 0 and fst[1] > 0 and fst[2] == 0 and fst[3] >= 2,
+          f"cold frontend cache expected (0, >0, 0, >=2), got {fst}\n{ferr}")
+    total_ast = fst[3] if fst else 0
+    check(any((fe_cache / "frontend" / "ast").glob("*.zast")), "expected .zast files in frontend/ast")
+    check(any((fe_cache / "frontend" / "headers").glob("*.zhdr")), "expected .zhdr files in frontend/headers")
+
+    # 8b. Warm --check-only hits all cached headers and ASTs
+    fst2, ferr2 = run_check()
+    check(fst2 is not None and fst2[0] > 0 and fst2[1] == 0 and fst2[2] == total_ast and fst2[3] == 0,
+          f"warm frontend cache expected (>0, 0, {total_ast}, 0), got {fst2}\n{ferr2}")
+
+    # 8c. 1-file edit hits all unchanged ASTs and misses only the edited file
+    fe_main.write_text(
+        fe_main.read_text(encoding="utf-8").replace("Helper.Value()", "Helper.Value() + 7"),
+        encoding="utf-8",
+    )
+    fst3, ferr3 = run_check()
+    check(fst3 is not None and fst3[2] == total_ast - 1 and fst3[3] == 1,
+          f"1-file edit expected ast ({total_ast - 1} hit, 1 miss), got {fst3}\n{ferr3}")
+
+    # 8d. -D define change invalidates AST/header cache keys and produces expected runtime output
+    fe_exe1 = work / ("fe_app1.exe" if os.name == "nt" else "fe_app1")
+    fe_exe2 = work / ("fe_app2.exe" if os.name == "nt" else "fe_app2")
+    run_build(zanc, fe_main, fe_exe1, fe_cache, ("-I", str(fe_dir)), env_base)
+    r_fe1 = subprocess.run([str(fe_exe1)], capture_output=True, text=True)
+    check(r_fe1.returncode == 0 and r_fe1.stdout.strip() == "107", f"expected 107, got {r_fe1.stdout}")
+
+    run_build(zanc, fe_main, fe_exe2, fe_cache, ("-I", str(fe_dir), "-DEXTRA_ONE"), env_base)
+    r_fe2 = subprocess.run([str(fe_exe2)], capture_output=True, text=True)
+    check(r_fe2.returncode == 0 and r_fe2.stdout.strip() == "108", f"expected 108 with -DEXTRA_ONE, got {r_fe2.stdout}")
+
+    # 8e. ZAN_FRONTEND_CACHE=0 disables frontend cache
+    fst_off, ferr_off = run_check(env_extra={"ZAN_FRONTEND_CACHE": "0"})
+    check(fst_off is None and "frontend cache:" not in ferr_off,
+          f"ZAN_FRONTEND_CACHE=0 must disable frontend cache, got {fst_off}")
+
+    # 8f. Corrupt .zast and .zhdr files recover cleanly
+    for cf in (fe_cache / "frontend").rglob("*"):
+        if cf.is_file():
+            cf.write_bytes(b"CORRUPT_FRONTEND_CACHE")
+    fst_rec, ferr_rec = run_check()
+    check(fst_rec is not None and fst_rec[0] == 0 and fst_rec[2] == 0 and fst_rec[3] == total_ast,
+          f"corrupt frontend cache must recover cleanly, got {fst_rec}\n{ferr_rec}")
+
     if failures:
         for msg in failures:
             print(f"FAIL: {msg}", file=sys.stderr)

@@ -1,0 +1,289 @@
+using System;
+using System.Collections.Generic;
+using System.Interop;
+using System.IO;
+using Zan.Compiler.Base;
+
+namespace Zan.Compiler.Sema;
+
+/// <summary>
+/// Cached per-file header metadata entry for Stage 3.3 directory/package header summary cache.
+/// </summary>
+internal class CachedHeaderEntry {
+    public string FilePath;
+    public long Size;
+    public long Mtime;
+    public string ContentHash;
+    public bool AlwaysInclude;
+    public string DeclaredNamespace;
+    public List<string> DeclaredNamespaces;
+    public List<string> Usings;
+    public List<string> StaticUsings;
+    public List<string> DeclaredTypes;
+
+    public CachedHeaderEntry() {
+        this.FilePath = "";
+        this.Size = 0L;
+        this.Mtime = 0L;
+        this.ContentHash = "";
+        this.AlwaysInclude = false;
+        this.DeclaredNamespace = "";
+        this.DeclaredNamespaces = new List<string>();
+        this.Usings = new List<string>();
+        this.StaticUsings = new List<string>();
+        this.DeclaredTypes = new List<string>();
+    }
+
+    public FileHeaderInfo ToFileHeaderInfo(string normPath) {
+        FileHeaderInfo info = new FileHeaderInfo(normPath);
+        info.DeclaredNamespace = this.DeclaredNamespace;
+        info.AlwaysInclude = this.AlwaysInclude;
+        for (int i = 0; i < this.DeclaredNamespaces.Count; i = i + 1) { info.DeclaredNamespaces.Add(this.DeclaredNamespaces[i]); }
+        for (int i = 0; i < this.Usings.Count; i = i + 1) { info.Usings.Add(this.Usings[i]); }
+        for (int i = 0; i < this.StaticUsings.Count; i = i + 1) { info.StaticUsings.Add(this.StaticUsings[i]); }
+        for (int i = 0; i < this.DeclaredTypes.Count; i = i + 1) { info.DeclaredTypes.Add(this.DeclaredTypes[i]); }
+        return info;
+    }
+
+    public static CachedHeaderEntry FromFileHeaderInfo(FileHeaderInfo info, long size, long mtime, string contentHash) {
+        CachedHeaderEntry e = new CachedHeaderEntry();
+        e.FilePath = info.FilePath;
+        e.Size = size;
+        e.Mtime = mtime;
+        e.ContentHash = contentHash != null ? contentHash : "";
+        e.AlwaysInclude = info.AlwaysInclude;
+        e.DeclaredNamespace = info.DeclaredNamespace != null ? info.DeclaredNamespace : "";
+        for (int i = 0; i < info.DeclaredNamespaces.Count; i = i + 1) { e.DeclaredNamespaces.Add(info.DeclaredNamespaces[i]); }
+        for (int i = 0; i < info.Usings.Count; i = i + 1) { e.Usings.Add(info.Usings[i]); }
+        for (int i = 0; i < info.StaticUsings.Count; i = i + 1) { e.StaticUsings.Add(info.StaticUsings[i]); }
+        for (int i = 0; i < info.DeclaredTypes.Count; i = i + 1) { e.DeclaredTypes.Add(info.DeclaredTypes[i]); }
+        return e;
+    }
+}
+
+/// <summary>
+/// Stage 3.3 directory/package declaration summary cache (ZHDR v1).
+/// Caches ModuleLoader FileHeaderInfo summaries per scanned directory keyed by
+/// (compiler sig, active defines, canonical dir, recursive flag), avoiding disk reads and
+/// HeaderPreprocessor scans for unchanged stdlib/package files.
+/// </summary>
+internal class HeaderCache {
+    private const int Magic0 = 90; // 'Z'
+    private const int Magic1 = 72; // 'H'
+    private const int Magic2 = 68; // 'D'
+    private const int Magic3 = 82; // 'R'
+    private const int FormatVersion = 1;
+    private const int HeaderBytes = 12;
+
+    public static string HashText(string text) {
+        ulong hA = CompilerHash.FnvOffsetA;
+        ulong hB = CompilerHash.FnvOffsetB;
+        CompilerHash.MixString(ref hA, ref hB, text != null ? text : "");
+        return CompilerHash.ToHex128(hA, hB);
+    }
+
+    public static string ComputeDirKey(
+        string compilerSig,
+        List<string> activeDefines,
+        string dirPath,
+        bool recursive
+    ) {
+        ulong hA = CompilerHash.FnvOffsetA;
+        ulong hB = CompilerHash.FnvOffsetB;
+        CompilerHash.MixString(ref hA, ref hB, "ZAN_HDR_V1");
+        CompilerHash.MixString(ref hA, ref hB, compilerSig != null ? compilerSig : "");
+        CompilerHash.MixString(ref hA, ref hB, ModuleLoader.CanonicalPathKey(dirPath));
+        CompilerHash.MixInt(ref hA, ref hB, recursive ? 1 : 0);
+        if (activeDefines != null && activeDefines.Count > 0) {
+            int n = activeDefines.Count;
+            string[] sorted = new string[n];
+            for (int i = 0; i < n; i = i + 1) { sorted[i] = activeDefines[i] != null ? activeDefines[i] : ""; }
+            for (int i = 1; i < n; i = i + 1) {
+                string cur = sorted[i];
+                int j = i - 1;
+                while (j >= 0 && string.CompareOrdinal(sorted[j], cur) > 0) {
+                    sorted[j + 1] = sorted[j];
+                    j = j - 1;
+                }
+                sorted[j + 1] = cur;
+            }
+            CompilerHash.MixInt(ref hA, ref hB, n);
+            for (int i = 0; i < n; i = i + 1) {
+                if (i > 0 && sorted[i] == sorted[i - 1]) { continue; }
+                CompilerHash.MixString(ref hA, ref hB, sorted[i]);
+            }
+        } else {
+            CompilerHash.MixInt(ref hA, ref hB, 0);
+        }
+        return CompilerHash.ToHex128(hA, hB);
+    }
+
+    private static string CacheFilePath(string cacheDir, string dirKey) {
+        string norm = cacheDir.Replace("\\", "/");
+        while (norm.Length > 1 && norm.EndsWith("/")) {
+            norm = norm.Substring(0, norm.Length - 1);
+        }
+        return norm + "/frontend/headers/" + dirKey + ".zhdr";
+    }
+
+    private static bool ReadStr(byte[] data, nint basePtr, ref int pos, out string val) {
+        val = "";
+        if (pos + 4 > data.Length) { return false; }
+        int len = NativeMemory.ReadUnaligned<int>(basePtr + (nint)pos);
+        pos = pos + 4;
+        if (len < 0 || pos + len > data.Length) { return false; }
+        val = len > 0 ? data.ToStr(pos, len) : "";
+        pos = pos + len;
+        return true;
+    }
+
+    private static bool ReadStrList(byte[] data, nint basePtr, ref int pos, List<string> target) {
+        if (pos + 4 > data.Length) { return false; }
+        int count = NativeMemory.ReadUnaligned<int>(basePtr + (nint)pos);
+        pos = pos + 4;
+        if (count < 0 || count > 65536) { return false; }
+        for (int i = 0; i < count; i = i + 1) {
+            string s = "";
+            if (!HeaderCache.ReadStr(data, basePtr, ref pos, out s)) { return false; }
+            target.Add(s);
+        }
+        return true;
+    }
+
+    public static bool TryLoadDirectory(
+        string cacheDir,
+        string dirKey,
+        Dictionary<string, CachedHeaderEntry> outEntries,
+        out long outCacheMtime
+    ) {
+        outCacheMtime = 0L;
+        if (cacheDir == null || cacheDir.Length == 0 || dirKey == null || dirKey.Length == 0 || outEntries == null) {
+            return false;
+        }
+        string path = HeaderCache.CacheFilePath(cacheDir, dirKey);
+        if (!File.Exists(path)) { return false; }
+        outCacheMtime = FileInfo.GetLastWriteTime(path);
+        byte[] data = null;
+        try {
+            data = File.ReadAllBytes(path);
+        } catch (Exception) {
+            return false;
+        }
+        if (data == null || data.Length < HeaderBytes) { return false; }
+        if ((data[0] & 255) != Magic0 || (data[1] & 255) != Magic1 ||
+            (data[2] & 255) != Magic2 || (data[3] & 255) != Magic3) {
+            return false;
+        }
+        nint basePtr = (nint)data;
+        int ver = NativeMemory.ReadUnaligned<int>(basePtr + (nint)4);
+        int count = NativeMemory.ReadUnaligned<int>(basePtr + (nint)8);
+        if (ver != FormatVersion || count < 0 || count > 65536) { return false; }
+
+        int pos = HeaderBytes;
+        for (int i = 0; i < count; i = i + 1) {
+            CachedHeaderEntry e = new CachedHeaderEntry();
+            if (!HeaderCache.ReadStr(data, basePtr, ref pos, out e.FilePath)) { return false; }
+            if (pos + 20 > data.Length) { return false; }
+            e.Size = NativeMemory.ReadUnaligned<long>(basePtr + (nint)pos);
+            e.Mtime = NativeMemory.ReadUnaligned<long>(basePtr + (nint)(pos + 8));
+            e.AlwaysInclude = NativeMemory.ReadUnaligned<int>(basePtr + (nint)(pos + 16)) != 0;
+            pos = pos + 20;
+            if (!HeaderCache.ReadStr(data, basePtr, ref pos, out e.ContentHash)) { return false; }
+            if (!HeaderCache.ReadStr(data, basePtr, ref pos, out e.DeclaredNamespace)) { return false; }
+            if (!HeaderCache.ReadStrList(data, basePtr, ref pos, e.DeclaredNamespaces)) { return false; }
+            if (!HeaderCache.ReadStrList(data, basePtr, ref pos, e.Usings)) { return false; }
+            if (!HeaderCache.ReadStrList(data, basePtr, ref pos, e.StaticUsings)) { return false; }
+            if (!HeaderCache.ReadStrList(data, basePtr, ref pos, e.DeclaredTypes)) { return false; }
+            outEntries[ModuleLoader.CanonicalPathKey(e.FilePath)] = e;
+        }
+        return pos == data.Length;
+    }
+
+    private static int MeasureStr(string s) {
+        return 4 + (s != null ? s.Length : 0);
+    }
+
+    private static int MeasureStrList(List<string> list) {
+        int total = 4;
+        if (list != null) {
+            for (int i = 0; i < list.Count; i = i + 1) {
+                total = total + HeaderCache.MeasureStr(list[i]);
+            }
+        }
+        return total;
+    }
+
+    private static void WriteStr(nint basePtr, ref int pos, string s) {
+        int len = s != null ? s.Length : 0;
+        NativeMemory.WriteUnaligned<int>(basePtr + (nint)pos, len);
+        pos = pos + 4;
+        if (len > 0) {
+            NativeMemory.Copy(basePtr + (nint)pos, (nint)s, len);
+            pos = pos + len;
+        }
+    }
+
+    private static void WriteStrList(nint basePtr, ref int pos, List<string> list) {
+        int count = list != null ? list.Count : 0;
+        NativeMemory.WriteUnaligned<int>(basePtr + (nint)pos, count);
+        pos = pos + 4;
+        for (int i = 0; i < count; i = i + 1) {
+            HeaderCache.WriteStr(basePtr, ref pos, list[i]);
+        }
+    }
+
+    public static void StoreDirectory(string cacheDir, string dirKey, List<CachedHeaderEntry> entries) {
+        if (cacheDir == null || cacheDir.Length == 0 || dirKey == null || dirKey.Length == 0 || entries == null) {
+            return;
+        }
+        long totalLong = (long)HeaderBytes;
+        for (int i = 0; i < entries.Count; i = i + 1) {
+            CachedHeaderEntry e = entries[i];
+            totalLong = totalLong + (long)HeaderCache.MeasureStr(e.FilePath) + 20L +
+                (long)HeaderCache.MeasureStr(e.ContentHash) +
+                (long)HeaderCache.MeasureStr(e.DeclaredNamespace) +
+                (long)HeaderCache.MeasureStrList(e.DeclaredNamespaces) +
+                (long)HeaderCache.MeasureStrList(e.Usings) +
+                (long)HeaderCache.MeasureStrList(e.StaticUsings) +
+                (long)HeaderCache.MeasureStrList(e.DeclaredTypes);
+        }
+        if (totalLong <= 0L || totalLong > 33554432L) { return; }
+        byte[] buf = new byte[(int)totalLong];
+        nint basePtr = (nint)buf;
+        buf[0] = (byte)Magic0;
+        buf[1] = (byte)Magic1;
+        buf[2] = (byte)Magic2;
+        buf[3] = (byte)Magic3;
+        NativeMemory.WriteUnaligned<int>(basePtr + (nint)4, FormatVersion);
+        NativeMemory.WriteUnaligned<int>(basePtr + (nint)8, entries.Count);
+
+        int pos = HeaderBytes;
+        for (int i = 0; i < entries.Count; i = i + 1) {
+            CachedHeaderEntry e = entries[i];
+            HeaderCache.WriteStr(basePtr, ref pos, e.FilePath);
+            NativeMemory.WriteUnaligned<long>(basePtr + (nint)pos, e.Size);
+            NativeMemory.WriteUnaligned<long>(basePtr + (nint)(pos + 8), e.Mtime);
+            NativeMemory.WriteUnaligned<int>(basePtr + (nint)(pos + 16), e.AlwaysInclude ? 1 : 0);
+            pos = pos + 20;
+            HeaderCache.WriteStr(basePtr, ref pos, e.ContentHash);
+            HeaderCache.WriteStr(basePtr, ref pos, e.DeclaredNamespace);
+            HeaderCache.WriteStrList(basePtr, ref pos, e.DeclaredNamespaces);
+            HeaderCache.WriteStrList(basePtr, ref pos, e.Usings);
+            HeaderCache.WriteStrList(basePtr, ref pos, e.StaticUsings);
+            HeaderCache.WriteStrList(basePtr, ref pos, e.DeclaredTypes);
+        }
+
+        string path = HeaderCache.CacheFilePath(cacheDir, dirKey);
+        string dir = Path.GetDirectoryName(path);
+        if (dir != null && dir.Length > 0 && !Directory.Exists(dir)) {
+            Directory.CreateDirectory(dir);
+        }
+        string tmp = path + ".tmp." + Convert.ToString(Environment.ProcessId);
+        try {
+            File.WriteAllBytes(tmp, buf);
+            File.Move(tmp, path, true);
+        } catch (Exception) {
+            if (File.Exists(tmp)) { File.Delete(tmp); }
+        }
+    }
+}
