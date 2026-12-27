@@ -72,9 +72,21 @@ internal struct MinArrLenFact {
 }
 
 // Module-scoped reusable scratch buffers for BoundsCheckOptPass to avoid per-function allocations.
+internal struct BceListMutInfo {
+    public bool[] FuncMayMutateListCount;
+    public bool[] FuncMayMutateListField;
+    public int[] SymToFid;
+    public byte[] SymIntrinsicNoFieldWrite;
+    public bool DtorMayMutateListCount;
+    public bool DtorMayMutateListField;
+    public bool ListCountAddrTaken;
+    public bool ListFieldAddrTaken;
+}
+
 internal class BceWorkState {
     public bool[] TypeIsSpan;
     public bool[] TypeIsListClass;
+    public BceListMutInfo ListMut;
     public int LocalCap;
     public TypeKind[] LocalKinds;
     public int[] Defs;
@@ -687,6 +699,7 @@ public partial class BoundsCheckOptPass {
 
         int symCap = mod.Symbols != null ? mod.Symbols.SymbolCount() : 0;
         ulong[] symRefParamMask = symCap > 0 ? new ulong[symCap] : null;
+        BceListMutInfo listMut = BoundsCheckOptPass.ComputeListMutInfo(mod, typeKinds, typeIsListClass, symCap);
 
         if (nFuncs >= 64) {
             int giantEnd = 0;
@@ -703,6 +716,7 @@ public partial class BoundsCheckOptPass {
                     BceWorkState work = new BceWorkState();
                     work.TypeIsSpan = typeIsSpan;
                     work.TypeIsListClass = typeIsListClass;
+                    work.ListMut = listMut;
                     MirOptStats localStats = MirOptStats.Zero();
                     while (true) {
                         int cur = Atomic.Load<int>(ref cursor[0], MemoryOrder.Relaxed);
@@ -745,6 +759,7 @@ public partial class BoundsCheckOptPass {
             BceWorkState work = new BceWorkState();
             work.TypeIsSpan = typeIsSpan;
             work.TypeIsListClass = typeIsListClass;
+            work.ListMut = listMut;
             for (int f = 0; f < nFuncs; f = f + 1) {
                 MirFunc fn = mod.Funcs[f];
                 if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 || fn.Locals.Count == 0) {
@@ -764,6 +779,323 @@ public partial class BoundsCheckOptPass {
             }
         }
         return stats;
+    }
+
+    private static bool IsListCountFieldSym(MirModule mod, int symId) {
+        if (symId <= 0 || mod == null || mod.Symbols == null || mod.Interner == null) { return true; }
+        Symbol fs = mod.Symbols.GetSymbol(symId);
+        if (!fs.IsValid() || fs.Kind != SymbolKind.Field) { return true; }
+        if (mod.Interner.Get(fs.NameId) != "count") { return false; }
+        if (fs.ParentSymId <= 0) { return true; }
+        Symbol ps = mod.Symbols.GetSymbol(fs.ParentSymId);
+        if (!ps.IsValid()) { return true; }
+        return ps.Kind == SymbolKind.Class && mod.Interner.Get(ps.NameId) == "List";
+    }
+
+    private static bool IsListTypedFieldSym(MirModule mod, int symId, bool[] typeIsListClass) {
+        if (symId <= 0 || mod == null || mod.Symbols == null || mod.Types == null || typeIsListClass == null) { return true; }
+        Symbol fs = mod.Symbols.GetSymbol(symId);
+        if (!fs.IsValid() || fs.Kind != SymbolKind.Field) { return true; }
+        int tid = fs.TypeId;
+        if (tid <= 0 || tid >= typeIsListClass.Length) { return true; }
+        if (typeIsListClass[tid]) { return true; }
+        SemaType st = mod.Types.GetType(tid);
+        if (st.Kind == TypeKind.Nullable) {
+            int inner = mod.Types.UnwrapNullable(tid);
+            if (inner > 0 && inner < typeIsListClass.Length && typeIsListClass[inner]) { return true; }
+        }
+        return st.Kind == TypeKind.Object || st.Kind == TypeKind.TypeParam;
+    }
+
+    private static bool IsNoFieldWriteExternForBce(MirModule mod, MirFunc fn, bool hasNativeCallback) {
+        if (mod.Interner == null) { return false; }
+        for (int l = 0; l < fn.Locals.Count; l = l + 1) {
+            MirLocal loc = fn.Locals[l];
+            if (loc.IsParam && loc.IsRef) { return false; }
+        }
+        string ext = fn.ExternSymbolId > 0 ? mod.Interner.Get(fn.ExternSymbolId) : "";
+        if (ext == "zan_str_len" || ext == "zan_str_clen" || ext == "zan_str_eq" ||
+            ext == "zan_str_cmp" || ext == "zan_str_hash" || ext == "zan_str_starts_with" ||
+            ext == "zan_str_index_char" || ext == "zan_str_index_of" || ext == "zan_str_slice" ||
+            ext == "zan_str_replace" || ext == "zan_str_new" || ext == "zan_str_alloc" ||
+            ext == "zan_str_from_i64" || ext == "zan_str_from_u64" ||
+            ext == "zan_str_from_f64" || ext == "zan_str_from_f32" ||
+            ext == "zan_str_from_bool" || ext == "zan_str_from_char" ||
+            ext == "zan_char_to_upper" || ext == "zan_char_to_lower" ||
+            ext == "zan_eh_try_depth" || ext == "zan_core_guard_report" || ext == "zan_guard_report" ||
+            ext == "memcpy" || ext == "memmove" || ext == "memset" ||
+            ext == "memcmp" || ext == "strlen" || ext == "strcmp" || ext == "strncmp" ||
+            ext == "memchr" || ext == "strchr" || ext == "strstr") {
+            return true;
+        }
+        if (hasNativeCallback || ext.Length == 0) { return false; }
+        if (ext.StartsWith("zan_thread_") || ext.StartsWith("zan_mutex_") ||
+            ext.StartsWith("zan_cond_") || ext.StartsWith("zan_lock_") ||
+            ext.StartsWith("zan_monitor_") || ext.StartsWith("zan_async_") ||
+            ext.StartsWith("zan_task_") || ext.StartsWith("zan_reflect_") ||
+            ext.StartsWith("pthread_") ||
+            ext == "qsort" || ext == "bsearch" || ext == "signal" || ext == "atexit") {
+            return false;
+        }
+        return true;
+    }
+
+    private static byte ClassifyIntrinsicNoFieldWriteForBce(MirModule mod, int symId, bool hasNativeCallback) {
+        if (symId <= 0 || mod == null || mod.Symbols == null || mod.Interner == null) { return (byte)0; }
+        IntrinsicKind ik = IntrinsicCatalog.ResolveSymbol(mod.Symbols, mod.Interner, symId);
+        if (ik == IntrinsicKind.None) { return (byte)0; }
+        if (ik == IntrinsicKind.CoreRtArrGrowUnique) { return (byte)0; }
+        if (ik == IntrinsicKind.CoreRtArrSet || ik == IntrinsicKind.CoreRtArrClear ||
+            ik == IntrinsicKind.CoreRtArrDrop || ik == IntrinsicKind.CoreRtArrCopy ||
+            ik == IntrinsicKind.CoreRtArrMove) {
+            return (byte)2;
+        }
+        if (IntrinsicCatalog.IsCoreRt(ik) || IntrinsicCatalog.IsNativeMemoryCore(ik) ||
+            IntrinsicCatalog.IsBitOps(ik) || IntrinsicCatalog.IsMath(ik) || IntrinsicCatalog.IsHint(ik) ||
+            IntrinsicCatalog.IsConsole(ik) || IntrinsicCatalog.IsEnvironment(ik) ||
+            IntrinsicCatalog.IsHardware(ik) || IntrinsicCatalog.IsSimd128(ik) ||
+            IntrinsicCatalog.IsVector(ik) || IntrinsicCatalog.IsSimdVec(ik) ||
+            IntrinsicCatalog.IsAtomicOrVolatile(ik) || ik == IntrinsicKind.ValueHashCode) {
+            return (byte)1;
+        }
+        if (!hasNativeCallback && IntrinsicCatalog.IsNativeMemoryInvoke(ik)) { return (byte)1; }
+        return (byte)0;
+    }
+
+    private static BceListMutInfo ComputeListMutInfo(
+        MirModule mod, TypeKind[] typeKinds, bool[] typeIsListClass, int symCap
+    ) {
+        BceListMutInfo info = new BceListMutInfo();
+        int nFuncs = mod.Funcs.Count;
+        bool closedWorld = mod.EntryFuncId >= 0 && !mod.KeepUserDeclarations && mod.Symbols != null;
+        bool hasNativeCallback = !closedWorld;
+        if (closedWorld) {
+            int exportMask = SymExtraFlags.Export() | SymExtraFlags.WeakExport() | SymExtraFlags.UnmanagedCallersOnly();
+            for (int f = 0; f < nFuncs; f = f + 1) {
+                MirFunc fn = mod.Funcs[f];
+                if (fn == null || fn.IsPruned || fn.IsExtern || fn.SymId <= 0) { continue; }
+                Symbol sym = mod.Symbols.GetSymbol(fn.SymId);
+                if (sym.IsValid() && (sym.ExtraFlags & exportMask) != 0) {
+                    hasNativeCallback = true;
+                    break;
+                }
+            }
+        }
+
+        bool[] mayMut = new bool[nFuncs];
+        bool[] mayMutListField = new bool[nFuncs];
+        bool[] hasReleaseOrDrop = new bool[nFuncs];
+        int[] symToFid = symCap > 0 ? new int[symCap] : null;
+        byte[] symIntr = symCap > 0 ? new byte[symCap] : null;
+        if (symToFid != null) {
+            for (int s = 0; s < symCap; s = s + 1) { symToFid[s] = -1; }
+            for (int f = 0; f < nFuncs; f = f + 1) {
+                MirFunc fn = mod.Funcs[f];
+                if (fn == null || fn.IsPruned || fn.SymId <= 0 || fn.SymId >= symCap) { continue; }
+                symToFid[fn.SymId] = symToFid[fn.SymId] == -1 ? f : -2;
+            }
+            if (mod.Symbols != null && mod.Interner != null) {
+                for (int s = 1; s < symCap; s = s + 1) {
+                    Symbol ms = mod.Symbols.GetSymbol(s);
+                    if (!ms.IsValid() || ms.FullNameId <= 0) { continue; }
+                    SymbolKind sk = ms.Kind;
+                    if (sk == SymbolKind.Method || sk == SymbolKind.Ctor || sk == SymbolKind.Property || sk == SymbolKind.Dtor) {
+                        symIntr[s] = BoundsCheckOptPass.ClassifyIntrinsicNoFieldWriteForBce(mod, s, hasNativeCallback);
+                    }
+                }
+            }
+        }
+
+        bool listCountAddrTaken = !closedWorld;
+        bool listFieldAddrTaken = !closedWorld;
+        if (closedWorld) {
+            for (int f = 0; f < nFuncs && (!listCountAddrTaken || !listFieldAddrTaken); f = f + 1) {
+                MirFunc fn = mod.Funcs[f];
+                if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks == null) { continue; }
+                for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                    List<MirInst> insts = fn.Blocks[b].Insts;
+                    for (int i = 0; i < insts.Count; i = i + 1) {
+                        MirInst inst = insts[i];
+                        if (inst.Op == MirOp.FieldAddr) {
+                            if (!listCountAddrTaken && BoundsCheckOptPass.IsListCountFieldSym(mod, inst.SymId)) {
+                                listCountAddrTaken = true;
+                            }
+                            if (!listFieldAddrTaken && BoundsCheckOptPass.IsListTypedFieldSym(mod, inst.SymId, typeIsListClass)) {
+                                listFieldAddrTaken = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        List<int> edgeFrom = new List<int>();
+        List<int> edgeTo = new List<int>();
+        int directFlag = MirInstFlags.DirectFuncId();
+        int rawOffFlag = MirInstFlags.RawByteOffset();
+        int typeCap = typeKinds != null ? typeKinds.Length : 0;
+        for (int f = 0; f < nFuncs; f = f + 1) {
+            MirFunc fn = mod.Funcs[f];
+            if (fn == null || fn.IsPruned) {
+                mayMut[f] = true;
+                mayMutListField[f] = true;
+                continue;
+            }
+            if (fn.IsExtern || fn.Blocks == null || fn.Blocks.Count == 0) {
+                byte intrTag = (fn.SymId > 0 && symIntr != null && fn.SymId < symCap) ? symIntr[fn.SymId] : (byte)0;
+                bool noWrite = intrTag > 0 || (fn.IsExtern && BoundsCheckOptPass.IsNoFieldWriteExternForBce(mod, fn, hasNativeCallback));
+                mayMut[f] = !noWrite;
+                mayMutListField[f] = !noWrite;
+                if (intrTag == 2) { hasReleaseOrDrop[f] = true; }
+                continue;
+            }
+            bool mutCount = false;
+            bool mutField = false;
+            int edgeMark = edgeFrom.Count;
+            for (int b = 0; b < fn.Blocks.Count && !(mutCount && mutField); b = b + 1) {
+                MirBlock blk = fn.Blocks[b];
+                if (blk.Term.Kind == MirTermKind.Invoke) {
+                    mutCount = true;
+                    mutField = true;
+                    break;
+                }
+                List<MirInst> insts = blk.Insts;
+                for (int i = 0; i < insts.Count; i = i + 1) {
+                    MirInst inst = insts[i];
+                    MirOp op = inst.Op;
+                    if (op == MirOp.Release || op == MirOp.Drop) {
+                        hasReleaseOrDrop[f] = true;
+                        continue;
+                    }
+                    if (op == MirOp.CallVirtual || op == MirOp.CallIndirect ||
+                        op == MirOp.Await || op == MirOp.AsyncSuspend || op == MirOp.AsyncWait ||
+                        op == MirOp.BlockingStart) {
+                        mutCount = true;
+                        mutField = true;
+                        break;
+                    }
+                    if (op == MirOp.Store) {
+                        bool refTarget = inst.SrcA >= 0 && inst.SrcA < fn.Locals.Count &&
+                            fn.Locals[inst.SrcA].TypeId > 0 && fn.Locals[inst.SrcA].TypeId < typeCap &&
+                            typeKinds[fn.Locals[inst.SrcA].TypeId] == TypeKind.Ref;
+                        if (!refTarget || listCountAddrTaken) { mutCount = true; }
+                        if (!refTarget || listFieldAddrTaken) { mutField = true; }
+                        if (refTarget) { hasReleaseOrDrop[f] = true; }
+                        if (mutCount && mutField) { break; }
+                        continue;
+                    }
+                    if (op == MirOp.SetField || op == MirOp.FieldAddr) {
+                        if ((inst.Flags & rawOffFlag) != 0) {
+                            mutCount = true;
+                            mutField = true;
+                            break;
+                        }
+                        if (!mutCount && BoundsCheckOptPass.IsListCountFieldSym(mod, inst.SymId)) {
+                            mutCount = true;
+                        }
+                        if (!mutField && BoundsCheckOptPass.IsListTypedFieldSym(mod, inst.SymId, typeIsListClass)) {
+                            mutField = true;
+                        }
+                        if (mutCount && mutField) { break; }
+                    } else if (op == MirOp.Call) {
+                        int calleeFid = -1;
+                        if ((inst.Flags & directFlag) != 0) {
+                            calleeFid = inst.SymId;
+                        } else if (inst.SymId > 0 && symToFid != null && inst.SymId < symCap) {
+                            calleeFid = symToFid[inst.SymId];
+                        }
+                        if (calleeFid < 0 || calleeFid >= nFuncs) {
+                            byte intrTag = ((inst.Flags & directFlag) == 0 && inst.SymId > 0 && symIntr != null && inst.SymId < symCap)
+                                ? symIntr[inst.SymId] : (byte)0;
+                            if (intrTag == 1) { continue; }
+                            if (intrTag == 2) { hasReleaseOrDrop[f] = true; continue; }
+                            mutCount = true;
+                            mutField = true;
+                            break;
+                        }
+                        if (calleeFid != f) {
+                            edgeFrom.Add(f);
+                            edgeTo.Add(calleeFid);
+                        }
+                    }
+                }
+            }
+            if (mutCount) { mayMut[f] = true; }
+            if (mutField) { mayMutListField[f] = true; }
+            if (mutCount && mutField) {
+                while (edgeFrom.Count > edgeMark) {
+                    edgeFrom.RemoveAt(edgeFrom.Count - 1);
+                    edgeTo.RemoveAt(edgeTo.Count - 1);
+                }
+            }
+        }
+
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (int e = 0; e < edgeFrom.Count; e = e + 1) {
+                int caller = edgeFrom[e];
+                int callee = edgeTo[e];
+                if (!mayMut[caller] && mayMut[callee]) {
+                    mayMut[caller] = true;
+                    changed = true;
+                }
+                if (!mayMutListField[caller] && mayMutListField[callee]) {
+                    mayMutListField[caller] = true;
+                    changed = true;
+                }
+            }
+        }
+
+        bool dtorMayMutCount = !closedWorld;
+        bool dtorMayMutField = !closedWorld;
+        if (closedWorld) {
+            for (int f = 0; f < nFuncs && (!dtorMayMutCount || !dtorMayMutField); f = f + 1) {
+                MirFunc fn = mod.Funcs[f];
+                if (fn == null || fn.IsPruned || fn.SymId <= 0) { continue; }
+                Symbol s = mod.Symbols.GetSymbol(fn.SymId);
+                if (s.IsValid() && s.Kind == SymbolKind.Dtor) {
+                    if (mayMut[f]) { dtorMayMutCount = true; }
+                    if (mayMutListField[f]) { dtorMayMutField = true; }
+                }
+            }
+        }
+        if (dtorMayMutCount || dtorMayMutField) {
+            bool added = false;
+            for (int f = 0; f < nFuncs; f = f + 1) {
+                if (!hasReleaseOrDrop[f]) { continue; }
+                if (dtorMayMutCount && !mayMut[f]) { mayMut[f] = true; added = true; }
+                if (dtorMayMutField && !mayMutListField[f]) { mayMutListField[f] = true; added = true; }
+            }
+            if (added) {
+                changed = true;
+                while (changed) {
+                    changed = false;
+                    for (int e = 0; e < edgeFrom.Count; e = e + 1) {
+                        int caller = edgeFrom[e];
+                        int callee = edgeTo[e];
+                        if (!mayMut[caller] && mayMut[callee]) {
+                            mayMut[caller] = true;
+                            changed = true;
+                        }
+                        if (!mayMutListField[caller] && mayMutListField[callee]) {
+                            mayMutListField[caller] = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        info.FuncMayMutateListCount = mayMut;
+        info.FuncMayMutateListField = mayMutListField;
+        info.SymToFid = symToFid;
+        info.SymIntrinsicNoFieldWrite = symIntr;
+        info.DtorMayMutateListCount = dtorMayMutCount;
+        info.DtorMayMutateListField = dtorMayMutField;
+        info.ListCountAddrTaken = listCountAddrTaken;
+        info.ListFieldAddrTaken = listFieldAddrTaken;
+        return info;
     }
 
     private static bool IsSpanLenGetFieldFast(MirModule mod, MirFunc fn, MirInst inst, bool[] typeIsSpan) {

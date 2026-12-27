@@ -93,6 +93,7 @@ public partial class BoundsCheckOptPass {
                 if (op == MirOp.Call) {
                     // Cold throw helper `List<T>.IndexError` ends in a Throw block; null-guarded fallback calls pass ConstNull arg0.
                     if (blk.Term.Kind == MirTermKind.Throw) { continue; }
+                    if (BoundsCheckOptPass.CallCannotMutateListCount(work, inst)) { continue; }
                     if (inst.ArgLen > 0) {
                         int arg0 = fn.ArgPool[inst.ArgStart];
                         MirInst arg0Def;
@@ -630,15 +631,61 @@ public partial class BoundsCheckOptPass {
         return 0;
     }
 
-    private static bool InstMayMutateListCount(MirInst inst, int countFieldSym, int listFieldSym) {
+    private static bool CallCannotMutateListCount(BceWorkState work, MirInst inst) {
+        return BoundsCheckOptPass.CallCannotMutateListOrField(work, inst, false);
+    }
+
+    private static bool CallCannotMutateListOrField(BceWorkState work, MirInst inst, bool checkListField) {
+        if (work == null) { return false; }
+        BceListMutInfo lm = work.ListMut;
+        if (lm.FuncMayMutateListCount == null) { return false; }
+        int calleeFid = -1;
+        bool isDirect = (inst.Flags & MirInstFlags.DirectFuncId()) != 0;
+        if (isDirect) {
+            calleeFid = inst.SymId;
+        } else if (inst.SymId > 0 && lm.SymToFid != null && inst.SymId < lm.SymToFid.Length) {
+            calleeFid = lm.SymToFid[inst.SymId];
+        }
+        if (calleeFid >= 0 && calleeFid < lm.FuncMayMutateListCount.Length) {
+            if (lm.FuncMayMutateListCount[calleeFid]) { return false; }
+            if (checkListField && (lm.FuncMayMutateListField == null || lm.FuncMayMutateListField[calleeFid])) { return false; }
+            return true;
+        }
+        if (!isDirect && inst.SymId > 0 && lm.SymIntrinsicNoFieldWrite != null && inst.SymId < lm.SymIntrinsicNoFieldWrite.Length) {
+            byte tag = lm.SymIntrinsicNoFieldWrite[inst.SymId];
+            if (tag == 1) { return true; }
+            if (tag == 2) {
+                return !lm.DtorMayMutateListCount && (!checkListField || !lm.DtorMayMutateListField);
+            }
+        }
+        return false;
+    }
+
+    private static bool InstMayMutateListCount(MirFunc fn, BceWorkState work, MirInst inst, int countFieldSym, int listFieldSym, bool allowNonListMutCall) {
         MirOp op = inst.Op;
-        if (op == MirOp.Call || op == MirOp.CallVirtual || op == MirOp.CallIndirect ||
-            op == MirOp.Store || op == MirOp.Release || op == MirOp.Drop ||
+        bool checkListField = listFieldSym > 0;
+        if (op == MirOp.Call) {
+            return !(allowNonListMutCall && BoundsCheckOptPass.CallCannotMutateListOrField(work, inst, checkListField));
+        }
+        if (op == MirOp.Release || op == MirOp.Drop) {
+            if (!allowNonListMutCall || work == null) { return true; }
+            return work.ListMut.DtorMayMutateListCount || (checkListField && work.ListMut.DtorMayMutateListField);
+        }
+        if (op == MirOp.Store) {
+            if (!allowNonListMutCall || work == null || fn == null) { return true; }
+            BceListMutInfo lm = work.ListMut;
+            if (lm.ListCountAddrTaken || lm.DtorMayMutateListCount) { return true; }
+            if (checkListField && (lm.ListFieldAddrTaken || lm.DtorMayMutateListField)) { return true; }
+            if (inst.SrcA < 0 || inst.SrcA >= fn.Locals.Count || work.LocalKinds[inst.SrcA] != TypeKind.Ref) { return true; }
+            return false;
+        }
+        if (op == MirOp.CallVirtual || op == MirOp.CallIndirect ||
             op == MirOp.Await || op == MirOp.AsyncSuspend || op == MirOp.AsyncWait || op == MirOp.BlockingStart) {
             return true;
         }
         if (op == MirOp.SetField || op == MirOp.FieldAddr) {
-            if (inst.SymId <= 0 || countFieldSym <= 0 || inst.SymId == countFieldSym ||
+            if ((inst.Flags & MirInstFlags.RawByteOffset()) != 0 ||
+                inst.SymId <= 0 || countFieldSym <= 0 || inst.SymId == countFieldSym ||
                 (listFieldSym > 0 && inst.SymId == listFieldSym)) {
                 return true;
             }
@@ -654,7 +701,8 @@ public partial class BoundsCheckOptPass {
         int useBlk,
         int useCmpIdx,
         int countFieldSym,
-        int listFieldSym
+        int listFieldSym,
+        bool allowNonListMutCall
     ) {
         int nBlocks = fn.Blocks.Count;
         if (defBlk < 0 || defBlk >= nBlocks || useBlk < 0 || useBlk >= nBlocks ||
@@ -666,7 +714,7 @@ public partial class BoundsCheckOptPass {
             MirBlock blk = fn.Blocks[defBlk];
             if (startK > useCmpIdx || useCmpIdx > blk.Insts.Count) { return false; }
             for (int k = startK; k < useCmpIdx; k = k + 1) {
-                if (BoundsCheckOptPass.InstMayMutateListCount(blk.Insts[k], countFieldSym, listFieldSym)) {
+                if (BoundsCheckOptPass.InstMayMutateListCount(fn, work, blk.Insts[k], countFieldSym, listFieldSym, allowNonListMutCall)) {
                     return false;
                 }
             }
@@ -675,14 +723,14 @@ public partial class BoundsCheckOptPass {
         MirBlock uBlk = fn.Blocks[useBlk];
         int uLim = useCmpIdx < uBlk.Insts.Count ? useCmpIdx : uBlk.Insts.Count;
         for (int k = 0; k < uLim; k = k + 1) {
-            if (BoundsCheckOptPass.InstMayMutateListCount(uBlk.Insts[k], countFieldSym, listFieldSym)) {
+            if (BoundsCheckOptPass.InstMayMutateListCount(fn, work, uBlk.Insts[k], countFieldSym, listFieldSym, allowNonListMutCall)) {
                 return false;
             }
         }
         MirBlock dBlk = fn.Blocks[defBlk];
         if (dBlk.Term.Kind == MirTermKind.Invoke) { return false; }
         for (int k = startK; k < dBlk.Insts.Count; k = k + 1) {
-            if (BoundsCheckOptPass.InstMayMutateListCount(dBlk.Insts[k], countFieldSym, listFieldSym)) {
+            if (BoundsCheckOptPass.InstMayMutateListCount(fn, work, dBlk.Insts[k], countFieldSym, listFieldSym, allowNonListMutCall)) {
                 return false;
             }
         }
@@ -710,7 +758,7 @@ public partial class BoundsCheckOptPass {
             MirBlock mBlk = fn.Blocks[u];
             if (mBlk.Term.Kind == MirTermKind.Invoke) { return false; }
             for (int k = 0; k < mBlk.Insts.Count; k = k + 1) {
-                if (BoundsCheckOptPass.InstMayMutateListCount(mBlk.Insts[k], countFieldSym, listFieldSym)) {
+                if (BoundsCheckOptPass.InstMayMutateListCount(fn, work, mBlk.Insts[k], countFieldSym, listFieldSym, allowNonListMutCall)) {
                     return false;
                 }
             }
@@ -908,7 +956,7 @@ public partial class BoundsCheckOptPass {
                 if (nnBlk.Term.Kind != MirTermKind.Goto || nnBlk.Term.TargetA != phiBlk) { continue; }
                 bool mutAfter = false;
                 for (int m = fDefIdx + 1; m < nnBlk.Insts.Count; m = m + 1) {
-                    if (BoundsCheckOptPass.InstMayMutateListCount(nnBlk.Insts[m], fieldDef.SymId, outListFieldSym)) {
+                    if (BoundsCheckOptPass.InstMayMutateListCount(fn, work, nnBlk.Insts[m], fieldDef.SymId, outListFieldSym, true)) {
                         mutAfter = true;
                         break;
                     }
@@ -953,6 +1001,17 @@ public partial class BoundsCheckOptPass {
                     lowerOk = true;
                     break;
                 }
+            }
+        }
+
+        // Pattern 0: Guard-backed upper bound (`work.Guards` `UpperBoundVar` + 1-hop `LimitLeqGuards`),
+        // covering short-circuit `&&`/`||` Phi guards, `Copy`/`Unary(Bang)` guards, and `idx < limit <= list.Count`.
+        if (lowerOk) {
+            if (BoundsCheckOptPass.TryProveListBoundsFromGuards(mod, fn, defs, work, b, cmpIdx, idx, listLoc, countFieldSym)) {
+                return true;
+            }
+            if (BoundsCheckOptPass.TryProveCountdownListBounds(mod, fn, defs, work, b, cmpIdx, idx, listLoc, countFieldSym)) {
+                return true;
             }
         }
 
@@ -1004,7 +1063,7 @@ public partial class BoundsCheckOptPass {
                         int cDefIdx = -1;
                         int listFieldSym = 0;
                         if (BoundsCheckOptPass.TryMatchListCountReadAt(mod, fn, defs, work, cRight.SrcA, listLoc, out cDefBlk, out cDefIdx, out listFieldSym) &&
-                            BoundsCheckOptPass.IsListCountUnchangedBetween(fn, work, cDefBlk, cDefIdx, b, cmpIdx, countFieldSym, listFieldSym)) {
+                            BoundsCheckOptPass.IsListCountUnchangedBetween(fn, work, cDefBlk, cDefIdx, b, cmpIdx, countFieldSym, listFieldSym, true)) {
                             return true;
                         }
                     }
@@ -1030,7 +1089,7 @@ public partial class BoundsCheckOptPass {
                 int cDefIdx = -1;
                 int listFieldSym = 0;
                 if (BoundsCheckOptPass.TryMatchListCountReadAt(mod, fn, defs, work, boundLoc, listLoc, out cDefBlk, out cDefIdx, out listFieldSym) &&
-                    BoundsCheckOptPass.IsListCountUnchangedBetween(fn, work, cDefBlk, cDefIdx, b, cmpIdx, countFieldSym, listFieldSym)) {
+                    BoundsCheckOptPass.IsListCountUnchangedBetween(fn, work, cDefBlk, cDefIdx, b, cmpIdx, countFieldSym, listFieldSym, true)) {
                     return true;
                 }
             }
@@ -1071,7 +1130,7 @@ public partial class BoundsCheckOptPass {
                         int cDefIdx = -1;
                         int listFieldSym = 0;
                         if (BoundsCheckOptPass.TryMatchListCountReadAt(mod, fn, defs, work, cntCand, listLoc, out cDefBlk, out cDefIdx, out listFieldSym) &&
-                            BoundsCheckOptPass.IsListCountUnchangedBetween(fn, work, cDefBlk, cDefIdx, b, cmpIdx, countFieldSym, listFieldSym)) {
+                            BoundsCheckOptPass.IsListCountUnchangedBetween(fn, work, cDefBlk, cDefIdx, b, cmpIdx, countFieldSym, listFieldSym, true)) {
                             return true;
                         }
                     }
@@ -1079,6 +1138,117 @@ public partial class BoundsCheckOptPass {
             }
         }
         return false;
+    }
+
+    private static bool TryProveListBoundsFromGuards(
+        MirModule mod,
+        MirFunc fn,
+        int[] defs,
+        BceWorkState work,
+        int b,
+        int cmpIdx,
+        int idx,
+        int listLoc,
+        int countFieldSym
+    ) {
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        List<BoundsGuardFact> guards = work.Guards;
+        List<int> guardNext = work.GuardNext;
+        for (int g = work.GuardHead[idx]; g >= 0; g = guardNext[g]) {
+            BoundsGuardFact gf = guards[g];
+            int bv = gf.UpperBoundVar;
+            if (bv < 0 || bv >= nLocals) { continue; }
+            if (!work.Dominates(gf.GuardedBlock, b, nBlocks)) { continue; }
+            if (BoundsCheckOptPass.BlockDefinesLocal(fn, gf.GuardedBlock, idx) ||
+                BoundsCheckOptPass.IsLocalRedefinedBetween(fn, defs, work, gf.GuardedBlock, b, idx)) {
+                continue;
+            }
+            if (gf.UpperBoundSlack < 0L || gf.UpperBoundSlack > 2147483647L) { continue; }
+            if (gf.UpperBoundSlack > 0L && !BoundsCheckOptPass.IsBoundVarNonNegAt(fn, work, bv, gf.BranchBlock)) {
+                continue;
+            }
+            int cDefBlk = -1;
+            int cDefIdx = -1;
+            int listFieldSym = 0;
+            if (BoundsCheckOptPass.TryMatchListCountReadAt(mod, fn, defs, work, bv, listLoc, out cDefBlk, out cDefIdx, out listFieldSym) &&
+                BoundsCheckOptPass.IsListCountUnchangedBetween(fn, work, cDefBlk, cDefIdx, b, cmpIdx, countFieldSym, listFieldSym, true)) {
+                return true;
+            }
+            if (defs[bv] <= 1 && !work.AddrTaken[bv]) {
+                for (int lg = work.LimitLeqHead[bv]; lg >= 0; lg = work.LimitLeqNext[lg]) {
+                    BoundsGuardFact lf = work.LimitLeqGuards[lg];
+                    int bv2 = lf.UpperBoundVar;
+                    if (bv2 < 0 || bv2 >= nLocals || !work.Dominates(lf.GuardedBlock, b, nBlocks)) { continue; }
+                    if (BoundsCheckOptPass.TryMatchListCountReadAt(mod, fn, defs, work, bv2, listLoc, out cDefBlk, out cDefIdx, out listFieldSym) &&
+                        BoundsCheckOptPass.IsListCountUnchangedBetween(fn, work, cDefBlk, cDefIdx, b, cmpIdx, countFieldSym, listFieldSym, true)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static bool TryProveCountdownListBounds(
+        MirModule mod,
+        MirFunc fn,
+        int[] defs,
+        BceWorkState work,
+        int b,
+        int cmpIdx,
+        int idx,
+        int listLoc,
+        int countFieldSym
+    ) {
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        if (idx < 0 || idx >= nLocals || defs[idx] != 1 || work.AddrTaken[idx] ||
+            work.LocalKinds[idx] != TypeKind.I32) {
+            return false;
+        }
+        MirInst phiInst;
+        if (!BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, idx, out phiInst) ||
+            phiInst.Op != MirOp.Phi || phiInst.ArgLen < 2 || (phiInst.ArgLen & 1) != 0) {
+            return false;
+        }
+        int initCount = 0;
+        for (int a = 0; a + 1 < phiInst.ArgLen; a = a + 2) {
+            int predBlk = fn.ArgPool[phiInst.ArgStart + a];
+            int inLoc = fn.ArgPool[phiInst.ArgStart + a + 1];
+            if (predBlk < 0 || predBlk >= nBlocks || inLoc < 0 || inLoc >= nLocals) { return false; }
+            if (!work.Reachable[predBlk]) { continue; }
+            int curIn = BoundsCheckOptPass.UnwrapSingleCopyLocal(fn, defs, work, inLoc);
+            if (curIn == idx) { continue; }
+            if (defs[curIn] == 1 && !work.AddrTaken[curIn] && work.LocalKinds[curIn] == TypeKind.I32 &&
+                work.MinusStepBase[curIn] == idx && work.MinusStepConst[curIn] >= 1L && work.MinusStepConst[curIn] <= 2147483647L) {
+                int stepBlk = work.SingleDefBlk[curIn];
+                if (stepBlk >= 0 && BoundsCheckOptPass.HasDominatingNonNegGuard(fn, work, idx, stepBlk)) {
+                    continue;
+                }
+                return false;
+            }
+            MirInst initDef;
+            if (!BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, curIn, out initDef) ||
+                initDef.Op != MirOp.Binary || initDef.TokenOp != TokenKind.Minus) {
+                return false;
+            }
+            int lhs = initDef.SrcA;
+            int rhs = initDef.SrcB;
+            if (lhs < 0 || lhs >= nLocals || rhs < 0 || rhs >= nLocals ||
+                !work.HasConstInt[rhs] || work.ConstIntVal[rhs] < 1L || work.ConstIntVal[rhs] > 2147483647L) {
+                return false;
+            }
+            int cDefBlk = -1;
+            int cDefIdx = -1;
+            int listFieldSym = 0;
+            if (!BoundsCheckOptPass.TryMatchListCountReadAt(mod, fn, defs, work, lhs, listLoc, out cDefBlk, out cDefIdx, out listFieldSym) ||
+                !BoundsCheckOptPass.IsListCountUnchangedBetween(fn, work, cDefBlk, cDefIdx, b, cmpIdx, countFieldSym, listFieldSym, true)) {
+                return false;
+            }
+            initCount = initCount + 1;
+        }
+        return initCount > 0;
     }
 
     // Links each single-def array/string GetField(base, fieldSym) to its nearest strictly dominating
@@ -1177,7 +1347,7 @@ public partial class BoundsCheckOptPass {
                 }
             }
             if (bestP >= 0 && BoundsCheckOptPass.IsListCountUnchangedBetween(
-                    fn, work, blks[bestP], idxs[bestP], blkj, idxj, sj, 0)) {
+                    fn, work, blks[bestP], idxs[bestP], blkj, idxj, sj, 0, false)) {
                 eq[lj] = locs[bestP];
                 anyEquiv = true;
             }
