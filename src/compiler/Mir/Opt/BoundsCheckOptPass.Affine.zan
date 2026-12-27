@@ -1080,4 +1080,199 @@ public partial class BoundsCheckOptPass {
         }
         return false;
     }
+
+    // Links each single-def array/string GetField(base, fieldSym) to its nearest strictly dominating
+    // (or earlier same-block) load of the same (base, fieldSym) when no call, store, or matching
+    // field write can occur on any path between the two loads.
+    private static bool CollectFieldArrEquiv(MirFunc fn, int[] defs, BceWorkState work) {
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        int skipMask = MirInstFlags.ArrayLength() | MirInstFlags.StringLength() |
+                       MirInstFlags.MultiDimArray() | MirInstFlags.GctxSlot();
+        bool[] reachable = work.Reachable;
+        TypeKind[] localKinds = work.LocalKinds;
+        bool[] addrTaken = work.AddrTaken;
+
+        int firstLoc = -1;
+        int firstBase = -1;
+        int firstSym = 0;
+        int firstBlk = -1;
+        int firstIdx = -1;
+        List<int> locs = null;
+        List<int> bases = null;
+        List<int> syms = null;
+        List<int> blks = null;
+        List<int> idxs = null;
+
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            if (!reachable[b]) { continue; }
+            List<MirInst> insts = fn.Blocks[b].Insts;
+            for (int k = 0; k < insts.Count; k = k + 1) {
+                MirInst inst = insts[k];
+                if (inst.Op != MirOp.GetField || inst.SymId <= 0 || (inst.Flags & skipMask) != 0) {
+                    continue;
+                }
+                int d = inst.DstLocal;
+                if (d < 0 || d >= nLocals || defs[d] != 1 || addrTaken[d]) { continue; }
+                TypeKind dk = localKinds[d];
+                if (dk != TypeKind.Array && dk != TypeKind.String) { continue; }
+                int baseL = BoundsCheckOptPass.UnwrapSingleCopyLocal(fn, defs, work, inst.SrcA);
+                if (baseL < 0 || baseL >= nLocals || defs[baseL] > 1 || addrTaken[baseL]) { continue; }
+                if (firstLoc < 0) {
+                    firstLoc = d;
+                    firstBase = baseL;
+                    firstSym = inst.SymId;
+                    firstBlk = b;
+                    firstIdx = k;
+                } else {
+                    if (locs == null) {
+                        locs = new List<int>();
+                        bases = new List<int>();
+                        syms = new List<int>();
+                        blks = new List<int>();
+                        idxs = new List<int>();
+                        locs.Add(firstLoc);
+                        bases.Add(firstBase);
+                        syms.Add(firstSym);
+                        blks.Add(firstBlk);
+                        idxs.Add(firstIdx);
+                    }
+                    locs.Add(d);
+                    bases.Add(baseL);
+                    syms.Add(inst.SymId);
+                    blks.Add(b);
+                    idxs.Add(k);
+                }
+            }
+        }
+        if (locs == null) { return false; }
+
+        int cnt = locs.Count;
+        int[] domTin = work.DomTin;
+        int[] eq = work.FieldArrEquiv;
+        bool anyEquiv = false;
+        for (int j = 0; j < cnt; j = j + 1) {
+            int lj = locs[j];
+            int bj = bases[j];
+            int sj = syms[j];
+            int blkj = blks[j];
+            int idxj = idxs[j];
+            int bestP = -1;
+            int bestTin = -1;
+            int bestIdx = -1;
+            for (int p = 0; p < cnt; p = p + 1) {
+                if (p == j || syms[p] != sj || bases[p] != bj) { continue; }
+                int blkp = blks[p];
+                int idxp = idxs[p];
+                if (blkp == blkj) {
+                    if (idxp >= idxj) { continue; }
+                } else if (!work.Dominates(blkp, blkj, nBlocks)) {
+                    continue;
+                }
+                int tinp = domTin[blkp];
+                if (bestP < 0 || tinp > bestTin || (tinp == bestTin && idxp > bestIdx)) {
+                    bestP = p;
+                    bestTin = tinp;
+                    bestIdx = idxp;
+                }
+            }
+            if (bestP >= 0 && BoundsCheckOptPass.IsListCountUnchangedBetween(
+                    fn, work, blks[bestP], idxs[bestP], blkj, idxj, sj, 0)) {
+                eq[lj] = locs[bestP];
+                anyEquiv = true;
+            }
+        }
+        return anyEquiv;
+    }
+
+    private static bool TryProveEquivArrInBounds(
+        MirFunc fn,
+        int[] defs,
+        BceWorkState work,
+        int b,
+        int instIdx,
+        int curStamp,
+        int arr,
+        int idx,
+        bool isHardCheck,
+        bool hasFieldArrEquiv
+    ) {
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        bool[] addrTaken = work.AddrTaken;
+        bool[] hasConstInt = work.HasConstInt;
+        long[] constIntVal = work.ConstIntVal;
+        long[] newArrLen = work.NewArrLen;
+        long[] knownMaxVal = work.KnownMaxVal;
+        int[] redefinedStamp = work.RedefinedStamp;
+        int[] minLenHead = work.MinLenHead;
+        List<MinArrLenFact> minLenGuards = work.MinLenGuards;
+        List<int> minLenNext = work.MinLenNext;
+        int[] idom = work.Idom;
+        List<int> localArr = work.LocalArr;
+        List<int> localIdx = work.LocalIdx;
+
+        int cur = arr;
+        for (int hop = 0; hop < 4; hop = hop + 1) {
+            int next = BoundsCheckOptPass.UnwrapBceCopy(work, defs, cur);
+            if (next == cur) {
+                next = (hasFieldArrEquiv && cur >= 0 && cur < nLocals) ? work.FieldArrEquiv[cur] : -1;
+            }
+            if (next < 0 || next >= nLocals || next == cur || defs[next] > 1 || addrTaken[next]) {
+                break;
+            }
+            cur = next;
+
+            if (hasConstInt[idx] && constIntVal[idx] >= 0L) {
+                if (newArrLen[cur] >= 0L && constIntVal[idx] < newArrLen[cur]) { return true; }
+                if (BoundsCheckOptPass.SymArrHasMinLen(fn, work, cur, b, instIdx, constIntVal[idx] + 1L)) { return true; }
+            }
+
+            if (knownMaxVal[idx] >= 0L && !addrTaken[idx]) {
+                long maxIdx = knownMaxVal[idx];
+                if (newArrLen[cur] > maxIdx || BoundsCheckOptPass.SymArrHasMinLen(fn, work, cur, b, instIdx, maxIdx + 1L)) {
+                    return true;
+                }
+                if (redefinedStamp[cur] != curStamp) {
+                    for (int mg = minLenHead[cur]; mg >= 0; mg = minLenNext[mg]) {
+                        MinArrLenFact mf = minLenGuards[mg];
+                        if (mf.MinLen > maxIdx && work.Dominates(mf.GuardedBlock, b, nBlocks)) { return true; }
+                    }
+                }
+            }
+
+            if (isHardCheck) {
+                for (int k = 0; k < localArr.Count; k = k + 1) {
+                    if (localArr[k] == cur && localIdx[k] == idx) { return true; }
+                }
+                if (defs[idx] <= 1 && !addrTaken[idx]) {
+                    int d = idom[b];
+                    int guardDepth = 0;
+                    while (d >= 0 && d != b && guardDepth < nBlocks) {
+                        guardDepth = guardDepth + 1;
+                        for (int pos = work.BlockCheckedHead[d]; pos >= 0; pos = work.CheckedNext[pos]) {
+                            if (work.CheckedArr[pos] == cur && work.CheckedIdx[pos] == idx) { return true; }
+                        }
+                        if (d == 0) { break; }
+                        d = idom[d];
+                    }
+                }
+            }
+
+            bool curSameBlkDef = redefinedStamp[cur] == curStamp;
+            bool curGuardOk = !curSameBlkDef || (defs[cur] == 1 && (newArrLen[cur] >= 0L || work.NewArrSymLen[cur] >= 0));
+            if (curGuardOk && redefinedStamp[idx] != curStamp && !addrTaken[idx]) {
+                if (BoundsCheckOptPass.TryProveBranchGuardInBounds(fn, defs, work, b, instIdx, curStamp, cur, idx, curSameBlkDef)) {
+                    return true;
+                }
+            }
+            if (defs[idx] == 1 && !addrTaken[idx] && curGuardOk) {
+                if (BoundsCheckOptPass.TryProve1DShiftedInBounds(fn, defs, work, b, instIdx, curStamp, cur, idx, curSameBlkDef) ||
+                    (!curSameBlkDef && BoundsCheckOptPass.TryProveAffineOrReflectedInBounds(fn, defs, work, b, curStamp, cur, idx))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
 }

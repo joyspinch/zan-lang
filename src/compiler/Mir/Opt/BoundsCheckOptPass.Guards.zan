@@ -104,6 +104,8 @@ public partial class BoundsCheckOptPass {
         }
         int[] dirtyLocals = work.DirtyLocals;
         int[] dirtyStamp = work.DirtyStamp;
+        List<int> scFrom = null;
+        List<int> scTo = null;
 
         for (int b = 0; b < nBlocks; b = b + 1) {
             if (!reachable[b]) { continue; }
@@ -176,7 +178,39 @@ public partial class BoundsCheckOptPass {
 
             if (cmpIdx >= 0) {
                 BoundsCheckOptPass.ExtractBranchBlockFacts(
-                    fn, defs, work, ptrSize, b, blk, cmpIdx);
+                    fn, defs, work, ptrSize, b, blk, cmpIdx, blk.Term.TargetA, blk.Term.TargetB);
+            } else {
+                int curCond = cond;
+                bool invert = false;
+                int phiIdx = -1;
+                for (int i = blk.Insts.Count - 1; i >= 0; i = i - 1) {
+                    MirInst ci = blk.Insts[i];
+                    if (ci.DstLocal != curCond) { continue; }
+                    if ((ci.Op == MirOp.Copy || ci.Op == MirOp.Move) && ci.SrcA >= 0 && ci.SrcA < nLocals) {
+                        curCond = ci.SrcA;
+                        continue;
+                    }
+                    if (ci.Op == MirOp.Unary && ci.TokenOp == TokenKind.Bang && ci.SrcA >= 0 && ci.SrcA < nLocals) {
+                        curCond = ci.SrcA;
+                        invert = !invert;
+                        continue;
+                    }
+                    if (ci.Op == MirOp.Cmp) {
+                        cmpIdx = i;
+                    } else if (ci.Op == MirOp.Phi) {
+                        phiIdx = i;
+                    }
+                    break;
+                }
+                if (cmpIdx >= 0) {
+                    int tBB = invert ? blk.Term.TargetB : blk.Term.TargetA;
+                    int fBB = invert ? blk.Term.TargetA : blk.Term.TargetB;
+                    BoundsCheckOptPass.ExtractBranchBlockFacts(
+                        fn, defs, work, ptrSize, b, blk, cmpIdx, tBB, fBB);
+                } else if (phiIdx >= 0) {
+                    BoundsCheckOptPass.ExtractShortCircuitPhiBranchFacts(
+                        fn, reachable, defs, work, ptrSize, b, blk, blk.Insts[phiIdx], invert, ref scFrom, ref scTo);
+                }
             }
 
             for (int d = 0; d < dirtyCount; d = d + 1) {
@@ -189,6 +223,9 @@ public partial class BoundsCheckOptPass {
             }
         }
 
+        if (scFrom != null) {
+            BoundsCheckOptPass.PropagateShortCircuitGuards(fn, defs, work, scFrom, scTo);
+        }
         BoundsCheckOptPass.PropagatePhiLimitLeqGuards(fn, reachable, defs, work);
     }
 
@@ -285,6 +322,258 @@ public partial class BoundsCheckOptPass {
         }
     }
 
+    private static bool TryResolveConstBoolInPred(
+        MirFunc fn,
+        int pred,
+        int curBlk,
+        int loc,
+        int[] defs,
+        bool[] addrTaken,
+        out bool outVal
+    ) {
+        outVal = false;
+        int nLocals = fn.Locals.Count;
+        if (loc < 0 || loc >= nLocals || defs[loc] != 1 || addrTaken[loc]) { return false; }
+        MirBlock pBlk = fn.Blocks[pred];
+        int curLoc = loc;
+        bool locInv = false;
+        for (int i = pBlk.Insts.Count - 1; i >= 0; i = i - 1) {
+            MirInst mi = pBlk.Insts[i];
+            if (mi.DstLocal != curLoc) { continue; }
+            if (mi.Op == MirOp.ConstBool) {
+                outVal = (mi.IntVal != 0L) != locInv;
+                return true;
+            }
+            if ((mi.Op == MirOp.Copy || mi.Op == MirOp.Move) &&
+                mi.SrcA >= 0 && mi.SrcA < nLocals && defs[mi.SrcA] <= 1 && !addrTaken[mi.SrcA]) {
+                curLoc = mi.SrcA;
+                continue;
+            }
+            if (mi.Op == MirOp.Unary && mi.TokenOp == TokenKind.Bang &&
+                mi.SrcA >= 0 && mi.SrcA < nLocals && defs[mi.SrcA] <= 1 && !addrTaken[mi.SrcA]) {
+                curLoc = mi.SrcA;
+                locInv = !locInv;
+                continue;
+            }
+            break;
+        }
+        // Edge-implied truth: `pred` branches on `cond` to `TargetA` (true) / `TargetB` (false),
+        // and the Phi edge `(pred, loc)` carries `cond` itself (standard short-circuit `||`/`&&`).
+        if (pBlk.Term.Kind == MirTermKind.Branch && pBlk.Term.TargetA != pBlk.Term.TargetB &&
+            (curBlk == pBlk.Term.TargetA || curBlk == pBlk.Term.TargetB)) {
+            int condLoc = pBlk.Term.CondLocal;
+            if (condLoc >= 0 && condLoc < nLocals && defs[condLoc] <= 1 && !addrTaken[condLoc]) {
+                int curCond = condLoc;
+                bool condInv = false;
+                if (curCond != curLoc) {
+                    for (int i = pBlk.Insts.Count - 1; i >= 0; i = i - 1) {
+                        MirInst mi = pBlk.Insts[i];
+                        if (mi.DstLocal != curCond) { continue; }
+                        if ((mi.Op == MirOp.Copy || mi.Op == MirOp.Move) &&
+                            mi.SrcA >= 0 && mi.SrcA < nLocals && defs[mi.SrcA] <= 1 && !addrTaken[mi.SrcA]) {
+                            curCond = mi.SrcA;
+                            if (curCond == curLoc) { break; }
+                            continue;
+                        }
+                        if (mi.Op == MirOp.Unary && mi.TokenOp == TokenKind.Bang &&
+                            mi.SrcA >= 0 && mi.SrcA < nLocals && defs[mi.SrcA] <= 1 && !addrTaken[mi.SrcA]) {
+                            curCond = mi.SrcA;
+                            condInv = !condInv;
+                            if (curCond == curLoc) { break; }
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                if (curCond == curLoc) {
+                    bool edgeVal = curBlk == pBlk.Term.TargetA;
+                    outVal = (edgeVal != condInv) != locInv;
+                    return true;
+                }
+            }
+        }
+        if (pred != 0) {
+            MirBlock b0 = fn.Blocks[0];
+            for (int i = b0.Insts.Count - 1; i >= 0; i = i - 1) {
+                MirInst mi = b0.Insts[i];
+                if (mi.DstLocal != curLoc) { continue; }
+                if (mi.Op == MirOp.ConstBool) {
+                    outVal = (mi.IntVal != 0L) != locInv;
+                    return true;
+                }
+                return false;
+            }
+        }
+        return false;
+    }
+
+    // Unwraps short-circuit `||` / `&&` boolean Phis (`Phi [constBool/branchCond, p0], [cmpRes, rhsPred]`)
+    // so `if (arr == null || i < 0 || i >= arr.Length) return;` and `if (ok && i >= 0 && i < arr.Length)`
+    // extract bounds guards on the unique non-short-circuit target block.
+    private static void ExtractShortCircuitPhiBranchFacts(
+        MirFunc fn,
+        bool[] reachable,
+        int[] defs,
+        BceWorkState work,
+        int ptrSize,
+        int b,
+        MirBlock blk,
+        MirInst phiInst,
+        bool invert,
+        ref List<int> scFrom,
+        ref List<int> scTo
+    ) {
+        if (phiInst.ArgLen < 4 || (phiInst.ArgLen & 1) != 0) { return; }
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        bool[] addrTaken = work.AddrTaken;
+        int nTrue = 0;
+        int nFalse = 0;
+        int nVar = 0;
+        int varPred = -1;
+        int varLoc = -1;
+        for (int a = 0; a + 1 < phiInst.ArgLen; a = a + 2) {
+            int pred = fn.ArgPool[phiInst.ArgStart + a];
+            int inLoc = fn.ArgPool[phiInst.ArgStart + a + 1];
+            if (pred < 0 || pred >= nBlocks || !reachable[pred]) { continue; }
+            bool cVal = false;
+            if (BoundsCheckOptPass.TryResolveConstBoolInPred(fn, pred, b, inLoc, defs, addrTaken, out cVal)) {
+                if (cVal) { nTrue = nTrue + 1; }
+                else { nFalse = nFalse + 1; }
+            } else {
+                nVar = nVar + 1;
+                varPred = pred;
+                varLoc = inLoc;
+            }
+        }
+        bool isOrShort = nTrue >= 1 && nFalse == 0 && nVar == 1;
+        bool isAndShort = nFalse >= 1 && nTrue == 0 && nVar == 1;
+        if ((!isOrShort && !isAndShort) || varPred < 0 || varLoc < 0 || varLoc >= nLocals) { return; }
+        int targetBB = isOrShort
+            ? (invert ? blk.Term.TargetA : blk.Term.TargetB)
+            : (invert ? blk.Term.TargetB : blk.Term.TargetA);
+        if (targetBB < 0 || targetBB >= nBlocks || work.PredCount[targetBB] != 1) { return; }
+
+        if (scFrom == null) {
+            scFrom = new List<int>();
+            scTo = new List<int>();
+        }
+        scFrom.Add(varPred);
+        scTo.Add(targetBB);
+
+        MirBlock vBlk = fn.Blocks[varPred];
+        int cur = varLoc;
+        bool vInv = false;
+        int cmpIdx = -1;
+        for (int i = vBlk.Insts.Count - 1; i >= 0; i = i - 1) {
+            MirInst ci = vBlk.Insts[i];
+            if (ci.DstLocal != cur) { continue; }
+            if ((ci.Op == MirOp.Copy || ci.Op == MirOp.Move) && ci.SrcA >= 0 && ci.SrcA < nLocals) {
+                cur = ci.SrcA;
+                continue;
+            }
+            if (ci.Op == MirOp.Unary && ci.TokenOp == TokenKind.Bang && ci.SrcA >= 0 && ci.SrcA < nLocals) {
+                cur = ci.SrcA;
+                vInv = !vInv;
+                continue;
+            }
+            if (ci.Op == MirOp.Cmp) { cmpIdx = i; }
+            break;
+        }
+        if (cmpIdx < 0) { return; }
+        MirInst cmp = vBlk.Insts[cmpIdx];
+        int lhs = cmp.SrcA;
+        int rhs = cmp.SrcB;
+        if (lhs < 0 || lhs >= nLocals || rhs < 0 || rhs >= nLocals) { return; }
+        if (defs[lhs] > 1 || addrTaken[lhs] || defs[rhs] > 1 || addrTaken[rhs]) { return; }
+        bool wantTrue = isAndShort ? !vInv : vInv;
+        int tBB = wantTrue ? targetBB : -1;
+        int fBB = wantTrue ? -1 : targetBB;
+        BoundsCheckOptPass.ExtractBranchBlockFacts(fn, defs, work, ptrSize, b, vBlk, cmpIdx, tBB, fBB);
+    }
+
+    private static void PropagateShortCircuitGuards(
+        MirFunc fn,
+        int[] defs,
+        BceWorkState work,
+        List<int> scFrom,
+        List<int> scTo
+    ) {
+        int nLocals = fn.Locals.Count;
+        bool[] addrTaken = work.AddrTaken;
+        for (int round = 0; round < 4; round = round + 1) {
+            bool added = false;
+            int gCount = work.Guards.Count;
+            int lCount = work.LimitLeqGuards.Count;
+            int mCount = work.MinLenGuards.Count;
+            for (int p = 0; p < scFrom.Count; p = p + 1) {
+                int fromB = scFrom[p];
+                int toB = scTo[p];
+                for (int gi = 0; gi < gCount; gi = gi + 1) {
+                    BoundsGuardFact g = work.Guards[gi];
+                    if (g.GuardedBlock != fromB) { continue; }
+                    if (g.IdxLocal < 0 || g.IdxLocal >= nLocals || defs[g.IdxLocal] > 1 || addrTaken[g.IdxLocal]) { continue; }
+                    if (g.UpperArrLocal >= 0 && (g.UpperArrLocal >= nLocals || defs[g.UpperArrLocal] > 1 || addrTaken[g.UpperArrLocal])) { continue; }
+                    if (g.UpperBoundVar >= 0 && (g.UpperBoundVar >= nLocals || defs[g.UpperBoundVar] > 1 || addrTaken[g.UpperBoundVar])) { continue; }
+                    bool dup = false;
+                    for (int eg = work.GuardHead[g.IdxLocal]; eg >= 0; eg = work.GuardNext[eg]) {
+                        BoundsGuardFact ex = work.Guards[eg];
+                        if (ex.GuardedBlock == toB && ex.UpperArrLocal == g.UpperArrLocal && ex.UpperArrSlack == g.UpperArrSlack &&
+                            ex.UpperConstLen == g.UpperConstLen && ex.ProvesNonNeg == g.ProvesNonNeg &&
+                            ex.MinConstVal == g.MinConstVal && ex.UpperBoundVar == g.UpperBoundVar && ex.UpperBoundSlack == g.UpperBoundSlack) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        BoundsGuardFact ng = g;
+                        ng.BranchBlock = toB;
+                        ng.GuardedBlock = toB;
+                        work.AddGuard(ng);
+                        added = true;
+                    }
+                }
+                for (int li = 0; li < lCount; li = li + 1) {
+                    BoundsGuardFact g = work.LimitLeqGuards[li];
+                    if (g.GuardedBlock != fromB) { continue; }
+                    if (g.IdxLocal < 0 || g.IdxLocal >= nLocals || defs[g.IdxLocal] > 1 || addrTaken[g.IdxLocal]) { continue; }
+                    if (g.UpperArrLocal >= 0 && (g.UpperArrLocal >= nLocals || defs[g.UpperArrLocal] > 1 || addrTaken[g.UpperArrLocal])) { continue; }
+                    if (g.UpperBoundVar >= 0 && (g.UpperBoundVar >= nLocals || defs[g.UpperBoundVar] > 1 || addrTaken[g.UpperBoundVar])) { continue; }
+                    bool dup = false;
+                    for (int eg = work.LimitLeqHead[g.IdxLocal]; eg >= 0; eg = work.LimitLeqNext[eg]) {
+                        BoundsGuardFact ex = work.LimitLeqGuards[eg];
+                        if (ex.GuardedBlock == toB && ex.UpperArrLocal == g.UpperArrLocal && ex.UpperBoundVar == g.UpperBoundVar) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        BoundsGuardFact ng = g;
+                        ng.BranchBlock = toB;
+                        ng.GuardedBlock = toB;
+                        work.AddLimitLeqGuard(ng);
+                        added = true;
+                    }
+                }
+                for (int mi = 0; mi < mCount; mi = mi + 1) {
+                    MinArrLenFact mf = work.MinLenGuards[mi];
+                    if (mf.GuardedBlock != fromB) { continue; }
+                    if (mf.ArrLocal < 0 || mf.ArrLocal >= nLocals || defs[mf.ArrLocal] > 1 || addrTaken[mf.ArrLocal]) { continue; }
+                    bool dup = false;
+                    for (int em = work.MinLenHead[mf.ArrLocal]; em >= 0; em = work.MinLenNext[em]) {
+                        MinArrLenFact ex = work.MinLenGuards[em];
+                        if (ex.GuardedBlock == toB && ex.MinLen >= mf.MinLen) { dup = true; break; }
+                    }
+                    if (!dup) {
+                        work.AddMinLenGuard(new MinArrLenFact(toB, mf.ArrLocal, mf.MinLen));
+                        added = true;
+                    }
+                }
+            }
+            if (!added) { break; }
+        }
+    }
+
     private static void ExtractBranchBlockFacts(
         MirFunc fn,
         int[] defs,
@@ -292,7 +581,9 @@ public partial class BoundsCheckOptPass {
         int ptrSize,
         int b,
         MirBlock blk,
-        int cmpIdx
+        int cmpIdx,
+        int trueBB,
+        int falseBB
     ) {
         int nBlocks = fn.Blocks.Count;
         int nLocals = fn.Locals.Count;
@@ -309,8 +600,6 @@ public partial class BoundsCheckOptPass {
             if (d == lhs || d == rhs) { return; }
         }
 
-        int trueBB = blk.Term.TargetA;
-        int falseBB = blk.Term.TargetB;
         int[] predCount = work.PredCount;
         bool trueUnique = trueBB >= 0 && trueBB < nBlocks && predCount[trueBB] == 1;
         bool falseUnique = falseBB >= 0 && falseBB < nBlocks && predCount[falseBB] == 1;
