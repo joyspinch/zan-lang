@@ -105,10 +105,37 @@ def main():
     st, _, _ = run_build(zanc, src, obj1, cache, ("-c", "-O1"), env_base)
     check(st == (0, 1), f"-O1 flag change must miss cache, got {st}")
 
-    # 5. Source edit misses cache
+    # 5. Source edit misses cache (including same-second same-byte-length edit)
     src.write_text(SRC_B, encoding="utf-8")
     st, _, _ = run_build(zanc, src, exe, cache, (), env_base)
     check(st == (0, 1), f"source edit must miss cache, got {st}")
+
+    # 5b. Stage 3 whole-build dependency manifest short-circuit:
+    #     - Second identical build hits manifest short-circuit & preserves --emit-deps.
+    #     - Same-second same-byte-length edit invalidates manifest short-circuit.
+    #     - ZAN_FRONTEND_CACHE=0 bypasses manifest short-circuit to Stage 1 object cache.
+    deps1 = work / "deps1.txt"
+    deps2 = work / "deps2.txt"
+    st, _, err = run_build(zanc, src, exe, cache, ("--emit-deps", str(deps1)), env_base)
+    check(st == (1, 0) and "(manifest short-circuit)" in err,
+          f"expected Stage 3 manifest short-circuit hit, got st={st} err={err}")
+    st, _, err = run_build(zanc, src, exe, cache, ("--emit-deps", str(deps2)), env_base)
+    check(st == (1, 0) and "(manifest short-circuit)" in err,
+          f"expected repeated Stage 3 manifest short-circuit hit, got st={st}")
+    check(deps1.read_text(encoding="utf-8") == deps2.read_text(encoding="utf-8") and deps1.stat().st_size > 0,
+          "Stage 3 manifest short-circuit must preserve --emit-deps output")
+
+    src_same_len = SRC_B.replace("Add(40, 2)", "Add(41, 2)")
+    check(len(src_same_len) == len(SRC_B), "test fixture must keep exact byte length")
+    src.write_text(src_same_len, encoding="utf-8")
+    st, _, _ = run_build(zanc, src, exe, cache, (), env_base)
+    check(st == (0, 1), f"same-second same-length edit must invalidate Stage 3 manifest, got {st}")
+    r_run2 = subprocess.run([str(exe)], capture_output=True, text=True)
+    check(r_run2.returncode == 0 and r_run2.stdout.strip() == "43", f"expected 43 after edit, got {r_run2.stdout}")
+
+    st, _, err = run_build(zanc, src, exe, cache, (), dict(env_base, ZAN_FRONTEND_CACHE="0"))
+    check(st == (1, 0) and "(manifest short-circuit)" not in err,
+          f"ZAN_FRONTEND_CACHE=0 must bypass Stage 3 manifest to object cache, got st={st} err={err}")
 
     # 6. Corrupt cache recovery
     corrupted = 0

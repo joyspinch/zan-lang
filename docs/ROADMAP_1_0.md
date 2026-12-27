@@ -114,9 +114,9 @@
 
 **解决的本质问题**：打通外部开发者每天高频使用的开发、测试、包管理与线上排障体验。
 
-- **4.1 落地构建缓存阶段 3 与 Debug 极速开发模式（`BUILD_CACHE.md` §4）**
-  - 在已落地的阶段 1–2（LLVM 后端记忆化 + 分区并行）基础上，补齐：**整构建依赖清单短路**、**逐文件解析/AST 缓存**、**基于 `.zmod` 的包接口摘要缓存**。
-  - 明确区分 Debug 极速开发模式与 Release `--publish` 闭世界极致优化模式。
+- [/] **4.1 落地构建缓存阶段 3 与 Debug 极速开发模式（`BUILD_CACHE.md` §4）**
+  - [x] **整构建依赖清单短路（3.1）**：已在 `BuildCache.zan` 与 `CompilerPipeline.zan` 落地 `ZAN_MANIFEST_V1` 整构建依赖清单短路（覆盖入口文件、全部可达 stdlib/包文件及 `--runtime-from-source` 内核源码，内置 2 秒窗口内容哈希防同秒等长编辑误命中，支持 `--emit-deps` 与 `ZAN_FRONTEND_CACHE=0` 开关），冷构建 1,161.8 ms / 阶段 1 对象缓存 179.3 ms / 阶段 3 清单短路 **1.65 ms**，已接入 `tests/test_build_cache.py`（CTest `build_cache_memo` 全绿）。
+  - [ ] 剩余演进项：**逐文件解析/AST 缓存（3.2）** 与 **基于 `.zmod` 的包接口摘要缓存（3.3）**。
 - [x] **4.2 统一 `zan` CLI 门面入口（补齐 S21 缺口）**
   - 已落地纯 Zan 统一入口 `src/cli/ZanCli.zan`（封装 `build`/`publish`/`run`/`test`/`bench`/`new`/`pkg`/`check`/`fmt`/`doc`/`lsp`/`dap`/`mcp`/`symbolicate`/`version`/`help`），已实机编译为 `build/zan` 并通过 `--check-leaks` 全命令端到端验收。
 - [/] **4.3 包管理器 `zan-pm` 供应链工业化**

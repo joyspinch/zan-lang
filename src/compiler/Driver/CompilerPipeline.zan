@@ -42,6 +42,9 @@ public class CompilerPipeline {
     private AstArena arena;
     private List<int> unitRoots;
     private string zmodContractsJson = "";
+    private bool wholeBuildManifestEligible = false;
+    private string wholeBuildCacheDir = "";
+    private string wholeBuildManifestKey = "";
 
     public static CompileResult Run(CompileOptions opts) {
         CompilerPipeline pipeline = new CompilerPipeline();
@@ -212,6 +215,50 @@ public class CompilerPipeline {
             this.diag.SuppressCode("W2214");
             this.diag.SuppressCode("W2215");
             this.diag.SuppressCode("W2216");
+        }
+
+        // Stage 3 build cache: whole-build dependency manifest short-circuit before ModuleLoader/Parse/Sema.
+        string earlyEmitKind = (opts.EmitKind != null && opts.EmitKind.Length > 0) ? opts.EmitKind : "exe";
+        if (this.target.IsBareMetal && (earlyEmitKind == "exe" || earlyEmitKind == "dll" || earlyEmitKind == "lib")) {
+            earlyEmitKind = "obj";
+        }
+        bool earlyKindOk = earlyEmitKind == "exe" || earlyEmitKind == "obj" || earlyEmitKind == "dll" || earlyEmitKind == "lib";
+        bool earlyFlagsOk = !opts.CheckOnly && !opts.DumpTokens && !opts.DumpAst && !opts.Summary && !opts.SemanticRefs &&
+            (opts.QuerySymbol == null || opts.QuerySymbol.Length == 0) &&
+            (opts.EmitApiJsonPath == null || opts.EmitApiJsonPath.Length == 0) &&
+            (opts.GenMetaPath == null || opts.GenMetaPath.Length == 0) &&
+            !opts.EmitMir && !opts.EmitIrStdout &&
+            (opts.EmitIrPath == null || opts.EmitIrPath.Length == 0) &&
+            !this.target.IsWeb && !this.mobilePackage && !opts.SplitDebug &&
+            (opts.EmbedSpecs == null || opts.EmbedSpecs.Count == 0) &&
+            (opts.ZmodInputs == null || opts.ZmodInputs.Count == 0) &&
+            (opts.LinkObjects == null || opts.LinkObjects.Count == 0) &&
+            opts.InternalUnitIndex < 0 &&
+            Environment.GetEnvironmentVariable("ZAN_FRONTEND_CACHE") != "0";
+        if (earlyKindOk && earlyFlagsOk) {
+            bool earlyCacheDisabled = false;
+            string earlyCacheDir = CompilerPipeline.ResolveCacheDir(opts, this.entryFiles, out earlyCacheDisabled);
+            if (!earlyCacheDisabled && earlyCacheDir.Length > 0) {
+                string earlyOutPath = CompilerPipeline.ResolveOutputPath(opts, this.target, earlyEmitKind);
+                string earlyCanonOut = CompilerPipeline.NormalizeCanonicalPath(earlyOutPath);
+                string mKey = BuildCache.ComputeManifestKey(CacheSchemaVersion, this.target, opts, this.entryFiles, earlyCanonOut);
+                this.wholeBuildManifestEligible = true;
+                this.wholeBuildCacheDir = earlyCacheDir;
+                this.wholeBuildManifestKey = mKey;
+                List<string> cachedDeps = new List<string>();
+                if (BuildCache.TryValidateWholeBuildManifest(earlyCacheDir, mKey, earlyCanonOut, this.entryFiles, cachedDeps)) {
+                    if (opts.EmitDepsPath != null && opts.EmitDepsPath.Length > 0) {
+                        CompilerPipeline.EmitDependencies(opts.EmitDepsPath, cachedDeps);
+                    }
+                    this.metrics.CacheKey = mKey;
+                    this.metrics.CacheHit = true;
+                    this.metrics.LoadedFileCount = cachedDeps.Count;
+                    if (opts.ShowTimings) {
+                        Console.ErrorWriteLine("build cache: object 1 hit/0 miss (manifest short-circuit)");
+                    }
+                    return this.Finish(earlyOutPath, earlyEmitKind == "obj" ? earlyOutPath : "", earlyEmitKind, earlyEmitKind != "obj", "", MirOptStats.Zero());
+                }
+            }
         }
 
         bool missingNamespacesFound = false;
@@ -704,21 +751,10 @@ public class CompilerPipeline {
             PackageEmbeds.Collect(mir, this.sourceFiles, embedSpecs, embedFilters);
         }
         bool hasEmbeds = embedSpecs.Count > 0;
+        if (hasEmbeds) { this.wholeBuildManifestEligible = false; }
         bool isInternalUnitWorker = opts.InternalUnitIndex >= 0 && opts.InternalUnitCount >= 2;
-        string cacheDir = (opts.CacheDir != null && opts.CacheDir.Length > 0)
-            ? opts.CacheDir : Environment.GetEnvironmentVariable("ZAN_CACHE_DIR");
-        string dumpOptIr = Environment.GetEnvironmentVariable("ZAN_DUMP_OPT_IR");
-        string cgManifest = Environment.GetEnvironmentVariable("ZAN_CODEGEN_MANIFEST_JSON");
-        bool cacheDisabled = opts.NoBuildCache ||
-            Environment.GetEnvironmentVariable("ZAN_BUILD_CACHE") == "0" ||
-            (dumpOptIr != null && dumpOptIr.Length > 0) ||
-            (cgManifest != null && cgManifest.Length > 0);
-        if ((cacheDir == null || cacheDir.Length == 0) && !cacheDisabled && this.entryFiles != null && this.entryFiles.Count > 0) {
-            string projRoot = PackageDiscovery.FindProjectRootForPath(this.entryFiles[0]);
-            if (projRoot != null && projRoot.Length > 0) {
-                cacheDir = projRoot + "/.zan-cache/obj";
-            }
-        }
+        bool cacheDisabled = false;
+        string cacheDir = CompilerPipeline.ResolveCacheDir(opts, this.entryFiles, out cacheDisabled);
         bool cacheEligible = cacheDir != null && cacheDir.Length > 0 &&
             !cacheDisabled && !isInternalUnitWorker &&
             objPath.Length > 0 && !emitIrOnly && !emitBcOnly && !hasEmbeds &&
@@ -1025,8 +1061,37 @@ public class CompilerPipeline {
         }
     }
 
+    private static string ResolveCacheDir(CompileOptions opts, List<string> entryFiles, out bool cacheDisabled) {
+        string dumpOptIr = Environment.GetEnvironmentVariable("ZAN_DUMP_OPT_IR");
+        string cgManifest = Environment.GetEnvironmentVariable("ZAN_CODEGEN_MANIFEST_JSON");
+        cacheDisabled = opts.NoBuildCache ||
+            Environment.GetEnvironmentVariable("ZAN_BUILD_CACHE") == "0" ||
+            (dumpOptIr != null && dumpOptIr.Length > 0) ||
+            (cgManifest != null && cgManifest.Length > 0);
+        string cacheDir = (opts.CacheDir != null && opts.CacheDir.Length > 0)
+            ? opts.CacheDir : Environment.GetEnvironmentVariable("ZAN_CACHE_DIR");
+        if ((cacheDir == null || cacheDir.Length == 0) && !cacheDisabled && entryFiles != null && entryFiles.Count > 0) {
+            string projRoot = PackageDiscovery.FindProjectRootForPath(entryFiles[0]);
+            if (projRoot != null && projRoot.Length > 0) {
+                cacheDir = projRoot + "/.zan-cache/obj";
+            }
+        }
+        return cacheDir != null ? cacheDir : "";
+    }
+
     private CompileResult Finish(string outPath, string objPath, string emitKind, bool linked,
         string mirDump, MirOptStats stats) {
+        if (this.wholeBuildManifestEligible && !this.metrics.CacheHit && !this.diag.HasErrors() &&
+            this.diag.WarningCount() == 0 && outPath.Length > 0 && !this.opts.EmitIrStdout &&
+            (this.genEmbedSpecs == null || this.genEmbedSpecs.Count == 0)) {
+            BuildCache.StoreWholeBuildManifest(
+                this.wholeBuildCacheDir,
+                this.wholeBuildManifestKey,
+                CompilerPipeline.NormalizeCanonicalPath(outPath),
+                this.sourceMap,
+                this.sourceFiles
+            );
+        }
         if (outPath.Length > 0 && !this.opts.EmitIrStdout) { this.metrics.BinarySizeBytes = FileInfo.GetLength(outPath); }
         this.metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(this.totalStart);
         if (this.opts.IsStructuredDiag() || this.diag.WarningCount() > 0) {

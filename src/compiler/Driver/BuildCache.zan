@@ -1,26 +1,25 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
 using Zan.Compiler.Base;
 
 namespace Zan.Compiler.Driver;
 
 /// <summary>
-/// Deterministic content-addressed incremental object cache backed by a dual-lane
-/// 128-bit FNV-1a digest over compiler version, target/opt flags, and all loaded sources.
+/// Deterministic content-addressed incremental object cache and whole-build dependency
+/// manifest short-circuit (BUILD_CACHE.md Stage 1-3) backed by a dual-lane 128-bit FNV-1a digest.
 /// </summary>
 public class BuildCache {
+    private const string ManifestMagic = "ZAN_MANIFEST_V1";
 
-    /// <summary>Computes a deterministic 32-hex-char 128-bit content hash for the compilation inputs.</summary>
-    public static string ComputeKey(
+    private static void MixConfig(
+        ref ulong hA,
+        ref ulong hB,
         string compilerVersion,
         TargetSpec target,
-        CompileOptions opts,
-        SourceMap sourceMap
+        CompileOptions opts
     ) {
-        ulong hA = CompilerHash.FnvOffsetA;
-        ulong hB = CompilerHash.FnvOffsetB;
-
         CompilerHash.MixString(ref hA, ref hB, compilerVersion != null ? compilerVersion : "");
         string procPath = Environment.ProcessPath;
         if (procPath != null && procPath.Length > 0 && File.Exists(procPath)) {
@@ -136,6 +135,18 @@ public class BuildCache {
         if (envPrefixMap != null && envPrefixMap.Length > 0) { CompilerHash.MixString(ref hA, ref hB, "env:ZAN_DEBUG_PREFIX_MAP=" + envPrefixMap); }
         string envEpoch = Environment.GetEnvironmentVariable("SOURCE_DATE_EPOCH");
         if (envEpoch != null && envEpoch.Length > 0) { CompilerHash.MixString(ref hA, ref hB, "env:SOURCE_DATE_EPOCH=" + envEpoch); }
+    }
+
+    /// <summary>Computes a deterministic 32-hex-char 128-bit content hash for the compilation inputs.</summary>
+    public static string ComputeKey(
+        string compilerVersion,
+        TargetSpec target,
+        CompileOptions opts,
+        SourceMap sourceMap
+    ) {
+        ulong hA = CompilerHash.FnvOffsetA;
+        ulong hB = CompilerHash.FnvOffsetB;
+        BuildCache.MixConfig(ref hA, ref hB, compilerVersion, target, opts);
 
         if (sourceMap != null) {
             int count = sourceMap.FileCount();
@@ -150,6 +161,260 @@ public class BuildCache {
         }
 
         return CompilerHash.ToHex128(hA, hB);
+    }
+
+    /// <summary>Computes a 128-bit key for the whole-build dependency manifest (Stage 3 short-circuit).</summary>
+    public static string ComputeManifestKey(
+        string compilerVersion,
+        TargetSpec target,
+        CompileOptions opts,
+        List<string> entryFiles,
+        string canonOutPath
+    ) {
+        ulong hA = CompilerHash.FnvOffsetA;
+        ulong hB = CompilerHash.FnvOffsetB;
+        CompilerHash.MixString(ref hA, ref hB, ManifestMagic);
+        BuildCache.MixConfig(ref hA, ref hB, compilerVersion, target, opts);
+        CompilerHash.MixString(ref hA, ref hB, canonOutPath != null ? canonOutPath : "");
+        if (opts != null) {
+            CompilerHash.MixInt(ref hA, ref hB, opts.Strip ? 1 : 0);
+            CompilerHash.MixInt(ref hA, ref hB, opts.NoStdlib ? 1 : 0);
+            CompilerHash.MixInt(ref hA, ref hB, opts.NoPackages ? 1 : 0);
+            CompilerHash.MixInt(ref hA, ref hB, opts.NoPkgGen ? 1 : 0);
+            CompilerHash.MixInt(ref hA, ref hB, opts.NoPullInFilter ? 1 : 0);
+            CompilerHash.MixString(ref hA, ref hB, opts.Linker != null ? opts.Linker : "");
+            CompilerHash.MixString(ref hA, ref hB, opts.Sysroot != null ? opts.Sysroot : "");
+            CompilerHash.MixString(ref hA, ref hB, opts.RuntimeDir != null ? opts.RuntimeDir : "");
+            CompilerHash.MixString(ref hA, ref hB, opts.RuntimeObjPath != null ? opts.RuntimeObjPath : "");
+            CompilerHash.MixString(ref hA, ref hB, opts.ClangPath != null ? opts.ClangPath : "");
+            CompilerHash.MixString(ref hA, ref hB, opts.PackageProject != null ? opts.PackageProject : "");
+            CompilerHash.MixString(ref hA, ref hB, opts.WarnLevel != null ? opts.WarnLevel : "");
+            CompilerHash.MixString(ref hA, ref hB, opts.DiagFormat != null ? opts.DiagFormat : "");
+            BuildCache.MixStringList(ref hA, ref hB, "sr", opts.SearchRoots);
+            BuildCache.MixStringList(ref hA, ref hB, "pkg", opts.PkgDirs);
+            BuildCache.MixStringList(ref hA, ref hB, "drv", opts.DriverDirs);
+            BuildCache.MixStringList(ref hA, ref hB, "lib", opts.LinkLibs);
+            BuildCache.MixStringList(ref hA, ref hB, "ldir", opts.LibSearchDirs);
+            BuildCache.MixStringList(ref hA, ref hB, "sup", opts.SuppressCodes);
+        }
+        BuildCache.MixStringList(ref hA, ref hB, "entry", entryFiles);
+        return CompilerHash.ToHex128(hA, hB);
+    }
+
+    private static void MixStringList(ref ulong hA, ref ulong hB, string tag, List<string> items) {
+        CompilerHash.MixString(ref hA, ref hB, tag);
+        if (items == null) {
+            CompilerHash.MixInt(ref hA, ref hB, 0);
+            return;
+        }
+        CompilerHash.MixInt(ref hA, ref hB, items.Count);
+        for (int i = 0; i < items.Count; i = i + 1) {
+            CompilerHash.MixString(ref hA, ref hB, items[i] != null ? items[i] : "");
+        }
+    }
+
+    public static string HashFileText(string text) {
+        ulong hA = CompilerHash.FnvOffsetA;
+        ulong hB = CompilerHash.FnvOffsetB;
+        CompilerHash.MixString(ref hA, ref hB, text != null ? text : "");
+        return CompilerHash.ToHex128(hA, hB);
+    }
+
+    private static string ManifestFilePath(string cacheDir, string manifestKey) {
+        string norm = cacheDir.Replace("\\", "/");
+        while (norm.Length > 1 && norm.EndsWith("/")) {
+            norm = norm.Substring(0, norm.Length - 1);
+        }
+        return norm + "/manifests/" + manifestKey + ".manifest";
+    }
+
+    private static bool TryParseLong(string s, out long val) {
+        val = 0L;
+        if (s == null || s.Length == 0 || s.Length > 20) { return false; }
+        int i = 0;
+        bool neg = false;
+        if ((s[0] & 255) == 45) {
+            neg = true;
+            i = 1;
+            if (s.Length == 1) { return false; }
+        }
+        long acc = 0L;
+        for (; i < s.Length; i = i + 1) {
+            int d = (s[i] & 255) - 48;
+            if (d < 0 || d > 9) { return false; }
+            acc = acc * 10L + (long)d;
+        }
+        val = neg ? -acc : acc;
+        return true;
+    }
+
+    /// <summary>
+    /// Validates a cached whole-build dependency manifest against current disk state.
+    /// Always checks output size+mtime and every dependency's size+mtime; additionally verifies
+    /// content hash for all entry files and any file modified within 2s of manifest creation
+    /// (immune to 1-second filesystem mtime granularity).
+    /// </summary>
+    public static bool TryValidateWholeBuildManifest(
+        string cacheDir,
+        string manifestKey,
+        string canonOutPath,
+        List<string> entryFiles,
+        List<string> outDeps
+    ) {
+        if (cacheDir == null || cacheDir.Length == 0 || manifestKey == null || manifestKey.Length == 0) {
+            return false;
+        }
+        if (canonOutPath == null || canonOutPath.Length == 0 || !File.Exists(canonOutPath)) {
+            return false;
+        }
+        string mpath = BuildCache.ManifestFilePath(cacheDir, manifestKey);
+        if (!File.Exists(mpath)) { return false; }
+        long manifestMtime = FileInfo.GetLastWriteTime(mpath);
+        string raw = "";
+        try {
+            raw = File.ReadAllText(mpath);
+        } catch (Exception) {
+            return false;
+        }
+        if (raw == null || !raw.StartsWith(ManifestMagic + "\n")) { return false; }
+        HashSet<string> entrySet = new HashSet<string>();
+        if (entryFiles != null) {
+            for (int i = 0; i < entryFiles.Count; i = i + 1) {
+                if (entryFiles[i] != null) { entrySet.Add(entryFiles[i]); }
+            }
+        }
+        List<string> lines = raw.Split("\n");
+        if (lines.Count < 3) { return false; }
+        // Line 1: OUT|<size>|<mtime>|<canonOutPath>
+        string outLine = lines[1];
+        if (!outLine.StartsWith("OUT|")) { return false; }
+        int p1 = outLine.IndexOf("|", 4);
+        if (p1 <= 4) { return false; }
+        int p2 = outLine.IndexOf("|", p1 + 1);
+        if (p2 <= p1 + 1) { return false; }
+        long expOutSz = 0L;
+        long expOutMt = 0L;
+        if (!BuildCache.TryParseLong(outLine.Substring(4, p1 - 4), out expOutSz) ||
+            !BuildCache.TryParseLong(outLine.Substring(p1 + 1, p2 - p1 - 1), out expOutMt)) {
+            return false;
+        }
+        string expOutPath = outLine.Substring(p2 + 1, outLine.Length - p2 - 1);
+        if (expOutPath != canonOutPath || expOutSz <= 0L) { return false; }
+        if (FileInfo.GetLength(canonOutPath) != expOutSz || FileInfo.GetLastWriteTime(canonOutPath) != expOutMt) {
+            return false;
+        }
+        int depCount = 0;
+        for (int i = 2; i < lines.Count; i = i + 1) {
+            string ln = lines[i];
+            if (ln == null || ln.Length == 0) { continue; }
+            if (!ln.StartsWith("FILE|")) { return false; }
+            int a1 = ln.IndexOf("|", 5);
+            if (a1 <= 5) { return false; }
+            int a2 = ln.IndexOf("|", a1 + 1);
+            if (a2 <= a1 + 1) { return false; }
+            int a3 = ln.IndexOf("|", a2 + 1);
+            if (a3 <= a2 + 1) { return false; }
+            long expSz = 0L;
+            long expMt = 0L;
+            if (!BuildCache.TryParseLong(ln.Substring(5, a1 - 5), out expSz) ||
+                !BuildCache.TryParseLong(ln.Substring(a1 + 1, a2 - a1 - 1), out expMt)) {
+                return false;
+            }
+            string expHash = ln.Substring(a2 + 1, a3 - a2 - 1);
+            string fpath = ln.Substring(a3 + 1, ln.Length - a3 - 1);
+            if (fpath.Length == 0 || !File.Exists(fpath)) { return false; }
+            long curSz = FileInfo.GetLength(fpath);
+            long curMt = FileInfo.GetLastWriteTime(fpath);
+            if (curSz != expSz || curMt != expMt) { return false; }
+            if (entrySet.Contains(fpath) || curMt >= manifestMtime - 2L) {
+                string ftxt = "";
+                try {
+                    ftxt = File.ReadAllText(fpath);
+                } catch (Exception) {
+                    return false;
+                }
+                if (BuildCache.HashFileText(ftxt) != expHash) { return false; }
+            }
+            if (outDeps != null) { outDeps.Add(fpath); }
+            depCount = depCount + 1;
+        }
+        return depCount > 0;
+    }
+
+    /// <summary>Atomically records the whole-build dependency manifest for future short-circuiting.</summary>
+    public static void StoreWholeBuildManifest(
+        string cacheDir,
+        string manifestKey,
+        string canonOutPath,
+        SourceMap sourceMap,
+        List<string> sourceFiles
+    ) {
+        if (cacheDir == null || cacheDir.Length == 0 || manifestKey == null || manifestKey.Length == 0) {
+            return;
+        }
+        if (canonOutPath == null || canonOutPath.Length == 0 || !File.Exists(canonOutPath)) {
+            return;
+        }
+        if (sourceFiles == null || sourceFiles.Count == 0) { return; }
+        long outSz = FileInfo.GetLength(canonOutPath);
+        long outMt = FileInfo.GetLastWriteTime(canonOutPath);
+        if (outSz <= 0L) { return; }
+        Dictionary<string, string> loadedTexts = new Dictionary<string, string>();
+        if (sourceMap != null) {
+            int sc = sourceMap.FileCount();
+            for (int i = 0; i < sc; i = i + 1) {
+                SourceFile sf = sourceMap.GetFile(i);
+                if (sf != null && sf.Path != null && !sf.Path.StartsWith("<")) {
+                    loadedTexts[sf.Path] = sf.Text != null ? sf.Text : "";
+                }
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.Append(ManifestMagic);
+        sb.Append("\nOUT|");
+        sb.Append(Convert.ToString(outSz));
+        sb.Append("|");
+        sb.Append(Convert.ToString(outMt));
+        sb.Append("|");
+        sb.Append(canonOutPath);
+        sb.Append("\n");
+        for (int i = 0; i < sourceFiles.Count; i = i + 1) {
+            string fpath = sourceFiles[i];
+            if (fpath == null || fpath.Length == 0 || fpath.StartsWith("<") || !File.Exists(fpath)) {
+                continue;
+            }
+            long fsz = FileInfo.GetLength(fpath);
+            long fmt = FileInfo.GetLastWriteTime(fpath);
+            string ftxt = "";
+            if (!loadedTexts.TryGetValue(fpath, out ftxt)) {
+                try {
+                    ftxt = File.ReadAllText(fpath);
+                } catch (Exception) {
+                    return;
+                }
+            }
+            sb.Append("FILE|");
+            sb.Append(Convert.ToString(fsz));
+            sb.Append("|");
+            sb.Append(Convert.ToString(fmt));
+            sb.Append("|");
+            sb.Append(BuildCache.HashFileText(ftxt));
+            sb.Append("|");
+            sb.Append(fpath);
+            sb.Append("\n");
+        }
+        string mpath = BuildCache.ManifestFilePath(cacheDir, manifestKey);
+        string mdir = Path.GetDirectoryName(mpath);
+        if (mdir != null && mdir.Length > 0 && !Directory.Exists(mdir)) {
+            Directory.CreateDirectory(mdir);
+        }
+        string tmp = mpath + ".tmp." + Convert.ToString(Environment.ProcessId);
+        try {
+            File.WriteAllText(tmp, sb.ToString());
+            File.Move(tmp, mpath, true);
+        } catch (Exception) {
+            if (File.Exists(tmp)) { File.Delete(tmp); }
+        }
     }
 
     /// <summary>Restores a cached object file into destPath if present and valid.</summary>
@@ -270,9 +535,14 @@ public class BuildCache {
         while (unitsDir.Length > 1 && unitsDir.EndsWith("/")) {
             unitsDir = unitsDir.Substring(0, unitsDir.Length - 1);
         }
-        unitsDir = unitsDir + "/units";
+        string normBase = unitsDir;
+        unitsDir = normBase + "/units";
         if (Directory.Exists(unitsDir)) {
             BuildCache.PruneDir(unitsDir, maxBytes, maxFiles);
+        }
+        string manifestsDir = normBase + "/manifests";
+        if (Directory.Exists(manifestsDir)) {
+            BuildCache.PruneDir(manifestsDir, maxBytes, maxFiles);
         }
     }
 

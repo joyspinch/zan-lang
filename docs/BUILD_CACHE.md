@@ -1,6 +1,6 @@
 # 构建缓存
 
-状态：**纯 Zan 主干已落地**（阶段 1–2 的 CLI 与环境变量语义见 [`ZANC_CLI.md`](ZANC_CLI.md) 的 `--no-build-cache`、`ZAN_CACHE_*` 与 `ZAN_PARTITION`）。纯 Zan 编译器（`src/compiler/`）已落地内容寻址缓存（`BuildCache.zan`）与多进程分片并行 Codegen；阶段 3（前端缓存与 `.zmod` 独立模块制品）为后续演进方向，落地前不为真。
+状态：**纯 Zan 主干已落地阶段 1–2 与阶段 3.1 整构建依赖清单短路**（CLI 与环境变量语义见 [`ZANC_CLI.md`](ZANC_CLI.md) 的 `--no-build-cache`、`ZAN_CACHE_*`、`ZAN_PARTITION` 与 `ZAN_FRONTEND_CACHE=0`）。纯 Zan 编译器（`src/compiler/`）已落地内容寻址对象缓存（`BuildCache.zan`）、多进程分片并行 Codegen，以及前置整构建依赖清单短路（`manifests/*.manifest`）；逐文件 AST 缓存与 `.zmod` 接口摘要缓存仍为后续演进项。
 
 ## 1. 设计原则：缓存只认结果，不重做决策
 
@@ -33,11 +33,11 @@ zanc 是整程序编译器，与 C/C++ 按包预编译存在三处根本冲突�
 - **并行与裁剪**：单元在工作线程上各自运行完整优化并按规范 bitcode + TargetMachine + 优化级存取；剩余模块将各单元仍引用的符号挂入 `llvm.compiler.used`，保证外部库裁剪与 GlobalDCE 仍可见全程序引用。
 - **范围**：本机原生、非 `--publish`、`-O1` 及以上且单元函数体合计 ≥ 20000 条指令的构建；`--publish` 保持整模块；`ZAN_PARTITION=0` 可关闭用于 A/B 对比。
 
-## 4. 阶段 3：前端缓存（待演进）
+## 4. 阶段 3：前端缓存（3.1 已落地，3.2–3.3 待演进）
 
-1. **整构建依赖清单**：复用 `--emit-deps` 源文件清单及扫描目录、内嵌资源、驱动清单与环境变量，全未变时直接跳过解析与 irgen。
-2. **逐文件解析缓存**：按文件内容哈希缓存可重定位的 token 流或 AST。
-3. **包接口元数据**：基于 `genmeta` / `.zmod` 契约摘要缓存声明面，缩短拉入闭包计算。
+1. **整构建依赖清单短路（已落地）**：在 `ModuleLoader` 之前校验 `<cacheDir>/manifests/<key>.manifest`（`ZAN_MANIFEST_V1`，记录输出文件大小/mtime 与全部可达源文件及按需源码内核的大小/mtime/128 位内容哈希；对入口文件及 2 秒窗口内变动文件强制核验内容哈希以免疫 1 秒级文件系统时间粒度），全未变时跳过模块扫描、词法/语法分析、语义检查、MIR、LLVM 与链接直出（支持 `--emit-deps` 复现，可用 `ZAN_FRONTEND_CACHE=0` 或 `--no-build-cache` 关闭）。
+2. **逐文件解析缓存（待演进）**：按文件内容哈希缓存可重定位的 token 流或 AST。
+3. **包接口元数据（待演进）**：基于 `genmeta` / `.zmod` 契约摘要缓存声明面，缩短拉入闭包计算。
 
 ## 5. 信任边界
 
