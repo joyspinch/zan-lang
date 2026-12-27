@@ -58,11 +58,11 @@
   - 发布首个包含 16B Stage2 种子的官方预发布版（`v0.9.0-rc1`），在完全无 Stage0 环境的 Win/Linux/macOS Runner 上跑通：**种子 → `zanc2` → `zanc3` 字节级不动点 + 100% conformance + 体积红线**。
 - [x] **1.3 原生驱动与动态库随包发布闭环**
   - 实码审计 `src/compiler/Driver/NativeDriverLinker.zan` 确认 `AddRuntimeDrivers(mir, effTarget)` 已在 `Resolve()` 的全部路径接入（旧审计项已修复）。
-- [/] **1.4 生产级分离调试符号与崩溃反解（补齐 S14 生产闭环）**
+- [x] **1.4 生产级分离调试符号与崩溃反解（补齐 S14 生产闭环）**
   - [x] 三端 `zan-crash-v1` 崩溃 JSON 统一输出 ASLR `image_base`（`CrashRt.Posix.zan`、`CrashRt.WinGuard.zan`、`CoreEh.zan`）。
   - [x] 新增离线符号化工具 `scripts/zan_symbolicate.py` 与单元测试 `tests/test_zan_symbolicate.py`（4/4 全绿并接入 `ci.yml` lint 门禁）。
-  - [x] macOS arm64 剥离产物（`strip`）实机端到端验证通过：未捕获异常与 SIGSEGV 信号崩溃均能基于 `image_base` 离线还原完整 Zan 函数栈。
-  - [ ] 待并发 `src/compiler/` 会话结束后，在 `NativeLinker.zan` 中补齐 `--publish` 同步输出分离 `.dSYM` / `.debug` / `.pdb`（在清理临时 `.o` 之前调用 `dsymutil` / `objcopy --only-keep-debug`）并重编 `zanc` 验收。
+  - [x] 编译器侧落地 `--split-debug`（`CompileOptions.zan`、`NativeLinker.EmitSplitDebugSymbols`、`CompilerPipeline.Link` 原子落盘后与临时 `.o` 清理前提取 `.dSYM` / `.debug` + `strip`，同步修复 `RuntimeDeclTable.zan` 在 `--runtime-from-source` + `-g`/`--split-debug` 下的 LLVM `[C0005]` 属性校验缺陷）。
+  - [x] macOS arm64 `--publish --split-debug` 实机端到端验证通过：生成 68.6 KB 已剥离产物 + `app_pub.dSYM`，运行触发未捕获异常输出含 `image_base` 的 `zan-crash-v1` JSON，并由 `scripts/zan_symbolicate.py -s app_pub.dSYM` 精确离线反解到函数名与 `.zan` 行号。
 
 **Exit Gate**：三端 CI 连续全绿；干净虚拟机下载预发布包独立完成自举与运行；`--publish` 产物触发崩溃可精确反解到 `.zan` 行号。
 **严禁事项**：CI 未全绿前禁止修改 GUI 控件或业务包功能。
