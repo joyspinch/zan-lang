@@ -50,9 +50,22 @@ public static class CoreArc {
     //   bit 1 (2): s_liveRegObjHook != 0 || s_liveUnregHook != 0
     //   bit 2 (4): s_checkLeaks != 0
     //   bit 3 (8): s_arcGuard != 0
+    //   bit 4 (16): s_arcProfile != 0
     static int s_diagFlags = 0;
     static int s_arcGuard = 0;
     static int s_checkLeaks = 0;
+    static int s_arcProfile = 0;
+    static int s_arcProfileAtexitInstalled = 0;
+    static ulong s_profObjAlloc = 0UL;
+    static ulong s_profObjFree = 0UL;
+    static ulong s_profAtomicRetain = 0UL;
+    static ulong s_profAtomicRelease = 0UL;
+    static ulong s_profNonAtomicRetain = 0UL;
+    static ulong s_profNonAtomicRelease = 0UL;
+    static ulong s_profStrAtomicRetain = 0UL;
+    static ulong s_profStrAtomicRelease = 0UL;
+    static ulong s_profArrAtomicRetain = 0UL;
+    static ulong s_profArrAtomicRelease = 0UL;
     static int s_leakLock = 0;
     static nint s_leakSlots = (nint)0;
     static ulong s_leakCap = 0UL;
@@ -75,6 +88,7 @@ public static class CoreArc {
             Atomic.Load(ref s_liveUnregHook, MemoryOrder.Relaxed) != (nint)0) flags |= 2;
         if (Atomic.Load(ref s_checkLeaks, MemoryOrder.Relaxed) != 0) flags |= 4;
         if (Atomic.Load(ref s_arcGuard, MemoryOrder.Relaxed) != 0) flags |= 8;
+        if (Atomic.Load(ref s_arcProfile, MemoryOrder.Relaxed) != 0) flags |= 16;
         Atomic.Store(ref s_diagFlags, flags, MemoryOrder.Release);
     }
 
@@ -159,6 +173,134 @@ public static class CoreArc {
     [NoAlloc]
     internal static bool IsLeakCheckEnabled() {
         return Atomic.Load(ref s_checkLeaks, MemoryOrder.Relaxed) != 0;
+    }
+
+    [NoAlloc]
+    internal static bool IsArcProfileEnabled() {
+        return (Atomic.Load(ref s_diagFlags, MemoryOrder.Relaxed) & 16) != 0;
+    }
+
+    [NoAlloc]
+    internal static void ProfRecordStrRetain() {
+        Atomic.FetchAdd(ref s_profStrAtomicRetain, 1UL, MemoryOrder.Relaxed);
+    }
+
+    [NoAlloc]
+    internal static void ProfRecordStrRelease() {
+        Atomic.FetchAdd(ref s_profStrAtomicRelease, 1UL, MemoryOrder.Relaxed);
+    }
+
+    [NoAlloc]
+    internal static void ProfRecordArrRetain() {
+        Atomic.FetchAdd(ref s_profArrAtomicRetain, 1UL, MemoryOrder.Relaxed);
+    }
+
+    [NoAlloc]
+    internal static void ProfRecordArrRelease() {
+        Atomic.FetchAdd(ref s_profArrAtomicRelease, 1UL, MemoryOrder.Relaxed);
+    }
+
+    [UnmanagedCallersOnly]
+    [NoAlloc]
+    static void ReportArcProfileOnExit() {
+        if (!IsArcProfileEnabled()) return;
+        nint profEnv = CoreCrt.CGetenv((nint)"ZAN_ARC_PROFILE");
+        if (profEnv != (nint)0 && NativeMemory.At<byte>(profEnv, 0L) == (byte)48 && NativeMemory.At<byte>(profEnv, 1L) == (byte)0) {
+            return;
+        }
+        nint outEnv = CoreCrt.CGetenv((nint)"ZAN_ARC_PROFILE_OUT");
+        ArcProfileDump(outEnv);
+    }
+
+    [Export("zan_core_enable_arc_profile")]
+    [NoAlloc]
+    public static void EnableArcProfile(int enabled) {
+        Atomic.Store(ref s_arcProfile, enabled != 0 ? 1 : 0, MemoryOrder.Release);
+        RefreshDiagFlags();
+        if (enabled != 0 && Atomic.Exchange(ref s_arcProfileAtexitInstalled, 1, MemoryOrder.AcqRel) == 0) {
+            CoreCrt.CAtexit(NativeMemory.FunctionPointer(ReportArcProfileOnExit));
+        }
+    }
+
+    [Export("zan_arc_profile_reset")]
+    [NoAlloc]
+    public static void ArcProfileReset() {
+        Atomic.Store(ref s_profObjAlloc, 0UL, MemoryOrder.Relaxed);
+        Atomic.Store(ref s_profObjFree, 0UL, MemoryOrder.Relaxed);
+        Atomic.Store(ref s_profAtomicRetain, 0UL, MemoryOrder.Relaxed);
+        Atomic.Store(ref s_profAtomicRelease, 0UL, MemoryOrder.Relaxed);
+        Atomic.Store(ref s_profNonAtomicRetain, 0UL, MemoryOrder.Relaxed);
+        Atomic.Store(ref s_profNonAtomicRelease, 0UL, MemoryOrder.Relaxed);
+        Atomic.Store(ref s_profStrAtomicRetain, 0UL, MemoryOrder.Relaxed);
+        Atomic.Store(ref s_profStrAtomicRelease, 0UL, MemoryOrder.Relaxed);
+        Atomic.Store(ref s_profArrAtomicRetain, 0UL, MemoryOrder.Relaxed);
+        Atomic.Store(ref s_profArrAtomicRelease, 0UL, MemoryOrder.Relaxed);
+    }
+
+    [NoAlloc]
+    static ulong TotalAtomicRcOps() {
+        return Atomic.Load(ref s_profAtomicRetain, MemoryOrder.Relaxed) +
+            Atomic.Load(ref s_profAtomicRelease, MemoryOrder.Relaxed) +
+            Atomic.Load(ref s_profStrAtomicRetain, MemoryOrder.Relaxed) +
+            Atomic.Load(ref s_profStrAtomicRelease, MemoryOrder.Relaxed) +
+            Atomic.Load(ref s_profArrAtomicRetain, MemoryOrder.Relaxed) +
+            Atomic.Load(ref s_profArrAtomicRelease, MemoryOrder.Relaxed);
+    }
+
+    [Export("zan_arc_profile_dump")]
+    [NoAlloc]
+    public static long ArcProfileDump(nint outPath) {
+        bool enabled = IsArcProfileEnabled();
+        ulong objAlloc = Atomic.Load(ref s_profObjAlloc, MemoryOrder.Relaxed);
+        ulong objFree = Atomic.Load(ref s_profObjFree, MemoryOrder.Relaxed);
+        ulong aRet = Atomic.Load(ref s_profAtomicRetain, MemoryOrder.Relaxed);
+        ulong aRel = Atomic.Load(ref s_profAtomicRelease, MemoryOrder.Relaxed);
+        ulong naRet = Atomic.Load(ref s_profNonAtomicRetain, MemoryOrder.Relaxed);
+        ulong naRel = Atomic.Load(ref s_profNonAtomicRelease, MemoryOrder.Relaxed);
+        ulong sRet = Atomic.Load(ref s_profStrAtomicRetain, MemoryOrder.Relaxed);
+        ulong sRel = Atomic.Load(ref s_profStrAtomicRelease, MemoryOrder.Relaxed);
+        ulong arrRet = Atomic.Load(ref s_profArrAtomicRetain, MemoryOrder.Relaxed);
+        ulong arrRel = Atomic.Load(ref s_profArrAtomicRelease, MemoryOrder.Relaxed);
+        ulong totalAtomic = aRet + aRel + sRet + sRel + arrRet + arrRel;
+
+        InlineArray<1024, byte> jbuf = new InlineArray<1024, byte>();
+        nint jp = NativeMemory.AddressOf(ref jbuf);
+        ulong pos = CoreMem.BufAppendCStr(jp, 1024UL, 0UL,
+            (nint)"{\"schema\":\"zan-arc-profile-v1\",\"enabled\":");
+        pos = CoreMem.BufAppendCStr(jp, 1024UL, pos, enabled ? (nint)"true" : (nint)"false");
+        pos = CoreMem.BufAppendCStr(jp, 1024UL, pos, (nint)",\"obj_alloc\":");
+        pos = CoreMem.BufAppendU64(jp, 1024UL, pos, objAlloc);
+        pos = CoreMem.BufAppendCStr(jp, 1024UL, pos, (nint)",\"obj_free\":");
+        pos = CoreMem.BufAppendU64(jp, 1024UL, pos, objFree);
+        pos = CoreMem.BufAppendCStr(jp, 1024UL, pos, (nint)",\"obj_atomic_retain\":");
+        pos = CoreMem.BufAppendU64(jp, 1024UL, pos, aRet);
+        pos = CoreMem.BufAppendCStr(jp, 1024UL, pos, (nint)",\"obj_atomic_release\":");
+        pos = CoreMem.BufAppendU64(jp, 1024UL, pos, aRel);
+        pos = CoreMem.BufAppendCStr(jp, 1024UL, pos, (nint)",\"obj_nonatomic_retain\":");
+        pos = CoreMem.BufAppendU64(jp, 1024UL, pos, naRet);
+        pos = CoreMem.BufAppendCStr(jp, 1024UL, pos, (nint)",\"obj_nonatomic_release\":");
+        pos = CoreMem.BufAppendU64(jp, 1024UL, pos, naRel);
+        pos = CoreMem.BufAppendCStr(jp, 1024UL, pos, (nint)",\"str_atomic_retain\":");
+        pos = CoreMem.BufAppendU64(jp, 1024UL, pos, sRet);
+        pos = CoreMem.BufAppendCStr(jp, 1024UL, pos, (nint)",\"str_atomic_release\":");
+        pos = CoreMem.BufAppendU64(jp, 1024UL, pos, sRel);
+        pos = CoreMem.BufAppendCStr(jp, 1024UL, pos, (nint)",\"arr_atomic_retain\":");
+        pos = CoreMem.BufAppendU64(jp, 1024UL, pos, arrRet);
+        pos = CoreMem.BufAppendCStr(jp, 1024UL, pos, (nint)",\"arr_atomic_release\":");
+        pos = CoreMem.BufAppendU64(jp, 1024UL, pos, arrRel);
+        pos = CoreMem.BufAppendCStr(jp, 1024UL, pos, (nint)",\"total_atomic_rc_ops\":");
+        pos = CoreMem.BufAppendU64(jp, 1024UL, pos, totalAtomic);
+        pos = CoreMem.BufAppendCStr(jp, 1024UL, pos, (nint)"}\n");
+
+        if (outPath != (nint)0 && NativeMemory.At<byte>(outPath, 0L) != (byte)0) {
+            nint fh = CoreCrt.CFopen(outPath, (nint)"wb");
+            if (fh == (nint)0) return -1L;
+            CoreCrt.CFwrite(jp, 1UL, pos, fh);
+            CoreCrt.CFclose(fh);
+            return (long)totalAtomic;
+        }
+        CoreCrt.WriteStderrBytes(jp, pos);
+        return (long)totalAtomic;
     }
 
     [NoAlloc]
@@ -536,6 +678,10 @@ public static class CoreArc {
         pos = CoreMem.BufAppendU64(jp, 4096UL, pos, liveBytes);
         pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)",\"unreachable_cycles\":");
         pos = CoreMem.BufAppendI64(jp, 4096UL, pos, orphanCycles);
+        pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)",\"arc_profile_enabled\":");
+        pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, IsArcProfileEnabled() ? (nint)"true" : (nint)"false");
+        pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)",\"total_atomic_rc_ops\":");
+        pos = CoreMem.BufAppendU64(jp, 4096UL, pos, TotalAtomicRcOps());
         pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)",\"top_sites\":[");
         for (int i = 0; i < topUsed; i++) {
             if (i > 0) pos = CoreMem.BufAppendChar(jp, 4096UL, pos, (byte)44);
@@ -815,6 +961,9 @@ public static class CoreArc {
         NativeMemory.Write<ulong>(obj + (nint)CoreAbi.HdrWordOff, hdrWord);
         if (Atomic.Load(ref s_diagFlags, MemoryOrder.Relaxed) != 0) {
             NotifyAllocBytes(total);
+            if (IsArcProfileEnabled()) {
+                Atomic.FetchAdd(ref s_profObjAlloc, 1UL, MemoryOrder.Relaxed);
+            }
             if (initRc != CoreAbi.RcImmortal) {
                 NotifyLiveObjAlloc(obj, total);
                 if (IsLeakCheckEnabled()) {
@@ -885,6 +1034,9 @@ public static class CoreArc {
                 NativeMemory.Write<uint>(obj + (nint)CoreAbi.ObjTwOff, tw | CoreAbi.ObjTwImmortal);
                 return;
             }
+            if (IsArcProfileEnabled()) {
+                Atomic.FetchAdd(ref s_profNonAtomicRetain, 1UL, MemoryOrder.Relaxed);
+            }
             NativeMemory.Write<uint>(obj + (nint)CoreAbi.RcOff, rc + 1U);
             return;
         }
@@ -896,6 +1048,13 @@ public static class CoreArc {
                 Atomic.FetchOrAt<uint>(obj + (nint)CoreAbi.ObjTwOff, CoreAbi.ObjTwImmortal, MemoryOrder.Relaxed);
             }
             return;
+        }
+        if (IsArcProfileEnabled()) {
+            if (isHeapStr) {
+                Atomic.FetchAdd(ref s_profStrAtomicRetain, 1UL, MemoryOrder.Relaxed);
+            } else {
+                Atomic.FetchAdd(ref s_profAtomicRetain, 1UL, MemoryOrder.Relaxed);
+            }
         }
         uint old = Atomic.FetchAddAt<uint>(obj + (nint)CoreAbi.RcOff, 1U, MemoryOrder.Relaxed);
         if (old >= CoreAbi.RcSaturateThreshold) {
@@ -934,6 +1093,9 @@ public static class CoreArc {
         }
 
         if (isHeapStr) {
+            if (IsArcProfileEnabled()) {
+                Atomic.FetchAdd(ref s_profStrAtomicRelease, 1UL, MemoryOrder.Relaxed);
+            }
             uint oldStr = Atomic.FetchSubAt<uint>(obj + (nint)CoreAbi.RcOff, 1U, MemoryOrder.Release);
             if (oldStr == 0U) {
                 CoreMem.GuardFail((nint)"arc-guard", (nint)"concurrent over-release on string");
@@ -955,11 +1117,17 @@ public static class CoreArc {
 
         uint oldRc = 0U;
         if ((tw & CoreAbi.ObjTwNonAtomic) != 0U) {
+            if (IsArcProfileEnabled()) {
+                Atomic.FetchAdd(ref s_profNonAtomicRelease, 1UL, MemoryOrder.Relaxed);
+            }
             oldRc = rc;
             NativeMemory.Write<uint>(obj + (nint)CoreAbi.RcOff, rc - 1U);
         } else if (rc == 1U && (tw & CoreAbi.ObjTwHasWeak) == 0U) {
             // Sole strong owner with no weak refs observed: synchronize with prior releasers,
             // confirm HasWeak stayed clear after Acquire, then avoid an atomic RMW.
+            if (IsArcProfileEnabled()) {
+                Atomic.FetchAdd(ref s_profAtomicRelease, 1UL, MemoryOrder.Relaxed);
+            }
             Atomic.Fence(MemoryOrder.Acquire);
             uint postTw = Atomic.LoadAt<uint>(obj + (nint)CoreAbi.ObjTwOff, MemoryOrder.Relaxed);
             if ((postTw & CoreAbi.ObjTwHasWeak) == 0U) {
@@ -976,6 +1144,9 @@ public static class CoreArc {
                 }
             }
         } else {
+            if (IsArcProfileEnabled()) {
+                Atomic.FetchAdd(ref s_profAtomicRelease, 1UL, MemoryOrder.Relaxed);
+            }
             oldRc = Atomic.FetchSubAt<uint>(obj + (nint)CoreAbi.RcOff, 1U, MemoryOrder.Release);
             if (oldRc == 0U) {
                 CoreMem.GuardFail((nint)"arc-guard", (nint)"concurrent over-release on object");
@@ -1120,6 +1291,9 @@ public static class CoreArc {
             WeakClearTarget(obj);
         }
         int diag = Atomic.Load(ref s_diagFlags, MemoryOrder.Relaxed);
+        if ((diag & 16) != 0) {
+            Atomic.FetchAdd(ref s_profObjFree, 1UL, MemoryOrder.Relaxed);
+        }
         if ((diag & 6) != 0) {
             NotifyLiveFree(obj);
             if (IsLeakCheckEnabled()) {

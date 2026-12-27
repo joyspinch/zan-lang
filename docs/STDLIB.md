@@ -1029,16 +1029,23 @@ at a time per instance.
 
 ### 3.9b System.Diagnostics.ArcDiagnostics
 
-`stdlib/System/Diagnostics/ArcDiagnostics.zan` 面向 7×24 长驻服务提供无退出在线 ARC 快照诊断接口（由运行时 `zan_arc_dump_snapshot` 驱动）：
+`stdlib/System/Diagnostics/ArcDiagnostics.zan` 面向 7×24 长驻服务提供无退出在线 ARC 堆快照与热点原子计数剖析接口（由运行时 `zan_arc_dump_snapshot` / `zan_arc_profile_dump` 驱动）：
 
 ```csharp
 using System.Diagnostics;
 
-string json = ArcDiagnostics.DumpSnapshot(16); // schema: zan-arc-snapshot-v1
-bool ok = ArcDiagnostics.DumpSnapshotToFile("arc_snapshot.json", 32);
+// 1. 在线堆与不可达引用环快照（schema: zan-arc-snapshot-v1）
+ArcDiagnostics.EnableTracking(true);
+long live = ArcDiagnostics.DumpSnapshot("arc_snapshot.json", true); // path 为 null/空则输出到 stderr
+
+// 2. 热点 ARC 原子引用计数剖析（schema: zan-arc-profile-v1；未开启时零开销）
+ArcDiagnostics.EnableProfiling(true);
+ArcDiagnostics.ResetProfile();
+long atomicOps = ArcDiagnostics.DumpProfile("arc_profile.json");
 ```
 
-- 输出 `zan-arc-snapshot-v1` JSON，包含当前活跃对象/数组/字符串数量与字节数、按分配点聚合的 Top-N 热点、以及不可达孤儿引用环计数；在不终止进程的前提下支持线上泄漏定位。
+- `DumpSnapshot(string? path, bool includeCycles)` / `DumpSnapshot(string? path)` 输出 `zan-arc-snapshot-v1` JSON，包含当前活跃对象/数组/字符串数量与字节数、按分配点聚合的 Top-N 热点、不可达孤儿引用环计数，以及 `arc_profile_enabled` 与 `total_atomic_rc_ops` 字段。
+- 热点 ARC 原子计数剖析支持编译期开关 `--arc-profile` / `--no-arc-profile`（开启后绕过内联 ARC 快路径以 100% 计入对象/字符串/数组的原子与非原子 `retain`/`release` 及分配/释放计数；关闭时零额外开销），并支持运行时环境变量 `ZAN_ARC_PROFILE=1`（或 `0` 抑制退出打印）与 `ZAN_ARC_PROFILE_OUT=<path>` 自动落盘。
 
 ### 3.10 Zan.Gui — retained preparation and style contracts
 

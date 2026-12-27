@@ -1723,6 +1723,12 @@ endif()
     COMMAND ${Python3_EXECUTABLE} -I -B -X utf8 ${CMAKE_SOURCE_DIR}/tests/test_build_cache.py
       --zanc ${_zanc2_tool_compiler} --work ${CMAKE_BINARY_DIR}/test-out/build-cache)
   set_tests_properties(build_cache_memo PROPERTIES TIMEOUT 300)
+  # Phase 4.4: hot ARC atomic-counter profiling (--arc-profile) & native profiler
+  # flamegraph symbol mapping (--publish --split-debug + sample/atos / .debug).
+  add_test(NAME profiler_symbols
+    COMMAND ${Python3_EXECUTABLE} -I -B -X utf8 ${CMAKE_SOURCE_DIR}/tests/test_profiler_symbols.py
+      --zanc ${_zanc2_tool_compiler} --work ${CMAKE_BINARY_DIR}/test-out/profiler-symbols)
+  set_tests_properties(profiler_symbols PROPERTIES TIMEOUT 240)
   # S1（docs/ZAN_STANDARD.md §1）：拼写建议（E2085/E2084/E1005）与
   # '=' → '=='（E2073）的 fix-it 应用回源码后必须能编译；同样近的两个候选不给补丁。
   add_test(NAME diag_fixits_apply

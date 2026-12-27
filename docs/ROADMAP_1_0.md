@@ -123,9 +123,9 @@
   - [x] `src/pm/` 引擎侧基础设施已落地：`zan.lock` 确定性解析与 `--frozen` 锁定还原、`ContentStore.zan` `sha256:` 内容寻址本地缓存与 `verify`/`check` 完整性校验、`RemoteRegistryClient.zan` 远端 HTTPS 私有/镜像包源（`--registry`）及 P-256 离线签名校验（`verify-index` / `--registry-key`）。
   - [x] 已补齐 `PackageManifest.zan` 编译器版本范围声明（`zan = "^1.0"` / `zan_version` / `requires_zan` 的 TOML/JSON 解析、往返序列化与 `CheckCompilerVersion`），并在 `PmApp.zan` 的 `install`/`verify`/`publish`/`pack`/`list` 全链路强制校验（已接入 `tests/run_pm_cli.cmake` 18 项回归全绿）。
   - [ ] 剩余收口：待 `v1.0.0` 正式切 Tag 时，将 `tools/sdk_packages/zan.pkg` 中 Core 20 包从 `github:...#main` 切换为不可变 SemVer Tag（`v1.0.0`）。
-- [/] **4.4 长驻进程 ARC 在线诊断与原生 Profiler 适配**
+- [x] **4.4 长驻进程 ARC 在线诊断与原生 Profiler 适配**
   - [x] 已落地 `CoreArc.zan` 的 `zan_arc_dump_snapshot` 与标准库 `stdlib/System/Diagnostics/ArcDiagnostics.zan`，支持 7×24 长驻进程在不退出的前提下按需导出 `zan-arc-snapshot-v1` JSON（活跃对象/数组/字符串/字节数、Top 分配点与不可达孤儿环统计），macOS arm64 实机验证零泄漏通过。
-  - [ ] 待补齐 Linux `perf` / macOS Instruments / Windows ETW 火焰图符号映射验证与热点 ARC 原子计数剖析开关。
+  - [x] 已落地热点 ARC 原子计数剖析开关（`--arc-profile` / `--no-arc-profile`、`ZAN_ARC_PROFILE` / `ZAN_ARC_PROFILE_OUT`、`ArcDiagnostics.EnableProfiling/ResetProfile/DumpProfile` 与 `zan-arc-profile-v1` JSON，关闭时零开销）及原生 Profiler 火焰图符号映射自动化回归（`tests/test_profiler_symbols.py`，CTest `profiler_symbols` 全绿：校验 `--publish --split-debug` 剥离产物与 `.dSYM` Mach-O UUID 一致、静态 DWARF 行号映射与活进程 ASLR `backtrace()` + `atos -l <image_base>` 栈帧符号化）。
 - [/] **4.5 大工程 IDE 体验与小尾巴收口（S20 / S27）**
   - [x] 已在 `zan-lang` 主仓实测 `build/zan-lsp`（对 1,100+ 行 `PmApp.zan`：`initialize` 9.38 ms、`documentSymbol` 73.10 ms、`completion` 0.75 ms / 27 项、`hover` 0.06 ms、`definition` 0.04 ms，正常退出码 0）与 `build/zan-dap`（`initialize` 握手 251.41 ms，`success=true`，退出码 0）。
   - [ ] 待并发释放后补齐 S20 `[HtmlView]` 类型化 `id` 校验与 S27 Debug 游戏循环每帧 `[Invariant]` 接入。
