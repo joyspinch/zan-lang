@@ -520,6 +520,36 @@ public partial class MirLowerer {
             } else {
                 this.EmitCallOrInvoke(callDst, callRetType, callSymId, argLocals, polyFlags || ownerIsIface, ownerIsIface, cs.SlotIndex, n.Span);
             }
+        } else if (unwrappedRecvType > 0) {
+            SemaType dti = this.Sema.Types.GetType(unwrappedRecvType);
+            bool isDelegateRecv = dti.Kind == TypeKind.Func || dti.Kind == TypeKind.Delegate ||
+                (dti.Kind == TypeKind.GenericInst && dti.SymId > 0 && this.Sema.Symbols.GetSymbol(dti.SymId).Kind == SymbolKind.Delegate);
+            if (isDelegateRecv) {
+                int calleeLocal = recvLocal;
+                int calleeTy = this.curFunc.Locals[calleeLocal].TypeId;
+                if (this.NeedsArcType(calleeTy)) {
+                    int heldCallee = this.AllocTemp(calleeTy, n.Span);
+                    this.Emit(MirInst.MakeCopy(heldCallee, calleeTy, calleeLocal, n.Span));
+                    this.Emit(MirInst.MakeArcOp(MirOp.Retain, heldCallee, calleeTy, n.Span));
+                    this.TrackOwnedTemp(heldCallee);
+                    calleeLocal = heldCallee;
+                }
+                int dSig = dti.Kind == TypeKind.Func ? unwrappedRecvType : this.Sema.Types.ExtractDelegateFuncSig(unwrappedRecvType, this.Sema.Symbols);
+                List<int> indirectParamTypes = (dSig > 0 && this.Sema.Types.GetType(dSig).Kind == TypeKind.Func)
+                    ? this.Sema.Types.GetTypeArgs(dSig)
+                    : null;
+                List<int> callArgs = new List<int>();
+                for (int ai = 1; ai < argLocals.Count; ai = ai + 1) {
+                    int al = argLocals[ai];
+                    int pi = ai - 1;
+                    if (indirectParamTypes != null && pi < indirectParamTypes.Count && indirectParamTypes[pi] > 0) {
+                        al = this.BoxIfNeeded(al, indirectParamTypes[pi], n.Span);
+                    }
+                    callArgs.Add(al);
+                }
+                int argStart = this.curFunc.AppendArgs(callArgs);
+                this.Emit(MirInst.MakeCallIndirect(callDst, callRetType, calleeLocal, argStart, callArgs.Count, n.Span));
+            }
         }
         if (!isVoid && callDst >= 0 && this.NeedsArcType(callRetType)) {
             this.TrackOwnedTemp(callDst);
@@ -736,7 +766,7 @@ public partial class MirLowerer {
         // Runtime sources compiled into the program keep their --no-runtime-checks build flag.
         if (this.NoCheckFileIds != null && this.NoCheckFileIds.Contains(span.FileId)) { return; }
         if (arrLocal < 0 || arrLocal >= this.curFunc.Locals.Count || idxLocal < 0) { return; }
-        int arrTid = this.curFunc.Locals[arrLocal].TypeId;
+        int arrTid = this.UnwrapRefNullable(this.curFunc.Locals[arrLocal].TypeId);
         if (arrTid <= 0 || this.Sema.Types.GetType(arrTid).Kind != TypeKind.Array) { return; }
         this.Emit(MirInst.MakeBoundsCheck(arrLocal, idxLocal, span));
     }
@@ -1088,13 +1118,14 @@ public partial class MirLowerer {
             paramsArrType = this.Sema.Types.SubstituteType(paramsArrType, syms, args);
         }
         paramsArrType = this.SubstType(paramsArrType);
-        SemaType arrTi = this.Sema.Types.GetType(paramsArrType);
+        int effParamsArrType = this.UnwrapRefNullable(paramsArrType);
+        SemaType arrTi = this.Sema.Types.GetType(effParamsArrType);
         if (arrTi.Kind != TypeKind.Array) { return; }
 
         bool alreadyArray = false;
         if (explicitArgCount == paramCount && actualArgTypes.Count > fixedCount) {
-            int passedType = actualArgTypes[fixedCount];
-            if (passedType == paramsArrType || this.Sema.Types.GetType(passedType).Kind == TypeKind.Null) {
+            int passedType = this.UnwrapRefNullable(actualArgTypes[fixedCount]);
+            if (passedType == effParamsArrType || this.Sema.Types.GetType(passedType).Kind == TypeKind.Null) {
                 alreadyArray = true;
             }
         }
@@ -1307,12 +1338,18 @@ public partial class MirLowerer {
         if (rhs.Kind != AstKind.ArrayInit) { return false; }
         Symbol ms = this.Sema.Symbols.GetSymbol(memberSym);
         if (ms.Kind != SymbolKind.Field && ms.Kind != SymbolKind.Property) { return false; }
+        if (rhs.Op != TokenKind.LBrace) {
+            bool readOnlyMember = (ms.Kind == SymbolKind.Property && (ms.ExtraFlags & SymExtraFlags.HasSetter()) == 0) ||
+                (ms.Kind == SymbolKind.Field && (ms.Flags & AstFlags.Readonly()) != 0);
+            if (!readOnlyMember) { return false; }
+        }
         int mType = this.SubstType(ms.TypeId);
         if (ownerGen > 0) {
             List<int> tps = this.Sema.Symbols.GetTypeParamList(this.Sema.Types.GetType(ownerGen).SymId);
             List<int> targs = this.Sema.Types.GetTypeArgs(ownerGen);
             if (tps != null && targs != null) { mType = this.Sema.Types.SubstituteType(mType, tps, targs); }
         }
+        mType = this.UnwrapRefNullable(mType);
         SemaType mTi = this.Sema.Types.GetType(mType);
         if (mTi.Kind == TypeKind.Array || mTi.SymId <= 0) { return false; }
         if (mTi.Kind != TypeKind.Class && mTi.Kind != TypeKind.GenericInst) { return false; }
@@ -1380,7 +1417,8 @@ public partial class MirLowerer {
         valLocal = this.ConvertImplicitIfNeeded(valLocal, dstType, span);
         int srcType = this.curFunc.Locals[valLocal].TypeId;
         if (srcType <= 0 || srcType == dstType) { return valLocal; }
-        SemaType dti = this.Sema.Types.GetType(dstType);
+        int effDstType = this.Sema.Types.UnwrapNullable(dstType);
+        SemaType dti = this.Sema.Types.GetType(effDstType);
         if (dti.Kind != TypeKind.Object && dti.Kind != TypeKind.Interface) {
             return valLocal;
         }

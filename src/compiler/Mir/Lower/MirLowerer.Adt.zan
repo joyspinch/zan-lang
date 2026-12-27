@@ -681,20 +681,21 @@ public partial class MirLowerer {
             return matched;
         }
 
-        int target = type;
+        int effSrcType = this.UnwrapRefNullable(type);
+        int target = effSrcType;
         if (pat.A >= 0) {
-            int patATy = this.SubstType(this.GetNodeTypeSubst(pat.A));
+            int patATy = this.UnwrapRefNullable(this.SubstType(this.GetNodeTypeSubst(pat.A)));
             if (patATy > 0 && patATy != boolT) {
                 target = patATy;
             } else {
-                int patTy = this.SubstType(this.GetNodeTypeSubst(patNodeId));
+                int patTy = this.UnwrapRefNullable(this.SubstType(this.GetNodeTypeSubst(patNodeId)));
                 if (patTy > 0 && patTy != boolT) { target = patTy; }
             }
         }
-        if (target <= 0) { target = type; }
+        if (target <= 0) { target = effSrcType; }
         int receiver = source;
         int matchedObj = -1;
-        if (target != type) {
+        if (target != effSrcType) {
             matchedObj = this.AllocTemp(boolT, sp);
             this.Emit(MirInst.MakeIsInst(matchedObj, boolT, source, target, sp));
             receiver = this.AllocTemp(target, sp);
@@ -773,6 +774,54 @@ public partial class MirLowerer {
                 this.SwitchToBlock(propDeconBB);
                 int propTest = this.EmitPropertyPattern(pat.B, receiver, target, sp);
                 this.Emit(MirInst.MakeCopy(matchedObj, boolT, propTest, sp));
+            }
+        } else if (ownerSym > 0) {
+            List<int> posFields = this.Sema.Symbols.PositionalFields(ownerSym);
+            if (posFields != null && posFields.Count == pat.ListLen) {
+                List<int> tpS = tti.Kind == TypeKind.GenericInst ? this.Sema.Symbols.GetTypeParamList(ownerSym) : null;
+                List<int> tpA = tti.Kind == TypeKind.GenericInst ? this.Sema.Types.GetTypeArgs(target) : null;
+                for (int i = 0; i < pat.ListLen; i = i + 1) {
+                    int subCheckBB = this.curFunc.AddBlock();
+                    this.Terminate(MirTerm.MakeBranch(matchedObj, subCheckBB, doneDeconBB, sp));
+                    this.SwitchToBlock(subCheckBB);
+                    Symbol fs = this.Sema.Symbols.GetSymbol(posFields[i]);
+                    int eTy = this.Sema.Types.UnwrapRef(fs.TypeId);
+                    if (tpS != null && tpA != null) { eTy = this.Sema.Types.SubstituteType(eTy, tpS, tpA); }
+                    eTy = this.SubstType(eTy);
+                    int fIdx = fs.SlotIndex;
+                    int fFlags = MirInstFlags.None();
+                    this.ResolveFieldAccessLayout(target, posFields[i], ref fIdx, ref fFlags);
+                    int fVal = this.AllocTemp(eTy, sp);
+                    this.Emit(MirInst.MakeGetField(fVal, eTy, receiver, posFields[i], fIdx, fFlags, sp));
+                    int subId = this.Arena.GetChild(patNodeId, i);
+                    int name = 0; int bound = 0; bool direct = false;
+                    int test = this.EmitSwitchPatternTest(subId, fVal, eTy, out name, out bound, out direct, sp);
+                    int symbol = this.Sema.GetNodeSymbol(subId);
+                    if (name > 0 && symbol > 0 && direct) {
+                        int preLoc = -1;
+                        if (this.symToLocal.TryGetValue(symbol, out preLoc) && preLoc >= 0) {
+                            if (this.NeedsArcType(eTy)) {
+                                this.Emit(MirInst.MakeArcOp(MirOp.Retain, fVal, eTy, sp));
+                                this.Emit(MirInst.MakeArcOp(MirOp.Release, preLoc, eTy, sp));
+                            }
+                            this.Emit(MirInst.MakeCopy(preLoc, eTy, fVal, sp));
+                        } else {
+                            this.symToLocal[symbol] = fVal;
+                            if (this.NeedsArcType(eTy)) {
+                                this.Emit(MirInst.MakeArcOp(MirOp.Retain, fVal, eTy, sp));
+                                this.RegisterArcLocal(fVal);
+                            }
+                        }
+                    }
+                    this.Emit(MirInst.MakeCopy(matchedObj, boolT, test, sp));
+                }
+                if (pat.B >= 0) {
+                    int propPosBB = this.curFunc.AddBlock();
+                    this.Terminate(MirTerm.MakeBranch(matchedObj, propPosBB, doneDeconBB, sp));
+                    this.SwitchToBlock(propPosBB);
+                    int propTest = this.EmitPropertyPattern(pat.B, receiver, target, sp);
+                    this.Emit(MirInst.MakeCopy(matchedObj, boolT, propTest, sp));
+                }
             }
         }
         this.Terminate(MirTerm.MakeGoto(doneDeconBB, sp));
