@@ -87,6 +87,9 @@ public class AsyncCodegen {
     private nint joinWakeTy;
     private nint joinWaitFn;
     private nint joinWaitTy;
+    private uint mdKindProf;
+    private nint mdUnlikelyBranch;
+    private nint mdLikelyBranch;
 
     public AsyncCodegen(LlvmContext ctx, LlvmModule mod, RuntimeDeclTable rt, bool isWindows) {
         this.ctx = ctx;
@@ -94,6 +97,9 @@ public class AsyncCodegen {
         this.rt = rt;
         this.isWindows = isWindows;
         this.helpersEmitted = false;
+        this.mdKindProf = 0U;
+        this.mdUnlikelyBranch = 0;
+        this.mdLikelyBranch = 0;
         this.initStateGlobal = 0;
         this.completedVoidTaskPtr = 0;
         this.completedBoolTrueTaskPtr = 0;
@@ -677,9 +683,37 @@ public class AsyncCodegen {
         return builder.BuildInBoundsGep2(this.ctx.Int8Type(), basePtr, this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)byteOff, true), name);
     }
 
+    private void MarkUnlikelyTrue(LlvmBuilder builder, nint condBr) {
+        if (condBr == 0) { return; }
+        if (this.mdKindProf == 0U) { this.mdKindProf = this.ctx.GetMDKindID("prof"); }
+        if (this.mdUnlikelyBranch == 0) {
+            nint mdNode = this.ctx.MDNode(
+                this.ctx.MDString("branch_weights"),
+                this.ctx.ValueAsMetadata(this.ctx.ConstInt(this.ctx.Int32Type(), 1UL, false)),
+                this.ctx.ValueAsMetadata(this.ctx.ConstInt(this.ctx.Int32Type(), 1048575UL, false)));
+            this.mdUnlikelyBranch = this.ctx.MetadataAsValue(mdNode);
+        }
+        builder.SetMetadata(condBr, this.mdKindProf, this.mdUnlikelyBranch);
+    }
+
+    private void MarkUnlikelyFalse(LlvmBuilder builder, nint condBr) {
+        if (condBr == 0) { return; }
+        if (this.mdKindProf == 0U) { this.mdKindProf = this.ctx.GetMDKindID("prof"); }
+        if (this.mdLikelyBranch == 0) {
+            nint mdNode = this.ctx.MDNode(
+                this.ctx.MDString("branch_weights"),
+                this.ctx.ValueAsMetadata(this.ctx.ConstInt(this.ctx.Int32Type(), 1048575UL, false)),
+                this.ctx.ValueAsMetadata(this.ctx.ConstInt(this.ctx.Int32Type(), 1UL, false)));
+            this.mdLikelyBranch = this.ctx.MetadataAsValue(mdNode);
+        }
+        builder.SetMetadata(condBr, this.mdKindProf, this.mdLikelyBranch);
+    }
+
     private nint AddInternalFuncWithType(string name, nint fnTy) {
         nint fn = this.mod.AddFunction(name, fnTy);
         this.mod.SetLinkage(fn, LlvmLinkage.Internal);
+        this.mod.AddFunctionAttr(fn, "nounwind");
+        this.mod.AddFunctionAttr(fn, "optsize");
         return fn;
     }
 
@@ -748,7 +782,7 @@ public class AsyncCodegen {
         builder.SetAlignment(st, 4U);
         builder.SetOrdering(st, LlvmAtomicOrdering.Acquire);
         nint ready = builder.BuildICmp(LlvmIntPredicate.Eq, st, two, "init.rdy");
-        builder.BuildCondBr(ready, doneBb, slowBb);
+        this.MarkUnlikelyFalse(builder, builder.BuildCondBr(ready, doneBb, slowBb));
 
         builder.PositionAtEnd(slowBb);
         nint cx = builder.BuildAtomicCmpXchg(
@@ -859,7 +893,7 @@ public class AsyncCodegen {
         builder.BuildStore(this.ctx.ConstInt(i32Ty, 0xFFFFFFFFUL, false), statePtr);
 
         nint isFault = builder.BuildICmp(LlvmIntPredicate.Eq, status, this.ctx.ConstInt(i32Ty, 2UL, false), "is.fault");
-        builder.BuildCondBr(isFault, faultBb, publishBb);
+        this.MarkUnlikelyTrue(builder, builder.BuildCondBr(isFault, faultBb, publishBb));
 
         builder.PositionAtEnd(faultBb);
         nint retTy = 0;
@@ -965,7 +999,7 @@ public class AsyncCodegen {
         builder.SetAlignment(pCanVal, 4U);
         builder.SetOrdering(pCanVal, LlvmAtomicOrdering.Acquire);
         nint pIsCan = builder.BuildICmp(LlvmIntPredicate.Ne, pCanVal, this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false), "p.iscan");
-        builder.BuildCondBr(pIsCan, propCancelBb, afterPropBb);
+        this.MarkUnlikelyTrue(builder, builder.BuildCondBr(pIsCan, propCancelBb, afterPropBb));
 
         builder.PositionAtEnd(propCancelBb);
         builder.BuildCall2(this.cancelChainTy, this.cancelChainFn, child, "");
@@ -1032,7 +1066,7 @@ public class AsyncCodegen {
         builder.PositionAtEnd(entryBb);
         nint task = this.mod.GetParam(this.waitFn, 0U);
         nint isNull = builder.BuildICmp(LlvmIntPredicate.Eq, task, nullPtr, "t.null");
-        builder.BuildCondBr(isNull, doneBb, checkBb);
+        this.MarkUnlikelyTrue(builder, builder.BuildCondBr(isNull, doneBb, checkBb));
 
         builder.PositionAtEnd(checkBb);
         nint donePtr = this.GepByte(builder, task, OffStatus, "t.done.p");
@@ -1068,7 +1102,7 @@ public class AsyncCodegen {
         builder.PositionAtEnd(entryBb);
         nint task = this.mod.GetParam(this.waitDrainFn, 0U);
         nint isNull = builder.BuildICmp(LlvmIntPredicate.Eq, task, nullPtr, "td.null");
-        builder.BuildCondBr(isNull, doneBb, checkBb);
+        this.MarkUnlikelyTrue(builder, builder.BuildCondBr(isNull, doneBb, checkBb));
 
         builder.PositionAtEnd(checkBb);
         nint donePtr = this.GepByte(builder, task, OffStatus, "td.done.p");
