@@ -60,7 +60,7 @@ AI 工作循环已收敛为：**改代码 → `zan-check` → 应用 fix-it**；
 | S11 | 类型图强环检查 | 已落地，见 `docs/SPEC.md` §6.4：`W2111`/`W2209` 拦截用户具体类强引用环（含集合/数组）并附 `weak` fix-it；动态环（委托/接口/`object`）留给 S12/S13 |
 | S12 | 事件订阅弱捕获 | 已落地，见 `docs/SPEC.md` §6.4：`+=` 目标以 `this` 为根时 lambda 弱捕获 `this` |
 | S13 | debug 环诊断 | 已落地，见 `docs/ZANC_CLI.md` §1.5：`--check-leaks` 试探删除残留对象并打印孤儿环路径；`Environment.Exit` 仅计孤儿环 |
-| S14 | 结构化崩溃报告 | 已落地：`stdlib/System/Diagnostics/CrashReporter.zan`、`src/runtime/Core/CoreEh.zan`、`src/runtime/crash/CrashRt.Posix.zan` 与 `CrashRt.Win{Io,Guard}.zan` 支持 `ZAN_CRASH_JSON=<路径>`（零堆分配输出 `zan-crash-v1` JSON，含 `sched_seed` 与 `recent_input_frames`） |
+| S14 | 结构化崩溃报告 | 已落地：`stdlib/System/Diagnostics/CrashReporter.zan`、`src/runtime/Core/CoreEh.zan`、`src/runtime/crash/CrashRt.Posix.zan` 与 `CrashRt.Win{Io,Guard}.zan` 支持 `ZAN_CRASH_JSON=<路径>`（零堆分配输出 `zan-crash-v1` JSON，含 ASLR `image_base`、`sched_seed` 与 `recent_input_frames`），配套 `scripts/zan_symbolicate.py` 离线反解剥离产物调用栈 |
 | S15 | 资源未释放告警 | 已落地：`DisposableLeakPass`（`W2203` + fix-it）检测未入 `using`/未释放且未转移所有权的局部 `IDisposable` |
 
 ## 4. 高并发（S16–S19）
@@ -76,7 +76,7 @@ AI 工作循环已收敛为：**改代码 → `zan-check` → 应用 fix-it**；
 编译期 AOT 通道 `[HtmlView]` + `zan-gui-aot` + `.rodata` ZCSS 预索引已落地（见 `docs/UI_AOT_DESIGN.md`），存量模板持续向 AOT 迁移。
 
 - **S20 标记参与编译（主干已落地）**：对派生自 `Gui.Form`/`Gui.ChildWindow` 的用户类配对同名 `.html`，编译期校验处理器名（`E2112`）、`bind`/`:属性` 路径（`E2113`）、`z-mount` 字段（`E2114`）及非法非点分绑定（`E2115`），钉 `markup_check_compile`。*剩余缺口*：未生成类型化元素 `id` 字段，未知标签/属性检查需编译期组件注册表，尚未实现。
-- **S21 语义树导出（已落地，入口为环境变量）**：启用 `UiDriver` 的程序在 `ZAN_UI_DUMP=<文件>` 下首帧后导出语义树（role/name/state/bounds/enabled），见 `docs/ZANC_CLI.md` 环境变量表。*剩余缺口*：`zan run` 子命令尚不存在，暂以环境变量代替。
+- **S21 语义树导出（已落地）**：启用 `UiDriver` 的程序在 `ZAN_UI_DUMP=<文件>` 下首帧后导出语义树（role/name/state/bounds/enabled），见 `docs/ZANC_CLI.md` 环境变量表；统一 `zan` CLI 门面（`src/cli/ZanCli.zan`，含 `zan run`/`build`/`test`/`pkg`/`symbolicate` 等）已落地。
 - **S22 布局不变量检查（已落地）**：`Gui.Testing.UiCheck` 与 `zan-check` `ui` 步无头检查 `offscreen`/`collapsed`/`truncated`/`small_target`/`overlap` 及 WCAG 2.1 AA `low_contrast`（钉 `conformance_gui_uicheck_contrast`、full 档 `template_ui_check`）。
 - **S23 / S24 脱窗 UI 测试（已落地）**：`Gui.Testing.UiTest` 支持 `UiTest.Open(vm)` 脱窗建树绑定与断言（钉 `conformance_gui_uitest_login`）。因 S20 不生成类型化字段，现行 API 按控件名操作并在运行期对照真实控件树校验（拼写错误给 `"did you mean"`），用法见 `Zan.Gui` README。
 
@@ -102,7 +102,7 @@ AI 工作循环已收敛为：**改代码 → `zan-check` → 应用 fix-it**；
 | 阶段 | 状态 | 说明 |
 |---|---|---|
 | **P1 地基（S1–S5, S10–S13）** | 已落地 | AI 接口、泄漏门禁、强环检查、事件弱捕获与环诊断全部收口 |
-| **P2 GUI（S20–S24）** | 主干落地 | 存量模板持续向 `[HtmlView]` AOT 迁移；S20 类型化 `id`/标签检查、S21 `zan run` 未做 |
+| **P2 GUI（S20–S24）** | 主干落地 | 存量模板持续向 `[HtmlView]` AOT 迁移；统一 `zan` CLI 已落地，仅剩 S20 类型化 `id`/标签检查 |
 | **P3 游戏（S25–S29）** | 主干落地 | 仅剩 S27 普通 debug 游戏循环每帧不变量检查未接入 |
 | **P4 安全与并发（S6–S9, S14–S19）** | 主干落地 | 仅剩 S8 其余 `stdlib`/`packages` 可空标注、S16 委托/类型参数/跨 `await` 换线程、S18 DAP 时间回溯 |
 | **P5 规范（S30–S33）** | 已落地 | 规范、锚点机检、泛型双路径差分与跨平台一致性矩阵全部收口 |
@@ -115,8 +115,8 @@ AI 工作循环已收敛为：**改代码 → `zan-check` → 应用 fix-it**；
 
 ## 10. 对外差异化验证与下一阶段路线图
 
-- **对外基准对比（当前目标，对应 `TASKS.md` `B-ID247` / `B-ID238`）**：同一程序（JSON 服务 + GUI 小应用 + 模板游戏）与 C# NativeAOT 对比启动时间、常驻内存、HTTP QPS/P99、产物体积与帧时间抖动，依托 `tests/run_size_budget.cmake` 与性能基准套件随三端 Release 验收归档。
-- **下一阶段演进目标（目标设计，落地前不为真）**：
-  - 生态与稳定契约：SemVer/ABI/LTS 契约、独立包仓与中心/私有 Registry（含 lockfile 与包签名）。
-  - 跨平台与渲染：macOS/Windows/Linux 真机 CI 矩阵；Retained Layer、CPU 2D 分条并行、统一 2D/3D RHI 与持久 LRU 图集。
-  - 可观测诊断工具：profiler、ARC 泄漏追踪与协程栈转储。
+- **对外基准对比（脚本已落地，待三端归档，对应 `TASKS.md` `B-ID247` / `B-ID238`）**：`scripts/bench_1_0_compare.py` 与 `tests/run_size_budget.cmake` 已落地（同题对比 Go / Rust / C# NativeAOT 的体积、冷启动、RSS、HTTP QPS/P99 与 GUI 帧抖动），待随三端 Release 验收归档。
+- **已落地基础与剩余演进目标**（详见 [`docs/ROADMAP_1_0.md`](ROADMAP_1_0.md)）：
+  - 生态与稳定契约：1.0 兼容性契约（`docs/COMPATIBILITY_1_0.md`）、105+ 独立包仓、`src/pm/`（`zan.lock`、SHA-256 缓存、HTTPS 私有 Registry 与 P-256 签名校验）已落地；剩余 Core 20 切固定 `v1.0.0` Tag 与编译器版本约束声明。
+  - 跨平台与渲染：Retained Layer、统一 2D/3D RHI 与持久图集已落地；剩余 Win/macOS/Linux 三端干净 CI 全绿、Windows 彻底移除 `WindowsGdiPresenter` 回退与 Linux Wayland 第二期补齐。
+  - 可观测诊断工具：在线 ARC 堆与孤儿环快照（`CoreArc.zan` `zan_arc_dump_snapshot` / `ArcDiagnostics.zan`）与离线符号反解（`scripts/zan_symbolicate.py`）已落地；剩余原生 Profiler（`perf`/Instruments/ETW）火焰图适配与 DAP 时间回溯。

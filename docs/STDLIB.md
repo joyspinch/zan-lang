@@ -134,7 +134,7 @@ stdlib/
 │   ├── Interop/                     # namespace System — FFI/marshaling: NativeMemory (Copy/Fill/AsF32/AsF64/AsI32/AsI64), Marshal, SafeHandle, Com, Wide
 │   ├── Extensions/                  # namespace System — ListExtensions, StringExtensions, MemoryExtensions
 │   ├── Buffers/                     # namespace System.Buffers — ArrayPool 等缓冲池
-│   ├── Diagnostics/                 # namespace System.Diagnostics — Process 子进程派生、输出捕获与 Tracing/Activity
+│   ├── Diagnostics/                 # namespace System.Diagnostics — Process 子进程派生、ArcDiagnostics 在线快照与 Tracing/Activity
 │   │
 │   ├── IO/                          # System.IO 原语基石
 │   │   ├── File.zan                 # 基础文件读写与同步/异步双轨 API
@@ -1026,6 +1026,19 @@ members have stopped and the direct child has been reaped. `Close()` reports
 whether cleanup was confirmed and can transfer pending cleanup to the runtime.
 The service supervisor owns cleanup after host process failure. Use one caller
 at a time per instance.
+
+### 3.9b System.Diagnostics.ArcDiagnostics
+
+`stdlib/System/Diagnostics/ArcDiagnostics.zan` 面向 7×24 长驻服务提供无退出在线 ARC 快照诊断接口（由运行时 `zan_arc_dump_snapshot` 驱动）：
+
+```csharp
+using System.Diagnostics;
+
+string json = ArcDiagnostics.DumpSnapshot(16); // schema: zan-arc-snapshot-v1
+bool ok = ArcDiagnostics.DumpSnapshotToFile("arc_snapshot.json", 32);
+```
+
+- 输出 `zan-arc-snapshot-v1` JSON，包含当前活跃对象/数组/字符串数量与字节数、按分配点聚合的 Top-N 热点、以及不可达孤儿引用环计数；在不终止进程的前提下支持线上泄漏定位。
 
 ### 3.10 Zan.Gui — retained preparation and style contracts
 

@@ -1,0 +1,315 @@
+using System;
+using System.Text;
+using Zan.Json;
+using Zan.Xml;
+using Zan.Net.Http;
+
+// Phase 3.2 Core 20 Parser Fuzzing Gate:
+// 针对 Zan.Json / Zan.Xml / Zan.Net.Http 执行确定性边界对抗 + PRNG 变异模糊测试，
+// 验证 0 崩溃、0 挂死、安全红线（深层嵌套拒绝、DOCTYPE 拒绝、HTTP 走私 400/413 拒绝）与 --check-leaks 0 泄漏。
+class Core20ParserFuzz {
+    static ulong s_rng = 0x9E3779B97F4A7C15UL;
+
+    static ulong NextU64() {
+        ulong x = s_rng;
+        x = x ^ (x << 13);
+        x = x ^ (x >> 7);
+        x = x ^ (x << 17);
+        s_rng = x;
+        return x;
+    }
+
+    static int NextInt(int bound) {
+        if (bound <= 1) return 0;
+        return (int)(NextU64() % (ulong)bound);
+    }
+
+    static string Repeat(string s, int count) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < count; i = i + 1) {
+            sb.Append(s);
+        }
+        return sb.ToString();
+    }
+
+    static string Mutate(string seed, string alphabet) {
+        int len = seed.Length;
+        StringBuilder sb = new StringBuilder();
+        int op = NextInt(5);
+        if (op == 0 && len > 1) {
+            // Truncate at random point
+            int cut = NextInt(len);
+            return seed.Substring(0, cut);
+        } else if (op == 1 && len > 0) {
+            // Replace random positions with adversarial alphabet chars
+            int flips = 1 + NextInt(4);
+            byte[] buf = Encoding.GetBytes(seed);
+            for (int f = 0; f < flips && buf.Length > 0; f = f + 1) {
+                int idx = NextInt(buf.Length);
+                int c = alphabet[NextInt(alphabet.Length)] & 255;
+                buf[idx] = (byte)c;
+            }
+            return buf.ToStr(0, buf.Length);
+        } else if (op == 2) {
+            // Duplicate middle slice
+            int cut = len > 0 ? NextInt(len) : 0;
+            sb.Append(seed.Substring(0, cut));
+            sb.Append(seed);
+            return sb.ToString();
+        } else if (op == 3) {
+            // Random soup from alphabet
+            int n = 1 + NextInt(96);
+            for (int i = 0; i < n; i = i + 1) {
+                int idx = NextInt(alphabet.Length);
+                sb.Append(alphabet.Substring(idx, 1));
+            }
+            return sb.ToString();
+        } else {
+            // Inject control/high bytes around seed
+            sb.Append(seed);
+            sb.Append("\r\n\t\x01\x7f");
+            sb.Append(seed);
+            return sb.ToString();
+        }
+    }
+
+    static int FuzzJson() {
+        string[] seeds = new string[] {
+            "",
+            "   \t\r\n  ",
+            "null",
+            "true",
+            "false",
+            "{}",
+            "[]",
+            "{\"a\":1,\"b\":[true,false,null,\"hi\\n\\u0041\"]}",
+            "{\"a\":",
+            "[1,2,3,",
+            "\"unterminated",
+            "\"bad\\u123\"",
+            "\"bad\\uD800\\u0041\"",
+            "\"bad\\x41\"",
+            "1e999999999",
+            "-0.000000000000000000000000000000000001e-99999",
+            "00123",
+            "--1",
+            "{\"k\":1,\"k\":2,\"k\":3}",
+            "[,,,,,,,,,,,,,,,,,,,,]"
+        };
+
+        // 1. Deep nesting bomb must be rejected cleanly without stack overflow
+        string deepArr = Repeat("[", 1200) + Repeat("]", 1200);
+        bool deepRejected = false;
+        try {
+            JsonDoc d = JsonDoc.Parse(deepArr);
+            if (d == null) deepRejected = true;
+        } catch (Exception) {
+            deepRejected = true;
+        }
+        if (!deepRejected) {
+            Console.WriteLine("FAIL: JSON deep nesting (1200) was not rejected");
+            return 1;
+        }
+
+        // 2. Deterministic seeds + 500 PRNG mutations
+        string alpha = "{}[]\":,0123456789-+.eEtfn\\uABCD \t\r\n/!*";
+        int total = 0;
+        for (int i = 0; i < seeds.Length; i = i + 1) {
+            try {
+                JsonDoc d = JsonDoc.Parse(seeds[i]);
+                if (d != null && d.slotCount > 0) {
+                    int k = d.KindAt(d.root);
+                    if (k < 0) return 1;
+                }
+            } catch (Exception) {
+            }
+            total = total + 1;
+        }
+        for (int i = 0; i < 500; i = i + 1) {
+            string s = seeds[NextInt(seeds.Length)];
+            string m = Mutate(s, alpha);
+            try {
+                JsonDoc d = JsonDoc.Parse(m);
+                if (d != null && d.slotCount > 0) {
+                    JsonValue jv = JsonValue.FromDoc(d, d.root);
+                    if (jv != null) {
+                        bool isN = jv.IsNull();
+                        if (isN && !isN) return 1;
+                    }
+                }
+            } catch (Exception) {
+            }
+            total = total + 1;
+        }
+        Console.WriteLine("PASS: Zan.Json fuzz (" + total + " inputs, deep-nesting rejected)");
+        return 0;
+    }
+
+    static int FuzzXml() {
+        string[] seeds = new string[] {
+            "",
+            "   ",
+            "<a/>",
+            "<a><b>text &amp; &lt; &gt;</b></a>",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><root attr=\"1\"><![CDATA[raw<>&]]></root>",
+            "<a><b></a></b>",
+            "<a attr=\"unterminated>",
+            "<!-- unclosed comment",
+            "<![CDATA[ unclosed",
+            "<?pi unclosed",
+            "<a>&#999999999999;</a>",
+            "<a>&unknown;</a>",
+            "<123bad/>",
+            "<>",
+            "</>"
+        };
+
+        // 1. DOCTYPE / Billion Laughs must be rejected by default
+        string dtdBomb = "<!DOCTYPE lolz [<!ENTITY lol \"lol\">]><root>&lol;</root>";
+        bool dtdRejected = false;
+        try {
+            XmlDocument x = XmlParser.Parse(dtdBomb);
+            if (x == null) dtdRejected = true;
+        } catch (Exception) {
+            dtdRejected = true;
+        }
+        if (!dtdRejected) {
+            Console.WriteLine("FAIL: XML DOCTYPE bomb was not rejected");
+            return 1;
+        }
+
+        // 2. Deep nesting bomb must be rejected cleanly
+        string deepXml = Repeat("<a>", 700) + Repeat("</a>", 700);
+        bool deepRejected = false;
+        try {
+            XmlDocument x = XmlParser.Parse(deepXml);
+            if (x == null) deepRejected = true;
+        } catch (Exception) {
+            deepRejected = true;
+        }
+        if (!deepRejected) {
+            Console.WriteLine("FAIL: XML deep nesting (700) was not rejected");
+            return 1;
+        }
+
+        // 3. Deterministic seeds + 500 PRNG mutations
+        string alpha = "<>/?!=\"'&;#-[]abcdefghijklmnopqrstuvwxyz0123456789 \t\r\n";
+        int total = 0;
+        for (int i = 0; i < seeds.Length; i = i + 1) {
+            try {
+                XmlDocument x = XmlParser.Parse(seeds[i]);
+                if (x != null) {
+                    XmlNode? r = x.RootElement();
+                    if (r != null && r.name == null) return 1;
+                }
+            } catch (Exception) {
+            }
+            total = total + 1;
+        }
+        for (int i = 0; i < 500; i = i + 1) {
+            string s = seeds[NextInt(seeds.Length)];
+            string m = Mutate(s, alpha);
+            try {
+                XmlDocument x = XmlParser.Parse(m);
+                if (x != null) {
+                    XmlNode? r = x.RootElement();
+                    if (r != null && r.name == null) return 1;
+                }
+            } catch (Exception) {
+            }
+            total = total + 1;
+        }
+        Console.WriteLine("PASS: Zan.Xml fuzz (" + total + " inputs, DOCTYPE & deep-nesting rejected)");
+        return 0;
+    }
+
+    static int FuzzHttp() {
+        // 1. Security redlines: request smuggling & header anomalies MUST be rejected with 400/413/501
+        HttpRequest rSmuggle = HttpRequest.Parse(
+            "POST /api HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+        if (rSmuggle.parseStatus != 400) {
+            Console.WriteLine("FAIL: HTTP CL+TE smuggling not rejected (status=" + rSmuggle.parseStatus + ")");
+            return 1;
+        }
+
+        HttpRequest rDupCl = HttpRequest.Parse(
+            "POST /api HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello");
+        if (rDupCl.parseStatus != 400) {
+            Console.WriteLine("FAIL: HTTP conflicting Content-Length not rejected (status=" + rDupCl.parseStatus + ")");
+            return 1;
+        }
+
+        HttpRequest rHugeCl = HttpRequest.Parse(
+            "POST /api HTTP/1.1\r\nHost: example.com\r\nContent-Length: 999999999999999999\r\n\r\n");
+        if (rHugeCl.parseStatus != 413) {
+            Console.WriteLine("FAIL: HTTP overflowing Content-Length not rejected as 413 (status=" + rHugeCl.parseStatus + ")");
+            return 1;
+        }
+
+        HttpRequest rNoHost = HttpRequest.Parse("GET / HTTP/1.1\r\nUser-Agent: fuzz\r\n\r\n");
+        if (rNoHost.parseStatus != 400) {
+            Console.WriteLine("FAIL: HTTP/1.1 missing Host not rejected (status=" + rNoHost.parseStatus + ")");
+            return 1;
+        }
+
+        HttpRequest rDupHost = HttpRequest.Parse(
+            "GET / HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\n\r\n");
+        if (rDupHost.parseStatus != 400) {
+            Console.WriteLine("FAIL: HTTP/1.1 duplicate Host not rejected (status=" + rDupHost.parseStatus + ")");
+            return 1;
+        }
+
+        // 2. Deterministic seeds + 500 PRNG mutations
+        string[] seeds = new string[] {
+            "",
+            "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            "POST /a/b?k=v&x=%20%ZZ HTTP/1.1\r\nHost: example.com\r\nCookie: a=1; b=2\r\nAuthorization: Basic Zm9vOmJhcg==\r\nContent-Length: 4\r\n\r\nabcd",
+            "GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
+            "BADREQUESTLINE",
+            "GET /a#frag HTTP/1.1\r\nHost: x\r\n\r\n",
+            "GET / HTTP/1.1\r\nBad Header: 1\r\nHost: x\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: user@evil.com\r\n\r\n",
+            "PRI * HTTP/2.0\r\n\r\n"
+        };
+        string alpha = "GETPOS /?=&:%#;:@\r\nHostContent-LengthTransfer-Encodingchunked0123456789HTTP1.1 \t";
+        int total = 5;
+        for (int i = 0; i < seeds.Length; i = i + 1) {
+            HttpRequest req = HttpRequest.Parse(seeds[i]);
+            string _h = req.GetHeader("X-Test");
+            string _q = req.GetQueryParam("k");
+            string _c = req.GetCookie("a");
+            string u = "";
+            string p = "";
+            bool _b = req.TryGetBasicAuth(out u, out p);
+            if (_h == null && _q == null && _c == null && _b) return 1;
+            total = total + 1;
+        }
+        for (int i = 0; i < 500; i = i + 1) {
+            string s = seeds[NextInt(seeds.Length)];
+            string m = Mutate(s, alpha);
+            HttpRequest req = HttpRequest.Parse(m);
+            string _h = req.GetHeader("Host");
+            string _q = req.GetQueryParam("k");
+            string _c = req.GetCookie("a");
+            string _t = req.GetBearerToken();
+            string u = "";
+            string p = "";
+            bool _b = req.TryGetBasicAuth(out u, out p);
+            if (_h == null && _q == null && _c == null && _t == null && _b) return 1;
+            total = total + 1;
+        }
+        Console.WriteLine("PASS: Zan.Net.Http fuzz (" + total + " inputs, smuggling/CL/Host redlines enforced)");
+        return 0;
+    }
+
+    static int Main() {
+        int rc = 0;
+        rc |= FuzzJson();
+        rc |= FuzzXml();
+        rc |= FuzzHttp();
+        if (rc == 0) {
+            Console.WriteLine("ALL CORE20 PARSER FUZZ GATES PASSED");
+        }
+        return rc;
+    }
+}

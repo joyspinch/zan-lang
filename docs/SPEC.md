@@ -4,7 +4,7 @@
   <b>English</b> | <a href="SPEC.zh-CN.md">简体中文</a>
 </p>
 
-> This document describes the **current verified semantics** of the Zan programming language (zanc v0.2.1).
+> This document describes the **current verified semantics** of the Zan programming language (zanc v0.2.22, 1.0 compatibility baseline in [`docs/COMPATIBILITY_1_0.md`](COMPATIBILITY_1_0.md)).
 > All features documented here are backed by conformance tests in `tests/conformance/` or validated via compiler probes.
 > Unimplemented or non-standard behaviors are excluded and tracked in Appendix A.
 
@@ -227,7 +227,7 @@ int y = x ?? 0;
 ```
 
 注意：`?.` 已可用（见 §2.6 的更正）；`int? len = s?.Length;` 会得到一个可空值，
-用 `HasValue` / `.Value` 读取。
+用 `HasValue` / `.Value` 读取。启用 `--strict-null` 时，编译器对引用类型的可空标注（`T?` vs 非空 `T`）与判空流分析执行严格检查（详见 [`docs/COMPATIBILITY_1_0.md`](COMPATIBILITY_1_0.md)）。
 
 ### 3.4 Generics
 
@@ -846,7 +846,7 @@ zanc main.zan --auto-stdlib -o lib.dll --emit-lib # shared library
 - `--check-leaks` — 退出时报告未释放对象
 - `--package-*` — 包管理（安装/清单/API 地址）
 
-配套工具：`zanfmt`（格式化）、`zandoc`（文档生成）、`zan-lsp`（语言服务器）、`zan-dap`（调试适配器）。
+配套工具：统一入口 `zan` CLI（封装 `build`/`publish`/`run`/`test`/`bench`/`new`/`pkg`/`check`/`fmt`/`doc`/`lsp`/`dap`/`mcp`/`symbolicate`/`upgrade`），以及底层独立二进制 `zanc`、`zan-pm`、`zanfmt`、`zan-check`、`zandoc`、`zan-lsp`、`zan-dap`、`zan-mcp`。
 
 ---
 

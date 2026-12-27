@@ -1,0 +1,250 @@
+using System;
+using System.Collections.Generic;
+using Zan.Security.Cryptography;
+using Zan.Data;
+using Zan.Data.Sqlite;
+
+// Phase 3.1 Core 20 服务端与安全核心包边界对抗门禁：
+// 1. Zan.Security JWT：HS256 正常签发/验签、alg=none 降级拒绝、签名篡改拒绝、过期/未生效拒绝、重复 JSON 键拒绝、crit 扩展头拒绝、超长/畸形令牌拒绝；
+// 2. Zan.Security AES-GCM：256-bit 加密/解密往返、密文单比特翻转拒绝、AAD 篡改拒绝、Tag 篡改拒绝（绝不产出未认证明文）；
+// 3. Zan.Data SQLite：参数化防 SQL 注入（' OR 1=1 -- / ; DROP TABLE）、事务回滚一致性、语法/约束异常后连接不中断且 0 ARC 泄漏。
+class Core20ServerSecurityStress {
+    static int TestJwtAdversarial() {
+        string secret = "zan-1.0-prod-hmac-secret-key-2026";
+        long now = 1798300000L;
+        string payload = "{\"sub\":\"u42\",\"iss\":\"zan.auth\",\"aud\":\"api\",\"nbf\":1798290000,\"exp\":1798310000}";
+        string token = Jwt.CreateHs256(payload, secret);
+        if (token.Length == 0) {
+            Console.WriteLine("FAIL: JWT CreateHs256 returned empty");
+            return 1;
+        }
+        JwtToken ok = Jwt.ParseHs256(token, secret, now, "zan.auth", "api");
+        if (!ok.valid) {
+            Console.WriteLine("FAIL: JWT valid token rejected: " + ok.error);
+            return 1;
+        }
+
+        // 1. Tampered signature (flip last char)
+        char last = token[token.Length - 1];
+        string flipped = token.Substring(0, token.Length - 1) + (last == 'A' ? "B" : "A");
+        JwtToken rTamper = Jwt.ParseHs256(flipped, secret, now, "zan.auth", "api");
+        if (rTamper.valid) {
+            Console.WriteLine("FAIL: JWT tampered signature accepted");
+            return 1;
+        }
+
+        // 2. alg=none downgrade attack
+        string noneHdr = Jwt.Base64UrlEncode("{\"alg\":\"none\",\"typ\":\"JWT\"}", 27);
+        string payB64 = Jwt.Base64UrlEncode(payload, payload.Length);
+        JwtToken rNone1 = Jwt.ParseHs256(noneHdr + "." + payB64 + ".", secret, now, "", "");
+        JwtToken rNone2 = Jwt.ParseHs256(noneHdr + "." + payB64 + ".AAAA", secret, now, "", "");
+        if (rNone1.valid || rNone2.valid) {
+            Console.WriteLine("FAIL: JWT alg=none accepted");
+            return 1;
+        }
+
+        // 3. Expired & not-before (nbf) enforcement
+        JwtToken rExp = Jwt.ParseHs256(token, secret, 1798310001L, "zan.auth", "api");
+        JwtToken rNbf = Jwt.ParseHs256(token, secret, 1798289999L, "zan.auth", "api");
+        if (rExp.valid || rNbf.valid) {
+            Console.WriteLine("FAIL: JWT exp/nbf check bypassed");
+            return 1;
+        }
+
+        // 4. Issuer & audience mismatch
+        JwtToken rIss = Jwt.ParseHs256(token, secret, now, "evil.auth", "api");
+        JwtToken rAud = Jwt.ParseHs256(token, secret, now, "zan.auth", "wrong-api");
+        if (rIss.valid || rAud.valid) {
+            Console.WriteLine("FAIL: JWT iss/aud check bypassed");
+            return 1;
+        }
+
+        // 5. Duplicate JSON keys & unsupported crit header
+        string dupPay = "{\"sub\":\"user\",\"sub\":\"admin\"}";
+        string dupTok = Jwt.CreateHs256(dupPay, secret);
+        if (dupTok.Length != 0) {
+            Console.WriteLine("FAIL: JWT CreateHs256 allowed duplicate keys");
+            return 1;
+        }
+        string critHdr = Jwt.Base64UrlEncode("{\"alg\":\"HS256\",\"crit\":[\"exp\"]}", 31);
+        JwtToken rCrit = Jwt.ParseHs256(critHdr + "." + payB64 + ".AAAA", secret, now, "", "");
+        if (rCrit.valid) {
+            Console.WriteLine("FAIL: JWT crit header accepted");
+            return 1;
+        }
+
+        // 6. Malformed tokens (empty, missing dots, extra dots, bad base64url)
+        string[] bad = new string[6];
+        bad[0] = "";
+        bad[1] = "a.b";
+        bad[2] = "a.b.c.d";
+        bad[3] = "...";
+        bad[4] = "!!!.@@@.###";
+        bad[5] = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.bad+sig/with=pad";
+        for (int i = 0; i < bad.Length; i = i + 1) {
+            JwtToken r = Jwt.ParseHs256(bad[i], secret, now, "", "");
+            if (r.valid) {
+                Console.WriteLine("FAIL: JWT malformed token accepted idx=" + i);
+                return 1;
+            }
+        }
+
+        Console.WriteLine("PASS: Zan.Security JWT adversarial gate (HS256/alg=none/tamper/exp/nbf/iss/aud/dup/crit/malformed)");
+        return 0;
+    }
+
+    static int TestAesGcmAdversarial() {
+        string key = "0123456789abcdef0123456789abcdef"; // 32 bytes (AES-256)
+        string iv = "123456789012"; // 12 bytes (96-bit IV)
+        string aad = "zan-aad-header-v1";
+        string pt = "sensitive-payload-must-stay-authenticated-2026";
+        byte[] tagBuf = new byte[16];
+        string tagOut = tagBuf;
+
+        byte[]? ct = AesGcm.Encrypt(key, 32, iv, aad, aad.Length, pt, pt.Length, tagOut);
+        if (ct == null || ct.Length != pt.Length) {
+            Console.WriteLine("FAIL: AES-GCM Encrypt failed");
+            return 1;
+        }
+
+        string ctStr = ct;
+        List<int> ok = new List<int>();
+        ok.Add(0);
+        byte[]? dec = AesGcm.Decrypt(key, 32, iv, aad, aad.Length, ctStr, ct.Length, tagOut, ok);
+        if (dec == null || ok[0] != -1) {
+            Console.WriteLine("FAIL: AES-GCM Decrypt valid ciphertext failed");
+            return 1;
+        }
+        string decStr = dec;
+        if (decStr != pt) {
+            Console.WriteLine("FAIL: AES-GCM roundtrip plaintext mismatch");
+            return 1;
+        }
+
+        // 1. Flip 1 bit in ciphertext — MUST fail auth & return null
+        byte[] badCt = new byte[ct.Length];
+        for (int i = 0; i < ct.Length; i = i + 1) { badCt[i] = ct[i]; }
+        badCt[0] = (byte)((badCt[0] & 255) ^ 1);
+        string badCtStr = badCt;
+        ok[0] = 99;
+        byte[]? r1 = AesGcm.Decrypt(key, 32, iv, aad, aad.Length, badCtStr, badCt.Length, tagOut, ok);
+        if (r1 != null || ok[0] != 0) {
+            Console.WriteLine("FAIL: AES-GCM accepted tampered ciphertext");
+            return 1;
+        }
+
+        // 2. Tamper AAD — MUST fail auth & return null
+        ok[0] = 99;
+        byte[]? r2 = AesGcm.Decrypt(key, 32, iv, "zan-aad-header-v2", 17, ctStr, ct.Length, tagOut, ok);
+        if (r2 != null || ok[0] != 0) {
+            Console.WriteLine("FAIL: AES-GCM accepted tampered AAD");
+            return 1;
+        }
+
+        // 3. Tamper tag — MUST fail auth & return null
+        string badTag = "1" + tagOut.Substring(1);
+        if (badTag == tagOut) { badTag = "2" + tagOut.Substring(1); }
+        ok[0] = 99;
+        byte[]? r3 = AesGcm.Decrypt(key, 32, iv, aad, aad.Length, ctStr, ct.Length, badTag, ok);
+        if (r3 != null || ok[0] != 0) {
+            Console.WriteLine("FAIL: AES-GCM accepted tampered tag");
+            return 1;
+        }
+
+        Console.WriteLine("PASS: Zan.Security AES-256-GCM adversarial gate (roundtrip/ct-flip/aad-tamper/tag-tamper)");
+        return 0;
+    }
+
+    static int TestSqliteAdversarial() {
+        using (SqliteConnection db = SqliteConnection.Open(":memory:")) {
+            if (!db.IsConnected()) {
+                Console.WriteLine("FAIL: SQLite :memory: open failed");
+                return 1;
+            }
+            db.Execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, role TEXT NOT NULL)");
+
+            // Parameterized insert
+            DbParams p1 = new DbParams();
+            p1.Add("alice");
+            p1.Add("admin");
+            db.Execute("INSERT INTO users (name, role) VALUES (?, ?)", p1);
+
+            // 1. SQL injection payloads bound via DbParams must be treated strictly as literal text
+            string inj1 = "' OR '1'='1' --";
+            string inj2 = "alice'; DROP TABLE users; --";
+            DbParams qInj1 = new DbParams();
+            qInj1.Add(inj1);
+            DbResult res1 = db.Query("SELECT id, name FROM users WHERE name = ?", qInj1);
+            if (res1.RowCount() != 0) {
+                Console.WriteLine("FAIL: SQLi payload 1 returned rows");
+                return 1;
+            }
+            DbParams qInj2 = new DbParams();
+            qInj2.Add(inj2);
+            DbResult res2 = db.Query("SELECT id, name FROM users WHERE name = ?", qInj2);
+            if (res2.RowCount() != 0) {
+                Console.WriteLine("FAIL: SQLi payload 2 returned rows");
+                return 1;
+            }
+
+            // 2. Transaction rollback atomicity
+            db.BeginTransaction();
+            DbParams p2 = new DbParams();
+            p2.Add("bob");
+            p2.Add("user");
+            db.Execute("INSERT INTO users (name, role) VALUES (?, ?)", p2);
+            db.Rollback();
+            string cntAfterRollback = db.ExecuteScalar("SELECT COUNT(*) FROM users");
+            if (cntAfterRollback != "1") {
+                Console.WriteLine("FAIL: SQLite rollback failed, count=" + cntAfterRollback);
+                return 1;
+            }
+
+            // 3. Constraint violation & syntax error must throw DbException without poisoning connection
+            bool caughtUnique = false;
+            try {
+                DbParams pDup = new DbParams();
+                pDup.Add("alice");
+                pDup.Add("guest");
+                db.Execute("INSERT INTO users (name, role) VALUES (?, ?)", pDup);
+            } catch (DbException) {
+                caughtUnique = true;
+            }
+            if (!caughtUnique) {
+                Console.WriteLine("FAIL: SQLite UNIQUE constraint did not throw DbException");
+                return 1;
+            }
+
+            bool caughtSyntax = false;
+            try {
+                db.Execute("SELEC BROKEN SQL SYNTAX");
+            } catch (DbException) {
+                caughtSyntax = true;
+            }
+            if (!caughtSyntax) {
+                Console.WriteLine("FAIL: SQLite syntax error did not throw DbException");
+                return 1;
+            }
+
+            // Connection must still be healthy after errors
+            string cntFinal = db.ExecuteScalar("SELECT COUNT(*) FROM users");
+            if (cntFinal != "1") {
+                Console.WriteLine("FAIL: SQLite connection poisoned after error, count=" + cntFinal);
+                return 1;
+            }
+        }
+        Console.WriteLine("PASS: Zan.Data SQLite adversarial gate (SQLi defense/rollback/constraint+syntax recovery)");
+        return 0;
+    }
+
+    static int Main() {
+        int rc = 0;
+        rc |= TestJwtAdversarial();
+        rc |= TestAesGcmAdversarial();
+        rc |= TestSqliteAdversarial();
+        if (rc == 0) {
+            Console.WriteLine("ALL CORE 20 SERVER & SECURITY ADVERSARIAL GATES PASSED");
+        }
+        return rc;
+    }
+}
