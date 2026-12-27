@@ -438,6 +438,126 @@ public static class CoreArc {
         }
     }
 
+    // ---- Online ARC Heap & Cycle Snapshot for 7x24 Long-Running Processes (Phase 4.4) ----
+    // Non-destructive snapshot: keeps tracking tables intact so long-lived services can call
+    // this repeatedly (e.g. from an admin HTTP endpoint or signal handler) without exiting.
+    [NoAlloc]
+    static ulong SnapAppendEscapedCStr(nint buf, ulong cap, ulong pos, nint s) {
+        if (s == (nint)0) return pos;
+        long i = 0L;
+        while (pos < cap && i < 256L) {
+            byte b = NativeMemory.At<byte>(s, i);
+            if (b == (byte)0) break;
+            if (b == (byte)34 || b == (byte)92) {
+                pos = CoreMem.BufAppendChar(buf, cap, pos, (byte)92);
+                pos = CoreMem.BufAppendChar(buf, cap, pos, b);
+            } else if (b >= (byte)32) {
+                pos = CoreMem.BufAppendChar(buf, cap, pos, b);
+            }
+            i = i + 1L;
+        }
+        return pos;
+    }
+
+    [Export("zan_arc_dump_snapshot")]
+    [NoAlloc]
+    public static long ArcDumpSnapshot(nint outPath, int includeCycles) {
+        bool tracking = IsLeakCheckEnabled();
+        ulong liveTotal = 0UL;
+        ulong liveObjs = 0UL;
+        ulong liveArrs = 0UL;
+        ulong liveStrs = 0UL;
+        ulong liveBytes = 0UL;
+        InlineArray<16, nint> topLabels = new InlineArray<16, nint>();
+        InlineArray<16, ulong> topCounts = new InlineArray<16, ulong>();
+        nint labelsP = NativeMemory.AddressOf(ref topLabels);
+        nint countsP = NativeMemory.AddressOf(ref topCounts);
+        int topUsed = 0;
+
+        if (tracking) {
+            CoreCrt.SpinLockWord(NativeMemory.AddressOf(ref s_leakLock));
+            liveTotal = s_leakCount;
+            nint slots = s_leakSlots;
+            ulong cap = s_leakCap;
+            if (slots != (nint)0 && cap > 0UL) {
+                for (ulong i = 0UL; i < cap; i++) {
+                    nint sp = slots + (nint)(i * (ulong)sizeof(LeakSlot));
+                    ref LeakSlot sl = ref NativeMemory.AsRef<LeakSlot>(sp);
+                    if (sl.Ptr == (nint)0 || sl.Ptr == (nint)1) continue;
+                    liveBytes = liveBytes + sl.Size;
+                    if (sl.Kind == 0U) liveObjs++;
+                    else if (sl.Kind == 1U) liveArrs++;
+                    else if (sl.Kind == 2U) liveStrs++;
+                    if (sl.SiteLabel != (nint)0) {
+                        int found = -1;
+                        for (int j = 0; j < topUsed; j++) {
+                            if (NativeMemory.At<nint>(labelsP, (long)j) == sl.SiteLabel) {
+                                found = j;
+                                break;
+                            }
+                        }
+                        if (found >= 0) {
+                            NativeMemory.At<ulong>(countsP, (long)found) =
+                                NativeMemory.At<ulong>(countsP, (long)found) + 1UL;
+                        } else if (topUsed < 16) {
+                            NativeMemory.At<nint>(labelsP, (long)topUsed) = sl.SiteLabel;
+                            NativeMemory.At<ulong>(countsP, (long)topUsed) = 1UL;
+                            topUsed++;
+                        }
+                    }
+                }
+            }
+            CoreCrt.SpinUnlockWord(NativeMemory.AddressOf(ref s_leakLock));
+        }
+
+        long orphanCycles = -1L;
+        if (includeCycles != 0) {
+            nint cycHook = Atomic.Load(ref s_leakCyclesHook, MemoryOrder.Acquire);
+            if (cycHook != (nint)0) {
+                orphanCycles = NativeMemory.InvokeWithCC<nint, nint, long, nint, int, long>(
+                    "c", cycHook, (nint)0, (nint)0, 0L, (nint)0, 0);
+            }
+        }
+
+        InlineArray<4096, byte> jbuf = new InlineArray<4096, byte>();
+        nint jp = NativeMemory.AddressOf(ref jbuf);
+        ulong pos = CoreMem.BufAppendCStr(jp, 4096UL, 0UL,
+            (nint)"{\"schema\":\"zan-arc-snapshot-v1\",\"leak_tracking\":");
+        pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, tracking ? (nint)"true" : (nint)"false");
+        pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)",\"live_total\":");
+        pos = CoreMem.BufAppendU64(jp, 4096UL, pos, liveTotal);
+        pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)",\"live_objects\":");
+        pos = CoreMem.BufAppendU64(jp, 4096UL, pos, liveObjs);
+        pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)",\"live_arrays\":");
+        pos = CoreMem.BufAppendU64(jp, 4096UL, pos, liveArrs);
+        pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)",\"live_strings\":");
+        pos = CoreMem.BufAppendU64(jp, 4096UL, pos, liveStrs);
+        pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)",\"live_bytes\":");
+        pos = CoreMem.BufAppendU64(jp, 4096UL, pos, liveBytes);
+        pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)",\"unreachable_cycles\":");
+        pos = CoreMem.BufAppendI64(jp, 4096UL, pos, orphanCycles);
+        pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)",\"top_sites\":[");
+        for (int i = 0; i < topUsed; i++) {
+            if (i > 0) pos = CoreMem.BufAppendChar(jp, 4096UL, pos, (byte)44);
+            pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)"{\"site\":\"");
+            pos = SnapAppendEscapedCStr(jp, 4096UL, pos, NativeMemory.At<nint>(labelsP, (long)i));
+            pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)"\",\"count\":");
+            pos = CoreMem.BufAppendU64(jp, 4096UL, pos, NativeMemory.At<ulong>(countsP, (long)i));
+            pos = CoreMem.BufAppendChar(jp, 4096UL, pos, (byte)125);
+        }
+        pos = CoreMem.BufAppendCStr(jp, 4096UL, pos, (nint)"]}\n");
+
+        if (outPath != (nint)0 && NativeMemory.At<byte>(outPath, 0L) != (byte)0) {
+            nint fh = CoreCrt.CFopen(outPath, (nint)"wb");
+            if (fh == (nint)0) return -1L;
+            CoreCrt.CFwrite(jp, 1UL, pos, fh);
+            CoreCrt.CFclose(fh);
+            return (long)liveTotal;
+        }
+        CoreCrt.WriteStderrBytes(jp, pos);
+        return (long)liveTotal;
+    }
+
     // ---- Destructor descriptor table (site_id -> void(nint)) ----
     static nint s_dtorTable = (nint)0;
     static long s_dtorCount = 0L;
