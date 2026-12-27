@@ -1,0 +1,59 @@
+using System;
+using System.Threading;
+using Zan.Net.Sockets;
+
+// Reuse a single socket across early completions, expiration and re-registration.
+class RecvDeadline {
+    static async int SendLater(TcpClient client) {
+        await Task.Delay(5);
+        return await client.SendAsync("x");
+    }
+
+    static async int Run(TcpClient client, nint peer) {
+        byte[] data = new byte[8];
+        for (int i = 0; i < 8; i++) {
+            Task<int> writer = Task.Run(SendLater(client));
+            int received = await Socket.RecvBytesAsync(peer, data, data.Length, 2000);
+            int sent = await writer;
+            if (sent != 1 || received != 1 || data[0] != (byte)120) {
+                throw new Exception("early receive");
+            }
+
+            // No other task or sender is needed to wake this idle receive.
+            long start = Socket.NativeMonotonicUs();
+            int expired = await Socket.RecvBytesAsync(peer, data, data.Length, 30);
+            long elapsed = Socket.NativeMonotonicUs() - start;
+            if (expired != -1 || elapsed < 28000 || elapsed > 500000) {
+                throw new Exception("idle receive deadline");
+            }
+        }
+        client.Close();
+        if (await Socket.RecvBytesAsync(peer, data, data.Length, 2000) != 0) {
+            throw new Exception("EOF after timeout");
+        }
+        Console.WriteLine("ok");
+        return 0;
+    }
+
+    static async int Main() {
+        Socket.Initialize();
+        TcpListener listener = new TcpListener("127.0.0.1", 0);
+        try {
+            listener.Start();
+            TcpClient? client = await TcpClient.ConnectAsync("127.0.0.1", listener.GetPort(), 2000);
+            if (client == null) { throw new Exception("connect"); }
+            try {
+                nint peer = await listener.AcceptAsync();
+                if (peer < 0) { throw new Exception("accept"); }
+                try { return await Run(client, peer); }
+                finally { Socket.Close(peer); }
+            } finally { client.Dispose(); }
+        } catch (Exception ex) {
+            Console.WriteLine(ex.Message);
+            return 1;
+        } finally {
+            listener.Dispose();
+            Socket.Cleanup();
+        }
+    }
+}

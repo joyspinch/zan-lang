@@ -275,7 +275,7 @@ public static partial class IoReactor {
     const long UR_CQ_HEAD = 88L;
     const long UR_CQ_TAIL = 96L;
     const long UR_CQES = 104L;
-    const long UR_SINGLE_MMAP = 112L;
+    const long UR_FEATURES = 112L;
     const ulong UR_SIZE = 128UL;
     const ulong UR_SENTINEL_REMOVE = 0xFFFFFFFFFFFFFFFFUL;
     const ulong UR_SENTINEL_TIMEOUT = 0xFFFFFFFFFFFFFFFEUL;
@@ -358,7 +358,7 @@ public static partial class IoReactor {
         NativeMemory.AsRef<nint>(u + (nint)UR_CQ_HEAD) = cqPtr + (nint)cqOffHead;
         NativeMemory.AsRef<nint>(u + (nint)UR_CQ_TAIL) = cqPtr + (nint)cqOffTail;
         NativeMemory.AsRef<nint>(u + (nint)UR_CQES) = cqPtr + (nint)cqOffCqes;
-        NativeMemory.AsRef<uint>(u + (nint)UR_SINGLE_MMAP) = singleMmap ? 1U : 0U;
+        NativeMemory.AsRef<uint>(u + (nint)UR_FEATURES) = features;
         return u;
     }
 
@@ -367,7 +367,7 @@ public static partial class IoReactor {
         if (u == (nint)0) return;
         NativeMemory.AsRef<nint>(sh + (nint)SH_URING) = (nint)0;
         IoPlat.PosixMunmap(NativeMemory.AsRef<nint>(u + (nint)UR_SQES), NativeMemory.AsRef<ulong>(u + (nint)UR_SQES_SZ));
-        if (NativeMemory.AsRef<uint>(u + (nint)UR_SINGLE_MMAP) == 0U) {
+        if ((NativeMemory.AsRef<uint>(u + (nint)UR_FEATURES) & IoConst.IORING_FEAT_SINGLE_MMAP) == 0U) {
             IoPlat.PosixMunmap(NativeMemory.AsRef<nint>(u + (nint)UR_CQ_RING), NativeMemory.AsRef<ulong>(u + (nint)UR_CQ_RING_SZ));
         }
         IoPlat.PosixMunmap(NativeMemory.AsRef<nint>(u + (nint)UR_SQ_RING), NativeMemory.AsRef<ulong>(u + (nint)UR_SQ_RING_SZ));
@@ -510,6 +510,21 @@ public static partial class IoReactor {
         uint head = NativeMemory.AsRef<uint>(NativeMemory.AsRef<nint>(u + (nint)UR_CQ_HEAD));
         uint tail = Atomic.LoadAt<uint>(NativeMemory.AsRef<nint>(u + (nint)UR_CQ_TAIL), MemoryOrder.Acquire);
         return head == tail;
+    }
+
+    // Linux 5.11+ can time out the wait itself. A standalone TIMEOUT SQE
+    // survives an early I/O completion and wakes a later poll unnecessarily.
+    static void UringWait(int fd, nint timeout) {
+        uint flags = IoConst.IORING_ENTER_GETEVENTS;
+        if (timeout == (nint)0) {
+            _ = IoPlat.PosixSyscall(IoConst.SYS_IO_URING_ENTER, fd, 0U, 1U, flags, (nint)0, 0UL);
+            return;
+        }
+        // io_uring_getevents_arg: null sigmask, zero sigmask_sz and pad, ts.
+        IoBuf32 args = new IoBuf32();
+        nint p = NativeMemory.AddressOf(ref args);
+        NativeMemory.AsRef<nint>(p + (nint)16) = timeout;
+        _ = IoPlat.PosixSyscall(IoConst.SYS_IO_URING_ENTER, fd, 0U, 1U, flags | IoConst.IORING_ENTER_EXT_ARG, p, 24UL);
     }
 
     static int UringDrainCqes(nint u, nint evp, int maxEvents) {
@@ -955,11 +970,13 @@ public static partial class IoReactor {
 #endif
     }
 
-    static void Register(nint fd, int interest, nint co, nint step, nint rbuf, int rlen, nint outN, nint outAcc, nint rtoNode) {
+    static void Register(nint fd, int interest, nint co, nint step, nint rbuf, int rlen, nint outN, nint outAcc, nint rtoNode, bool recvWouldBlock) {
         nint sh = ShardOfFd(fd);
         long fdL = (long)fd;
         int ifd = (fdL >= 0L && fdL <= 0x7FFFFFFFL) ? (int)fdL : -1;
-        if (ifd < 0 || Atomic.Load(ref s_broken, MemoryOrder.Acquire) != 0 || IoPlat.SocketAlive(fd) == 0 || !SlotsEnsure(ifd)) {
+        // Only probe before allocation when a missing chunk would grow the table.
+        if (ifd < 0 || Atomic.Load(ref s_broken, MemoryOrder.Acquire) != 0 ||
+            (GetSlot(ifd) == (nint)0 && (IoPlat.SocketAlive(fd) == 0 || !SlotsEnsure(ifd)))) {
             if (rtoNode != (nint)0) IoPlat.CFree(rtoNode);
             EnqueueDeadOffLock(sh, co, step, outN, outAcc);
             return;
@@ -975,7 +992,11 @@ public static partial class IoReactor {
                 rtoArmed = true;
             }
             nint s = GetSlot(ifd);
-            if (Atomic.Load(ref s_broken, MemoryOrder.Acquire) != 0 || IoPlat.SocketAlive(fd) == 0 || s == (nint)0) {
+            // EAGAIN already validated this socket. CloseNotify clears SL_INEP under
+            // this lock. Recheck new, canceled and unprobed descriptors normally.
+            bool knownOpen = recvWouldBlock && s != (nint)0 && NativeMemory.AsRef<byte>(s + (nint)SL_INEP) != 0;
+            if (Atomic.Load(ref s_broken, MemoryOrder.Acquire) != 0 || s == (nint)0 ||
+                (!knownOpen && IoPlat.SocketAlive(fd) == 0)) {
                 if (rtoArmed) RtoDropLocked(sh, co, ref freeRto);
                 ShardUnlock(sh);
                 FreeRtoList(freeRto);
@@ -1251,10 +1272,10 @@ public static partial class IoReactor {
     [Export("zan_io_wait_co")]
     public static void WaitCo(nint fd, int interest, nint frame, nint step) {
         IoInit();
-        Register(fd, interest, frame, step, (nint)0, 0, (nint)0, (nint)0, (nint)0);
+        Register(fd, interest, frame, step, (nint)0, 0, (nint)0, (nint)0, (nint)0, false);
     }
 
-    static bool TryFastRecv(nint fd, nint buf, int len, nint frame, nint step, nint outN) {
+    static bool TryFastRecv(nint fd, nint buf, int len, nint frame, nint step, nint outN, ref bool wouldBlock) {
         if ((long)fd < 0L || (long)fd > 0x7FFFFFFFL || buf == (nint)0 || len <= 0 || outN == (nint)0) return false;
         nint tls = IoPlat.GetTls(true);
         if (tls == (nint)0) return false;
@@ -1263,7 +1284,8 @@ public static partial class IoReactor {
         long rn = IoPlat.SockRecv((int)fd, buf, (ulong)len, IoConst.MSG_DONTWAIT);
         if (rn < 0L) {
             int e = IoPlat.GetErrno();
-            if (e == IoConst.EAGAIN || e == IoConst.EWOULDBLOCK || e == IoConst.EINTR) return false;
+            wouldBlock = e == IoConst.EAGAIN || e == IoConst.EWOULDBLOCK;
+            if (wouldBlock || e == IoConst.EINTR) return false;
         }
         NativeMemory.AsRef<int>((tls) + (nint)(IoConst.TLS_FAST_BUDGET)) = budget - 1;
         NativeMemory.AsRef<long>(outN) = rn < 0L ? 0L : rn;
@@ -1274,14 +1296,16 @@ public static partial class IoReactor {
     [Export("zan_io_recv_co")]
     public static void RecvCo(nint fd, nint buf, int len, nint frame, nint step, nint outN) {
         IoInit();
-        if (TryFastRecv(fd, buf, len, frame, step, outN)) return;
-        Register(fd, IoConst.ZAN_IO_READ, frame, step, buf, len, outN, (nint)0, (nint)0);
+        bool wouldBlock = false;
+        if (TryFastRecv(fd, buf, len, frame, step, outN, ref wouldBlock)) return;
+        Register(fd, IoConst.ZAN_IO_READ, frame, step, buf, len, outN, (nint)0, (nint)0, wouldBlock);
     }
 
     [Export("zan_io_recv_to_co")]
     public static void RecvToCo(nint fd, nint buf, int len, long timeoutMs, nint frame, nint step, nint outN) {
         IoInit();
-        if (TryFastRecv(fd, buf, len, frame, step, outN)) return;
+        bool wouldBlock = false;
+        if (TryFastRecv(fd, buf, len, frame, step, outN, ref wouldBlock)) return;
         nint rtoNode = IoPlat.CCalloc(1UL, RTO_SIZE);
         if (rtoNode != (nint)0) {
             NativeMemory.AsRef<int>((rtoNode) + (nint)(RTO_FD)) = (int)fd;
@@ -1293,13 +1317,13 @@ public static partial class IoReactor {
             long due = (now > 0L && add > 0x7FFFFFFFFFFFFFFFL - now) ? 0x7FFFFFFFFFFFFFFFL : (now + add);
             NativeMemory.AsRef<long>((rtoNode) + (nint)(RTO_DUE)) = due;
         }
-        Register(fd, IoConst.ZAN_IO_READ, frame, step, buf, len, outN, (nint)0, rtoNode);
+        Register(fd, IoConst.ZAN_IO_READ, frame, step, buf, len, outN, (nint)0, rtoNode, wouldBlock);
     }
 
     [Export("zan_io_accept_co")]
     public static void AcceptCo(nint fd, nint frame, nint step, nint outFd) {
         IoInit();
-        Register(fd, IoConst.ZAN_IO_READ, frame, step, (nint)0, 0, (nint)0, outFd, (nint)0);
+        Register(fd, IoConst.ZAN_IO_READ, frame, step, (nint)0, 0, (nint)0, outFd, (nint)0, false);
     }
 
     internal static int PollShardEx(int shard, long timeoutMs, bool park) {
@@ -1380,12 +1404,17 @@ public static partial class IoReactor {
                     return 0;
                 }
                 IoBuf16 uts = new IoBuf16();
+                nint waitTimeout = (nint)0;
                 ShardLock(sh);
                 if (wait > 0L) {
                     nint utsp = NativeMemory.AddressOf(ref uts);
                     NativeMemory.AsRef<long>(utsp) = wait / 1000L;
                     NativeMemory.AsRef<long>(utsp + (nint)8) = (wait % 1000L) * 1000000L;
-                    UringPushTimeout(uring, utsp);
+                    if ((NativeMemory.AsRef<uint>(uring + (nint)UR_FEATURES) & IoConst.IORING_FEAT_EXT_ARG) != 0U) {
+                        waitTimeout = utsp;
+                    } else {
+                        UringPushTimeout(uring, utsp);
+                    }
                 }
                 // Submit under the same lock as POLL_REMOVE. Otherwise another thread
                 // can submit our SQEs instead of its cancellation before closing the fd.
@@ -1394,9 +1423,8 @@ public static partial class IoReactor {
                 if (block) Atomic.FetchAddAt<int>(sh + (nint)SH_IN_POLL, 1, MemoryOrder.AcqRel);
                 ShardUnlock(sh);
                 if (block) {
-                    long er = IoPlat.PosixSyscall(IoConst.SYS_IO_URING_ENTER, pfd, 0U, 1U, IoConst.IORING_ENTER_GETEVENTS, (nint)0, 0UL);
+                    UringWait(pfd, waitTimeout);
                     Atomic.FetchAddAt<int>(sh + (nint)SH_IN_POLL, -1, MemoryOrder.AcqRel);
-                    _ = er;
                 }
                 ShardLock(sh);
                 n = UringDrainCqes(uring, evp, 256);

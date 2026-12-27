@@ -40,3 +40,20 @@ python3 -I -B tests/perf/runtime/accept_restart.py build/perf/runtime/accept_res
 ```
 
 脚本分别使用 1、4 个调度线程和默认、强制 epoll 两种配置。内核不支持或禁用 io_uring 时，默认配置也可能使用 epoll。需要验证实际后端时，用 `strace -f -e io_uring_setup,io_uring_enter,epoll_wait` 观察该测试程序的系统调用。
+
+### 反复接收、超时与重新注册
+
+在同一条回环连接上交替验证提前到达的数据和 30 毫秒空闲超时，共 8 轮。最后确认对端关闭返回 EOF。使用空闲的 Linux 主机，超时检测允许 2 毫秒计时误差和至多 500 毫秒的总等待时间。每次运行应输出 `ok` 并以 0 退出。
+
+```bash
+set -e
+mkdir -p build/perf/runtime
+build/zanc tests/perf/runtime/RecvDeadline.zan --auto-stdlib --pkg-dir packages -O2 -o build/perf/runtime/deadline
+for backend in 1 0; do
+  for workers in 1 4; do
+    ZAN_IO_URING=$backend ZAN_CO_WORKERS=$workers timeout 10s build/perf/runtime/deadline
+  done
+done
+```
+
+支持 `IORING_FEAT_EXT_ARG` 的 Linux 内核可在 `io_uring_enter` 上直接限时等待。用 `strace -f -e io_uring_enter` 检查有界阻塞调用是否带 `IORING_ENTER_EXT_ARG`。旧内核沿用独立超时请求。追踪会扰动调度，吞吐与延迟需另行测量。
