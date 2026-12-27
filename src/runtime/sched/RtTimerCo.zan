@@ -109,10 +109,18 @@ static public class RtTimerCo {
     const long JOIN_INLINE_WAKES = 16L;
     const uint ZAN_CO_FRAME_MAGIC = 0x5A434F46U;
     const uint ZAN_CO_FRAME_COLIVE = 0x40000000U;
+    const uint ZAN_CO_FRAME_JOINED = 0x20000000U;
+    const uint OBJ_TW_FREED = 0x02000000U;
+    const long CO_SCHED_DEAD = 8L;
+    const long CO_OFF_SELF_STEP = 64L;
+    const long CO_OFF_CANCEL = 92L;
+    const long CO_OFF_AWAITING = 96L;
 
     static CoLiveShard64 s_colive;
     static int s_joinLock = 0;
     static ulong s_joinmapActive = 0UL;
+    static nint s_zcofLiveCountHook = (nint)0;
+    static int s_cancelActive = 0;
 
     static nint s_joinmapSlots = (nint)0;
     static ulong s_joinmapCap = 0UL;
@@ -121,6 +129,62 @@ static public class RtTimerCo {
 
     static void JoinLock() { RtPlat.SpinLockWord(NativeMemory.AddressOf(ref s_joinLock)); }
     static void JoinUnlock() { RtPlat.SpinUnlockWord(NativeMemory.AddressOf(ref s_joinLock)); }
+
+    static bool HasSafePrefixPage(nint frame) {
+        return frame != (nint)0 &&
+               (((ulong)frame) & 7UL) == 0UL &&
+               (((ulong)frame) & 4095UL) >= 16UL;
+    }
+
+    static bool IsZcofFrame(nint frame) {
+        return HasSafePrefixPage(frame) &&
+               NativeMemory.Read<uint>(frame - (nint)16) == ZAN_CO_FRAME_MAGIC;
+    }
+
+    static bool IsImmortalCompletedSingleton(nint frame) {
+        if (!HasSafePrefixPage(frame)) return false;
+        if (NativeMemory.Read<uint>(frame - (nint)16) != 0U) return false;
+        uint tw = Atomic.LoadAt<uint>(frame - (nint)4, MemoryOrder.Relaxed);
+        return (tw & 0x66FFFFFFU) == 0x64000000U;
+    }
+
+    static bool IsLiveZcofFrame(nint frame) {
+        if (!IsZcofFrame(frame)) return false;
+        uint tw = Atomic.LoadAt<uint>(frame - (nint)4, MemoryOrder.Acquire);
+        if ((tw & OBJ_TW_FREED) != 0U) return false;
+        if (Atomic.LoadAt<uint>(frame - (nint)8, MemoryOrder.Acquire) == 0U) return false;
+        return (Atomic.LoadAt<long>(frame, MemoryOrder.Acquire) & CO_SCHED_DEAD) == 0L;
+    }
+
+    [Export("zan_timer_set_live_count_hook")]
+    public static void SetLiveCountHook(nint hookFn) {
+        Atomic.Store(ref s_zcofLiveCountHook, hookFn, MemoryOrder.Release);
+    }
+
+    [Export("zan_co_cancel_active")]
+    public static int CoCancelActive() {
+        return Atomic.Load(ref s_cancelActive, MemoryOrder.Acquire);
+    }
+
+    // Lock-free, UAF/ABA-safe cancellation propagation down frame -> OffAwaitingTask (+96).
+    // Raising s_cancelActive holds back cold TLS-pool-overflow CFree(pfx) in IoSched while
+    // this <= 64-hop walk runs, and re-verifying cur->OffAwaitingTask == next prevents ABA.
+    [Export("zan_co_cancel_chain")]
+    public static void CoCancelChain(nint root) {
+        if (root == (nint)0) return;
+        Atomic.FetchAdd(ref s_cancelActive, 1, MemoryOrder.SeqCst);
+        nint cur = root;
+        for (int depth = 0; depth < 64 && cur != (nint)0; depth++) {
+            if (CoLiveHas(cur) == 0) break;
+            Atomic.StoreAt<int>(cur + (nint)CO_OFF_CANCEL, 1, MemoryOrder.Release);
+            nint next = Atomic.LoadAt<nint>(cur + (nint)CO_OFF_AWAITING, MemoryOrder.Acquire);
+            if (next == (nint)0 || next == cur) break;
+            if (CoLiveHas(next) == 0) break;
+            if (Atomic.LoadAt<nint>(cur + (nint)CO_OFF_AWAITING, MemoryOrder.Acquire) != next) break;
+            cur = next;
+        }
+        Atomic.FetchAdd(ref s_cancelActive, -1, MemoryOrder.Release);
+    }
 
     static ulong LiveHash(nint p) {
         ulong x = (ulong)p;
@@ -161,9 +225,9 @@ static public class RtTimerCo {
     [Export("zan_co_live_add")]
     public static void CoLiveAdd(nint frame) {
         if (frame == (nint)0) return;
-        if (NativeMemory.Read<uint>(frame - (nint)16) == ZAN_CO_FRAME_MAGIC) {
-            Atomic.FetchOrAt<uint>(frame - (nint)12, ZAN_CO_FRAME_COLIVE, MemoryOrder.Relaxed);
-        }
+        // "ZCOF" frames use O(1) header liveness + worker-local counters, avoiding global
+        // s_colive shard spinlocks and keeping IoSched's TLS frame pool fast path unlocked.
+        if (IsZcofFrame(frame)) return;
         ulong h = LiveHash(frame);
         nint sh = ShardPtr((h >> 16) & COLIVE_MASK);
         RtPlat.SpinLockWord(sh);
@@ -235,12 +299,19 @@ static public class RtTimerCo {
             total += NativeMemory.Read<ulong>(sh + (nint)24);
             RtPlat.SpinUnlockWord(sh);
         }
+        nint hook = Atomic.Load(ref s_zcofLiveCountHook, MemoryOrder.Acquire);
+        if (hook != (nint)0) {
+            long zc = NativeMemory.InvokeWithCC<long>("c", hook);
+            if (zc > 0L) total += (ulong)zc;
+        }
         return total > 0x7FFFFFFFUL ? 0x7FFFFFFF : (int)total;
     }
 
     [Export("zan_co_live_has")]
     public static int CoLiveHas(nint frame) {
         if (frame == (nint)0) return 0;
+        if (IsZcofFrame(frame)) return IsLiveZcofFrame(frame) ? 1 : 0;
+        if (IsImmortalCompletedSingleton(frame)) return 0;
         ulong h = LiveHash(frame);
         nint sh = ShardPtr((h >> 16) & COLIVE_MASK);
         RtPlat.SpinLockWord(sh);
@@ -565,30 +636,50 @@ static public class RtTimerCo {
         JoinWakesDispatch(wp);
     }
 
+    // Invoked immediately after an atomicrmw xchg(..., SeqCst) on OffWaiterHead that already
+    // drained the store buffer after publishing OffStatus: skips redundant MFENCE on x86_64.
+    [Export("zan_join_complete_post_fence")]
+    public static void JoinCompletePostFence(nint frame) {
+        if (frame == (nint)0) return;
+        RtTimerTask.CompleteScope(frame);
+        if (Atomic.Load(ref s_joinmapActive, MemoryOrder.SeqCst) == 0UL) return;
+        JoinWakeList wakes = new JoinWakeList();
+        nint wp = NativeMemory.AddressOf(ref wakes);
+        RtPlat.CMemset(wp, 0, 24UL);
+        JoinLock();
+        JoinOnTaskEndLocked(frame, wp);
+        JoinUnlock();
+        JoinWakesDispatch(wp);
+    }
+
     [Export("zan_co_live_del")]
     public static void CoLiveDel(nint frame) {
         if (frame == (nint)0) return;
-        ulong h = LiveHash(frame);
-        nint sh = ShardPtr((h >> 16) & COLIVE_MASK);
-        RtPlat.SpinLockWord(sh);
-        ulong cap = NativeMemory.Read<ulong>(sh + (nint)16);
-        if (cap != 0UL) {
-            nint slots = NativeMemory.Read<nint>(sh + (nint)8);
-            ulong mask = cap - 1UL;
-            ulong i = h & mask;
-            while (true) {
-                nint cur = NativeMemory.At<nint>(slots, (long)i);
-                if (cur == (nint)0) break;
-                if (cur == frame) {
-                    NativeMemory.At<nint>(slots, (long)i) = (nint)1;
-                    NativeMemory.Write<ulong>(sh + (nint)24, NativeMemory.Read<ulong>(sh + (nint)24) - 1UL);
-                    NativeMemory.Write<ulong>(sh + (nint)32, NativeMemory.Read<ulong>(sh + (nint)32) + 1UL);
-                    break;
+        bool inTable = !IsZcofFrame(frame) ||
+            (NativeMemory.Read<uint>(frame - (nint)12) & ZAN_CO_FRAME_COLIVE) != 0U;
+        if (inTable) {
+            ulong h = LiveHash(frame);
+            nint sh = ShardPtr((h >> 16) & COLIVE_MASK);
+            RtPlat.SpinLockWord(sh);
+            ulong cap = NativeMemory.Read<ulong>(sh + (nint)16);
+            if (cap != 0UL) {
+                nint slots = NativeMemory.Read<nint>(sh + (nint)8);
+                ulong mask = cap - 1UL;
+                ulong i = h & mask;
+                while (true) {
+                    nint cur = NativeMemory.At<nint>(slots, (long)i);
+                    if (cur == (nint)0) break;
+                    if (cur == frame) {
+                        NativeMemory.At<nint>(slots, (long)i) = (nint)1;
+                        NativeMemory.Write<ulong>(sh + (nint)24, NativeMemory.Read<ulong>(sh + (nint)24) - 1UL);
+                        NativeMemory.Write<ulong>(sh + (nint)32, NativeMemory.Read<ulong>(sh + (nint)32) + 1UL);
+                        break;
+                    }
+                    i = (i + 1UL) & mask;
                 }
-                i = (i + 1UL) & mask;
             }
+            RtPlat.SpinUnlockWord(sh);
         }
-        RtPlat.SpinUnlockWord(sh);
 
         Atomic.Fence(MemoryOrder.SeqCst);
         if (Atomic.Load(ref s_joinmapActive, MemoryOrder.SeqCst) > 0UL) {
@@ -661,6 +752,9 @@ static public class RtTimerCo {
                 NativeMemory.Write<int>(j + (nint)JoinOff.J_NPAIRS, npairs + 1);
                 if (!stop) NativeMemory.Write<int>(j + (nint)JoinOff.J_REMAINING, NativeMemory.Read<int>(j + (nint)JoinOff.J_REMAINING) + 1);
                 JoinmapPut(pr);
+                if (IsZcofFrame(frame)) {
+                    Atomic.FetchOrAt<uint>(frame - (nint)12, ZAN_CO_FRAME_JOINED, MemoryOrder.AcqRel);
+                }
                 bound = 1;
             }
         }

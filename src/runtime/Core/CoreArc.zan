@@ -1235,32 +1235,49 @@ public static class CoreArc {
     static void ArcReleaseGuarded(nint obj) {
         uint tw0 = Atomic.LoadAt<uint>(obj + (nint)CoreAbi.ObjTwOff, MemoryOrder.Relaxed);
         int diag = Atomic.Load(ref s_diagFlags, MemoryOrder.Relaxed);
-        if ((tw0 & (CoreAbi.ObjTwHasWeak | CoreAbi.ObjTwPad16)) == 0U && diag == 0) {
-            nint dtorFn = LookupDtor(tw0 & CoreAbi.ObjTwSiteMask);
-            if (dtorFn == (nint)0) {
-                CoreMem.FreeRaw(obj - (nint)CoreAbi.ObjHdrSize);
-                return;
-            }
-            nint tlspFast = CoreEh.ArcReleaseTls();
-            if (tlspFast == (nint)0) {
-                NativeMemory.InvokeVoidWithCC<nint>("c", dtorFn, obj);
-                CoreMem.FreeRaw(obj - (nint)CoreAbi.ObjHdrSize);
-                return;
-            }
-            ref CoreEhTls tlsFast = ref NativeMemory.AsRef<CoreEhTls>(tlspFast);
-            if (tlsFast.ArcReleaseDepth >= ArcDeferDepthLimit) {
-                if (TryPushDeferred(ref tlsFast, obj)) {
+        if (diag == 0 && (tw0 & CoreAbi.ObjTwHasWeak) == 0U) {
+            if ((tw0 & CoreAbi.ObjTwPad16) == 0U) {
+                nint dtorFn = LookupDtor(tw0 & CoreAbi.ObjTwSiteMask);
+                if (dtorFn == (nint)0) {
+                    CoreMem.FreeRaw(obj - (nint)CoreAbi.ObjHdrSize);
                     return;
                 }
+                nint tlspFast = CoreEh.ArcReleaseTls();
+                if (tlspFast == (nint)0) {
+                    NativeMemory.InvokeVoidWithCC<nint>("c", dtorFn, obj);
+                    CoreMem.FreeRaw(obj - (nint)CoreAbi.ObjHdrSize);
+                    return;
+                }
+                ref CoreEhTls tlsFast = ref NativeMemory.AsRef<CoreEhTls>(tlspFast);
+                if (tlsFast.ArcReleaseDepth >= ArcDeferDepthLimit) {
+                    if (TryPushDeferred(ref tlsFast, obj)) {
+                        return;
+                    }
+                }
+                tlsFast.ArcReleaseDepth = tlsFast.ArcReleaseDepth + 1;
+                NativeMemory.InvokeVoidWithCC<nint>("c", dtorFn, obj);
+                CoreMem.FreeRaw(obj - (nint)CoreAbi.ObjHdrSize);
+                if (tlsFast.ArcReleaseDepth == 1) {
+                    DrainDeferred(ref tlsFast);
+                }
+                tlsFast.ArcReleaseDepth = tlsFast.ArcReleaseDepth - 1;
+                return;
             }
-            tlsFast.ArcReleaseDepth = tlsFast.ArcReleaseDepth + 1;
-            NativeMemory.InvokeVoidWithCC<nint>("c", dtorFn, obj);
-            CoreMem.FreeRaw(obj - (nint)CoreAbi.ObjHdrSize);
-            if (tlsFast.ArcReleaseDepth == 1) {
-                DrainDeferred(ref tlsFast);
+            // Fast-path clean "ZCOF" coroutine frames (no dtor, no owned ARC result or exception):
+            // recycle directly into IoSched TLS pool without EH TLS lookup or LOCK XCHG.
+            if ((tw0 & CoreAbi.ObjTwSiteMask) == 0U &&
+                NativeMemory.Read<uint>(obj - (nint)16) == CoFrameMagic &&
+                NativeMemory.Read<nint>(obj + (nint)CoFrameResCleanupOff) == (nint)0 &&
+                Atomic.LoadAt<int>(obj + (nint)CoFrameResOwnedOff, MemoryOrder.Acquire) == 0 &&
+                Atomic.LoadAt<int>(obj + (nint)CoFrameExcOwnedOff, MemoryOrder.Acquire) == 0) {
+                nint coFreeFast = Atomic.Load(ref s_coFrameFreeFn, MemoryOrder.Relaxed);
+                if (coFreeFast != (nint)0) {
+                    NativeMemory.InvokeVoidWithCC<nint>("c", coFreeFast, obj);
+                    return;
+                }
+                CoreMem.FreeRaw(obj - (nint)16);
+                return;
             }
-            tlsFast.ArcReleaseDepth = tlsFast.ArcReleaseDepth - 1;
-            return;
         }
         nint tlsp = CoreEh.ArcReleaseTls();
         if (tlsp == (nint)0) {
@@ -1308,7 +1325,8 @@ public static class CoreArc {
                 NativeMemory.Write<nint>(obj + (nint)CoFrameResCleanupOff, (nint)0);
                 NativeMemory.InvokeVoidWithCC<nint>("c", resCleanup, obj);
             }
-            if (Atomic.ExchangeAt<int>(obj + (nint)CoFrameResOwnedOff, 0, MemoryOrder.AcqRel) != 0) {
+            if (Atomic.LoadAt<int>(obj + (nint)CoFrameResOwnedOff, MemoryOrder.Acquire) != 0 &&
+                Atomic.ExchangeAt<int>(obj + (nint)CoFrameResOwnedOff, 0, MemoryOrder.AcqRel) != 0) {
                 nint res = NativeMemory.Read<nint>(obj + (nint)CoFrameResOff);
                 if (res != (nint)0) {
                     NativeMemory.Write<nint>(obj + (nint)CoFrameResOff, (nint)0);

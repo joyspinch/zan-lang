@@ -19,7 +19,10 @@ public static partial class IoSched {
             }
             int nw = ComputeWorkerCount();
             if (nw > s_wkCap || s_wk == (nint)0) {
-                if (s_wk != (nint)0) IoPlat.CFree(s_wk);
+                if (s_wk != (nint)0) {
+                    FoldWorkersLiveToExt();
+                    IoPlat.CFree(s_wk);
+                }
                 s_wk = IoPlat.CCalloc((ulong)nw, WK_SIZE);
                 if (s_wk == (nint)0) IoPlat.RtFatal((nint)"oom", (nint)"co_sched: worker table alloc failed");
                 s_wkCap = nw;
@@ -32,6 +35,8 @@ public static partial class IoSched {
                 NativeMemory.AsRef<uint>(w + (nint)WK_RNG) = 0x9E3779B9U ^ ((uint)i * 2654435761U);
             }
             IoPlat.TimerSetReadyHook(NativeMemory.FunctionPointer(CoReady));
+            IoPlat.TimerSetLiveCountHook(NativeMemory.FunctionPointer(CoLiveZcofCount));
+            Atomic.Store(ref s_liveHookInstalled, 1, MemoryOrder.Release);
             Atomic.Store(ref s_coInitState, 2, MemoryOrder.Release);
             return;
         }
@@ -52,6 +57,7 @@ public static partial class IoSched {
         int nw = ComputeWorkerCount();
         if (nw > s_wkCap) {
             if (s_wk != (nint)0) {
+                FoldWorkersLiveToExt();
                 IoPlat.CFree(s_wk);
             }
             s_wk = IoPlat.CCalloc((ulong)nw, WK_SIZE);
@@ -61,6 +67,8 @@ public static partial class IoSched {
         s_coWorkers = nw;
         IoPlat.TimerRuntimeReset();
         IoPlat.TimerSetReadyHook(NativeMemory.FunctionPointer(CoReady));
+        IoPlat.TimerSetLiveCountHook(NativeMemory.FunctionPointer(CoLiveZcofCount));
+        Atomic.Store(ref s_liveHookInstalled, 1, MemoryOrder.Release);
         Atomic.Store(ref s_coRunning, 0, MemoryOrder.Release);
         Atomic.Store(ref s_coParked, 0, MemoryOrder.Release);
         Atomic.Store(ref s_coSearching, 0, MemoryOrder.Release);
@@ -106,6 +114,7 @@ public static partial class IoSched {
             NativeMemory.AsRef<ulong>((w) + (nint)(WK_RAN)) = 0UL;
             NativeMemory.AsRef<int>((w) + (nint)(WK_CNT_ACT)) = 0;
             NativeMemory.AsRef<int>((w) + (nint)(WK_CNT_OUT)) = 0;
+            Atomic.StoreAt<int>(w + (nint)WK_RUNNING, 0, MemoryOrder.Release);
         }
         Atomic.Store(ref s_extAct, 0, MemoryOrder.Release);
         Atomic.Store(ref s_extOut, 0, MemoryOrder.Release);
@@ -137,7 +146,7 @@ public static partial class IoSched {
         int n = s_coWorkers;
         if (n <= 1) return false;
         int selfIdx = NativeMemory.AsRef<int>((w) + (nint)(WK_INDEX));
-        if (!AnyNonemptyOther(selfIdx) && Atomic.Load(ref s_injLen, MemoryOrder.SeqCst) <= 0)
+        if (!AnyNonemptyOther(selfIdx) && Atomic.Load(ref s_injLen, MemoryOrder.Acquire) <= 0)
             return false;
         if (!SearchBegin(w)) return false;
         for (int round = 0; round < ZAN_STEAL_ROUNDS; round++) {
@@ -160,7 +169,7 @@ public static partial class IoSched {
         if (globalTick && IoReactor.HasPending() != 0) {
             CoPollIo(w, 0L, false);
         }
-        if (globalTick && Atomic.Load(ref s_injLen, MemoryOrder.SeqCst) > 0) {
+        if (globalTick && Atomic.Load(ref s_injLen, MemoryOrder.Acquire) > 0) {
             IoBuf1024 batch = new IoBuf1024(); // 64 * 16 bytes
             nint bp = NativeMemory.AddressOf(ref batch);
             int n = InjPopBatch(bp, ZAN_INJ_BATCH);
@@ -188,7 +197,7 @@ public static partial class IoSched {
         }
         NativeMemory.AsRef<int>((w) + (nint)(WK_LIFO_BUD)) = ZAN_LIFO_BUDGET;
         if (LqPop(w, ref outFrame, ref outStep)) return true;
-        if (Atomic.Load(ref s_injLen, MemoryOrder.SeqCst) > 0) {
+        if (Atomic.Load(ref s_injLen, MemoryOrder.Acquire) > 0) {
             IoBuf1024 batch = new IoBuf1024();
             nint bp = NativeMemory.AddressOf(ref batch);
             int n = InjPopBatch(bp, ZAN_INJ_BATCH);
@@ -209,7 +218,7 @@ public static partial class IoSched {
     }
 
     static bool CoHasRunnable() {
-        if (Atomic.Load(ref s_injLen, MemoryOrder.SeqCst) > 0) return true;
+        if (Atomic.Load(ref s_injLen, MemoryOrder.Acquire) > 0) return true;
         if (s_wk == (nint)0) return false;
         for (int i = 0; i < s_coWorkers; i++) {
             nint w = WorkerAt(i);
@@ -230,13 +239,11 @@ public static partial class IoSched {
             long cached = Atomic.Load(ref s_timerNextMs, MemoryOrder.Acquire);
             return cached <= 0L ? 1L : cached;
         }
-        Atomic.FetchAdd(ref s_coRunning, 1, MemoryOrder.AcqRel);
         IoPlat.TimerDispatchDue();
         long next = IoPlat.TimerNextTimeout();
         Atomic.Store(ref s_timerNextMs, next, MemoryOrder.Release);
         Atomic.Store(ref s_timerPumpedUs, IoPlat.CoPreciseUs(), MemoryOrder.Release);
-        Atomic.FetchAdd(ref s_coRunning, -1, MemoryOrder.AcqRel);
-        Atomic.Store(ref s_timerOwner, 0, MemoryOrder.Release);
+        _ = Atomic.Exchange(ref s_timerOwner, 0, MemoryOrder.SeqCst);
         return next;
     }
 
@@ -281,7 +288,8 @@ public static partial class IoSched {
                 break;
             s = Atomic.LoadAt<long>(frame + (nint)FH_SCHED, MemoryOrder.Acquire);
         }
-        Atomic.FetchAdd(ref s_coRunning, 1, MemoryOrder.AcqRel);
+        int prevRun = NativeMemory.AsRef<int>(w + (nint)WK_RUNNING);
+        if (prevRun == 0) Atomic.StoreAt<int>(w + (nint)WK_RUNNING, 1, MemoryOrder.Release);
         ulong ran = NativeMemory.AsRef<ulong>((w) + (nint)(WK_RAN)) + 1UL;
         NativeMemory.AsRef<ulong>((w) + (nint)(WK_RAN)) = ran;
         if ((ran & 31UL) == 0UL && IoPlat.TimerPending() > 0) {
@@ -315,17 +323,17 @@ public static partial class IoSched {
                     CntAdd(w, 1, 1);
                     if (Atomic.Load(ref s_injLen, MemoryOrder.Relaxed) > 0) {
                         InjPush(frame, nextStep);
-                        CoNotify();
+                        CoNotifyFrom(w);
                     } else {
                         LqPush(w, frame, nextStep);
                         uint tail = (uint)Atomic.LoadAt<ulong>(w + (nint)WK_TAIL, MemoryOrder.Relaxed);
                         uint steal = (uint)(Atomic.LoadAt<ulong>(w + (nint)WK_HEAD, MemoryOrder.Relaxed) >> 32);
                         if ((uint)(tail - steal) > 1U || Atomic.LoadAt<int>(w + (nint)WK_LIFO_FULL, MemoryOrder.Relaxed) != 0) {
-                            CoNotify();
+                            CoNotifyFrom(w);
                         }
                     }
                 } else {
-                    CoSubmit(frame, nextStep);
+                    CoSubmitWithWorker(w, frame, nextStep);
                 }
                 break;
             }
@@ -333,9 +341,11 @@ public static partial class IoSched {
                                                    MemoryOrder.AcqRel, MemoryOrder.Acquire))
                 break;
         }
-        Atomic.FetchAdd(ref s_coRunning, -1, MemoryOrder.AcqRel);
-        ExtWake(frame);
         CntAdd(w, 1, -1);
+        if (prevRun == 0) Atomic.StoreAt<int>(w + (nint)WK_RUNNING, 0, MemoryOrder.Release);
+        if (Atomic.Load(ref s_extWaiters, MemoryOrder.Acquire) > 0) {
+            ExtWake(frame);
+        }
     }
 
     // ---- Worker IO Poll ----
@@ -404,7 +414,7 @@ public static partial class IoSched {
             if (IoReactor.HasPendingShards()) IoReactor.RtoTimeoutScan();
         }
 #else
-        int shard = ThreadShardIndex();
+        int shard = WorkerShardOf(w);
         int polled = 0;
         if (parked && IoReactor.s_shardArr != (nint)0 &&
             NativeMemory.AsRef<int>((IoReactor.ShardAt(shard)) + (nint)(IoReactor.SH_POLLFD)) >= 0) {
@@ -417,7 +427,7 @@ public static partial class IoSched {
         if (polled < 0) {
             IoDns.TimeoutScan();
             if (IoReactor.s_shardArr != (nint)0) {
-                IoReactor.RtoTimeoutScan(IoReactor.ShardAt(ThreadShardIndex()));
+                IoReactor.RtoTimeoutScan(IoReactor.ShardAt(shard));
             }
             IoDns.Drain();
         } else if (!parked && Atomic.Load(ref IoDns.s_inflight, MemoryOrder.Acquire) > 0) {
@@ -427,12 +437,12 @@ public static partial class IoSched {
     }
 
     static bool AllIdle() {
-        if (CntOutstanding() != 0 || Atomic.Load(ref s_coRunning, MemoryOrder.SeqCst) != 0 ||
+        if (CntOutstanding() != 0 || AnyWorkerRunning() ||
             IoReactor.HasPending() != 0 || IoPlat.TimerPending() != 0)
             return false;
         IoPlat.MutexLock(NativeMemory.AddressOf(ref s_coLock));
         bool idle = !(IoPlat.TimerPending() != 0 || CntOutstanding() != 0 ||
-                      Atomic.Load(ref s_coRunning, MemoryOrder.SeqCst) != 0 ||
+                      AnyWorkerRunning() ||
                       IoReactor.HasPending() != 0 || CoHasRunnable());
         IoPlat.MutexUnlock(NativeMemory.AddressOf(ref s_coLock));
         return idle;
@@ -549,10 +559,11 @@ public static partial class IoSched {
             if (idleSeen == -1 && s_coWorkers > 1) {
                 bool gotWork = false;
                 bool hasIo = IoReactor.HasPending() != 0;
-                if (Atomic.Load(ref s_coRunning, MemoryOrder.Relaxed) > 0) {
+                bool anyRun = AnyWorkerRunning();
+                if (anyRun) {
                     _ = SearchBegin(w);
                 }
-                int spinCap = hasIo ? 32 : (Atomic.Load(ref s_coRunning, MemoryOrder.Relaxed) > 0 ? 512 : 64);
+                int spinCap = hasIo ? 32 : (anyRun ? 512 : 64);
                 for (int sp = 0; sp < spinCap; sp++) {
                     if (Atomic.Load(ref s_coStop, MemoryOrder.Relaxed) != 0) break;
                     if ((Atomic.Load(ref s_injLen, MemoryOrder.Relaxed) > 0 || AnyNonemptyOther(workerIdx)) &&
@@ -560,7 +571,7 @@ public static partial class IoSched {
                         gotWork = true;
                         break;
                     }
-                    if (sp >= 64 && Atomic.Load(ref s_coRunning, MemoryOrder.Relaxed) <= 0) break;
+                    if (sp >= 64 && !AnyWorkerRunning()) break;
                     Atomic.Pause();
                 }
                 if (gotWork) {

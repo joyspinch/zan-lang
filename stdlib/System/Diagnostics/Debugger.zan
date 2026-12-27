@@ -23,6 +23,15 @@ public class Debugger {
     static extern int MacSysctl(nint mib, int namelen, nint oldp, nint oldlenp, nint newp, nint newlen);
     [DllImport("crt", EntryPoint = "getpid")]
     static extern int MacGetPid();
+    #elif LINUX || ANDROID || OHOS
+    [DllImport("crt", EntryPoint = "prctl")]
+    static extern int LinuxPrctl(int option, long arg2, long arg3, long arg4, long arg5);
+    [DllImport("crt", EntryPoint = "open")]
+    static extern int LinuxOpen(nint path, int flags);
+    [DllImport("crt", EntryPoint = "read")]
+    static extern long LinuxRead(int fd, nint buf, ulong count);
+    [DllImport("crt", EntryPoint = "close")]
+    static extern int LinuxClose(int fd);
     #endif
     #endif
 
@@ -67,12 +76,51 @@ public class Debugger {
             Marshal.FreeHGlobal(info);
             Marshal.FreeHGlobal(sizeBuf);
         }
+        #elif LINUX || ANDROID || OHOS
+        nint buf = Marshal.AllocHGlobal(512);
+        if (buf == 0) { return false; }
+        try {
+            int fd = Debugger.LinuxOpen((nint)"/proc/self/status", 0);
+            if (fd < 0) { return false; }
+            long n = Debugger.LinuxRead(fd, buf, 511UL);
+            Debugger.LinuxClose(fd);
+            if (n <= 10L) { return false; }
+            NativeMemory.At<byte>(buf, n) = (byte)0;
+            // Scan for "TracerPid:" at line start and check if first digit is non-zero ('1'..'9').
+            for (long i = 0L; i + 10L < n; i = i + 1L) {
+                if (i == 0L || NativeMemory.At<byte>(buf, i - 1L) == (byte)10) {
+                    if (NativeMemory.At<byte>(buf, i) == (byte)84 &&      // 'T'
+                        NativeMemory.At<byte>(buf, i + 1L) == (byte)114 && // 'r'
+                        NativeMemory.At<byte>(buf, i + 2L) == (byte)97 &&  // 'a'
+                        NativeMemory.At<byte>(buf, i + 3L) == (byte)99 &&  // 'c'
+                        NativeMemory.At<byte>(buf, i + 4L) == (byte)101 && // 'e'
+                        NativeMemory.At<byte>(buf, i + 5L) == (byte)114 && // 'r'
+                        NativeMemory.At<byte>(buf, i + 6L) == (byte)80 &&  // 'P'
+                        NativeMemory.At<byte>(buf, i + 7L) == (byte)105 && // 'i'
+                        NativeMemory.At<byte>(buf, i + 8L) == (byte)100 && // 'd'
+                        NativeMemory.At<byte>(buf, i + 9L) == (byte)58) {  // ':'
+                        long j = i + 10L;
+                        while (j < n) {
+                            byte c = NativeMemory.At<byte>(buf, j);
+                            if (c == (byte)32 || c == (byte)9) { j = j + 1L; continue; }
+                            return c > (byte)48 && c <= (byte)57;
+                        }
+                        return false;
+                    }
+                }
+            }
+            return false;
+        } finally {
+            Marshal.FreeHGlobal(buf);
+        }
         #else
         return false;
         #endif
     }
 
-    // 请求操作系统禁止调试器附加（macOS PT_DENY_ATTACH，Linux PTRACE_TRACEME，Windows 立即检查）。
+    // 请求操作系统禁止调试器附加（macOS PT_DENY_ATTACH，Linux PR_SET_DUMPABLE=0，Windows 立即检查）。
+    // Linux 下不可在子线程调用 PTRACE_TRACEME，否则会将父进程变为该子线程的 ptrace 追踪者，
+    // 导致多线程进程 exit_group 时该线程卡在僵尸态（父进程普通 waitpid 不含 __WALL）。
     // 返回 false 表示检测到已有调试器附加或防护请求被拒绝。
     public static bool DenyAttach() {
         #if WINDOWS
@@ -80,8 +128,11 @@ public class Debugger {
         #elif MACOS
         Debugger.PosixPtrace(31, 0, 0, 0); // PT_DENY_ATTACH
         return true;
+        #elif LINUX || ANDROID || OHOS
+        if (Debugger.IsAttached()) { return false; }
+        return Debugger.LinuxPrctl(4, 0L, 0L, 0L, 0L) == 0; // PR_SET_DUMPABLE = 4
         #else
-        return Debugger.PosixPtrace(0, 0, 0, 0) >= 0; // PTRACE_TRACEME
+        return !Debugger.IsAttached();
         #endif
     }
 

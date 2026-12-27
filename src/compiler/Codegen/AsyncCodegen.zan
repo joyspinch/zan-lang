@@ -37,6 +37,7 @@ public class AsyncCodegen {
     // Combined with the "ZCOF" magic at frame[-16..-13], CoreArc.ArcRelease recycles
     // the frame into IoSched's TLS slab pool via __zan_co_frame_free_fast when rc hits 0.
     private const ulong ZcofArcHdrInit = 0x6000000000000001UL;
+    private const ulong ZcofArcHdrInitRc2 = 0x6000000000000002UL;
     // Immortal completed void Task singleton ARC header:
     // rc = RcImmortal (0xFFFFFFFF), tw = ObjTwMark (0x40000000) | ObjTwPad16 (0x20000000) | ObjTwImmortal (0x04000000).
     private const ulong ZcofArcHdrImmortal = 0x64000000FFFFFFFFUL;
@@ -355,8 +356,12 @@ public class AsyncCodegen {
     }
 
     // Allocates a "ZCOF" frame from the runtime TLS slab pool (__zan_co_frame_alloc_fast),
-    // stamps the ARC header at [-8..-1], registers in zan_co_live, and stores self_step at [+64].
+    // stamps the ARC header at [-8..-1] (rc=1 or rc=2), and stores self_step at [+64].
     public nint EmitFrameAlloc(LlvmBuilder builder, nint resumeFnVal, int frameSize) {
+        return this.EmitFrameAllocWithRc(builder, resumeFnVal, frameSize, 1U);
+    }
+
+    public nint EmitFrameAllocWithRc(LlvmBuilder builder, nint resumeFnVal, int frameSize, uint initRc) {
         this.EnsureHelpers(builder);
         builder.BuildCall2(this.ensureInitTy, this.ensureInitFn, "");
 
@@ -365,17 +370,15 @@ public class AsyncCodegen {
         nint allocFn = this.rt.GetCoFrameAllocFast(out allocTy);
         nint frame = builder.BuildCall2(allocTy, allocFn, this.ctx.ConstInt(this.ctx.Int64Type(), allocSize, false), "zcof.frame");
 
-        // Stamp ARC header (rc=1, tw=ObjTwMark|ObjTwPad16) at frame[-8..-1].
+        // Stamp ARC header (rc=initRc, tw=ObjTwMark|ObjTwPad16) at frame[-8..-1].
+        ulong hdrWord = initRc == 2U ? ZcofArcHdrInitRc2 : ZcofArcHdrInit;
         nint hdrPtr = this.GepSignedByte(builder, frame, -8L, "zcof.hdr.p");
-        nint hdrSt = builder.BuildStore(this.ctx.ConstInt(this.ctx.Int64Type(), ZcofArcHdrInit, false), hdrPtr);
+        nint hdrSt = builder.BuildStore(this.ctx.ConstInt(this.ctx.Int64Type(), hdrWord, false), hdrPtr);
         builder.SetAlignment(hdrSt, 8U);
 
         if (resumeFnVal != 0) {
             nint fnPtr = this.GepByte(builder, frame, OffSelfStep, "zcof.step.p");
             builder.BuildStore(resumeFnVal, fnPtr);
-            nint liveAddTy = 0;
-            nint liveAddFn = this.rt.GetCoLiveAdd(out liveAddTy);
-            builder.BuildCall2(liveAddTy, liveAddFn, frame, "");
         }
         return frame;
     }
@@ -413,8 +416,13 @@ public class AsyncCodegen {
     }
 
     public void EmitSuspend(LlvmBuilder builder, nint parentFrame, nint childTask) {
+        this.EmitSuspend(builder, parentFrame, childTask, false);
+    }
+
+    public void EmitSuspend(LlvmBuilder builder, nint parentFrame, nint childTask, bool takeChildRef) {
         this.EnsureHelpers(builder);
-        builder.BuildCall2(this.suspendTy, this.suspendFn, parentFrame, childTask, "");
+        nint takeVal = this.ctx.ConstInt(this.ctx.Int32Type(), takeChildRef ? 1UL : 0UL, false);
+        builder.BuildCall2(this.suspendTy, this.suspendFn, parentFrame, childTask, takeVal, "");
     }
 
     public void EmitComplete(LlvmBuilder builder, nint frame, int status, nint excPtr) {
@@ -475,12 +483,7 @@ public class AsyncCodegen {
     }
 
     private nint AllocRetainedReactorTask(LlvmBuilder builder) {
-        this.EnsureHelpers(builder);
-        nint task = this.EmitFrameAlloc(builder, this.completeOkFn, (int)MinFrameSize);
-        nint retTy = 0;
-        nint retFn = this.rt.GetArcRetain(out retTy);
-        builder.BuildCall2(retTy, retFn, task, "");
-        return task;
+        return this.EmitFrameAllocWithRc(builder, this.completeOkFn, (int)MinFrameSize, 2U);
     }
 
     public nint EmitSocketWait(LlvmBuilder builder, nint fdI64, nint interestI32) {
@@ -554,10 +557,7 @@ public class AsyncCodegen {
 
     public nint EmitBlockingStart(LlvmBuilder builder, nint fnPtr, int argc, nint a0, nint a1, nint a2, nint a3) {
         this.EnsureHelpers(builder);
-        nint task = this.EmitFrameAlloc(builder, this.completeOkFn, (int)BlockingFrameSize);
-        nint retTy = 0;
-        nint retFn = this.rt.GetArcRetain(out retTy);
-        builder.BuildCall2(retTy, retFn, task, "");
+        nint task = this.EmitFrameAllocWithRc(builder, this.completeOkFn, (int)BlockingFrameSize, 2U);
         nint outPtr = this.GepByte(builder, task, OffResult, "blk.out");
         nint stPtr = this.GepByte(builder, task, OffBlockingStatus, "blk.st");
         builder.BuildStore(this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false), stPtr);
@@ -755,7 +755,7 @@ public class AsyncCodegen {
         this.taskSpawnFn = this.AddInternalFunc1("zan_task_spawn", i64Ty, ptrTy, out this.taskSpawnTy);
         this.completeOkFn = this.AddInternalFunc1("zan_task_complete_ok", voidTy, ptrTy, out this.completeOkTy);
         this.completeFn = this.AddInternalFunc3("zan_task_complete", voidTy, ptrTy, i32Ty, ptrTy, out this.completeTy);
-        this.suspendFn = this.AddInternalFunc2("zan_task_suspend", voidTy, ptrTy, ptrTy, out this.suspendTy);
+        this.suspendFn = this.AddInternalFunc3("zan_task_suspend", voidTy, ptrTy, ptrTy, i32Ty, out this.suspendTy);
         this.waitFn = this.AddInternalFunc1("zan_task_wait", voidTy, ptrTy, out this.waitTy);
         this.waitDrainFn = this.AddInternalFunc1("zan_task_wait_drain", voidTy, ptrTy, out this.waitDrainTy);
         this.delayFn = this.AddInternalFunc1("zan_task_delay", ptrTy, i64Ty, out this.delayTy);
@@ -920,22 +920,25 @@ public class AsyncCodegen {
         builder.SetAlignment(doneSt, 4U);
         builder.SetOrdering(doneSt, LlvmAtomicOrdering.Release);
 
+        // Execute SeqCst atomicrmw xchg on OffWaiterHead FIRST so it drains the store buffer
+        // for OffStatus before checking joinmap / external waiters (eliminates extra MFENCE).
+        nint awaiterPtr = this.GepByte(builder, task, OffWaiterHead, "aw.p");
+        nint oldHeadI64 = builder.BuildAtomicRmw(
+            LlvmAtomicRmwBinOp.Xchg,
+            awaiterPtr,
+            this.ctx.ConstInt(i64Ty, 1UL, false),
+            LlvmAtomicOrdering.SequentiallyConsistent,
+            false
+        );
+
         nint joinCompTy = 0;
-        nint joinCompFn = this.rt.GetJoinComplete(out joinCompTy);
+        nint joinCompFn = this.rt.GetJoinCompletePostFence(out joinCompTy);
         builder.BuildCall2(joinCompTy, joinCompFn, task, "");
 
         nint extWakeTy = 0;
         nint extWakeFn = this.rt.GetCoExtWake(out extWakeTy);
         builder.BuildCall2(extWakeTy, extWakeFn, task, "");
 
-        nint awaiterPtr = this.GepByte(builder, task, OffWaiterHead, "aw.p");
-        nint oldHeadI64 = builder.BuildAtomicRmw(
-            LlvmAtomicRmwBinOp.Xchg,
-            awaiterPtr,
-            this.ctx.ConstInt(i64Ty, 1UL, false),
-            LlvmAtomicOrdering.AcquireRelease,
-            false
-        );
         nint curAlloca = builder.BuildAlloca(i64Ty, "w.cur");
         builder.BuildStore(oldHeadI64, curAlloca);
         builder.BuildBr(loopBb);
@@ -970,10 +973,13 @@ public class AsyncCodegen {
     //      - Else: parent->awaiter_step = (ptr)old; cmpxchg(child->awaiter, old, parent).
     private void EmitSuspendBody(LlvmBuilder builder) {
         nint ptrTy = this.ctx.PtrType();
+        nint i32Ty = this.ctx.Int32Type();
         nint i64Ty = this.ctx.Int64Type();
         nint one64 = this.ctx.ConstInt(i64Ty, 1UL, false);
 
         nint entryBb = this.mod.AppendBasicBlock(this.suspendFn, "entry");
+        nint retainChildBb = this.mod.AppendBasicBlock(this.suspendFn, "ret.child");
+        nint storeAwBb = this.mod.AppendBasicBlock(this.suspendFn, "store.aw");
         nint casLoopBb = this.mod.AppendBasicBlock(this.suspendFn, "cas.loop");
         nint tryPushBb = this.mod.AppendBasicBlock(this.suspendFn, "cas.push");
         nint readyBb = this.mod.AppendBasicBlock(this.suspendFn, "already.done");
@@ -982,10 +988,18 @@ public class AsyncCodegen {
         builder.PositionAtEnd(entryBb);
         nint parent = this.mod.GetParam(this.suspendFn, 0U);
         nint child = this.mod.GetParam(this.suspendFn, 1U);
+        nint takeRef = this.mod.GetParam(this.suspendFn, 2U);
 
         nint retTy = 0;
         nint retFn = this.rt.GetArcRetain(out retTy);
+        nint isTake = builder.BuildICmp(LlvmIntPredicate.Ne, takeRef, this.ctx.ConstInt(i32Ty, 0UL, false), "take.ref");
+        builder.BuildCondBr(isTake, storeAwBb, retainChildBb);
+
+        builder.PositionAtEnd(retainChildBb);
         builder.BuildCall2(retTy, retFn, child, "");
+        builder.BuildBr(storeAwBb);
+
+        builder.PositionAtEnd(storeAwBb);
         nint awaitField = this.GepByte(builder, parent, OffAwaitingTask, "p.await.p");
         nint awSt = builder.BuildStore(child, awaitField);
         builder.SetAlignment(awSt, 8U);
@@ -1140,10 +1154,7 @@ public class AsyncCodegen {
         builder.BuildRet(this.EmitCompletedVoidTaskPtr());
 
         builder.PositionAtEnd(armBb);
-        nint task = this.EmitFrameAlloc(builder, this.completeOkFn, (int)MinFrameSize);
-        nint retTy = 0;
-        nint retFn = this.rt.GetArcRetain(out retTy);
-        builder.BuildCall2(retTy, retFn, task, "");
+        nint task = this.EmitFrameAllocWithRc(builder, this.completeOkFn, (int)MinFrameSize, 2U);
 
         nint coDelayTy = 0;
         nint coDelayFn = this.rt.GetCoDelay(out coDelayTy);
@@ -1155,11 +1166,7 @@ public class AsyncCodegen {
         nint bb = this.mod.AppendBasicBlock(this.yieldFn, "entry");
         builder.PositionAtEnd(bb);
 
-        nint task = this.EmitFrameAlloc(builder, this.completeOkFn, (int)MinFrameSize);
-
-        nint retTy = 0;
-        nint retFn = this.rt.GetArcRetain(out retTy);
-        builder.BuildCall2(retTy, retFn, task, "");
+        nint task = this.EmitFrameAllocWithRc(builder, this.completeOkFn, (int)MinFrameSize, 2U);
 
         nint readyTy = 0;
         nint readyFn = this.rt.GetCoReady(out readyTy);
@@ -1186,12 +1193,7 @@ public class AsyncCodegen {
         nint tVal = this.mod.GetParam(this.gateParkFn, 1U);
         nint isTick = this.mod.GetParam(this.gateParkFn, 2U);
 
-        nint task = this.EmitFrameAlloc(builder, this.completeOkFn, (int)MinFrameSize);
-
-        // Retain task for the gate's scheduled wake callback (@zan_co_sched_trampoline).
-        nint retTy = 0;
-        nint retFn = this.rt.GetArcRetain(out retTy);
-        builder.BuildCall2(retTy, retFn, task, "");
+        nint task = this.EmitFrameAllocWithRc(builder, this.completeOkFn, (int)MinFrameSize, 2U);
 
         nint hasTick = builder.BuildICmp(LlvmIntPredicate.Ne, isTick, this.ctx.ConstInt(i32Ty, 0UL, false), "has.tick");
         builder.BuildCondBr(hasTick, tickBb, plainBb);
@@ -1216,60 +1218,13 @@ public class AsyncCodegen {
         }
     }
 
-    // Walks live frame -> OffAwaitingTask (+96) setting OffCancelFlag = 1 (Release) on each live frame.
+    // Delegates UAF/ABA-safe await-chain cancellation propagation to RtTimerCo.CoCancelChain.
     private void EmitCancelChainBody(LlvmBuilder builder) {
-        nint ptrTy = this.ctx.PtrType();
-        nint i32Ty = this.ctx.Int32Type();
-        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
-        nint zero32 = this.ctx.ConstInt(i32Ty, 0UL, false);
-        nint one32 = this.ctx.ConstInt(i32Ty, 1UL, false);
-        nint maxDepth = this.ctx.ConstInt(i32Ty, 64UL, false);
-
         nint entryBb = this.mod.AppendBasicBlock(this.cancelChainFn, "entry");
-        nint loopBb = this.mod.AppendBasicBlock(this.cancelChainFn, "cc.loop");
-        nint liveBb = this.mod.AppendBasicBlock(this.cancelChainFn, "cc.live");
-        nint markBb = this.mod.AppendBasicBlock(this.cancelChainFn, "cc.mark");
-        nint doneBb = this.mod.AppendBasicBlock(this.cancelChainFn, "cc.done");
-
         builder.PositionAtEnd(entryBb);
-        nint curAlloca = builder.BuildAlloca(ptrTy, "cc.cur");
-        nint depthAlloca = builder.BuildAlloca(i32Ty, "cc.depth");
-        builder.BuildStore(this.mod.GetParam(this.cancelChainFn, 0U), curAlloca);
-        builder.BuildStore(zero32, depthAlloca);
-        builder.BuildBr(loopBb);
-
-        builder.PositionAtEnd(loopBb);
-        nint cur = builder.BuildLoad2(ptrTy, curAlloca, "cur");
-        nint depth = builder.BuildLoad2(i32Ty, depthAlloca, "depth");
-        nint nonNull = builder.BuildICmp(LlvmIntPredicate.Ne, cur, nullPtr, "nn");
-        nint underMax = builder.BuildICmp(LlvmIntPredicate.Slt, depth, maxDepth, "um");
-        nint ok = builder.BuildAnd(nonNull, underMax, "ok");
-        builder.BuildCondBr(ok, liveBb, doneBb);
-
-        builder.PositionAtEnd(liveBb);
-        nint liveTy = 0;
-        nint liveFn = this.rt.GetCoLiveHas(out liveTy);
-        nint isLiveI32 = builder.BuildCall2(liveTy, liveFn, cur, "islive.i");
-        nint isLive = builder.BuildICmp(LlvmIntPredicate.Ne, isLiveI32, zero32, "islive");
-        builder.BuildCondBr(isLive, markBb, doneBb);
-
-        builder.PositionAtEnd(markBb);
-        nint cPtr = this.GepByte(builder, cur, OffCancelFlag, "can.p");
-        nint cSt = builder.BuildStore(one32, cPtr);
-        builder.SetAlignment(cSt, 4U);
-        builder.SetOrdering(cSt, LlvmAtomicOrdering.Release);
-
-        nint awPtr = this.GepByte(builder, cur, OffAwaitingTask, "aw.p");
-        nint next = builder.BuildLoad2(ptrTy, awPtr, "aw.next");
-        builder.SetAlignment(next, 8U);
-        builder.SetOrdering(next, LlvmAtomicOrdering.Acquire);
-        nint notSelf = builder.BuildICmp(LlvmIntPredicate.Ne, next, cur, "nself");
-        nint nextDepth = builder.BuildAdd(depth, one32, "nd");
-        builder.BuildStore(next, curAlloca);
-        builder.BuildStore(nextDepth, depthAlloca);
-        builder.BuildCondBr(notSelf, loopBb, doneBb);
-
-        builder.PositionAtEnd(doneBb);
+        nint ccTy = 0;
+        nint ccFn = this.rt.GetCoCancelChain(out ccTy);
+        builder.BuildCall2(ccTy, ccFn, this.mod.GetParam(this.cancelChainFn, 0U), "");
         builder.BuildRetVoid();
     }
 
@@ -1451,16 +1406,11 @@ public class AsyncCodegen {
         builder.PositionAtEnd(jEntryBb);
         nint entryArg = this.mod.GetParam(this.joinWaitFn, 0U);
         nint ownedArg = this.mod.GetParam(this.joinWaitFn, 1U);
-        nint jTask = this.EmitFrameAlloc(builder, this.joinWakeFn, (int)JoinFrameSize);
+        nint jTask = this.EmitFrameAllocWithRc(builder, this.joinWakeFn, (int)JoinFrameSize, 2U);
         nint jEntPtr = this.GepByte(builder, jTask, OffJoinEntry, "jt.ent.p");
         builder.BuildStore(entryArg, jEntPtr);
         nint jOwnPtr = this.GepByte(builder, jTask, OffJoinOwned, "jt.own.p");
         builder.BuildStore(ownedArg, jOwnPtr);
-
-        // Retain jTask for the scheduled trampoline wake callback.
-        nint retTy = 0;
-        nint retFn = this.rt.GetArcRetain(out retTy);
-        builder.BuildCall2(retTy, retFn, jTask, "");
 
         nint jw2Ty = 0;
         nint jw2Fn = this.rt.GetJoinWait2(out jw2Ty);

@@ -91,6 +91,12 @@ public static class IoPlat {
 
     [DllImport("crt", EntryPoint = "zan_timer_set_ready_hook")]
     internal static extern void TimerSetReadyHook(nint hookFn);
+
+    [DllImport("crt", EntryPoint = "zan_timer_set_live_count_hook")]
+    internal static extern void TimerSetLiveCountHook(nint hookFn);
+
+    [DllImport("crt", EntryPoint = "zan_co_cancel_active")]
+    internal static extern int CoCancelActive();
 #else
     [DllImport("crt", EntryPoint = "zan_co_ready")]
     internal static extern void ExtCoReady(nint frame, nint step);
@@ -100,6 +106,15 @@ public static class IoPlat {
 #if ZAN_CO_DRIVER
         IoSched.CoReady(frame, step);
 #else
+        ExtCoReady(frame, step);
+#endif
+    }
+
+    internal static void WakeCoWithTls(nint frame, nint step, nint tls) {
+#if ZAN_CO_DRIVER
+        IoSched.CoReadyWithTls(frame, step, tls);
+#else
+        _ = tls;
         ExtCoReady(frame, step);
 #endif
     }
@@ -420,6 +435,9 @@ public static class IoPlat {
 
     [DllImport("crt", EntryPoint = "select")]
     internal static extern int SockSelect(int nfds, nint rfds, nint wfds, nint efds, nint tv);
+
+    [DllImport("crt", EntryPoint = "poll")]
+    internal static extern int SockPoll(nint fds, ulong nfds, int timeout);
 
     [DllImport("crt", EntryPoint = "getsockopt")]
     internal static extern int SockGetOpt(int s, int level, int optname, nint optval, nint optlen);
@@ -865,36 +883,45 @@ public static class IoPlat {
 #endif
     }
 
-    // fd_set helpers:
-    // Win64 fd_set (520B): uint fd_count@0, ulong fd_array[64]@8
-    // Linux fd_set (128B): ulong fds_bits[16]@0
-    static void FdSetSingle(nint fdset, nint fd) {
 #if WINDOWS
+    // Win64 fd_set (16B for count=1): uint fd_count@0, ulong fd_array[1]@8
+    static void FdSetSingle(nint fdset, nint fd) {
         NativeMemory.AsRef<uint>(fdset) = 1U;
         NativeMemory.AsRef<ulong>((fdset) + (nint)(8L)) = (ulong)fd;
-#else
-        CMemset(fdset, 0, 128UL);
-        int s = (int)fd;
-        if (s >= 0 && s < IoConst.FD_SETSIZE) {
-            long wordIdx = (long)(s >> 6);
-            int bit = s & 63;
-            NativeMemory.AsRef<ulong>((fdset) + (nint)(wordIdx * 8L)) = (1UL << bit);
-        }
-#endif
     }
 
     static bool FdIsSetSingle(nint fdset, nint fd) {
-#if WINDOWS
         uint cnt = NativeMemory.AsRef<uint>(fdset);
         return cnt > 0U && NativeMemory.AsRef<ulong>((fdset) + (nint)(8L)) == (ulong)fd;
-#else
-        int s = (int)fd;
-        if (s < 0 || s >= IoConst.FD_SETSIZE) return false;
-        long wordIdx = (long)(s >> 6);
-        int bit = s & 63;
-        return (NativeMemory.AsRef<ulong>((fdset) + (nint)(wordIdx * 8L)) & (1UL << bit)) != 0UL;
-#endif
     }
+#else
+    // POSIX single-fd poll() helper (struct pollfd = 8B: int fd@0, short events@4, short revents@6).
+    // Works for arbitrary file descriptors (fd >= 1024), removing legacy select() FD_SETSIZE=1024 limits.
+    static int PollSinglePosix(int fd, short events, int timeoutMs, out short revents) {
+        revents = (short)0;
+        if (fd < 0) return -1;
+        ulong pfd = 0UL;
+        nint p = NativeMemory.AddressOf(ref pfd);
+        long deadlineMs = timeoutMs > 0 ? (NowMs() + (long)timeoutMs) : 0L;
+        int waitMs = timeoutMs;
+        for (;;) {
+            NativeMemory.AsRef<int>(p) = fd;
+            NativeMemory.AsRef<short>((p) + (nint)(4L)) = events;
+            NativeMemory.AsRef<short>((p) + (nint)(6L)) = (short)0;
+            int r = SockPoll(p, 1UL, waitMs);
+            if (r >= 0) {
+                revents = NativeMemory.AsRef<short>((p) + (nint)(6L));
+                if ((revents & IoConst.POLLNVAL) != 0) return -1;
+                return r;
+            }
+            if (GetErrno() != IoConst.EINTR) return -1;
+            if (timeoutMs > 0) {
+                long rem = deadlineMs - NowMs();
+                waitMs = rem > 0L ? (int)rem : 0;
+            }
+        }
+    }
+#endif
 
     [Export("zan_io_socket_ready")]
     public static int SocketReady(nint fd, int writeReady) {
@@ -909,23 +936,20 @@ public static class IoPlat {
                           writeReady != 0 ? fp : (nint)0,
                           (nint)0, NativeMemory.AddressOf(ref tv));
 #else
-        if ((long)fd < 0L || (long)fd >= (long)IoConst.FD_SETSIZE) return -1;
-        IoBuf128 fds = new IoBuf128();
-        nint fp = NativeMemory.AddressOf(ref fds);
-        FdSetSingle(fp, fd);
-        IoBuf16 tv = new IoBuf16(); // {0, 0} (16 bytes on Linux x86_64)
-        return SockSelect((int)fd + 1,
-                          writeReady != 0 ? (nint)0 : fp,
-                          writeReady != 0 ? fp : (nint)0,
-                          (nint)0, NativeMemory.AddressOf(ref tv));
+        if ((long)fd < 0L || (long)fd > 0x7FFFFFFFL) return -1;
+        short ev = writeReady != 0 ? IoConst.POLLOUT : IoConst.POLLIN;
+        short rev = (short)0;
+        int pr = PollSinglePosix((int)fd, ev, 0, out rev);
+        if (pr <= 0) return pr;
+        return (rev & (short)(ev | IoConst.POLLERR | IoConst.POLLHUP)) != 0 ? 1 : 0;
 #endif
     }
 
     [Export("zan_io_connect_status")]
     public static int ConnectStatus(nint fd) {
         int err = 0;
-        int elen = 4;
 #if WINDOWS
+        int elen = 4;
         if ((ulong)fd == 0xFFFFFFFFFFFFFFFFUL) return -1;
         IoBuf16 wfds = new IoBuf16();
         IoBuf16 efds = new IoBuf16();
@@ -947,24 +971,18 @@ public static class IoPlat {
         }
         return -2;
 #else
-        if ((long)fd < 0L || (long)fd >= (long)IoConst.FD_SETSIZE) return -1;
-        IoBuf128 wfds = new IoBuf128();
-        IoBuf128 efds = new IoBuf128();
-        nint wp = NativeMemory.AddressOf(ref wfds);
-        nint ep = NativeMemory.AddressOf(ref efds);
-        FdSetSingle(wp, fd);
-        FdSetSingle(ep, fd);
-        IoBuf16 tv = new IoBuf16();
-        if (SockSelect((int)fd + 1, (nint)0, wp, ep, NativeMemory.AddressOf(ref tv)) < 0) return -1;
+        if ((long)fd < 0L || (long)fd > 0x7FFFFFFFL) return -1;
+        short rev = (short)0;
+        int pr = PollSinglePosix((int)fd, IoConst.POLLOUT, 0, out rev);
+        if (pr < 0) return -1;
+        if (pr == 0) return -2;
         uint ulen = 4U;
-        if (FdIsSetSingle(ep, fd)) {
-            if (SockGetOpt((int)fd, IoConst.SOL_SOCKET, IoConst.SO_ERROR,
-                           NativeMemory.AddressOf(ref err), NativeMemory.AddressOf(ref ulen)) != 0) return -1;
+        if (SockGetOpt((int)fd, IoConst.SOL_SOCKET, IoConst.SO_ERROR,
+                       NativeMemory.AddressOf(ref err), NativeMemory.AddressOf(ref ulen)) != 0) return -1;
+        if ((rev & (short)(IoConst.POLLERR | IoConst.POLLHUP)) != 0) {
             return err != 0 ? err : -1;
         }
-        if (FdIsSetSingle(wp, fd)) {
-            if (SockGetOpt((int)fd, IoConst.SOL_SOCKET, IoConst.SO_ERROR,
-                           NativeMemory.AddressOf(ref err), NativeMemory.AddressOf(ref ulen)) != 0) return -1;
+        if ((rev & IoConst.POLLOUT) != 0) {
             return err;
         }
         return -2;
@@ -1016,31 +1034,17 @@ public static class IoPlat {
                        NativeMemory.AddressOf(ref err), NativeMemory.AddressOf(ref elen)) != 0) return -1L;
         return (long)err;
 #else
-        if ((long)fd < 0L || (long)fd >= (long)IoConst.FD_SETSIZE) return -1L;
-        IoBuf128 wfds = new IoBuf128();
-        IoBuf128 efds = new IoBuf128();
-        nint wp = NativeMemory.AddressOf(ref wfds);
-        nint ep = NativeMemory.AddressOf(ref efds);
-        FdSetSingle(wp, fd);
-        FdSetSingle(ep, fd);
-        IoBuf16 tv = new IoBuf16();
-        nint ptv = (nint)0;
-        if (timeoutMs >= 0) {
-            nint tvp = NativeMemory.AddressOf(ref tv);
-            NativeMemory.AsRef<long>(tvp) = (long)(timeoutMs / 1000);
-            NativeMemory.AsRef<long>((tvp) + (nint)(8L)) = (long)((timeoutMs % 1000) * 1000);
-            ptv = tvp;
-        }
-        int sr = 0;
-        for (;;) {
-            sr = SockSelect((int)fd + 1, (nint)0, wp, ep, ptv);
-            if (sr >= 0 || GetErrno() != IoConst.EINTR) break;
-        }
-        if (sr <= 0) return sr == 0 ? -3L : -1L;
+        if ((long)fd < 0L || (long)fd > 0x7FFFFFFFL) return -1L;
+        short rev = (short)0;
+        int pr = PollSinglePosix((int)fd, IoConst.POLLOUT, timeoutMs >= 0 ? timeoutMs : -1, out rev);
+        if (pr <= 0) return pr == 0 ? -3L : -1L;
         int err = 0;
         uint elen = 4U;
         if (SockGetOpt((int)fd, IoConst.SOL_SOCKET, IoConst.SO_ERROR,
                        NativeMemory.AddressOf(ref err), NativeMemory.AddressOf(ref elen)) != 0) return -1L;
+        if (err == 0 && (rev & (short)(IoConst.POLLERR | IoConst.POLLHUP)) != 0 && (rev & IoConst.POLLOUT) == 0) {
+            return -1L;
+        }
         return (long)err;
 #endif
     }
