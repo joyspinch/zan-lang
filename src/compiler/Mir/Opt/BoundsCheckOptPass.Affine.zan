@@ -508,20 +508,27 @@ public partial class BoundsCheckOptPass {
         MirInst cmp = blk.Insts[cmpIdx];
         if (cmp.Op != MirOp.Cmp || cmp.TokenOp != TokenKind.GreaterEq) { return; }
 
-        MirInst castIdx;
         MirInst castLen;
-        if (!BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, cmp.SrcA, out castIdx) ||
-            !BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, cmp.SrcB, out castLen)) {
-            return;
-        }
         if (work.LocalKinds[cmp.SrcA] != TypeKind.U32 || work.LocalKinds[cmp.SrcB] != TypeKind.U32 ||
-            castIdx.Op != MirOp.Cast || castLen.Op != MirOp.Cast) {
+            !BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, cmp.SrcB, out castLen) ||
+            castLen.Op != MirOp.Cast) {
             return;
         }
-        int idx = castIdx.SrcA;
+        int idx = -1;
+        MirInst castIdx;
+        if (BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, cmp.SrcA, out castIdx) &&
+            castIdx.Op == MirOp.Cast) {
+            idx = castIdx.SrcA;
+            if (idx < 0 || idx >= nLocals || work.LocalKinds[idx] != TypeKind.I32) {
+                return;
+            }
+        } else if (work.HasConstInt[cmp.SrcA] && work.ConstIntVal[cmp.SrcA] >= 0L && work.ConstIntVal[cmp.SrcA] <= 2147483647L) {
+            idx = cmp.SrcA;
+        } else {
+            return;
+        }
         int cntLoc = castLen.SrcA;
-        if (idx < 0 || idx >= nLocals || cntLoc < 0 || cntLoc >= nLocals ||
-            work.LocalKinds[idx] != TypeKind.I32 || work.LocalKinds[cntLoc] != TypeKind.I32) {
+        if (cntLoc < 0 || cntLoc >= nLocals || work.LocalKinds[cntLoc] != TypeKind.I32) {
             return;
         }
         MirInst cntDef;
@@ -533,7 +540,8 @@ public partial class BoundsCheckOptPass {
         if (listLoc < 0 || listLoc >= nLocals || defs[listLoc] > 1 || work.AddrTaken[listLoc]) { return; }
 
         int countFieldSym = BoundsCheckOptPass.ExtractListCountFieldSym(mod, fn, work, cntDef);
-        if (BoundsCheckOptPass.TryProveDirectListBoundsInDom(mod, fn, defs, work, b, cmpIdx, idx, listLoc, countFieldSym)) {
+        if (BoundsCheckOptPass.TryProveDirectListBoundsInDom(mod, fn, defs, work, b, cmpIdx, idx, listLoc, countFieldSym) ||
+            BoundsCheckOptPass.TryProveNonEmptyListFieldZeroIdx(fn, defs, work, idx, listLoc)) {
             blk.Insts[cmpIdx] = MirInst.MakeConstBool(condLoc, cmp.TypeId, false, cmp.Span);
             blk.Term = MirTerm.MakeGoto(blk.Term.TargetB, blk.Term.Span);
             stats.BoundsChecksEliminated = stats.BoundsChecksEliminated + 1;
@@ -1442,6 +1450,74 @@ public partial class BoundsCheckOptPass {
                     return true;
                 }
             }
+        }
+        return false;
+    }
+
+    private static bool TryProveNonEmptyListFieldZeroIdx(
+        MirFunc fn,
+        int[] defs,
+        BceWorkState work,
+        int idx,
+        int listLoc
+    ) {
+        if (work == null || work.ListMut.FieldListNonEmpty == null || work.ListMut.FuncIsCtorOrInit == null) {
+            return false;
+        }
+        int fid = work.CurFuncIdx;
+        if (fid < 0 || fid >= work.ListMut.FuncIsCtorOrInit.Length || work.ListMut.FuncIsCtorOrInit[fid]) {
+            return false;
+        }
+        int nLocals = fn.Locals.Count;
+        int curIdx = idx;
+        for (int hop = 0; hop < 4; hop = hop + 1) {
+            if (curIdx < 0 || curIdx >= nLocals) { return false; }
+            if (work.HasConstInt[curIdx]) { break; }
+            MirInst idxDef;
+            if (!BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, curIdx, out idxDef) ||
+                (idxDef.Op != MirOp.Copy && idxDef.Op != MirOp.Move)) {
+                break;
+            }
+            curIdx = idxDef.SrcA;
+        }
+        if (curIdx < 0 || curIdx >= nLocals || !work.HasConstInt[curIdx] || work.ConstIntVal[curIdx] != 0L) {
+            return false;
+        }
+        int curList = listLoc;
+        for (int hop = 0; hop < 4; hop = hop + 1) {
+            MirInst lDef;
+            if (!BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, curList, out lDef)) {
+                return false;
+            }
+            if (lDef.Op == MirOp.Copy || lDef.Op == MirOp.Move) {
+                curList = lDef.SrcA;
+                continue;
+            }
+            if (lDef.Op != MirOp.GetField || (lDef.Flags & MirInstFlags.RawByteOffset()) != 0) {
+                return false;
+            }
+            int fSym = lDef.SymId;
+            if (fSym <= 0 || fSym >= work.ListMut.FieldListNonEmpty.Length || !work.ListMut.FieldListNonEmpty[fSym]) {
+                return false;
+            }
+            int baseLoc = lDef.SrcA;
+            for (int bhop = 0; bhop < 4; bhop = bhop + 1) {
+                if (baseLoc < 0 || baseLoc >= nLocals) { return false; }
+                if (!fn.IsStatic && baseLoc == 0 && fn.Locals[0].IsParam && defs[0] <= 1) {
+                    return true;
+                }
+                MirInst bDef;
+                if (!BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, baseLoc, out bDef)) {
+                    return false;
+                }
+                if (bDef.Op == MirOp.NewObj) { return true; }
+                if (bDef.Op == MirOp.Copy || bDef.Op == MirOp.Move) {
+                    baseLoc = bDef.SrcA;
+                    continue;
+                }
+                return false;
+            }
+            return false;
         }
         return false;
     }
