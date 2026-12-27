@@ -608,6 +608,19 @@ add_test(NAME diag_sendable_cross_thread
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_sendable_cross_thread PROPERTIES TIMEOUT 60)
 
+# S16/S19 extended SendableChecker coverage (delegates, generic type parameters, cross-await UI).
+add_test(NAME diag_sendable_delegate_generic_await
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=${_zanc2_tool_compiler}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/sendable_delegate_generic_await.zan
+    "-DZANC_ARGS=--auto-stdlib;--strict-sendable;--check-only"
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_sendable_delegate_generic_await${_exe_ext}
+    "-DEXPECT_REGEX=error: \\[E310[79]\\]"
+    "-DEXPECT_ERROR_LINES=23;32;40;44;48"
+    "-DEXPECT_ERROR_COUNT=5"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
+set_tests_properties(diag_sendable_delegate_generic_await PROPERTIES TIMEOUT 60)
+
 if(ZAN_BUILD_SDK)
 # S19 UI thread ownership inference (SendableChecker): accessing Zan.Gui.Control or its
 # subclasses inside a background thread body emits E3109 under --strict-sendable (W2211 by

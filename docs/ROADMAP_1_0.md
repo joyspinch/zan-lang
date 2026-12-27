@@ -40,7 +40,7 @@
 - [x] **0.1 平台分级冻结（Tier 制度）** — Tier-1 锁定 `win-x64` / `macos-arm64` / `linux-x64`，Tier-2/3 不阻塞 1.0 主线。
 - [x] **0.2 官方包分级冻结（Core 20 vs Key Verticals 4 vs Preview 81）** — 基于 `tools/sdk_packages/zan.pkg` 全量 105 包落定精确白名单。
 - [x] **0.3 清理“伪实现 / 空壳接口”审计** — 实码审计确认 `HardwareHost` 与 `MobileBase` 主体已诚实返回 `null`/`-1`，精准锁定残留假成功缺陷（`MobileBase.ClipboardSet` 恒返回 `true`、`WebViewBackend.EnsureReadyAsync` `#else` 分支恒返回 `true`），已列入定向修复。
-- [x] **0.4 锁定默认安全语义契约（S9 对齐）** — 实码核查 `MirCodegen.Eh.zan` soft-fail 语义，定死 `Standard`/`Production` 下 `try` 外越界与空接收者不得静默吞错（须快速失败 + `ZAN_CRASH_JSON`），待并发会话结束 `src/compiler/` 修改后合入验证。
+- [x] **0.4 锁定默认安全语义契约（S9 对齐）** — 已在 `CompileOptions.zan`（`Production` / `--publish` / `--release` 默认启用 `StrictRuntime = true`，支持 `--no-strict-runtime` 或 `ZAN_RT_HARD=0` 显式退让）与 `CoreEh.zan` / `CoreMem.zan`（`EmitGuardJsonReportIfRequested` 在 `GuardFail` / `PanicMessage` / `PanicBounds` 退出前写出含 `image_base` 与 `frames` 的 `zan-crash-v1` `runtime_guard` JSON）完整合入并实机验证（`--publish --split-debug` 越界退出码 70 + `zan_symbolicate.py` 精确反解到 `.zan` 行号）。
 
 **Exit Gate**：✅ Tier 分级表、Core 20 白名单、空壳审计清单与默认安全契约已落盘确认，**进入 Phase 1**。
 **严禁事项**：本阶段禁止改图形渲染器、禁止开新优化 Pass。
@@ -96,9 +96,9 @@
   - [x] 已落地 `tests/fuzz/core20_parser_fuzz.zan`（覆盖 `Zan.Json` / `Zan.Xml` / `Zan.Net.Http` 共 1,549 组边界对抗与 PRNG 变异用例，实机 `--check-leaks` 与 `--strict-null` 零崩溃零泄漏全绿，锁定深层嵌套、XML DOCTYPE 炸弹与 HTTP CL+TE 走私红线）。
   - [x] 已落地 `tests/fuzz/core20_image_fuzz.zan`（覆盖 `Zan.Drawing.Imaging.ImageCodec` 的 PNG/JPEG/BMP/GIF/WebP/随机字节/SVG 共 632 组超限头与畸形字节流用例，含 `0x7FFFFFFF` IHDR、畸形 SOF、动画解码与 300 层嵌套 SVG，实机 `--check-leaks` 与 `--strict-null` 零崩溃、零 OOM、零 ARC 泄漏全绿）。
   - [x] 已落地 `tests/fuzz/core20_media_fuzz.zan`（覆盖 `Zan.Media.Engine.Y4mDecoder` 共 542 组超限宽高/负零尺寸/未知色度/截断 `FRAME`/随机二进制流 + 合法 4×4 YUV420 解码/Seek 往返，实机 `--check-leaks` 与 `--strict-null` 零崩溃、零 OOM、零 ARC 泄漏全绿）。
-- [/] **3.3 M:N 调度器与并发静态检查收口（S16/S17 补齐）**
+- [x] **3.3 M:N 调度器与并发静态检查收口（S16/S17 补齐）**
   - [x] **阻塞防饥饿与取消确定性清理**：已落地 `tests/stress/mn_cancel_blocking_stress.zan`（在 `ZAN_CO_WORKERS=4` + `--check-leaks` + `--strict-null` 下通过 3 组高压门禁：`TaskGroup` + `CancellationTokenSource` 32 协程中途取消零泄漏、2 条 OS `Thread.Start` 阻塞线程并行期间 10 次异步协程 ping 在 12ms 内无饥饿完成、级联 `CreateLinkedTokenSource` + `CancelAfter` 16 协程确定性退出）。
-  - [ ] **补齐 S16 静态检查缺口**：待并发 `src/compiler/` 会话结束后，逐步覆盖委托值、泛型类型参数与跨 `await` 换线程场景的 `Sendable` 校验。
+  - [x] **补齐 S16 静态检查缺口**：已在 `SendableChecker.zan` 补齐委托值（`TypeKind.Delegate` / `Func` / `SymbolKind.Delegate` 与一等委托参数传入 `Thread.Start` / `Channel`）、未约束泛型类型参数（`TypeKind.TypeParam`）与跨 `await` 换线程直接访问 `[UiThreadOnly]` 控件（跳过 `[UiDispatch]`）的静态校验，并新增 CTest 回归 `diag_sendable_delegate_generic_await`（`tests/diag/sendable_delegate_generic_await.zan`，5/5 精准命中 `E3107`/`E3109`，原 `diag_sendable_cross_thread` 与 `diag_sendable_publish` 全绿）。
 - [/] **3.4 Core 20 与 Stdlib 可空标注收口（S8 补齐）**
   - [x] 已完成 19 个无并发冲突 Core 20 包的全文件 `--strict-null --check-only` 摸底，累计 **15/19 个无冲突 Core 20 包（494 个源码文件）已 100% `--strict-null` 零错误通过**：`Zan.Bench`（12）、`Zan.Caching`（7）、`Zan.Configuration`（7）、`Zan.Diagnostics`（31）、`Zan.Drawing`（55）、`Zan.Gui.Testing`（9）、`Zan.Hosting`（16）、`Zan.IO`（43）、`Zan.Json`（34，同步回归 `core20_parser_fuzz.zan` 1,549 组用例零泄漏）、`Zan.Net`（180）、`Zan.Resilience`（4）、`Zan.Security`（47，同步回归 `core20_server_security_stress.zan` 零泄漏）、`Zan.Testing`（25）、`Zan.TextLayout`（14）、`Zan.Xml`（10）。
   - [ ] 剩余 4 个无冲突 Core 20 包待清扫：`Zan.Gui.Markup`（31）、`Zan.Web`（52）、`Zan.Mvc`（189）、`Zan.Data`（151），以及待并发释放后的 `Zan.Gui`。

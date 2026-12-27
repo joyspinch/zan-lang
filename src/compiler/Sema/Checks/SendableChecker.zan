@@ -14,8 +14,11 @@ namespace Zan.Compiler.Sema;
 /// (every instance field readonly and Sendable, every subclass likewise), or a type marked
 /// [ThreadSafe] (the author promises internal synchronization). A captured local that is
 /// written inside the thread body or after the hand-off is a data race and is rejected too.
-/// Delegates, type parameters, raw pointers and tasks are accepted (their contents are not
-/// visible here). Runs after type checking, over user (non-stdlib/package) code only.
+/// Unconstrained generic type parameters and non-[ThreadSafe] delegate values are rejected
+/// (delegates may capture mutable state; type parameters may instantiate to mutable classes).
+/// Accessing [UiThreadOnly] controls after an `await` (where continuations may resume on a
+/// worker thread) is also diagnosed unless dispatched via [UiDispatch]. Runs after type
+/// checking, over user (non-stdlib/package) code only.
 /// </summary>
 public class SendableChecker {
     private AstArena arena;
@@ -78,6 +81,7 @@ public class SendableChecker {
             this.curMethodSym = sid;
             this.curMethodDecl = s.AstNodeId;
             this.Visit(decl.B);
+            this.CheckUiAfterAwait(decl.B);
         }
     }
 
@@ -220,36 +224,50 @@ public class SendableChecker {
             this.CheckUiThreadInBody(a.A, site);
             return;
         }
-        // Instance method group: the receiver travels with the delegate.
+        // Method group: static methods are Sendable; instance methods share their receiver.
         int sym = this.sema.GetNodeSymbol(argId);
-        if (sym <= 0) { return; }
-        Symbol ms = this.sema.Symbols.GetSymbol(sym);
-        if (ms.Kind != SymbolKind.Method || ms.IsStatic()) { return; }
-        int recvType = 0;
-        string recvName = "this";
-        if (a.Kind == AstKind.MemberAccess && a.A >= 0) {
-            recvType = this.sema.GetNodeType(a.A);
-            AstNode r = this.arena.GetNode(a.A);
-            if (r.Kind == AstKind.Ident) { recvName = this.interner.Get(r.NameId); }
-            else if (r.Kind != AstKind.ThisExpr) { recvName = "receiver"; }
-        } else if (a.Kind == AstKind.Ident) {
-            recvType = this.EnclosingThisType();
-        }
-        if (recvType > 0) {
-            if (this.IsUiControlType(recvType)) {
-                this.ReportUiThread(
-                    "UI control '" + recvName + "' of type '" + this.TypeName(recvType) +
-                        "' cannot be accessed from background thread via " + site,
-                    a.Span
-                );
-            } else if (!this.IsSendable(recvType)) {
-                this.Report(
-                    "method group passed to " + site + " shares '" + recvName + "' of type '" + this.TypeName(recvType) +
-                        "' with another thread, but it is not Sendable: " + this.ReasonFor(recvType),
-                    a.Span,
-                    SendableChecker.FixHint()
-                );
+        if (sym > 0) {
+            Symbol ms = this.sema.Symbols.GetSymbol(sym);
+            if (ms.Kind == SymbolKind.Method) {
+                if (ms.IsStatic()) { return; }
+                int recvType = 0;
+                string recvName = "this";
+                if (a.Kind == AstKind.MemberAccess && a.A >= 0) {
+                    recvType = this.sema.GetNodeType(a.A);
+                    AstNode r = this.arena.GetNode(a.A);
+                    if (r.Kind == AstKind.Ident) { recvName = this.interner.Get(r.NameId); }
+                    else if (r.Kind != AstKind.ThisExpr) { recvName = "receiver"; }
+                } else if (a.Kind == AstKind.Ident) {
+                    recvType = this.EnclosingThisType();
+                }
+                if (recvType > 0) {
+                    if (this.IsUiControlType(recvType)) {
+                        this.ReportUiThread(
+                            "UI control '" + recvName + "' of type '" + this.TypeName(recvType) +
+                                "' cannot be accessed from background thread via " + site,
+                            a.Span
+                        );
+                    } else if (!this.IsSendable(recvType)) {
+                        this.Report(
+                            "method group passed to " + site + " shares '" + recvName + "' of type '" + this.TypeName(recvType) +
+                                "' with another thread, but it is not Sendable: " + this.ReasonFor(recvType),
+                            a.Span,
+                            SendableChecker.FixHint()
+                        );
+                    }
+                }
+                return;
             }
+        }
+        // First-class delegate / function value: may capture non-Sendable mutable state.
+        int argType = this.sema.GetNodeType(argId);
+        if (argType > 0 && !this.IsSendable(argType)) {
+            this.Report(
+                "delegate value of type '" + this.TypeName(argType) + "' passed to " + site +
+                    " is not Sendable: " + this.ReasonFor(argType),
+                a.Span,
+                SendableChecker.FixHint()
+            );
         }
     }
 
@@ -327,6 +345,94 @@ public class SendableChecker {
         this.CheckUiThreadInBody(n.D, site);
         for (int i = 0; i < n.ListLen; i = i + 1) {
             this.CheckUiThreadInBody(this.arena.GetChild(nodeId, i), site);
+        }
+    }
+
+    // S16/S19 cross-await thread migration: after an `await` resumes, the continuation may
+    // execute on a worker thread, so direct [UiThreadOnly] access without [UiDispatch] is unsafe.
+    private void CheckUiAfterAwait(int bodyId) {
+        int firstAwaitEnd = this.FindEarliestAwaitEnd(bodyId);
+        if (firstAwaitEnd < 0) { return; }
+        this.CheckUiThreadAfterOffset(bodyId, firstAwaitEnd);
+    }
+
+    private int FindEarliestAwaitEnd(int nodeId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return -1; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.LambdaExpr || n.Kind == AstKind.MethodDecl ||
+            n.Kind == AstKind.ClassDecl || n.Kind == AstKind.StructDecl) {
+            return -1;
+        }
+        int best = -1;
+        if (n.Kind == AstKind.AwaitExpr) {
+            best = n.Span.Start + n.Span.Length;
+        }
+        int sub = this.FindEarliestAwaitEnd(n.A);
+        if (sub >= 0 && (best < 0 || sub < best)) { best = sub; }
+        sub = this.FindEarliestAwaitEnd(n.B);
+        if (sub >= 0 && (best < 0 || sub < best)) { best = sub; }
+        sub = this.FindEarliestAwaitEnd(n.C);
+        if (sub >= 0 && (best < 0 || sub < best)) { best = sub; }
+        sub = this.FindEarliestAwaitEnd(n.D);
+        if (sub >= 0 && (best < 0 || sub < best)) { best = sub; }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            sub = this.FindEarliestAwaitEnd(this.arena.GetChild(nodeId, i));
+            if (sub >= 0 && (best < 0 || sub < best)) { best = sub; }
+        }
+        return best;
+    }
+
+    private void CheckUiThreadAfterOffset(int nodeId, int afterOffset) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.LambdaExpr || n.Kind == AstKind.MethodDecl ||
+            n.Kind == AstKind.ClassDecl || n.Kind == AstKind.StructDecl) {
+            return;
+        }
+        if (n.Span.Start + n.Span.Length < afterOffset) { return; }
+        if (n.Kind == AstKind.Call && this.IsUiDispatchCall(nodeId, n)) {
+            return;
+        }
+        if (n.Span.Start >= afterOffset) {
+            if (n.Kind == AstKind.ThisExpr || n.Kind == AstKind.BaseExpr) {
+                int tt = this.EnclosingThisType();
+                if (this.IsUiControlType(tt)) {
+                    this.ReportUiThread(
+                        "UI control 'this' of type '" + this.TypeName(tt) + "' accessed after 'await' (continuation may resume on a worker thread)",
+                        n.Span
+                    );
+                    return;
+                }
+            } else if (n.Kind == AstKind.MemberAccess && n.A >= 0) {
+                int rt = this.sema.GetNodeType(n.A);
+                if (this.IsUiControlType(rt)) {
+                    this.ReportUiThread(
+                        "UI control of type '" + this.TypeName(rt) + "' accessed after 'await' (continuation may resume on a worker thread)",
+                        n.Span
+                    );
+                    return;
+                }
+            } else if (n.Kind == AstKind.Ident) {
+                int sym = this.sema.GetNodeSymbol(nodeId);
+                if (sym > 0) {
+                    Symbol s = this.sema.Symbols.GetSymbol(sym);
+                    if (!s.IsStatic() && (s.Kind == SymbolKind.Field || s.Kind == SymbolKind.Property || s.Kind == SymbolKind.Method) &&
+                        this.IsMemberOfEnclosingType(s) && this.IsUiControlType(this.EnclosingThisType())) {
+                        this.ReportUiThread(
+                            "UI control member '" + this.interner.Get(s.NameId) + "' accessed after 'await' (continuation may resume on a worker thread)",
+                            n.Span
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+        this.CheckUiThreadAfterOffset(n.A, afterOffset);
+        this.CheckUiThreadAfterOffset(n.B, afterOffset);
+        this.CheckUiThreadAfterOffset(n.C, afterOffset);
+        this.CheckUiThreadAfterOffset(n.D, afterOffset);
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            this.CheckUiThreadAfterOffset(this.arena.GetChild(nodeId, i), afterOffset);
         }
     }
 
@@ -542,6 +648,23 @@ public class SendableChecker {
             case TypeKind.Struct:
             case TypeKind.Interface:
                 return this.NominalSendable(ti.SymId, null, null, depth, out reason);
+            case TypeKind.Delegate: {
+                if (ti.SymId > 0 && (this.sema.Symbols.GetSymbol(ti.SymId).ExtraFlags & SymExtraFlags.ThreadSafe()) != 0) {
+                    return true;
+                }
+                reason = "delegate values may capture non-Sendable mutable state (mark the delegate type [ThreadSafe] or pass a Sendable value)";
+                return false;
+            }
+            case TypeKind.Func:
+                reason = "delegate values may capture non-Sendable mutable state";
+                return false;
+            case TypeKind.TypeParam: {
+                if (ti.SymId > 0 && (this.sema.Symbols.GetSymbol(ti.SymId).ExtraFlags & SymExtraFlags.ThreadSafe()) != 0) {
+                    return true;
+                }
+                reason = "generic type parameter '" + this.TypeName(typeId) + "' is not constrained to be Sendable / [ThreadSafe]";
+                return false;
+            }
             case TypeKind.GenericInst: {
                 if (ti.SymId <= 0) { return true; }
                 List<int> tps = this.sema.Symbols.GetTypeParamCount(ti.SymId) > 0
@@ -552,8 +675,7 @@ public class SendableChecker {
                 return this.NominalSendable(ti.SymId, tps, args, depth, out reason);
             }
             default:
-                // Primitives, enums, string, decimal, SIMD, pointers, tasks, delegates/functions
-                // (contents not visible here) and type parameters are accepted.
+                // Primitives, enums, string, decimal, SIMD, pointers, and tasks are accepted.
                 return true;
         }
     }
@@ -582,6 +704,10 @@ public class SendableChecker {
             return true;
         }
         string name = this.interner.Get(s.NameId);
+        if (s.Kind == SymbolKind.Delegate) {
+            reason = "delegate '" + name + "' may capture non-Sendable mutable state (mark the delegate type [ThreadSafe] if every target is thread-safe)";
+            return false;
+        }
         if (s.Kind == SymbolKind.Interface) {
             reason = "interface '" + name + "' may be implemented by a mutable class (mark the interface [ThreadSafe] if every implementation synchronizes)";
             return false;
