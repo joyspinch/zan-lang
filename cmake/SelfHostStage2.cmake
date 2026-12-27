@@ -86,6 +86,13 @@ if(ZAN_BOOTSTRAP_SEED)
   endif()
 endif()
 set(_zanc2_stdlib --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" --no-packages)
+set(ZAN_BOOTSTRAP_STDLIB_PATH "" CACHE PATH
+  "Optional alternate stdlib directory used ONLY for Stage-1 zanc2 bootstrap when refreshing an older seed")
+if(ZAN_BOOTSTRAP_STDLIB_PATH)
+  set(_zanc2_stage1_stdlib --auto-stdlib --stdlib-path "${ZAN_BOOTSTRAP_STDLIB_PATH}" --no-packages)
+else()
+  set(_zanc2_stage1_stdlib ${_zanc2_stdlib})
+endif()
 # Never link over an executable an application build might be running.
 # The shared build lock serializes writers. Readers need no build lease.
 set(_zanc_promoted_exe "${CMAKE_BINARY_DIR}/zanc${CMAKE_EXECUTABLE_SUFFIX}")
@@ -93,7 +100,7 @@ set(_stage1_link "${CMAKE_BINARY_DIR}/zanc2.next${CMAKE_EXECUTABLE_SUFFIX}")
 set(_stage2_link "${CMAKE_BINARY_DIR}/zanc2_stage2.next${CMAKE_EXECUTABLE_SUFFIX}")
 set(_promote_compiler ${_promote_file} "${_zanc2_stage2_exe}" "${_zanc_promoted_exe}")
 add_custom_command(OUTPUT "${_zanc2_exe}"
-  COMMAND "${_bootstrap_compiler}" ${_zanc2_srcs} ${_zanc2_stdlib} ${_bootstrap_flags} -O2 -o "${_stage1_link}"
+  COMMAND "${_bootstrap_compiler}" ${_zanc2_srcs} ${_zanc2_stage1_stdlib} ${_bootstrap_flags} -O2 -o "${_stage1_link}"
   COMMAND ${_install_compiler} "${_stage1_link}" "${_zanc2_exe}"
   DEPENDS zanc_host_toolchain ${_publisher_dep} ${_bootstrap_deps} ${_zanc2_srcs} ${_stdlib_srcs}
   COMMENT "Building pure-Zan compiler (zanc2)"
