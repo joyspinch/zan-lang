@@ -182,4 +182,5 @@ foreach(_unit IN ITEMS
   string(APPEND _manifest "${_sha}  ${_unit}
 ")
 endforeach()
-file(WRITE "${OUT_DIR}/zan-runtime.sha256" "${_manifest}")
+# Use NEWLINE_STYLE LF so Windows CMake does not emit CRLF (RuntimeBundle.Verify compares exact LF bytes).
+file(CONFIGURE OUTPUT "${OUT_DIR}/zan-runtime.sha256" CONTENT "${_manifest}" @ONLY NEWLINE_STYLE LF)
