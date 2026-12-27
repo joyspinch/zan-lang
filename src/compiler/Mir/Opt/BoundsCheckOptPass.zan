@@ -1104,7 +1104,7 @@ public partial class BoundsCheckOptPass {
         bool[] funcIsCtorOrInit = null;
         BoundsCheckOptPass.ComputeNonEmptyListFields(
             mod, typeIsListClass, symToFid, symCap, closedWorld, hasNativeCallback,
-            listCountAddrTaken, listFieldAddrTaken, out fieldListNonEmpty, out funcIsCtorOrInit);
+            listCountAddrTaken, out fieldListNonEmpty, out funcIsCtorOrInit);
         info.FieldListNonEmpty = fieldListNonEmpty;
         info.FuncIsCtorOrInit = funcIsCtorOrInit;
         return info;
@@ -1197,7 +1197,7 @@ public partial class BoundsCheckOptPass {
     }
 
     private static bool CheckFuncGuaranteesListFieldNonEmpty(
-        MirModule mod, int fid, int fSym, int ownerClassSym, int[] symToFid, int depth, bool fieldNonNullAtEntry
+        MirModule mod, int fid, int fSym, int ownerClassSym, int[] symToFid, bool[] ctorOrInit, int depth, bool fieldNonNullAtEntry
     ) {
         if (depth > 3 || fid < 0 || fid >= mod.Funcs.Count) { return false; }
         MirFunc fn = mod.Funcs[fid];
@@ -1285,13 +1285,27 @@ public partial class BoundsCheckOptPass {
                             if (passesThis) {
                                 if (a0 >= 0 && a0 < nl && isThis[a0] && cf >= 0 && cf != fid &&
                                     mod.Funcs[cf] != null && mod.Funcs[cf].OwnerTypeSymId == ownerClassSym &&
-                                    BoundsCheckOptPass.CheckFuncGuaranteesListFieldNonEmpty(mod, cf, fSym, ownerClassSym, symToFid, depth + 1, nn)) {
+                                    BoundsCheckOptPass.CheckFuncGuaranteesListFieldNonEmpty(mod, cf, fSym, ownerClassSym, symToFid, ctorOrInit, depth + 1, nn)) {
+                                    ctorOrInit[cf] = true;
                                     st = true;
                                     nn = true;
                                 } else {
                                     return false;
                                 }
                             }
+                        }
+                    } else if (!st) {
+                        MirOp op = mi.Op;
+                        if (op == MirOp.CallVirtual || op == MirOp.CallIndirect) {
+                            for (int a = 0; a < mi.ArgLen; a = a + 1) {
+                                int arg = fn.ArgPool[mi.ArgStart + a];
+                                if (arg >= 0 && arg < nl && isThis[arg]) { return false; }
+                            }
+                        } else if ((op == MirOp.SetField && mi.SrcB >= 0 && mi.SrcB < nl && isThis[mi.SrcB]) ||
+                                   (op == MirOp.Store && mi.SrcB >= 0 && mi.SrcB < nl && isThis[mi.SrcB]) ||
+                                   (op == MirOp.SetElem && mi.SrcC >= 0 && mi.SrcC < nl && isThis[mi.SrcC]) ||
+                                   (op == MirOp.AddrOfLocal && mi.SrcA >= 0 && mi.SrcA < nl && isThis[mi.SrcA])) {
+                            return false;
                         }
                     }
                 }
@@ -1334,7 +1348,8 @@ public partial class BoundsCheckOptPass {
                             if (passesThis) {
                                 if (a0 >= 0 && a0 < nl && isThis[a0] && cf >= 0 && cf != fid &&
                                     mod.Funcs[cf] != null && mod.Funcs[cf].OwnerTypeSymId == ownerClassSym &&
-                                    BoundsCheckOptPass.CheckFuncGuaranteesListFieldNonEmpty(mod, cf, fSym, ownerClassSym, symToFid, depth + 1, nn)) {
+                                    BoundsCheckOptPass.CheckFuncGuaranteesListFieldNonEmpty(mod, cf, fSym, ownerClassSym, symToFid, ctorOrInit, depth + 1, nn)) {
+                                    ctorOrInit[cf] = true;
                                     invSt = true;
                                     invNn = true;
                                 } else {
@@ -1400,7 +1415,6 @@ public partial class BoundsCheckOptPass {
         bool closedWorld,
         bool hasNativeCallback,
         bool listCountAddrTaken,
-        bool listFieldAddrTaken,
         out bool[] fieldListNonEmpty,
         out bool[] funcIsCtorOrInit
     ) {
@@ -1424,10 +1438,11 @@ public partial class BoundsCheckOptPass {
         List<int> candFieldList = new List<int>();
         for (int s = 1; s < symCap; s = s + 1) {
             Symbol fs = mod.Symbols.GetSymbol(s);
-            if (!fs.IsValid() || fs.Kind != SymbolKind.Field || fs.ParentSymId <= 0 || fs.ParentSymId >= symCap) { continue; }
+            if (!fs.IsValid() || fs.Kind != SymbolKind.Field || fs.IsStatic() || fs.ParentSymId <= 0 || fs.ParentSymId >= symCap) { continue; }
             if (fs.TypeId <= 0 || fs.TypeId >= typeIsListClass.Length || !typeIsListClass[fs.TypeId]) { continue; }
             Symbol ps = mod.Symbols.GetSymbol(fs.ParentSymId);
             if (!ps.IsValid() || ps.Kind != SymbolKind.Class || hasDerived[fs.ParentSymId]) { continue; }
+            if (mod.Symbols.GetTypeParamCount(fs.ParentSymId) > 0) { continue; }
             if (hasLayoutAttrs && mod.Types.BeginLayout(fs.ParentSymId).IsExplicit) { continue; }
             candField[s] = true;
             candClass[fs.ParentSymId] = true;
@@ -1534,6 +1549,8 @@ public partial class BoundsCheckOptPass {
                             int owner = mod.Symbols.GetSymbol(mi.SymId).ParentSymId;
                             if (!ctorOrInit[f] || fn.OwnerTypeSymId != owner || mi.SrcA != 0) {
                                 candField[mi.SymId] = false;
+                            } else {
+                                touchesCand = true;
                             }
                         } else if (mi.Op == MirOp.GetField) {
                             touchesCand = true;
@@ -1545,12 +1562,20 @@ public partial class BoundsCheckOptPass {
             int lc = fn.Locals.Count;
             int[] defs = MirCfgUtil.CountDefs(fn);
             bool[] addrTaken = new bool[lc];
+            bool[] isFreshNew = new bool[lc];
+            int[] copySrc = new int[lc];
             int[] fldOf = new int[lc];
+            for (int i = 0; i < lc; i = i + 1) { copySrc[i] = -1; }
             for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
                 List<MirInst> insts = fn.Blocks[b].Insts;
                 for (int k = 0; k < insts.Count; k = k + 1) {
                     MirInst mi = insts[k];
                     if (mi.Op == MirOp.AddrOfLocal && mi.SrcA >= 0 && mi.SrcA < lc) { addrTaken[mi.SrcA] = true; }
+                    int d = mi.DstLocal;
+                    if (d >= 0 && d < lc && defs[d] == 1) {
+                        if (mi.Op == MirOp.NewObj) { isFreshNew[d] = true; }
+                        else if ((mi.Op == MirOp.Copy || mi.Op == MirOp.Move) && mi.SrcA >= 0 && mi.SrcA < lc) { copySrc[d] = mi.SrcA; }
+                    }
                 }
             }
             for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
@@ -1561,6 +1586,15 @@ public partial class BoundsCheckOptPass {
                         int d = mi.DstLocal;
                         if (d >= 0 && d < lc && defs[d] == 1 && !addrTaken[d]) { fldOf[d] = mi.SymId; }
                         else { candField[mi.SymId] = false; }
+                    } else if (mi.Op == MirOp.SetField && mi.SymId > 0 && mi.SymId < symCap && candField[mi.SymId]) {
+                        int root = mi.SrcB;
+                        for (int hop = 0; hop < 4 && root >= 0 && root < lc && copySrc[root] >= 0; hop = hop + 1) { root = copySrc[root]; }
+                        if (root >= 0 && root < lc && isFreshNew[root] && !addrTaken[root]) {
+                            if (fldOf[root] == 0) { fldOf[root] = mi.SymId; }
+                            else if (fldOf[root] != mi.SymId) { candField[mi.SymId] = false; candField[fldOf[root]] = false; }
+                        } else {
+                            candField[mi.SymId] = false;
+                        }
                     }
                 }
             }
@@ -1608,7 +1642,10 @@ public partial class BoundsCheckOptPass {
                         continue;
                     }
                     if (op == MirOp.SetField) {
-                        if (mi.SrcB >= 0 && mi.SrcB < lc && fldOf[mi.SrcB] > 0) { candField[fldOf[mi.SrcB]] = false; }
+                        if (mi.SrcB >= 0 && mi.SrcB < lc && fldOf[mi.SrcB] > 0) {
+                            bool isInitStore = ctorOrInit[f] && mi.SymId == fldOf[mi.SrcB] && mi.SrcA == 0;
+                            if (!isInitStore) { candField[fldOf[mi.SrcB]] = false; }
+                        }
                         if (mi.SrcA >= 0 && mi.SrcA < lc && fldOf[mi.SrcA] > 0) {
                             if (BoundsCheckOptPass.IsListCountFieldSym(mod, mi.SymId)) {
                                 if (!BoundsCheckOptPass.IsInlinedListCountIncrement(mod, fn, defs, mi.SrcA, mi)) {
@@ -1625,17 +1662,18 @@ public partial class BoundsCheckOptPass {
                     if (op == MirOp.Call) {
                         int cf = BoundsCheckOptPass.ResolveCalleeFidForBce(mod, mi.SymId, (mi.Flags & directFlag) != 0, symToFid);
                         string mName = "";
+                        bool isListCtor = false;
                         if (cf >= 0 && mod.Funcs[cf] != null && mod.Funcs[cf].SymId > 0) {
                             Symbol cs = mod.Symbols.GetSymbol(mod.Funcs[cf].SymId);
-                            if (cs.IsValid()) { mName = mod.Interner.Get(cs.NameId); }
+                            if (cs.IsValid()) { mName = mod.Interner.Get(cs.NameId); isListCtor = cs.Kind == SymbolKind.Ctor; }
                         } else if ((mi.Flags & directFlag) == 0 && mi.SymId > 0) {
                             Symbol cs = mod.Symbols.GetSymbol(mi.SymId);
-                            if (cs.IsValid()) { mName = mod.Interner.Get(cs.NameId); }
+                            if (cs.IsValid()) { mName = mod.Interner.Get(cs.NameId); isListCtor = cs.Kind == SymbolKind.Ctor; }
                         }
                         for (int a = 0; a < mi.ArgLen; a = a + 1) {
                             int arg = fn.ArgPool[mi.ArgStart + a];
                             if (arg < 0 || arg >= lc || fldOf[arg] <= 0) { continue; }
-                            bool ok = (a == 0 && BoundsCheckOptPass.IsMonotonicListMethodName(mName)) ||
+                            bool ok = (a == 0 && (BoundsCheckOptPass.IsMonotonicListMethodName(mName) || (isListCtor && ctorOrInit[f]))) ||
                                 mName == "ArcRetain" || mName == "ArcRelease";
                             if (!ok) { candField[fldOf[arg]] = false; }
                         }
@@ -1657,14 +1695,15 @@ public partial class BoundsCheckOptPass {
                 } else if (t.Kind == MirTermKind.Invoke && t.ArgLen > 0) {
                     int cf = BoundsCheckOptPass.ResolveCalleeFidForBce(mod, t.CallSymId, (t.Flags & directFlag) != 0, symToFid);
                     string mName = "";
+                    bool isListCtor = false;
                     if (cf >= 0 && mod.Funcs[cf] != null && mod.Funcs[cf].SymId > 0) {
                         Symbol cs = mod.Symbols.GetSymbol(mod.Funcs[cf].SymId);
-                        if (cs.IsValid()) { mName = mod.Interner.Get(cs.NameId); }
+                        if (cs.IsValid()) { mName = mod.Interner.Get(cs.NameId); isListCtor = cs.Kind == SymbolKind.Ctor; }
                     }
                     for (int a = 0; a < t.ArgLen; a = a + 1) {
                         int arg = fn.ArgPool[t.ArgStart + a];
                         if (arg < 0 || arg >= lc || fldOf[arg] <= 0) { continue; }
-                        if (!(a == 0 && BoundsCheckOptPass.IsMonotonicListMethodName(mName))) {
+                        if (!(a == 0 && (BoundsCheckOptPass.IsMonotonicListMethodName(mName) || (isListCtor && ctorOrInit[f])))) {
                             candField[fldOf[arg]] = false;
                         }
                     }
@@ -1682,7 +1721,7 @@ public partial class BoundsCheckOptPass {
             if (!classCtors.TryGetValue(owner, out ctors) || ctors.Count == 0) { continue; }
             bool allCtorsOk = true;
             for (int ci = 0; ci < ctors.Count; ci = ci + 1) {
-                if (!BoundsCheckOptPass.CheckFuncGuaranteesListFieldNonEmpty(mod, ctors[ci], fSym, owner, symToFid, 0, false)) {
+                if (!BoundsCheckOptPass.CheckFuncGuaranteesListFieldNonEmpty(mod, ctors[ci], fSym, owner, symToFid, ctorOrInit, 0, false)) {
                     allCtorsOk = false;
                     break;
                 }
