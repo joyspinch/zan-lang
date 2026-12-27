@@ -1347,7 +1347,7 @@ foreach(_obf_case linux-x64:init_array linux-arm64:init_array
   set_tests_properties(publish_obf_ctor_${_obf_target} PROPERTIES TIMEOUT 180)
 endforeach()
 
-if(WIN32)
+if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_test(NAME conformance_publish_main_args COMMAND ${CMAKE_COMMAND}
     -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/main_args.zan

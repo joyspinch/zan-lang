@@ -66,6 +66,14 @@ if(NOT compile_rc EQUAL 0)
   message(FATAL_ERROR "publish link failed (${compile_rc}):\n${compile_out}${compile_err}")
 endif()
 
+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
+  # Linux native glibc releases must be ET_DYN even if clang defaults to ET_EXEC.
+  file(READ "${OUT_EXE}" elf_type OFFSET 16 LIMIT 2 HEX)
+  if(NOT elf_type STREQUAL "0300" AND NOT elf_type STREQUAL "0003")
+    message(FATAL_ERROR "expected a position-independent Linux release, e_type=${elf_type}")
+  endif()
+endif()
+
 execute_process(
   COMMAND "${OUT_EXE}" alpha "beta gamma"
   RESULT_VARIABLE run_rc

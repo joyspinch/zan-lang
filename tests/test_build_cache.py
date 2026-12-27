@@ -169,7 +169,9 @@ def main():
         encoding="utf-8",
     )
     fe_main.write_text(
-        "using System;\nusing MyLib;\nclass App {\n    static int Main() {\n"
+        # The alias lives in Using.IntVal and must resolve across compiler processes.
+        "using System;\nusing MyLib;\nusing CachedAlias = MyLib.Helper;\n"
+        "class App {\n    CachedAlias item;\n    static int Main() {\n"
         "#if EXTRA_ONE\n        Console.WriteLine(Helper.Value() + 1);\n"
         "#else\n        Console.WriteLine(Helper.Value());\n#endif\n        return 0;\n    }\n}\n",
         encoding="utf-8",

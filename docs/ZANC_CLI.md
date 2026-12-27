@@ -557,7 +557,7 @@ GUI 窗口 HTML 与片段在发布时逐项声明，每项传入 `--embed <文�
 | 目标 | triple | 说明 |
 |---|---|---|
 | win-x64 / win-arm64 | msvc ABI | Windows |
-| linux-x64 / linux-arm64 | glibc | Linux |
+| linux-x64 / linux-arm64 | glibc | Linux 原生 Clang 链接的 `--publish` 可执行文件显式启用 PIE，外部静态对象须兼容位置无关链接 |
 | linux-x64-musl（别名 linux-musl） / linux-arm64-musl | musl 静态 | 容器/服务器单文件 |
 | riscv32（别名 esp32c3） | bare-metal | ESP32-C3/C6；仅 .o 输出 |
 | macos-x64 / macos-arm64 | Apple | macOS |

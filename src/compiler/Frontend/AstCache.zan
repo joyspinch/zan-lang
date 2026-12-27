@@ -7,7 +7,7 @@ using Zan.Compiler.Base;
 namespace Zan.Compiler.Frontend;
 
 /// <summary>
-/// Stage 3.2 per-file relocatable AST cache (ZAST v1).
+/// Stage 3.2 per-file relocatable AST cache (ZAST v2).
 /// Stores a file's flat POD AstNode slice, ChildPool slice, and local string table
 /// keyed by (compiler binary sig, target triple, sorted preprocessor defines, file text).
 /// </summary>
@@ -16,7 +16,7 @@ public class AstCache {
     private const int Magic1 = 65; // 'A'
     private const int Magic2 = 83; // 'S'
     private const int Magic3 = 84; // 'T'
-    private const int FormatVersion = 1;
+    private const int FormatVersion = 2;
     private const int HeaderBytes = 24;
     private const int NodeBytes = 68;
 
@@ -29,7 +29,7 @@ public class AstCache {
     ) {
         ulong hA = CompilerHash.FnvOffsetA;
         ulong hB = CompilerHash.FnvOffsetB;
-        CompilerHash.MixString(ref hA, ref hB, "ZAN_AST_V1");
+        CompilerHash.MixString(ref hA, ref hB, "ZAN_AST_V2");
         CompilerHash.MixString(ref hA, ref hB, compilerSig != null ? compilerSig : "");
         CompilerHash.MixString(ref hA, ref hB, targetTriple != null ? targetTriple : "");
         int defCount = (defines != null ? defines.Count : 0) + ((extraDefine != null && extraDefine.Length > 0) ? 1 : 0);
@@ -160,6 +160,10 @@ public class AstCache {
             node.Flags = flags;
             node.NameId = (localName > 0 && localName <= strCount) ? strMap[localName] : 0;
             node.Op = op;
+            // ParseUsingDirective stores the alias symbol in IntVal, separate from the target NameId.
+            if (kind == AstKind.Using) {
+                intVal = (intVal > 0L && intVal <= (long)strCount) ? (long)strMap[(int)intVal] : 0L;
+            }
             node.IntVal = intVal;
             node.FloatVal = BitConverter.Int64BitsToDouble(floatBits);
             node.A = kind == AstKind.Unit ? fileId : (relA < 0 ? -1 : (nodeBase + relA));
@@ -175,6 +179,20 @@ public class AstCache {
         return true;
     }
 
+    private static bool CollectSymbol(
+        int id, StringInterner interner, Dictionary<int, int> globalToLocalStr,
+        List<string> localStrings, ref int strPayloadBytes
+    ) {
+        if (globalToLocalStr.ContainsKey(id)) { return true; }
+        string text = interner.Get(id);
+        // Synthesized anonymous names embed the fileId and cannot be relocated.
+        if (text == null || text.Length == 0 || text.StartsWith("$Anonymous")) { return false; }
+        globalToLocalStr[id] = localStrings.Count + 1;
+        localStrings.Add(text);
+        strPayloadBytes = strPayloadBytes + 4 + text.Length;
+        return true;
+    }
+
     public static void TryStoreUnit(
         string cacheDir,
         string key,
@@ -183,7 +201,8 @@ public class AstCache {
         int nodeBase,
         int childBase,
         AstArena arena,
-        StringInterner interner
+        StringInterner interner,
+        List<Token> tokens
     ) {
         if (cacheDir == null || cacheDir.Length == 0 || key == null || key.Length == 0) { return; }
         if (arena == null || interner == null) { return; }
@@ -198,6 +217,13 @@ public class AstCache {
         List<string> localStrings = new List<string>();
         int strPayloadBytes = 0;
 
+        // Selective prelude injection queries the interner. Parsing a qualified name
+        // such as System.Interop keeps only the combined name on the AST.
+        for (int i = 0; i < tokens.Count; i = i + 1) {
+            Token token = tokens[i];
+            if (token.Kind == TokenKind.Ident && token.TextId > 0 && !AstCache.CollectSymbol(
+                token.TextId, interner, globalToLocalStr, localStrings, ref strPayloadBytes)) { return; }
+        }
         for (int i = nodeBase; i < nodeEnd; i = i + 1) {
             AstNode n = arena.Nodes[i];
             if (n.Span.FileId != -1 && n.Span.FileId != fileId) { return; }
@@ -211,16 +237,10 @@ public class AstCache {
             if (n.D >= 0 && (n.D < nodeBase || n.D >= nodeEnd)) { return; }
             if (n.ListLen < 0) { return; }
             if (n.ListLen > 0 && (n.ListStart < childBase || n.ListStart + n.ListLen > childEnd)) { return; }
-            if (n.NameId > 0 && !globalToLocalStr.ContainsKey(n.NameId)) {
-                string text = interner.Get(n.NameId);
-                // Anonymous types embed fileId in their synthesized name ($Anonymous<fileId>$...); skip caching those units.
-                if (text != null && text.StartsWith("$Anonymous")) { return; }
-                int localId = localStrings.Count + 1;
-                globalToLocalStr[n.NameId] = localId;
-                string s = text != null ? text : "";
-                localStrings.Add(s);
-                strPayloadBytes = strPayloadBytes + 4 + s.Length;
-            }
+            if (n.NameId > 0 && !AstCache.CollectSymbol(n.NameId, interner,
+                globalToLocalStr, localStrings, ref strPayloadBytes)) { return; }
+            if (n.Kind == AstKind.Using && n.IntVal > 0L && !AstCache.CollectSymbol(
+                (int)n.IntVal, interner, globalToLocalStr, localStrings, ref strPayloadBytes)) { return; }
         }
         for (int c = childBase; c < childEnd; c = c + 1) {
             int cid = arena.ChildPool[c];
@@ -274,7 +294,11 @@ public class AstCache {
             NativeMemory.WriteUnaligned<int>(p + (nint)16, n.Flags);
             NativeMemory.WriteUnaligned<int>(p + (nint)20, localName);
             NativeMemory.WriteUnaligned<int>(p + (nint)24, (int)n.Op);
-            NativeMemory.WriteUnaligned<long>(p + (nint)28, n.IntVal);
+            long intVal = n.IntVal;
+            if (n.Kind == AstKind.Using && intVal > 0L) {
+                intVal = (long)globalToLocalStr[(int)intVal];
+            }
+            NativeMemory.WriteUnaligned<long>(p + (nint)28, intVal);
             NativeMemory.WriteUnaligned<long>(p + (nint)36, BitConverter.DoubleToInt64Bits(n.FloatVal));
             NativeMemory.WriteUnaligned<int>(p + (nint)44, n.Kind == AstKind.Unit ? 0 : (n.A < 0 ? -1 : (n.A - nodeBase)));
             NativeMemory.WriteUnaligned<int>(p + (nint)48, n.B < 0 ? -1 : (n.B - nodeBase));

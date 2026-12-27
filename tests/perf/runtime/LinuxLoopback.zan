@@ -1,0 +1,103 @@
+using System;
+using System.Threading;
+using System.Collections.Generic;
+using Zan.Net.Http;
+using Zan.Net.Sockets;
+
+// Companion to loopback.py. Only the local harness supplies the workload.
+class LinuxLoopback {
+    const int Port = 19481;
+    const int BufferBytes = 16384;
+    static AtomicInt finished = new AtomicInt(0);
+
+    static async bool Echo(nint peer, bool reuse) {
+        try {
+            Socket.SetNoDelay(peer);
+            if (Socket.SetNonBlocking(peer) != 0) { return false; }
+            byte[] buffer = new byte[BufferBytes];
+            while (true) {
+                int count = await Socket.RecvBytesAsync(peer, buffer, BufferBytes, 3000);
+                if (count <= 0) { return count == 0; }
+                int sent = await Socket.SendAsync(peer, buffer, count);
+                if (sent != count) { return false; }
+                if (!reuse) { buffer = new byte[BufferBytes]; }
+            }
+        } finally {
+            Socket.Close(peer);
+            finished.Increment();
+        }
+    }
+
+    static async void RunTcp(int clients, bool reuse) {
+        int batch = Convert.ToInt32(Environment.GetEnvironmentVariable("BENCH_CLIENTS"));
+        if (batch < 1 || batch > 128 || clients % batch != 0) { throw new Exception("client count"); }
+        nint listener = Socket.CreateTcp();
+        try {
+            Socket.SetReuseAddr(listener);
+            if (Socket.Bind(listener, "127.0.0.1", Port) != 0 ||
+                Socket.Listen(listener, 256) != 0 || Socket.SetNonBlocking(listener) != 0) {
+                throw new Exception("listen");
+            }
+            List<Task<bool>> tasks = new List<Task<bool>>();
+            // Drop completed task owners before sampling the next connection wave.
+            for (int offset = 0; offset < clients; offset += batch) {
+                for (int i = 0; i < batch; i++) {
+                    nint peer = await Socket.AcceptAsync(listener);
+                    if (peer < 0) { throw new Exception("accept"); }
+                    tasks.Add(Task.Run(Echo(peer, reuse)));
+                }
+                bool ok = true;
+                for (int i = 0; i < tasks.Count; i++) {
+                    if (!await tasks[i]) { ok = false; }
+                }
+                tasks.Clear();
+                if (!ok) { throw new Exception("socket I/O failed"); }
+            }
+        } finally {
+            Socket.Close(listener);
+        }
+    }
+
+    static async HttpResponse Handle(HttpRequest request) {
+        if (request.method != "GET") { return HttpResponse.NotFound(); }
+        finished.Increment();
+        return HttpResponse.Text(request.path);
+    }
+
+    static async void RunHttp(int requests) {
+        HttpServer server = new HttpServer("127.0.0.1", Port);
+        server.SetMaxConnections(256).SetMaxConnectionsPerIp(128);
+        server.SetTimeout(3000).SetMaxRequestBytes(65536).SetMaxHeaderBytes(8192);
+        server.OnRequest(Handle);
+        Task listener = Task.Run(server.Start());
+        while (finished.Load() < (long)requests || server.GetActiveConnections() > 0) {
+            await Task.Delay(5);
+        }
+        server.Stop();
+        await listener;
+        server.Dispose();
+    }
+
+    static async int Main() {
+        string mode = Environment.GetEnvironmentVariable("BENCH_MODE");
+        int total = Convert.ToInt32(Environment.GetEnvironmentVariable("BENCH_TOTAL"));
+        Socket.Initialize();
+        long count = 0;
+        try {
+            if (mode == "http") {
+                await RunHttp(total);
+            } else {
+                await RunTcp(total, mode == "reuse");
+            }
+            count = finished.Load();
+        } catch (Exception ex) {
+            Console.WriteLine(ex.Message);
+            return 1;
+        } finally {
+            finished.Dispose();
+            Socket.Cleanup();
+        }
+        Console.WriteLine(count);
+        return count == (long)total ? 0 : 1;
+    }
+}

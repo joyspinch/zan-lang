@@ -22,16 +22,20 @@ public static partial class IoReactor {
     const long WT_NEXT = 48L;
     const ulong WT_SIZE = 56UL;
 
-    // Slot layout (120 bytes): r@0..55, w@56..111, has_r@112, has_w@113, in_epoll@114
+    // Slot layout (128 bytes): r@0..55, w@56..111, has_r@112, has_w@113, in_epoll@114
     const long SL_R = 0L;
     const long SL_W = 56L;
     const long SL_HAS_R = 112L;
     const long SL_HAS_W = 113L;
     const long SL_INEP = 114L;
-    const ulong SL_SIZE = 120UL;
+    // io_uring one-shot polls, one per direction. Zero means no in-flight poll.
+    const long SL_POLL_R = 116L;
+    const long SL_POLL_W = 120L;
+    const long SL_LISTENER_EP = 124L; // epoll fd + 1, zero for non-listeners
+    const ulong SL_SIZE = 128UL;
 
     // Shard layout (128 bytes = 2x64B / 1x128B cache-line isolated across x86_64 & Apple Silicon):
-    // mx@0..63, poll_fd@64, wake_rfd@68, wake_wfd@72, rto@80, dead@88, uring@96, rto_cnt@104, in_poll@108
+    // mx@0..63, poll_fd@64, wake_rfd@68, wake_wfd@72, rto@80, dead@88, uring@96, rto_cnt@104, in_poll@108, poll_seq@112
     const long SH_MX = 0L;
     internal const long SH_POLLFD = 64L;
     const long SH_WAKER = 68L;
@@ -41,6 +45,7 @@ public static partial class IoReactor {
     const long SH_URING = 96L;
     const long SH_RTO_CNT = 104L;
     const long SH_IN_POLL = 108L;
+    const long SH_POLL_SEQ = 112L;
     const ulong SH_SIZE = 128UL;
 
     // Rto layout (48 bytes)
@@ -211,12 +216,12 @@ public static partial class IoReactor {
             FdCloexec(wfd);
             NativeMemory.AsRef<int>((sh) + (nint)(SH_WAKER)) = wfd;
             NativeMemory.AsRef<int>((sh) + (nint)(SH_WAKEW)) = wfd;
-            if (wfd >= 0) UringPushPollAdd(uring, wfd, IoConst.EPOLLIN);
+            if (wfd >= 0) UringPushPollAdd(uring, wfd, IoConst.EPOLLIN, (ulong)(uint)wfd);
             if (i == 0) {
                 int dfd = IoPlat.PosixEventfd(0U, IoConst.EFD_NONBLOCK | IoConst.EFD_CLOEXEC);
                 FdCloexec(dfd);
                 IoDns.s_dnsWakeFd = dfd;
-                if (dfd >= 0) UringPushPollAdd(uring, dfd, IoConst.EPOLLIN);
+                if (dfd >= 0) UringPushPollAdd(uring, dfd, IoConst.EPOLLIN, (ulong)(uint)dfd);
             }
             UringFlushSubmit(uring);
             return true;
@@ -373,11 +378,12 @@ public static partial class IoReactor {
         uint pending = NativeMemory.AsRef<uint>(u + (nint)UR_PENDING);
         if (pending == 0U) return;
         int rfd = NativeMemory.AsRef<int>(u + (nint)UR_FD);
-        NativeMemory.AsRef<uint>(u + (nint)UR_PENDING) = 0U;
-        for (int attempt = 0; attempt < 4; attempt++) {
+        for (int attempt = 0; attempt < 4 && pending > 0U; attempt++) {
             long r = IoPlat.PosixSyscall(IoConst.SYS_IO_URING_ENTER, rfd, pending, 0U, 0U, (nint)0, 0UL);
-            if (r >= 0L || IoPlat.GetErrno() != IoConst.EINTR) break;
+            if (r > 0L) pending -= (uint)r;
+            else if (r == 0L || IoPlat.GetErrno() != IoConst.EINTR) break;
         }
+        Atomic.StoreAt<uint>(u + (nint)UR_PENDING, pending, MemoryOrder.Release);
     }
 
     static nint UringAllocSqe(nint u) {
@@ -408,25 +414,85 @@ public static partial class IoReactor {
         if (pending >= 64U) UringFlushSubmit(u);
     }
 
-    static bool UringPushPollAdd(nint u, int fd, uint mask) {
+    static bool UringPushPollAdd(nint u, int pollFd, uint mask, ulong key) {
         nint sqe = UringAllocSqe(u);
         if (sqe == (nint)0) return false;
         NativeMemory.AsRef<byte>(sqe) = IoConst.IORING_OP_POLL_ADD;
-        NativeMemory.AsRef<int>(sqe + (nint)4) = fd;
+        NativeMemory.AsRef<int>(sqe + (nint)4) = pollFd;
         NativeMemory.AsRef<uint>(sqe + (nint)28) = mask;
-        NativeMemory.AsRef<ulong>(sqe + (nint)32) = (ulong)(uint)fd;
+        NativeMemory.AsRef<ulong>(sqe + (nint)32) = key;
         UringCommitSqe(u);
         return true;
     }
 
-    static void UringPushPollRemove(nint u, int fd) {
+    static void UringCancelPoll(nint u, int fd, nint tag) {
+        uint seq = NativeMemory.AsRef<uint>(tag);
+        if (seq == 0U) return;
+        NativeMemory.AsRef<uint>(tag) = 0U;
         nint sqe = UringAllocSqe(u);
         if (sqe == (nint)0) return;
         NativeMemory.AsRef<byte>(sqe) = IoConst.IORING_OP_POLL_REMOVE;
         NativeMemory.AsRef<int>(sqe + (nint)4) = -1;
-        NativeMemory.AsRef<ulong>(sqe + (nint)16) = (ulong)(uint)fd;
+        NativeMemory.AsRef<ulong>(sqe + (nint)16) = ((ulong)seq << 32) | (ulong)(uint)fd;
         NativeMemory.AsRef<ulong>(sqe + (nint)32) = UR_SENTINEL_REMOVE;
         UringCommitSqe(u);
+    }
+
+    // A canceled io_uring poll may retain the file past close(2). For a listener
+    // this prevents an immediate rebind. Watch a private epoll fd instead: DEL
+    // detaches the listener synchronously without shutting down a shared socket.
+    static bool UringInitListener(int fd, nint s) {
+        int listening = 0;
+        int len = 4;
+        if (IoPlat.SockGetOpt(fd, IoConst.SOL_SOCKET, IoConst.SO_ACCEPTCONN,
+            NativeMemory.AddressOf(ref listening), NativeMemory.AddressOf(ref len)) != 0 || listening == 0) return true;
+        int ep = IoPlat.PosixEpollCreate1(IoConst.EPOLL_CLOEXEC);
+        if (ep < 0) return false;
+        IoBuf16 ev = new IoBuf16();
+        nint eventPtr = NativeMemory.AddressOf(ref ev);
+        NativeMemory.AsRef<uint>(eventPtr) = IoConst.EPOLLIN;
+        if (IoPlat.PosixEpollCtl(ep, IoConst.EPOLL_CTL_ADD, fd, eventPtr) != 0) {
+            IoPlat.PosixClose(ep);
+            return false;
+        }
+        NativeMemory.AsRef<int>(s + (nint)SL_LISTENER_EP) = ep + 1;
+        return true;
+    }
+
+    static void UringDropListener(int fd, nint s) {
+        int ep = NativeMemory.AsRef<int>(s + (nint)SL_LISTENER_EP) - 1;
+        if (ep < 0) return;
+        NativeMemory.AsRef<int>(s + (nint)SL_LISTENER_EP) = 0;
+        IoPlat.PosixEpollCtl(ep, IoConst.EPOLL_CTL_DEL, fd, (nint)0);
+        IoPlat.PosixClose(ep);
+    }
+
+    // Called under the shard lock. A second waiter shares the existing poll.
+    // Tag each poll so a late CQE after cancellation cannot wake a reused fd.
+    static bool UringArmPoll(nint sh, nint u, int fd, nint s, uint mask) {
+        nint tag = s + (nint)(mask == IoConst.EPOLLIN ? SL_POLL_R : SL_POLL_W);
+        if (NativeMemory.AsRef<uint>(tag) != 0U) return true;
+        uint prior = NativeMemory.AsRef<uint>(sh + (nint)SH_POLL_SEQ);
+        uint seq = prior == 0xFFFFFFFFU ? 1U : prior + 1U;
+        int pollFd = fd;
+        if (mask == IoConst.EPOLLIN) {
+            if (NativeMemory.AsRef<byte>(s + (nint)SL_INEP) == 0 && !UringInitListener(fd, s)) return false;
+            int ep = NativeMemory.AsRef<int>(s + (nint)SL_LISTENER_EP) - 1;
+            if (ep >= 0) {
+                // Refresh level-triggered readiness after the prior accept drained the queue.
+                IoBuf16 ev = new IoBuf16();
+                IoPlat.PosixEpollWait(ep, NativeMemory.AddressOf(ref ev), 1, 0);
+                pollFd = ep;
+            }
+        }
+        ulong key = ((ulong)seq << 32) | (ulong)(uint)fd;
+        if (!UringPushPollAdd(u, pollFd, mask, key)) {
+            if (pollFd != fd && NativeMemory.AsRef<byte>(s + (nint)SL_INEP) == 0) UringDropListener(fd, s);
+            return false;
+        }
+        NativeMemory.AsRef<uint>(sh + (nint)SH_POLL_SEQ) = seq;
+        NativeMemory.AsRef<uint>(tag) = seq;
+        return true;
     }
 
     static void UringPushTimeout(nint u, nint tsPtr) {
@@ -463,7 +529,9 @@ public static partial class IoReactor {
             uint evMask = res > 0 ? (uint)res : IoConst.EPOLLERR;
             long eoff = (long)count * IoConst.EPOLL_EVENT_SIZE;
             NativeMemory.AsRef<uint>(evp + (nint)eoff) = evMask;
-            NativeMemory.AsRef<int>(evp + (nint)(eoff + IoConst.EPOLL_DATA_OFF)) = (int)udata;
+            NativeMemory.AsRef<int>(evp + (nint)(eoff + IoConst.EPOLL_DATA_OFF)) = (int)(uint)udata;
+            // Preserve the tag until dispatch. A batch may contain both sides of one fd.
+            NativeMemory.AsRef<uint>(evp + (nint)(eoff + IoConst.EPOLL_DATA_OFF + 4L)) = (uint)(udata >> 32);
             count++;
         }
         Atomic.StoreAt<uint>(headPtr, head, MemoryOrder.Release);
@@ -841,21 +909,20 @@ public static partial class IoReactor {
         if (NativeMemory.AsRef<byte>((s) + (nint)(SL_HAS_W)) != 0) mask |= IoConst.EPOLLOUT;
         nint uring = NativeMemory.AsRef<nint>((sh) + (nint)(SH_URING));
         if (uring != (nint)0) {
-            uint pmask = mask & ~IoConst.EPOLLONESHOT;
-            if (pmask == 0U) return true;
-            if (UringPushPollAdd(uring, fd, pmask)) {
+            if ((mask & IoConst.EPOLLIN) != 0U &&
+                !UringArmPoll(sh, uring, fd, s, IoConst.EPOLLIN)) return false;
+            if ((mask & IoConst.EPOLLOUT) != 0U &&
+                !UringArmPoll(sh, uring, fd, s, IoConst.EPOLLOUT)) return false;
 #if ZAN_CO_DRIVER
-                if (IoSched.CoSelf() == (nint)0 || ThreadShard() != fdSh ||
-                    Atomic.LoadAt<int>(sh + (nint)SH_IN_POLL, MemoryOrder.Acquire) != 0) {
-                    UringFlushSubmit(uring);
-                }
-#else
+            if (IoSched.CoSelf() == (nint)0 || ThreadShard() != fdSh ||
+                Atomic.LoadAt<int>(sh + (nint)SH_IN_POLL, MemoryOrder.Acquire) != 0) {
                 UringFlushSubmit(uring);
-#endif
-                NativeMemory.AsRef<byte>((s) + (nint)(SL_INEP)) = 1;
-                return true;
             }
-            return false;
+#else
+            UringFlushSubmit(uring);
+#endif
+            NativeMemory.AsRef<byte>(s + (nint)SL_INEP) = 1;
+            return true;
         }
         IoBuf16 ev = new IoBuf16();
         nint evp = NativeMemory.AddressOf(ref ev);
@@ -998,6 +1065,13 @@ public static partial class IoReactor {
             nint w = s != (nint)0 ? FindReadWaiter(s, frame) : (nint)0;
             if (w != (nint)0) {
                 UnlinkWaiterLocked(s, true, w, ref freeWaiters);
+#if !APPLE
+                nint uring = NativeMemory.AsRef<nint>(sh + (nint)SH_URING);
+                if (uring != (nint)0 && NativeMemory.AsRef<byte>(s + (nint)SL_HAS_R) == 0) {
+                    UringCancelPoll(uring, fd, s + (nint)SL_POLL_R);
+                    UringFlushSubmit(uring);
+                }
+#endif
                 if (NativeMemory.AsRef<byte>((s) + (nint)(SL_HAS_R)) != 0 || NativeMemory.AsRef<byte>((s) + (nint)(SL_HAS_W)) != 0) {
                     if (!ArmSlot(fd, s)) FailSlotWaitersLocked(fd, s, failedBuf, failedMax, ref failedCnt, ref failedHeap, ref freeRto);
                 }
@@ -1101,6 +1175,7 @@ public static partial class IoReactor {
 #if APPLE
                         if (pfd >= 0) KeventDeleteFd(pfd, fd);
 #else
+                        UringDropListener(fd, s);
                         if (pfd >= 0 && NativeMemory.AsRef<nint>((ShardOfFd((nint)fd)) + (nint)(SH_URING)) == (nint)0) {
                             IoPlat.PosixEpollCtl(pfd, IoConst.EPOLL_CTL_DEL, fd, (nint)0);
                         }
@@ -1312,15 +1387,15 @@ public static partial class IoReactor {
                     NativeMemory.AsRef<long>(utsp + (nint)8) = (wait % 1000L) * 1000000L;
                     UringPushTimeout(uring, utsp);
                 }
-                uint toSubmit = NativeMemory.AsRef<uint>(uring + (nint)UR_PENDING);
-                NativeMemory.AsRef<uint>(uring + (nint)UR_PENDING) = 0U;
+                // Submit under the same lock as POLL_REMOVE. Otherwise another thread
+                // can submit our SQEs instead of its cancellation before closing the fd.
+                UringFlushSubmit(uring);
+                bool block = wait != 0L && NativeMemory.AsRef<uint>(uring + (nint)UR_PENDING) == 0U && UringCqEmpty(uring);
+                if (block) Atomic.FetchAddAt<int>(sh + (nint)SH_IN_POLL, 1, MemoryOrder.AcqRel);
                 ShardUnlock(sh);
-                uint minComplete = wait == 0L ? 0U : 1U;
-                uint eflags = minComplete != 0U ? IoConst.IORING_ENTER_GETEVENTS : 0U;
-                if (toSubmit != 0U || minComplete != 0U) {
-                    if (minComplete != 0U) Atomic.FetchAddAt<int>(sh + (nint)SH_IN_POLL, 1, MemoryOrder.AcqRel);
-                    long er = IoPlat.PosixSyscall(IoConst.SYS_IO_URING_ENTER, pfd, toSubmit, minComplete, eflags, (nint)0, 0UL);
-                    if (minComplete != 0U) Atomic.FetchAddAt<int>(sh + (nint)SH_IN_POLL, -1, MemoryOrder.AcqRel);
+                if (block) {
+                    long er = IoPlat.PosixSyscall(IoConst.SYS_IO_URING_ENTER, pfd, 0U, 1U, IoConst.IORING_ENTER_GETEVENTS, (nint)0, 0UL);
+                    Atomic.FetchAddAt<int>(sh + (nint)SH_IN_POLL, -1, MemoryOrder.AcqRel);
                     _ = er;
                 }
                 ShardLock(sh);
@@ -1404,7 +1479,7 @@ public static partial class IoReactor {
                         ulong tmp = 0UL;
                         long rr = IoPlat.PosixRead(waker, NativeMemory.AddressOf(ref tmp), 8UL);
                         _ = rr;
-                        if (uring != (nint)0) UringPushPollAdd(uring, waker, IoConst.EPOLLIN);
+                        if (uring != (nint)0) UringPushPollAdd(uring, waker, IoConst.EPOLLIN, (ulong)(uint)waker);
                         interrupted = true;
                         continue;
                     }
@@ -1412,11 +1487,24 @@ public static partial class IoReactor {
                         interrupted = true;
                         dnsWake = true;
                         IoDns.WakeRead();
-                        if (uring != (nint)0) UringPushPollAdd(uring, IoDns.s_dnsWakeFd, IoConst.EPOLLIN);
+                        if (uring != (nint)0) UringPushPollAdd(uring, IoDns.s_dnsWakeFd, IoConst.EPOLLIN, (ulong)(uint)IoDns.s_dnsWakeFd);
                         continue;
                     }
                     nint s = GetSlot(fd);
                     if (s == (nint)0) continue;
+                    if (uring != (nint)0) {
+                        uint seq = NativeMemory.AsRef<uint>(evp + (nint)(eoff + IoConst.EPOLL_DATA_OFF + 4L));
+                        if (seq == 0U) continue;
+                        if (NativeMemory.AsRef<uint>(s + (nint)SL_POLL_R) == seq) {
+                            NativeMemory.AsRef<uint>(s + (nint)SL_POLL_R) = 0U;
+                            ev = IoConst.EPOLLIN;
+                        } else if (NativeMemory.AsRef<uint>(s + (nint)SL_POLL_W) == seq) {
+                            NativeMemory.AsRef<uint>(s + (nint)SL_POLL_W) = 0U;
+                            ev = IoConst.EPOLLOUT;
+                        } else {
+                            continue;
+                        }
+                    }
                     bool err = (ev & (IoConst.EPOLLERR | IoConst.EPOLLHUP)) != 0U;
                     bool evRead = (ev & IoConst.EPOLLIN) != 0U || err;
                     bool evWrite = (ev & IoConst.EPOLLOUT) != 0U || err;
@@ -1543,8 +1631,10 @@ public static partial class IoReactor {
 #else
                     nint uring = NativeMemory.AsRef<nint>((sh) + (nint)(SH_URING));
                     if (uring != (nint)0) {
-                        UringPushPollRemove(uring, fd);
+                        UringCancelPoll(uring, fd, s + (nint)SL_POLL_R);
+                        UringCancelPoll(uring, fd, s + (nint)SL_POLL_W);
                         UringFlushSubmit(uring);
+                        UringDropListener(fd, s);
                     } else if (pfd >= 0) IoPlat.PosixEpollCtl(pfd, IoConst.EPOLL_CTL_DEL, fd, (nint)0);
 #endif
                 }
