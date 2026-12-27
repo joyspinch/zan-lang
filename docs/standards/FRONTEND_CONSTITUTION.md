@@ -1,7 +1,7 @@
 # Zan 前端与互动标准（FRONTEND_CONSTITUTION）
 
 版本：`v1.1` | 状态：现行有效 | 唯一真源：`zan-lang/docs/standards/FRONTEND_CONSTITUTION.md`（经 `scripts/sync_standards.py` 同步至 `ZanAgent/docs/standards/`）  
-配套基准：《Zan 工程总纲标准 v2.2》与 `CONSTITUTION.md`
+配套基准：《Zan 工程总纲标准 v2.3》与 `CONSTITUTION.md`
 
 本文件统一约束 **Web（`Zan.Web` 与前后端分离前端）**、**Zan.Gui 桌面端** 与 **Game 互动/游戏** 三条前端与渲染线的目录骨架、视觉标尺、契约对齐、交互质量与机检门禁。
 
