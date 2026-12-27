@@ -123,9 +123,13 @@ class InstallerTests(unittest.TestCase):
             for target, signing in [
                 ('linux', None), ('linux', {'gpg_fingerprint': '12345678'}),
                 ('linux', {'gpg_fingerprint': 'A' * 40, 'passphrase': 'secret'}),
+                ('linux', {'gpg_fingerprint': 'A' * 40, 'notary_profile': 'zan-notary'}),
                 ('macos', {'installer_identity': ''}),
                 ('macos', {'installer_identity': 'name\nsecret'}),
                 ('macos', {'installer_identity': IDENTITY, 'password': 'secret'}),
+                ('macos', {'notary_profile': 'zan-notary'}),
+                ('macos', {'installer_identity': IDENTITY, 'notary_profile': ''}),
+                ('macos', {'installer_identity': IDENTITY, 'notary_profile': '-bad'}),
                 ('macos', {'gpg_fingerprint': 'A' * 40}),
             ]:
                 with self.subTest(target=target), self.assertRaises(ValueError) as error:
@@ -281,9 +285,50 @@ class InstallerTests(unittest.TestCase):
             finally:
                 subprocess.run(['gpgconf', '--kill', 'gpg-agent'], check=True)
 
+    def test_mac_notarization_and_stapling(self):        
+        self.make_app()
+        report = f'   Status: signed by a certificate trusted by macOS\n   Certificate Chain:\n    1. {IDENTITY}\n'
+        notary_status = b'Processing complete\n  id: 1234\n  status: Accepted\n'
+        calls = []
+
+        def run(tool, *args):
+            calls.append((tool, args[0] if args else ''))
+            if tool == 'ditto':
+                shutil.copytree(*args)
+            elif tool == 'pkgbuild':
+                args[-1].write_bytes(b'pkg-notarized')
+            elif tool == 'pkgutil':
+                return report.encode()
+            elif tool == 'xcrun' and args[0] == 'notarytool':
+                self.assertIn('--keychain-profile', args)
+                self.assertIn('zan-release-profile', args)
+                self.assertIn('--wait', args)
+                return notary_status
+            elif tool == 'xcrun' and args[0] == 'stapler':
+                return b'The staple and validate action worked!\n'
+
+        signing = {'installer_identity': IDENTITY, 'notary_profile': 'zan-release-profile'}
+        with patch.object(installer, '_run', side_effect=run):
+            self.build('macos', arch='arm64', signing=signing)
+            self.assertEqual(calls, [
+                ('lipo', self.app.resolve() / 'Contents' / 'MacOS' / 'hello'),
+                ('ditto', self.app.resolve()),
+                ('pkgbuild', '--root'),
+                ('pkgutil', '--check-signature'),
+                ('xcrun', 'notarytool'),
+                ('xcrun', 'stapler'),
+                ('xcrun', 'stapler'),
+            ])
+            self.assertEqual(self.pkg.read_bytes(), b'pkg-notarized')
+            self.pkg.write_bytes(b'previous')
+            notary_status = b'Processing complete\n  id: 1234\n  status: Invalid\n'
+            with self.assertRaisesRegex(RuntimeError, 'notarization'):
+                self.build('macos', arch='arm64', signing=signing)
+            self.assertEqual(self.pkg.read_bytes(), b'previous')
+
     @unittest.skipUnless(sys.platform == 'darwin', 'requires macOS packaging tools')
     def test_native_unsigned_pkg(self):
-        shutil.copy2('/bin/echo', self.make_app())
+        shutil.copy(Path(sys.executable).resolve(), self.make_app())
         self.build('macos', arch='arm64' if platform.machine() == 'arm64' else 'x64')
         files = subprocess.check_output(['pkgutil', '--payload-files', self.pkg], text=True)
         self.assertIn('Applications/Hello World.app/Contents/MacOS/hello', files)

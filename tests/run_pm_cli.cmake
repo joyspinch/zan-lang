@@ -374,6 +374,45 @@ if(NOT nosha_err MATCHES "SHA-256")
     message(FATAL_ERROR "zan-pm missing-digest error did not mention SHA-256: ${nosha_out}\n${nosha_err}")
 endif()
 
+# 18. Compiler version constraint (`zan = "..."`) validation, enforcement, and round-trip.
+file(MAKE_DIRECTORY "${WORK_DIR}/zanver_ok")
+file(WRITE "${WORK_DIR}/zanver_ok/zan.pkg" "name = \"ZanVerOk\"\nversion = \"1.0.0\"\nzan = \">=0.2.0\"\n")
+execute_process(
+    COMMAND "${ZAN_PM}" publish --project "${WORK_DIR}/zanver_ok"
+    RESULT_VARIABLE zv_ok_res OUTPUT_VARIABLE zv_ok_out ERROR_VARIABLE zv_ok_err
+)
+if(NOT zv_ok_res EQUAL 0 OR NOT zv_ok_out MATCHES "Zan:      >=0\\.2\\.0")
+    message(FATAL_ERROR "zan-pm publish failed for compatible zan constraint (${zv_ok_res}): ${zv_ok_out}\n${zv_ok_err}")
+endif()
+execute_process(
+    COMMAND "${ZAN_PM}" add Fixture.Linq "^1.2.0" --project "${WORK_DIR}/zanver_ok"
+    RESULT_VARIABLE zv_add_res OUTPUT_VARIABLE zv_add_out ERROR_VARIABLE zv_add_err
+)
+file(READ "${WORK_DIR}/zanver_ok/zan.pkg" zv_pkg_text)
+if(NOT zv_add_res EQUAL 0 OR NOT zv_pkg_text MATCHES "zan = \">=0\\.2\\.0\"")
+    message(FATAL_ERROR "zan-pm add dropped zan constraint: ${zv_pkg_text}")
+endif()
+
+file(MAKE_DIRECTORY "${WORK_DIR}/zanver_bad")
+file(WRITE "${WORK_DIR}/zanver_bad/zan.pkg" "name = \"ZanVerBad\"\nversion = \"1.0.0\"\nzan = \"^99.0.0\"\n")
+execute_process(
+    COMMAND "${ZAN_PM}" publish --project "${WORK_DIR}/zanver_bad"
+    RESULT_VARIABLE zv_bad_res OUTPUT_VARIABLE zv_bad_out ERROR_VARIABLE zv_bad_err
+)
+if(zv_bad_res EQUAL 0 OR NOT zv_bad_err MATCHES "requires Zan compiler")
+    message(FATAL_ERROR "zan-pm did not reject incompatible zan constraint (${zv_bad_res}): ${zv_bad_out}\n${zv_bad_err}")
+endif()
+
+file(MAKE_DIRECTORY "${WORK_DIR}/zanver_inv")
+file(WRITE "${WORK_DIR}/zanver_inv/zan.pkg" "name = \"ZanVerInv\"\nversion = \"1.0.0\"\nzan = \"not-a-ver\"\n")
+execute_process(
+    COMMAND "${ZAN_PM}" publish --project "${WORK_DIR}/zanver_inv"
+    RESULT_VARIABLE zv_inv_res OUTPUT_VARIABLE zv_inv_out ERROR_VARIABLE zv_inv_err
+)
+if(zv_inv_res EQUAL 0 OR NOT zv_inv_err MATCHES "invalid Zan compiler version constraint")
+    message(FATAL_ERROR "zan-pm did not reject invalid zan constraint (${zv_inv_res}): ${zv_inv_out}\n${zv_inv_err}")
+endif()
+
 # Clean up
 file(REMOVE_RECURSE "${WORK_DIR}")
 message(STATUS "zan-pm CLI test passed successfully")

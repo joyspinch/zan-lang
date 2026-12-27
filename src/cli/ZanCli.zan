@@ -1,0 +1,422 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+
+namespace Zan.Cli;
+
+// 统一 `zan` CLI 门面入口（Phase 4.2 / S21）：
+// 封装 zanc / zan-pm / zanfmt / zan-check / zandoc / zan-lsp / zan-dap / zan-mcp / zan-symbolicate，
+// 自动按同级可执行目录解析底层工具，减少外部开发者的工具切换与环境配置成本。
+class ZanCli {
+    static string ExeSuffix() {
+#if WINDOWS
+        return ".exe";
+#else
+        return "";
+#endif
+    }
+
+    static string GetDirName(string path) {
+        if (path == null || path.Length == 0) return ".";
+        int lastSlash = path.LastIndexOf("/");
+        int lastBack = path.LastIndexOf("\\");
+        int idx = lastSlash > lastBack ? lastSlash : lastBack;
+        if (idx <= 0) return ".";
+        return path.Substring(0, idx);
+    }
+
+    static string JoinPath(string dir, string name) {
+        if (dir == null || dir.Length == 0 || dir == ".") return name;
+        if (dir.EndsWith("/") || dir.EndsWith("\\")) return dir + name;
+        return dir + "/" + name;
+    }
+
+    static string ResolveSibling(string binDir, string toolName) {
+        string suffixed = toolName + ExeSuffix();
+        string candidate = JoinPath(binDir, suffixed);
+        if (File.Exists(candidate)) return candidate;
+        string inBuild = JoinPath("build", suffixed);
+        if (File.Exists(inBuild)) return inBuild;
+        return suffixed;
+    }
+
+    static bool HasFlag(string[] args, int startIdx, string flag) {
+        for (int i = startIdx; i < args.Length; i = i + 1) {
+            if (args[i] == flag) return true;
+        }
+        return false;
+    }
+
+    static void PrintHelp() {
+        Console.WriteLine("Zan unified CLI (Phase 4.2 / S21)");
+        Console.WriteLine("");
+        Console.WriteLine("Usage: zan <command> [args...]");
+        Console.WriteLine("");
+        Console.WriteLine("Commands:");
+        Console.WriteLine("  build   <files/flags>     Compile with zanc (--auto-stdlib enabled by default)");
+        Console.WriteLine("  publish <files/flags>     Build release deliverable (zanc --publish --auto-stdlib)");
+        Console.WriteLine("  run     <file.zan> [-- …] Compile and run a .zan program immediately");
+        Console.WriteLine("  test    <file.zan | args> Run tests with --check-leaks (or delegate to zan-pm test)");
+        Console.WriteLine("  bench   <file.zan | args> Run -O2 benchmark (or delegate to zan-pm bench)");
+        Console.WriteLine("  new     [args...]         Create a new project from template (zan-pm new)");
+        Console.WriteLine("  pkg     [args...]         Package management commands (zan-pm)");
+        Console.WriteLine("  check   [args...]         Run static diagnostics (zan-check)");
+        Console.WriteLine("  fmt     [args...]         Format Zan source files (zanfmt)");
+        Console.WriteLine("  doc     [args...]         Generate documentation (zandoc)");
+        Console.WriteLine("  lsp     [args...]         Start language server (zan-lsp)");
+        Console.WriteLine("  dap     [args...]         Start debug adapter (zan-dap)");
+        Console.WriteLine("  mcp     [args...]         Start MCP server (zan-mcp)");
+        Console.WriteLine("  symbolicate [args...]     Offline crash symbolication (zan_symbolicate.py)");
+        Console.WriteLine("  upgrade [options]         Check or upgrade the Zan SDK (online or --from-archive)");
+        Console.WriteLine("  version                   Show compiler & toolchain version");
+        Console.WriteLine("  help                      Show this help message");
+    }
+
+    static string DetectRid() {
+#if WINDOWS
+        return "win-x64";
+#elif MACOS
+#if ARM64
+        return "macos-arm64";
+#else
+        return "macos-x64";
+#endif
+#else
+#if ARM64
+        return "linux-arm64";
+#else
+        return "linux-x64";
+#endif
+#endif
+    }
+
+    static void PrintUpgradeHelp() {
+        Console.WriteLine("Usage: zan upgrade [options]");
+        Console.WriteLine("");
+        Console.WriteLine("Options:");
+        Console.WriteLine("  --check                   Display current version, target RID, and release endpoint");
+        Console.WriteLine("  --version <tag>           Target release tag (e.g. v1.0.0; default: latest)");
+        Console.WriteLine("  --repo <owner/repo>       GitHub repository slug (default: zan-lang/zan)");
+        Console.WriteLine("  --from-archive <path>     Upgrade offline from a local .tar.gz or .zip SDK bundle");
+        Console.WriteLine("  --sha256 <hex>            Expected SHA-256 digest when using --from-archive");
+        Console.WriteLine("  --install-dir <dir>       Target SDK install directory (default: parent of zan bin)");
+        Console.WriteLine("  --dry-run                 Print upgrade plan without downloading or writing files");
+        Console.WriteLine("  -h, --help                Show this help message");
+    }
+
+    static bool VerifyArchiveSha256(string archivePath, string expectedHex) {
+        string expected = expectedHex.Trim().ToLower();
+        if (expected.Length != 64) {
+            Console.WriteLine("error: --sha256 must be a 64-character hex digest");
+            return false;
+        }
+        List<string> lines = Process.RunCapture($"shasum -a 256 {archivePath}");
+        if (lines.Count == 0) {
+            Console.WriteLine("error: failed to compute SHA-256 for '" + archivePath + "'");
+            return false;
+        }
+        string line = lines[0].Trim();
+        int sp = line.IndexOf(" ");
+        string actual = (sp > 0 ? line.Substring(0, sp) : line).Trim().ToLower();
+        if (actual != expected) {
+            Console.WriteLine("error: SHA-256 mismatch for '" + archivePath + "': expected " + expected + ", got " + actual);
+            return false;
+        }
+        return true;
+    }
+
+    static int CmdUpgrade(string binDir, string[] args) {
+        bool checkOnly = false;
+        bool dryRun = false;
+        string version = "latest";
+        string repo = "zan-lang/zan";
+        string fromArchive = "";
+        string expectedSha = "";
+        string installDir = GetDirName(binDir);
+        if (installDir == ".") installDir = binDir;
+
+        for (int i = 1; i < args.Length; i = i + 1) {
+            string a = args[i];
+            if (a == "-h" || a == "--help") {
+                PrintUpgradeHelp();
+                return 0;
+            }
+            if (a == "--check") { checkOnly = true; continue; }
+            if (a == "--dry-run") { dryRun = true; continue; }
+            if (a == "--version" && i + 1 < args.Length) { version = args[i + 1]; i = i + 1; continue; }
+            if (a == "--repo" && i + 1 < args.Length) { repo = args[i + 1]; i = i + 1; continue; }
+            if (a == "--from-archive" && i + 1 < args.Length) { fromArchive = args[i + 1]; i = i + 1; continue; }
+            if (a == "--sha256" && i + 1 < args.Length) { expectedSha = args[i + 1]; i = i + 1; continue; }
+            if (a == "--install-dir" && i + 1 < args.Length) { installDir = args[i + 1]; i = i + 1; continue; }
+            Console.WriteLine("error: unknown upgrade option '" + a + "' (run 'zan upgrade --help')");
+            return 2;
+        }
+
+        string current = ZanVersion.Text();
+        string rid = DetectRid();
+        string ext = rid.StartsWith("win-") ? ".zip" : ".tar.gz";
+        string baseUrl = "https://github.com/" + repo + "/releases";
+        string assetName = "zan-" + version + "-" + rid + ext;
+        string downloadUrl = version == "latest"
+            ? (baseUrl + "/latest/download/zan-" + rid + ext)
+            : (baseUrl + "/download/" + version + "/" + assetName);
+        string sumsUrl = version == "latest"
+            ? (baseUrl + "/latest/download/SHA256SUMS.txt")
+            : (baseUrl + "/download/" + version + "/SHA256SUMS.txt");
+
+        Console.WriteLine("Current Zan SDK: " + current + " (" + rid + ")");
+        Console.WriteLine("Install dir:     " + installDir);
+
+        if (fromArchive.Length > 0) {
+            if (!File.Exists(fromArchive)) {
+                Console.WriteLine("error: archive not found: '" + fromArchive + "'");
+                return 1;
+            }
+            if (expectedSha.Length > 0 && !VerifyArchiveSha256(fromArchive, expectedSha)) {
+                return 1;
+            }
+            if (dryRun) {
+                Console.WriteLine("[dry-run] Would install local SDK archive '" + fromArchive + "' -> '" + installDir + "'");
+                return 0;
+            }
+            if (!Directory.ExistsOnDisk(installDir)) {
+                Directory.CreateDirectory(installDir);
+            }
+            List<string> exArgs = new List<string>();
+            int exRc = 1;
+            if (fromArchive.EndsWith(".zip")) {
+                exArgs.Add("-o");
+                exArgs.Add(fromArchive);
+                exArgs.Add("-d");
+                exArgs.Add(installDir);
+                exRc = Process.RunWithStandardStreams("unzip", exArgs);
+            } else {
+                exArgs.Add("-xzf");
+                exArgs.Add(fromArchive);
+                exArgs.Add("-C");
+                exArgs.Add(installDir);
+                exRc = Process.RunWithStandardStreams("tar", exArgs);
+            }
+            if (exRc != 0) {
+                Console.WriteLine("error: failed to extract SDK archive '" + fromArchive + "'");
+                return exRc;
+            }
+            Console.WriteLine("Upgraded Zan SDK in '" + installDir + "' from '" + fromArchive + "'.");
+            return 0;
+        }
+
+        Console.WriteLine("Release archive: " + downloadUrl);
+        Console.WriteLine("Checksums:       " + sumsUrl);
+        if (checkOnly || dryRun) {
+            if (dryRun) {
+                Console.WriteLine("[dry-run] Would download archive + SHA256SUMS.txt, verify digest, and extract to '" + installDir + "'");
+            }
+            return 0;
+        }
+
+        string tmpArchive = JoinPath(Path.GetTempPath(), "zan_upgrade_" + Environment.ProcessId + ext);
+        List<string> curlArgs = new List<string>();
+        curlArgs.Add("-fsSL");
+        curlArgs.Add("-o");
+        curlArgs.Add(tmpArchive);
+        curlArgs.Add(downloadUrl);
+        int dlRc = Process.RunWithStandardStreams("curl", curlArgs);
+        if (dlRc != 0) {
+            Console.WriteLine("error: download failed (network unavailable or release '" + version + "' not published yet)");
+            if (File.Exists(tmpArchive)) File.Delete(tmpArchive);
+            return dlRc;
+        }
+        if (expectedSha.Length > 0 && !VerifyArchiveSha256(tmpArchive, expectedSha)) {
+            if (File.Exists(tmpArchive)) File.Delete(tmpArchive);
+            return 1;
+        }
+        List<string> uArgs = new List<string>();
+        uArgs.Add("-xzf");
+        uArgs.Add(tmpArchive);
+        uArgs.Add("-C");
+        uArgs.Add(installDir);
+        int instRc = Process.RunWithStandardStreams("tar", uArgs);
+        if (File.Exists(tmpArchive)) File.Delete(tmpArchive);
+        if (instRc != 0) {
+            Console.WriteLine("error: failed to extract downloaded SDK archive");
+            return instRc;
+        }
+        Console.WriteLine("Upgraded Zan SDK to " + version + " in '" + installDir + "'.");
+        return 0;
+    }
+
+    static int DispatchPassthrough(string exe, string[] args, int startIdx, string? prefixArg) {
+        List<string> fwd = new List<string>();
+        if (prefixArg != null && prefixArg.Length > 0) {
+            fwd.Add(prefixArg);
+        }
+        for (int i = startIdx; i < args.Length; i = i + 1) {
+            fwd.Add(args[i]);
+        }
+        return Process.RunWithStandardStreams(exe, fwd);
+    }
+
+    static int RunSingleFile(string binDir, string[] args, bool checkLeaks, bool optimizeO2) {
+        if (args.Length < 2) {
+            Console.WriteLine("error: expected a .zan source file");
+            return 2;
+        }
+        string zanc = ResolveSibling(binDir, "zanc");
+        int sepIdx = -1;
+        for (int i = 1; i < args.Length; i = i + 1) {
+            if (args[i] == "--") {
+                sepIdx = i;
+                break;
+            }
+        }
+        int compileEnd = sepIdx >= 0 ? sepIdx : args.Length;
+        string tmpOut = JoinPath(Path.GetTempPath(), "zan_cli_run_" + Environment.ProcessId + ExeSuffix());
+
+        List<string> cargs = new List<string>();
+        bool hasAutoStdlib = false;
+        for (int i = 1; i < compileEnd; i = i + 1) {
+            if (args[i] == "--auto-stdlib") hasAutoStdlib = true;
+            cargs.Add(args[i]);
+        }
+        if (!hasAutoStdlib) cargs.Add("--auto-stdlib");
+        if (checkLeaks && !HasFlag(args, 1, "--check-leaks")) cargs.Add("--check-leaks");
+        if (optimizeO2 && !HasFlag(args, 1, "-O2") && !HasFlag(args, 1, "-Os") && !HasFlag(args, 1, "-O0")) {
+            cargs.Add("-O2");
+        }
+        cargs.Add("-o");
+        cargs.Add(tmpOut);
+
+        int cc = Process.RunWithStandardStreams(zanc, cargs);
+        if (cc != 0) {
+            return cc;
+        }
+
+        List<string> rargs = new List<string>();
+        if (sepIdx >= 0) {
+            for (int i = sepIdx + 1; i < args.Length; i = i + 1) {
+                rargs.Add(args[i]);
+            }
+        }
+        int rc = Process.RunWithStandardStreams(tmpOut, rargs);
+        if (File.Exists(tmpOut)) {
+            File.Delete(tmpOut);
+        }
+        return rc;
+    }
+
+    static int Main(string[] args) {
+        if (args.Length == 0) {
+            PrintHelp();
+            return 0;
+        }
+        string cmd = args[0];
+        if (cmd == "help" || cmd == "-h" || cmd == "--help") {
+            PrintHelp();
+            return 0;
+        }
+
+        string selfPath = Environment.ProcessPath;
+        string binDir = GetDirName(selfPath);
+
+        if (cmd == "version" || cmd == "-v" || cmd == "--version") {
+            string zanc = ResolveSibling(binDir, "zanc");
+            List<string> vargs = new List<string>();
+            vargs.Add("--version");
+            return Process.RunWithStandardStreams(zanc, vargs);
+        }
+
+        if (cmd == "build") {
+            string zanc = ResolveSibling(binDir, "zanc");
+            List<string> bargs = new List<string>();
+            for (int i = 1; i < args.Length; i = i + 1) {
+                bargs.Add(args[i]);
+            }
+            if (!HasFlag(args, 1, "--auto-stdlib")) bargs.Add("--auto-stdlib");
+            return Process.RunWithStandardStreams(zanc, bargs);
+        }
+
+        if (cmd == "publish") {
+            string zanc = ResolveSibling(binDir, "zanc");
+            List<string> pargs = new List<string>();
+            for (int i = 1; i < args.Length; i = i + 1) {
+                pargs.Add(args[i]);
+            }
+            if (!HasFlag(args, 1, "--publish")) pargs.Add("--publish");
+            if (!HasFlag(args, 1, "--auto-stdlib")) pargs.Add("--auto-stdlib");
+            return Process.RunWithStandardStreams(zanc, pargs);
+        }
+
+        if (cmd == "run") {
+            return RunSingleFile(binDir, args, false, false);
+        }
+
+        if (cmd == "test") {
+            if (args.Length >= 2 && args[1].EndsWith(".zan")) {
+                return RunSingleFile(binDir, args, true, false);
+            }
+            return DispatchPassthrough(ResolveSibling(binDir, "zan-pm"), args, 1, "test");
+        }
+
+        if (cmd == "bench") {
+            if (args.Length >= 2 && args[1].EndsWith(".zan")) {
+                return RunSingleFile(binDir, args, false, true);
+            }
+            return DispatchPassthrough(ResolveSibling(binDir, "zan-pm"), args, 1, "bench");
+        }
+
+        if (cmd == "new") {
+            return DispatchPassthrough(ResolveSibling(binDir, "zan-pm"), args, 1, "new");
+        }
+
+        if (cmd == "pkg") {
+            return DispatchPassthrough(ResolveSibling(binDir, "zan-pm"), args, 1, null);
+        }
+
+        if (cmd == "check") {
+            return DispatchPassthrough(ResolveSibling(binDir, "zan-check"), args, 1, null);
+        }
+
+        if (cmd == "fmt") {
+            return DispatchPassthrough(ResolveSibling(binDir, "zanfmt"), args, 1, null);
+        }
+
+        if (cmd == "doc") {
+            return DispatchPassthrough(ResolveSibling(binDir, "zandoc"), args, 1, null);
+        }
+
+        if (cmd == "lsp") {
+            return DispatchPassthrough(ResolveSibling(binDir, "zan-lsp"), args, 1, null);
+        }
+
+        if (cmd == "dap") {
+            return DispatchPassthrough(ResolveSibling(binDir, "zan-dap"), args, 1, null);
+        }
+
+        if (cmd == "mcp") {
+            return DispatchPassthrough(ResolveSibling(binDir, "zan-mcp"), args, 1, null);
+        }
+
+        if (cmd == "symbolicate") {
+            string scriptPath = "scripts/zan_symbolicate.py";
+            if (!File.Exists(scriptPath)) {
+                string parentDir = GetDirName(binDir);
+                string alt = JoinPath(JoinPath(parentDir, "scripts"), "zan_symbolicate.py");
+                if (File.Exists(alt)) scriptPath = alt;
+            }
+            List<string> sargs = new List<string>();
+            sargs.Add(scriptPath);
+            for (int i = 1; i < args.Length; i = i + 1) {
+                sargs.Add(args[i]);
+            }
+            return Process.RunWithStandardStreams("python3", sargs);
+        }
+
+        if (cmd == "upgrade") {
+            return CmdUpgrade(binDir, args);
+        }
+
+        Console.WriteLine("error: unknown zan command '" + cmd + "' (run 'zan help' for usage)");
+        return 2;
+    }
+}

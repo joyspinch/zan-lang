@@ -1,8 +1,9 @@
 """Build native Debian and macOS installers.
 
 Use {} for unsigned output. Linux accepts only {"gpg_fingerprint": "<full
-fingerprint>"} for a debsigs origin signature. macOS accepts only
-{"installer_identity": "<exact installer certificate common name>"}.
+fingerprint>"} for a debsigs origin signature. macOS accepts
+{"installer_identity": "<exact installer certificate common name>"} with an
+optional "notary_profile" Keychain profile for xcrun notarytool + stapler.
 Configure private keys and unlocking through gpg-agent or Keychain. The
 macOS caller is responsible for signing the input app before packaging.
 """
@@ -31,21 +32,28 @@ def _run(tool, *args, stdout=subprocess.PIPE):
 
 
 def _signer(target, signing):
-    field = 'gpg_fingerprint' if target == 'linux' else 'installer_identity'
     if not isinstance(signing, dict):
         raise ValueError('Expected a signing dictionary')
     if not signing:
-        return None
-    value = signing.get(field)
-    if set(signing) != {field} or not isinstance(value, str):
-        raise ValueError(f'Signing requires only {field}')
+        return None, None
     if target == 'linux':
+        value = signing.get('gpg_fingerprint')
+        if set(signing) != {'gpg_fingerprint'} or not isinstance(value, str):
+            raise ValueError('Signing requires only gpg_fingerprint')
         if not re.fullmatch(r'[a-fA-F0-9]{40}(?:[a-fA-F0-9]{24})?', value):
             raise ValueError('Expected a full GPG fingerprint')
-        return value.upper()
-    if not value.strip() or not value.isprintable() or value.startswith('-'):
+        return value.upper(), None
+    allowed = {'installer_identity', 'notary_profile'}
+    if not set(signing).issubset(allowed) or 'installer_identity' not in signing:
+        raise ValueError('Signing requires installer_identity (and optional notary_profile)')
+    value = signing.get('installer_identity')
+    if not isinstance(value, str) or not value.strip() or not value.isprintable() or value.startswith('-'):
         raise ValueError('Expected an installer certificate common name')
-    return value
+    notary = signing.get('notary_profile')
+    if notary is not None:
+        if not isinstance(notary, str) or not notary.strip() or not notary.isprintable() or notary.startswith('-'):
+            raise ValueError('Expected a notarytool keychain profile name')
+    return value, notary
 
 
 def _directory(root, *parts):
@@ -211,7 +219,7 @@ def _deb(source, package, work, signer, app_id, name, version, arch, extras, des
     _run('dpkg-deb', '--info', package)
 
 
-def _pkg(source, package, work, signer, app_id, version, arch, extras):
+def _pkg(source, package, work, signer, notary_profile, app_id, version, arch, extras):
     if not source.is_dir() or source.suffix != '.app':
         raise ValueError('macOS input must be an .app directory')
     contents = source / 'Contents'
@@ -240,6 +248,13 @@ def _pkg(source, package, work, signer, app_id, version, arch, extras):
         signed = re.search(r'(?m)^[ \t]*Status: signed by ', report)
         if not signed or not leaf or leaf[1].strip() != signer:
             raise RuntimeError('Installer signature does not match the requested certificate')
+    if notary_profile:
+        notary_out = _run('xcrun', 'notarytool', 'submit', package,
+                          '--keychain-profile', notary_profile, '--wait').decode('utf-8', 'replace')
+        if not re.search(r'(?im)^[ \t]*status:[ \t]*Accepted\b', notary_out):
+            raise RuntimeError('macOS notarization was not accepted by Apple notary service')
+        _run('xcrun', 'stapler', 'staple', package)
+        _run('xcrun', 'stapler', 'validate', package)
 
 
 def build_unix(target: str, source: Path, output: Path, signing: dict, app_id: str,
@@ -256,7 +271,7 @@ def build_unix(target: str, source: Path, output: Path, signing: dict, app_id: s
         raise ValueError('Invalid application name')
     if not isinstance(version, str) or not re.fullmatch(r'[0-9]+(?:\.[0-9]+)*', version):
         raise ValueError('Invalid package version')
-    signer = _signer(target, signing)
+    signer, notary_profile = _signer(target, signing)
     recommendations = _recommendations(deb_recommends)
     if target != 'linux' and recommendations:
         raise ValueError('Package recommendations require Linux')
@@ -286,7 +301,7 @@ def build_unix(target: str, source: Path, output: Path, signing: dict, app_id: s
             if target == 'linux':
                 _deb(source, package, work, signer, app_id, name, version, arch, extras, desktop_icon, recommendations)
             else:
-                _pkg(source.resolve(), package, work, signer, app_id, version, arch, extras)
+                _pkg(source.resolve(), package, work, signer, notary_profile, app_id, version, arch, extras)
             if package.is_symlink() or not package.is_file() or not package.stat().st_size:
                 raise RuntimeError('No installer produced')
             package.replace(output)

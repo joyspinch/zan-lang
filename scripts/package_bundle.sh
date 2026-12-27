@@ -98,7 +98,7 @@ else
     [ -z "$llvm_dir" ] || llvm_lib_candidates+=("$llvm_dir/../../libLLVM.so" "$llvm_dir/../../../lib/libLLVM.so" "$llvm_dir/../../libLLVM-20.so" "$llvm_dir/../../../lib/libLLVM-20.so")
     [ -z "$llvm_bin" ] || llvm_lib_candidates+=("$llvm_bin/../lib/libLLVM.so" "$llvm_bin/../lib/libLLVM-20.so")
 fi
-for candidate in "${llvm_lib_candidates[@]}"; do
+for candidate in ${llvm_lib_candidates[@]+"${llvm_lib_candidates[@]}"}; do
     if [ -f "$candidate" ]; then
         cp -L "$candidate" "$stage/toolchain/$llvm_lib_name"
         break

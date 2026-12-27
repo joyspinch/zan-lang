@@ -22,7 +22,7 @@ class InstallerTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix='Zan installer ')
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
         self.source = self.root / 'app.exe'
         self.source.write_bytes(b'example')
         self.config = self.root / 'signing.json'

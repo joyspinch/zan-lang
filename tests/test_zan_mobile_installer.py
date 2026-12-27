@@ -150,7 +150,8 @@ class AndroidTest(MobileTest):
     def test_real_apksigner_round_trip_and_tampering(self):
         shell = ROOT / "toolchain/apk-shell"
         if not (shutil.which("keytool") and shutil.which("java") and
-                (shell / "apksigner.jar").is_file() and (shell / "AndroidManifest.xml").is_file()):
+                (shell / "apksigner.jar").is_file() and (shell / "AndroidManifest.xml").is_file() and
+                subprocess.run(["java", "-version"], capture_output=True, stdin=subprocess.DEVNULL).returncode == 0):
             self.skipTest("APK shell and JDK required")
         with zipfile.ZipFile(self.source, "w") as archive:
             archive.write(shell / "AndroidManifest.xml", "AndroidManifest.xml")
