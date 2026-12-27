@@ -37,7 +37,7 @@ public partial class MirLowerer {
 
         List<int> tpSyms = null;
         List<int> tpArgs = null;
-        int unwrapped = this.Sema.Types.UnwrapRef(adtTypeId);
+        int unwrapped = this.Sema.Types.UnwrapNullable(this.Sema.Types.UnwrapRef(adtTypeId));
         if (unwrapped > 0 && this.Sema.Types.GetType(unwrapped).Kind == TypeKind.GenericInst && enumSymId > 0) {
             tpSyms = this.Sema.Symbols.GetTypeParamList(enumSymId);
             tpArgs = this.Sema.Types.GetTypeArgs(unwrapped);
@@ -205,6 +205,25 @@ public partial class MirLowerer {
 
     private int EmitAdtTagCheck(int scrutLocal, int variantSymId, SourceSpan span) {
         Symbol vs = this.Sema.Symbols.GetSymbol(variantSymId);
+        int scrutType = scrutLocal >= 0 ? this.curFunc.Locals[scrutLocal].TypeId : 0;
+        if (scrutLocal >= 0 && scrutType > 0 && this.Sema.Types.IsNullableType(scrutType)) {
+            int eqLocal = this.EmitDefaultValue(this.Sema.Types.TypeBool, span);
+            int nn = this.EmitIsNonNullCheck(scrutLocal, scrutType, span);
+            int nonNullBB = this.curFunc.AddBlock();
+            int doneBB = this.curFunc.AddBlock();
+            this.Terminate(MirTerm.MakeBranch(nn, nonNullBB, doneBB, span));
+            this.SwitchToBlock(nonNullBB);
+            int tagLocal = this.AllocTemp(this.Sema.Types.TypeI64, span);
+            this.Emit(MirInst.MakeGetField(tagLocal, this.Sema.Types.TypeI64, scrutLocal, 0, 0, MirInstFlags.RawByteOffset(), span));
+            int expectedTag = this.AllocTemp(this.Sema.Types.TypeI64, span);
+            this.Emit(MirInst.MakeConstInt(expectedTag, this.Sema.Types.TypeI64, vs.ConstValue, span));
+            int cmpLocal = this.AllocTemp(this.Sema.Types.TypeBool, span);
+            this.Emit(MirInst.MakeCmp(cmpLocal, this.Sema.Types.TypeBool, TokenKind.EqEq, tagLocal, expectedTag, MirInstFlags.None(), span));
+            this.Emit(MirInst.MakeCopy(eqLocal, this.Sema.Types.TypeBool, cmpLocal, span));
+            this.Terminate(MirTerm.MakeGoto(doneBB, span));
+            this.SwitchToBlock(doneBB);
+            return eqLocal;
+        }
         int tagLocal = this.AllocTemp(this.Sema.Types.TypeI64, span);
         this.Emit(MirInst.MakeGetField(tagLocal, this.Sema.Types.TypeI64, scrutLocal, 0, 0, MirInstFlags.RawByteOffset(), span));
         int expectedTag = this.AllocTemp(this.Sema.Types.TypeI64, span);
@@ -353,9 +372,15 @@ public partial class MirLowerer {
         }
 
         if (canJumpTable && totalVariantLabels >= 2) {
+            int defaultBB = defaultIdx >= 0 ? this.curFunc.AddBlock() : exitBB;
+            if (this.Sema.Types.IsNullableType(scrutType)) {
+                int nn = this.EmitIsNonNullCheck(scrutLocal, scrutType, n.Span);
+                int nonNullBB = this.curFunc.AddBlock();
+                this.Terminate(MirTerm.MakeBranch(nn, nonNullBB, defaultBB, n.Span));
+                this.SwitchToBlock(nonNullBB);
+            }
             int tagLocal = this.AllocTemp(this.Sema.Types.TypeI64, n.Span);
             this.Emit(MirInst.MakeGetField(tagLocal, this.Sema.Types.TypeI64, scrutLocal, 0, 0, MirInstFlags.RawByteOffset(), n.Span));
-            int defaultBB = defaultIdx >= 0 ? this.curFunc.AddBlock() : exitBB;
             List<int> caseBBs = new List<int>(n.ListLen);
             List<int> bindLblIds = new List<int>(n.ListLen);
             List<int> bindVarSyms = new List<int>(n.ListLen);
@@ -445,9 +470,17 @@ public partial class MirLowerer {
             for (int l = 0; l < lbls.ListLen; l = l + 1) {
                 int lblId = this.Arena.GetChild(sc.B, l);
                 int varSym = this.TryResolveAdtPatternVariantSym(lblId, scrutType);
-                int cond = varSym > 0
-                    ? this.EmitAdtTagCheck(scrutLocal, varSym, sc.Span)
-                    : this.EmitDefaultValue(this.Sema.Types.TypeBool, sc.Span);
+                int cond = -1;
+                if (varSym > 0) {
+                    cond = this.EmitAdtTagCheck(scrutLocal, varSym, sc.Span);
+                } else if (this.Arena.GetNode(lblId).Kind == AstKind.LitNull) {
+                    int nn = this.EmitIsNonNullCheck(scrutLocal, scrutType, sc.Span);
+                    int falseLit = this.EmitDefaultValue(this.Sema.Types.TypeBool, sc.Span);
+                    cond = this.AllocTemp(this.Sema.Types.TypeBool, sc.Span);
+                    this.Emit(MirInst.MakeCmp(cond, this.Sema.Types.TypeBool, TokenKind.EqEq, nn, falseLit, MirInstFlags.None(), sc.Span));
+                } else {
+                    cond = this.EmitDefaultValue(this.Sema.Types.TypeBool, sc.Span);
+                }
                 if (varSym > 0) {
                     matchedLblId = lblId;
                     matchedVarSym = varSym;
