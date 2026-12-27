@@ -23,6 +23,8 @@ public static class ClosureInliner {
     private const int MaxDelegateInsts = 16;
     private const int MaxDelegateSites = 16;
     private const int MaxProbeSitesPerFunction = 64;
+    private const int MaxLitEqSitesPerFunction = 16;
+    private const int MaxHeavyProbeSitesPerFunction = 6;
     private const int MaxArcInlineCallerInsts = 360;
     private const int MaxArcInlineSitesPerFunction = 24;
     private const int MaxDtorArcInlineInsts = 48;
@@ -169,6 +171,8 @@ public static class ClosureInliner {
                     fnName.StartsWith("zan_arr_rel") || fnName.StartsWith("zan_refl_") ||
                     fnName.IndexOf("_zan_type_cctor_") >= 0;
                 List<nint> probeSites = new List<nint>();
+                List<nint> litEqSites = new List<nint>();
+                List<nint> heavyProbeSites = new List<nint>();
                 List<nint> arcSites = new List<nint>();
                 int fnInsts = 0;
                 int delegateSites = 0;
@@ -206,8 +210,13 @@ public static class ClosureInliner {
                                 mod.AddValueAttr(ins, FunctionIndex, "alwaysinline", 0UL, true)) {
                                 sites = sites + 1;
                                 heavyHit = true;
-                            } else if (!isColdEhBb && callee != 0 && (callee == lenProbe || callee == clenProbe || callee == hashProbe || callee == eqProbe || callee == idxProbe || callee == ehTls)) {
+                            } else if (!isColdEhBb && callee != 0 && (callee == lenProbe || callee == clenProbe || callee == idxProbe || callee == ehTls)) {
                                 probeSites.Add(ins);
+                            } else if (!isColdEhBb && callee != 0 && callee == eqProbe) {
+                                if (ClosureInliner.IsConstLitStrEqCall(ins)) { litEqSites.Add(ins); }
+                                else { heavyProbeSites.Add(ins); }
+                            } else if (!isColdEhBb && callee != 0 && callee == hashProbe) {
+                                heavyProbeSites.Add(ins);
                             } else if (!isColdEhBb && (!coldSynthetic || isDtor) && callee != 0 && (callee == arcRet || callee == arcRel ||
                                  callee == strRet || callee == strRel || callee == arrRet || callee == arrRel ||
                                  callee == delRet || callee == delRel)) {
@@ -232,10 +241,29 @@ public static class ClosureInliner {
                 int probeCap = optSize ? 8 : MaxProbeSitesPerFunction;
                 if (!coldSynthetic && probeSites.Count > 0 && probeSites.Count <= probeCap) {
                     for (int h = 0; h < probeSites.Count; h = h + 1) {
-                        nint pCallee = NativeMemory.Invoke<nint>(LlvmLib.FnGetCalledValue, probeSites[h]);
                         if (mod.AddValueAttr(probeSites[h], FunctionIndex, "alwaysinline", 0UL, true)) {
                             sites = sites + 1;
-                            if (!optSize && (pCallee == hashProbe || pCallee == eqProbe)) { lightHit = true; }
+                        }
+                    }
+                }
+                // Constant-literal string equality folds via LightCleanup to a tiny length+bytes check.
+                int litEqCap = optSize ? 4 : MaxLitEqSitesPerFunction;
+                if (!coldSynthetic && litEqSites.Count > 0 && litEqSites.Count <= litEqCap) {
+                    for (int h = 0; h < litEqSites.Count; h = h + 1) {
+                        if (mod.AddValueAttr(litEqSites[h], FunctionIndex, "alwaysinline", 0UL, true)) {
+                            sites = sites + 1;
+                            lightHit = true;
+                        }
+                    }
+                }
+                // Dynamic zan_str_eq_fast (156 insns) and zan_str_hash_fast (94 insns) bloat large
+                // functions if inlined indiscriminately; gate them to compact hot callers under -O2/-O3.
+                if (!optSize && !coldSynthetic && heavyProbeSites.Count > 0 &&
+                    heavyProbeSites.Count <= MaxHeavyProbeSitesPerFunction && fnInsts <= MaxArcInlineCallerInsts) {
+                    for (int h = 0; h < heavyProbeSites.Count; h = h + 1) {
+                        if (mod.AddValueAttr(heavyProbeSites[h], FunctionIndex, "alwaysinline", 0UL, true)) {
+                            sites = sites + 1;
+                            lightHit = true;
                         }
                     }
                 }
@@ -289,25 +317,39 @@ public static class ClosureInliner {
         return sites + erasedSites;
     }
 
+    private static bool IsStrLitConst(nint op) {
+        if (op == 0 || LlvmLib.FnIsConstant == 0 || LlvmLib.FnIsAGlobalVariable == 0 ||
+            NativeMemory.Invoke<int>(LlvmLib.FnIsConstant, op) == 0) {
+            return false;
+        }
+        nint cur = op;
+        int depth = 0;
+        while (cur != 0 && depth < 4 && NativeMemory.Invoke<nint>(LlvmLib.FnIsAGlobalVariable, cur) == 0) {
+            if (NativeMemory.Invoke<int>(LlvmLib.FnIsConstant, cur) == 0 ||
+                NativeMemory.Invoke<int>(LlvmLib.FnGetNumOperands, cur) < 1) {
+                return false;
+            }
+            cur = NativeMemory.Invoke<nint>(LlvmLib.FnGetOperand, cur, 0U);
+            depth = depth + 1;
+        }
+        return cur != 0 && NativeMemory.Invoke<nint>(LlvmLib.FnIsAGlobalVariable, cur) != 0 &&
+            ClosureInliner.ValueName(cur).StartsWith("zan_strlit_");
+    }
+
+    private static bool IsConstLitStrEqCall(nint ins) {
+        if (LlvmLib.FnGetNumOperands == 0 || LlvmLib.FnGetOperand == 0 ||
+            NativeMemory.Invoke<int>(LlvmLib.FnGetNumOperands, ins) < 3) {
+            return false;
+        }
+        return ClosureInliner.IsStrLitConst(NativeMemory.Invoke<nint>(LlvmLib.FnGetOperand, ins, 0U)) ||
+            ClosureInliner.IsStrLitConst(NativeMemory.Invoke<nint>(LlvmLib.FnGetOperand, ins, 1U));
+    }
+
     private static bool IsImmortalArcOperand(nint callee, nint strRetAll, nint strRelAll, nint op) {
         if (op == 0) { return false; }
         if (NativeMemory.Invoke<int>(LlvmLib.FnIsNull, op) != 0) { return true; }
-        if ((callee == strRetAll || callee == strRelAll) &&
-            LlvmLib.FnIsConstant != 0 && LlvmLib.FnIsAGlobalVariable != 0 &&
-            NativeMemory.Invoke<int>(LlvmLib.FnIsConstant, op) != 0) {
-            nint cur = op;
-            int depth = 0;
-            while (cur != 0 && depth < 4 && NativeMemory.Invoke<nint>(LlvmLib.FnIsAGlobalVariable, cur) == 0) {
-                if (NativeMemory.Invoke<int>(LlvmLib.FnIsConstant, cur) == 0 ||
-                    NativeMemory.Invoke<int>(LlvmLib.FnGetNumOperands, cur) < 1) {
-                    return false;
-                }
-                cur = NativeMemory.Invoke<nint>(LlvmLib.FnGetOperand, cur, 0U);
-                depth = depth + 1;
-            }
-            if (cur != 0 && NativeMemory.Invoke<nint>(LlvmLib.FnIsAGlobalVariable, cur) != 0) {
-                return ClosureInliner.ValueName(cur).StartsWith("zan_strlit_");
-            }
+        if (callee == strRetAll || callee == strRelAll) {
+            return ClosureInliner.IsStrLitConst(op);
         }
         return false;
     }
