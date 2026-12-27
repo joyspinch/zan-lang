@@ -117,7 +117,10 @@ public partial class MirCodegen {
     private Dictionary<int, List<int>> listParamIdxs;
     private Dictionary<int, List<int>> listWriteFuncs;
     private Dictionary<int, List<int>> listWriteLocals;
+    private Dictionary<int, List<int>> listWriteBlks;
+    private Dictionary<int, List<int>> listWriteInstIdxs;
     private Dictionary<int, List<int>> listReaderFuncs;
+    private Dictionary<int, HashSet<int>> listGetterFuncs;
     private int[] curFieldLoadBase;
     private int[] curFieldLoadSym;
     private HashSet<int> curFuncWrittenFields;
@@ -1058,7 +1061,9 @@ public partial class MirCodegen {
                     }
                 }
             }
-            if (allowParamSummaries && this.UpdateNonNullListTypes(roundNonNull, nextDirty)) {
+            if (allowParamSummaries && this.UpdateNonNullListTypes(
+                    callCallers, callArgStarts, callArgLens, callBlks, callInstIdxs,
+                    roundNonNull, roundAddrTaken, roundCopySrc, nextDirty)) {
                 changed = true;
             }
             if (allowParamSummaries && this.thisFieldClassAllMaskLo != null && this.thisFieldClassAllMaskLo.Count > 0 &&
@@ -1497,7 +1502,10 @@ public partial class MirCodegen {
         this.listParamIdxs = null;
         this.listWriteFuncs = null;
         this.listWriteLocals = null;
+        this.listWriteBlks = null;
+        this.listWriteInstIdxs = null;
         this.listReaderFuncs = null;
+        this.listGetterFuncs = null;
     }
 
     private void ClearWholeProgramSummaryScratch() {
@@ -1516,7 +1524,10 @@ public partial class MirCodegen {
         this.listParamIdxs = null;
         this.listWriteFuncs = null;
         this.listWriteLocals = null;
+        this.listWriteBlks = null;
+        this.listWriteInstIdxs = null;
         this.listReaderFuncs = null;
+        this.listGetterFuncs = null;
     }
 
     private void InitThisFieldFlowTables(
@@ -2339,7 +2350,10 @@ public partial class MirCodegen {
         Dictionary<int, List<int>> pIdxs = new Dictionary<int, List<int>>();
         Dictionary<int, List<int>> wFuncs = new Dictionary<int, List<int>>();
         Dictionary<int, List<int>> wLocs = new Dictionary<int, List<int>>();
+        Dictionary<int, List<int>> wBlks = new Dictionary<int, List<int>>();
+        Dictionary<int, List<int>> wInstIdxs = new Dictionary<int, List<int>>();
         Dictionary<int, List<int>> rFuncs = new Dictionary<int, List<int>>();
+        Dictionary<int, HashSet<int>> gFuncs = new Dictionary<int, HashSet<int>>();
 
         for (int f = 0; f < n; f = f + 1) {
             MirFunc fn = this.mir.Funcs[f];
@@ -2395,13 +2409,16 @@ public partial class MirCodegen {
                 List<int> rf = null;
                 if (!rFuncs.TryGetValue(ltid, out rf)) { rf = new List<int>(); rFuncs[ltid] = rf; }
                 rf.Add(f);
+                HashSet<int> gf = null;
+                if (!gFuncs.TryGetValue(ltid, out gf)) { gf = new HashSet<int>(); gFuncs[ltid] = gf; }
+                gf.Add(f);
             } else if (!MirCodegen.IsSafeListMonoMethodName(mName)) {
                 badSet.Add(ltid);
             }
         }
         if (candSet.Count() == 0) { return; }
 
-        if (!this.ScanExternalListItemUses(listClassSym, itemsFieldSym, candSet, badSet, wFuncs, wLocs, rFuncs)) {
+        if (!this.ScanExternalListItemUses(listClassSym, itemsFieldSym, candSet, badSet, wFuncs, wLocs, wBlks, wInstIdxs, rFuncs)) {
             return;
         }
         List<int> cands = new List<int>();
@@ -2415,7 +2432,10 @@ public partial class MirCodegen {
         this.listParamIdxs = pIdxs;
         this.listWriteFuncs = wFuncs;
         this.listWriteLocals = wLocs;
+        this.listWriteBlks = wBlks;
+        this.listWriteInstIdxs = wInstIdxs;
         this.listReaderFuncs = rFuncs;
+        this.listGetterFuncs = gFuncs;
     }
 
     private bool ScanExternalListItemUses(
@@ -2425,6 +2445,8 @@ public partial class MirCodegen {
         HashSet<int> badSet,
         Dictionary<int, List<int>> wFuncs,
         Dictionary<int, List<int>> wLocs,
+        Dictionary<int, List<int>> wBlks,
+        Dictionary<int, List<int>> wInstIdxs,
         Dictionary<int, List<int>> rFuncs
     ) {
         int n = this.mir.Funcs.Count;
@@ -2532,10 +2554,18 @@ public partial class MirCodegen {
                             } else if (a == 0 && ik == IntrinsicKind.CoreRtArrSet && inst.ArgLen >= 3) {
                                 List<int> wf = null;
                                 List<int> wl = null;
-                                if (!wFuncs.TryGetValue(ltid, out wf)) { wf = new List<int>(); wl = new List<int>(); wFuncs[ltid] = wf; wLocs[ltid] = wl; }
-                                else { wl = wLocs[ltid]; }
+                                List<int> wb = null;
+                                List<int> wi = null;
+                                if (!wFuncs.TryGetValue(ltid, out wf)) {
+                                    wf = new List<int>(); wl = new List<int>(); wb = new List<int>(); wi = new List<int>();
+                                    wFuncs[ltid] = wf; wLocs[ltid] = wl; wBlks[ltid] = wb; wInstIdxs[ltid] = wi;
+                                } else {
+                                    wl = wLocs[ltid]; wb = wBlks[ltid]; wi = wInstIdxs[ltid];
+                                }
                                 wf.Add(f);
                                 wl.Add(fn.ArgPool[inst.ArgStart + 2]);
+                                wb.Add(b);
+                                wi.Add(k);
                             } else {
                                 badSet.Add(ltid);
                             }
@@ -2556,7 +2586,218 @@ public partial class MirCodegen {
         return true;
     }
 
-    private bool UpdateNonNullListTypes(bool[][] roundNonNull, bool[] nextDirty) {
+    private bool IsInstCoreRtArrAtOnListType(
+        MirFunc cFn,
+        MirInst inst,
+        int targetLtid,
+        bool[] cNonNull,
+        int[] cCopySrc,
+        bool[] singleDef,
+        int[] idom,
+        int[] blockNonNull,
+        int[] blockNonNull2,
+        int b
+    ) {
+        if (inst.Op != MirOp.Call || this.listItemsFieldSym <= 0 || inst.ArgLen < 2) { return false; }
+        bool dfid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0;
+        if (!this.IsCoreRtArrAtCall(inst.SymId, dfid)) { return false; }
+        int lc = cFn.Locals.Count;
+        int arrLoc = cFn.ArgPool[inst.ArgStart];
+        if (arrLoc < 0 || arrLoc >= lc) { return false; }
+        int arrCanon = MirCodegen.CanonSingleCopyLocal(arrLoc, cCopySrc, singleDef);
+        if (arrCanon < 0 || arrCanon >= lc || !singleDef[arrCanon]) { return false; }
+        int curBlk = b;
+        for (int hop = 0; hop < 16 && curBlk >= 0 && curBlk < cFn.Blocks.Count; hop = hop + 1) {
+            List<MirInst> bInsts = cFn.Blocks[curBlk].Insts;
+            for (int k = bInsts.Count - 1; k >= 0; k = k - 1) {
+                MirInst di = bInsts[k];
+                if (di.DstLocal != arrCanon) { continue; }
+                if (di.Op != MirOp.GetField || di.SymId != this.listItemsFieldSym || di.SrcA < 0 || di.SrcA >= lc) {
+                    return false;
+                }
+                int srcList = di.SrcA;
+                int srcTid = cFn.Locals[srcList].TypeId;
+                if (targetLtid > 0) {
+                    if (srcTid != targetLtid) { return false; }
+                } else if (this.nonNullListTypes == null || !this.nonNullListTypes.Contains(srcTid)) {
+                    return false;
+                }
+                return this.IsLocalNonNullAtBlock(srcList, cNonNull, cCopySrc, singleDef, idom, blockNonNull, blockNonNull2, curBlk);
+            }
+            if (idom == null || curBlk >= idom.Length) { break; }
+            int nxt = idom[curBlk];
+            if (nxt == curBlk) { break; }
+            curBlk = nxt;
+        }
+        return false;
+    }
+
+    private bool IsInstSelfListElemRead(
+        MirFunc cFn,
+        MirInst inst,
+        int ltid,
+        bool[] cNonNull,
+        int[] cCopySrc,
+        bool[] singleDef,
+        int[] idom,
+        int[] blockNonNull,
+        int[] blockNonNull2,
+        int b
+    ) {
+        if (this.IsInstProducerNonNull(cFn, inst, cNonNull, cCopySrc, singleDef, idom, blockNonNull, blockNonNull2, b)) {
+            return true;
+        }
+        if (inst.Op != MirOp.Call || inst.ArgLen <= 0) { return false; }
+        bool dfid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0;
+        int callee = dfid ? inst.SymId : (inst.SymId > 0 ? this.mir.LookupFuncBySym(inst.SymId) : -1);
+        HashSet<int> gSet = null;
+        if (callee >= 0 && this.listGetterFuncs != null && this.listGetterFuncs.TryGetValue(ltid, out gSet) && gSet.Contains(callee)) {
+            int rLoc = cFn.ArgPool[inst.ArgStart];
+            return this.IsLocalNonNullAtBlock(rLoc, cNonNull, cCopySrc, singleDef, idom, blockNonNull, blockNonNull2, b);
+        }
+        return this.IsInstCoreRtArrAtOnListType(cFn, inst, ltid, cNonNull, cCopySrc, singleDef, idom, blockNonNull, blockNonNull2, b);
+    }
+
+    private bool IsSelfListElemReadAtBlock(
+        int cFid,
+        MirFunc cFn,
+        int callBlk,
+        int callInstIdx,
+        int argLoc,
+        int ltid,
+        bool[] cNonNull,
+        bool[] cAddrTaken,
+        int[] cCopySrc
+    ) {
+        int lc = cFn.Locals.Count;
+        if (argLoc < 0 || argLoc >= lc || (cAddrTaken != null && cAddrTaken[argLoc])) { return false; }
+        if (callBlk < 0 || callBlk >= cFn.Blocks.Count) { return false; }
+        this.EnsureCallSiteCallerCache(cFid, cFn, cAddrTaken, cCopySrc);
+        bool[] singleDef = this.csSingleDef[cFid];
+        int[] idom = this.csIdom[cFid];
+        int[] blockNonNull = this.csBlockNonNull[cFid];
+        int[] blockNonNull2 = this.csBlockNonNull2[cFid];
+        if (this.IsLocalNonNullAtBlock(argLoc, cNonNull, cCopySrc, singleDef, idom, blockNonNull, blockNonNull2, callBlk)) {
+            return true;
+        }
+        int cur = argLoc;
+        MirBlock startBlk = cFn.Blocks[callBlk];
+        int startK = callInstIdx >= 0 ? callInstIdx - 1 : startBlk.Insts.Count - 1;
+        for (int k = startK; k >= 0; k = k - 1) {
+            MirInst inst = startBlk.Insts[k];
+            if (inst.DstLocal != cur) { continue; }
+            if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) &&
+                inst.SrcA >= 0 && inst.SrcA < lc && (cAddrTaken == null || !cAddrTaken[inst.SrcA])) {
+                cur = inst.SrcA;
+                if (this.IsLocalNonNullAtBlock(cur, cNonNull, cCopySrc, singleDef, idom, blockNonNull, blockNonNull2, callBlk)) {
+                    return true;
+                }
+                continue;
+            }
+            if (inst.Op == MirOp.Phi && inst.ArgLen >= 2) { break; }
+            return this.IsInstSelfListElemRead(cFn, inst, ltid, cNonNull, cCopySrc, singleDef, idom, blockNonNull, blockNonNull2, callBlk);
+        }
+        if (callBlk == 0) { return false; }
+        int[] predHead = this.csPredHead[cFid];
+        List<int> predFrom = this.csPredFrom[cFid];
+        List<int> predNext = this.csPredNext[cFid];
+        List<int> qBlk = new List<int>();
+        List<int> qLoc = new List<int>();
+        HashSet<long> seen = new HashSet<long>();
+        qBlk.Add(callBlk);
+        qLoc.Add(cur);
+        seen.Add(((long)callBlk << 32) | (long)(uint)cur);
+        int head = 0;
+        while (head < qBlk.Count) {
+            if (head >= 32) { return false; }
+            int b = qBlk[head];
+            int bLoc = qLoc[head];
+            head = head + 1;
+            MirInst phiDef = default(MirInst);
+            bool hasPhi = false;
+            List<MirInst> bInsts = cFn.Blocks[b].Insts;
+            for (int k = 0; k < bInsts.Count; k = k + 1) {
+                if (bInsts[k].Op != MirOp.Phi) { break; }
+                if (bInsts[k].DstLocal == bLoc) { phiDef = bInsts[k]; hasPhi = true; break; }
+            }
+            int e = predHead[b];
+            if (e < 0) { return false; }
+            for (; e >= 0; e = predNext[e]) {
+                int p = predFrom[e];
+                int pCur = bLoc;
+                if (hasPhi) {
+                    bool foundArm = false;
+                    for (int a = 0; a + 1 < phiDef.ArgLen; a = a + 2) {
+                        if (cFn.ArgPool[phiDef.ArgStart + a] == p) {
+                            pCur = cFn.ArgPool[phiDef.ArgStart + a + 1];
+                            foundArm = true;
+                            break;
+                        }
+                    }
+                    if (!foundArm || pCur < 0 || pCur >= lc || (cAddrTaken != null && cAddrTaken[pCur])) { return false; }
+                }
+                if (this.IsLocalNonNullAtBlock(pCur, cNonNull, cCopySrc, singleDef, idom, blockNonNull, blockNonNull2, p)) {
+                    continue;
+                }
+                MirBlock pBlk = cFn.Blocks[p];
+                MirTerm pt = pBlk.Term;
+                if (pt.Kind == MirTermKind.Invoke && pt.RetLocal == pCur) {
+                    bool okInv = pt.TargetA == b && pt.TargetB != b &&
+                        this.IsInvokeProducerNonNull(cFn, pt, cNonNull, cCopySrc, singleDef, idom, blockNonNull, blockNonNull2, p);
+                    if (!okInv && pt.TargetA == b && pt.TargetB != b && pt.ArgLen > 0) {
+                        bool dfid = (pt.Flags & MirInstFlags.DirectFuncId()) != 0;
+                        int callee = dfid ? pt.CallSymId : (pt.CallSymId > 0 ? this.mir.LookupFuncBySym(pt.CallSymId) : -1);
+                        HashSet<int> gSet = null;
+                        if (callee >= 0 && this.listGetterFuncs != null && this.listGetterFuncs.TryGetValue(ltid, out gSet) && gSet.Contains(callee)) {
+                            okInv = this.IsLocalNonNullAtBlock(cFn.ArgPool[pt.ArgStart], cNonNull, cCopySrc, singleDef, idom, blockNonNull, blockNonNull2, p);
+                        }
+                    }
+                    if (okInv) { continue; }
+                    return false;
+                }
+                bool resolved = false;
+                for (int k = pBlk.Insts.Count - 1; k >= 0; k = k - 1) {
+                    MirInst inst = pBlk.Insts[k];
+                    if (inst.DstLocal != pCur) { continue; }
+                    if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) &&
+                        inst.SrcA >= 0 && inst.SrcA < lc && (cAddrTaken == null || !cAddrTaken[inst.SrcA])) {
+                        pCur = inst.SrcA;
+                        if (this.IsLocalNonNullAtBlock(pCur, cNonNull, cCopySrc, singleDef, idom, blockNonNull, blockNonNull2, p)) {
+                            resolved = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (inst.Op == MirOp.Phi && inst.ArgLen >= 2) { break; }
+                    if (this.IsInstSelfListElemRead(cFn, inst, ltid, cNonNull, cCopySrc, singleDef, idom, blockNonNull, blockNonNull2, p)) {
+                        resolved = true;
+                        break;
+                    }
+                    return false;
+                }
+                if (resolved) { continue; }
+                if (p == 0) { return false; }
+                long key = ((long)p << 32) | (long)(uint)pCur;
+                if (seen.Add(key)) {
+                    qBlk.Add(p);
+                    qLoc.Add(pCur);
+                }
+            }
+        }
+        return true;
+    }
+
+    private bool UpdateNonNullListTypes(
+        List<int>[] callCallers,
+        List<int>[] callArgStarts,
+        List<int>[] callArgLens,
+        List<int>[] callBlks,
+        List<int>[] callInstIdxs,
+        bool[][] roundNonNull,
+        bool[][] roundAddrTaken,
+        int[][] roundCopySrc,
+        bool[] nextDirty
+    ) {
         if (this.candListTypes == null || this.candListTypes.Count == 0) { return false; }
         int n = this.mir.Funcs.Count;
         bool anyAdded = false;
@@ -2572,10 +2813,33 @@ public partial class MirCodegen {
                     int wf = pf[j];
                     int pIdx = pi[j];
                     if (wf < 0 || wf >= n || this.funcParamNonNull[wf] == null ||
-                        pIdx >= this.funcParamNonNull[wf].Length || !this.funcParamNonNull[wf][pIdx]) {
+                        pIdx >= this.funcParamNonNull[wf].Length) {
                         allOk = false;
                         break;
                     }
+                    if (this.funcParamNonNull[wf][pIdx]) { continue; }
+                    List<int> csList = callCallers != null ? callCallers[wf] : null;
+                    if (csList == null) { allOk = false; break; }
+                    List<int> asList = callArgStarts[wf];
+                    List<int> alList = callArgLens[wf];
+                    List<int> cbList = callBlks[wf];
+                    List<int> ciList = callInstIdxs[wf];
+                    for (int c = 0; c < csList.Count; c = c + 1) {
+                        int cFid = csList[c];
+                        if (cFid < 0 || cFid >= n || roundNonNull[cFid] == null || pIdx >= alList[c]) {
+                            allOk = false;
+                            break;
+                        }
+                        MirFunc cFn = this.mir.Funcs[cFid];
+                        int argLoc = cFn.ArgPool[asList[c] + pIdx];
+                        if (argLoc < 0 || argLoc >= roundNonNull[cFid].Length) { allOk = false; break; }
+                        if (roundNonNull[cFid][argLoc]) { continue; }
+                        if (!this.IsSelfListElemReadAtBlock(cFid, cFn, cbList[c], ciList[c], argLoc, ltid, roundNonNull[cFid], roundAddrTaken[cFid], roundCopySrc[cFid])) {
+                            allOk = false;
+                            break;
+                        }
+                    }
+                    if (!allOk) { break; }
                 }
             }
             if (!allOk) { continue; }
@@ -2583,11 +2847,19 @@ public partial class MirCodegen {
             List<int> wlList = null;
             if (this.listWriteFuncs != null && this.listWriteFuncs.TryGetValue(ltid, out wfList) &&
                 this.listWriteLocals.TryGetValue(ltid, out wlList)) {
+                List<int> wbList = this.listWriteBlks != null && this.listWriteBlks.ContainsKey(ltid) ? this.listWriteBlks[ltid] : null;
+                List<int> wiList = this.listWriteInstIdxs != null && this.listWriteInstIdxs.ContainsKey(ltid) ? this.listWriteInstIdxs[ltid] : null;
                 for (int j = 0; j < wfList.Count; j = j + 1) {
                     int wf = wfList[j];
                     int wl = wlList[j];
                     if (wf < 0 || wf >= n || roundNonNull[wf] == null ||
-                        wl < 0 || wl >= roundNonNull[wf].Length || !roundNonNull[wf][wl]) {
+                        wl < 0 || wl >= roundNonNull[wf].Length) {
+                        allOk = false;
+                        break;
+                    }
+                    if (roundNonNull[wf][wl]) { continue; }
+                    if (wbList == null || wiList == null ||
+                        !this.IsSelfListElemReadAtBlock(wf, this.mir.Funcs[wf], wbList[j], wiList[j], wl, ltid, roundNonNull[wf], roundAddrTaken[wf], roundCopySrc[wf])) {
                         allOk = false;
                         break;
                     }
@@ -2597,6 +2869,17 @@ public partial class MirCodegen {
             if (this.nonNullListTypes == null) { this.nonNullListTypes = new HashSet<int>(); }
             this.nonNullListTypes.Add(ltid);
             anyAdded = true;
+            if (pf != null && pi != null) {
+                for (int j = 0; j < pf.Count; j = j + 1) {
+                    int wf = pf[j];
+                    int pIdx = pi[j];
+                    if (wf >= 0 && wf < n && this.funcParamNonNull[wf] != null && pIdx < this.funcParamNonNull[wf].Length &&
+                        !this.funcParamNonNull[wf][pIdx]) {
+                        this.funcParamNonNull[wf][pIdx] = true;
+                        nextDirty[wf] = true;
+                    }
+                }
+            }
             List<int> rfList = null;
             if (this.listReaderFuncs != null && this.listReaderFuncs.TryGetValue(ltid, out rfList)) {
                 for (int j = 0; j < rfList.Count; j = j + 1) {
@@ -3305,6 +3588,7 @@ public partial class MirCodegen {
         bool[] singleDef = new bool[nl];
         int[] defBlock = new int[nl];
         bool[] isConstNull = new bool[nl];
+        bool hasAnyConstNull = false;
         bool[] isConstInt = null;
         long[] constIntVal = null;
         int[] lenOf = null;
@@ -3321,6 +3605,7 @@ public partial class MirCodegen {
                     defBlock[d] = b;
                     if (inst.Op == MirOp.ConstNull && singleDef[d]) {
                         isConstNull[d] = true;
+                        hasAnyConstNull = true;
                     } else if (inst.Op == MirOp.ConstInt && singleDef[d]) {
                         if (isConstInt == null) { isConstInt = new bool[nl]; constIntVal = new long[nl]; }
                         isConstInt[d] = true;
@@ -3502,6 +3787,13 @@ public partial class MirCodegen {
                 break;
             }
         }
+        if (isConstInt != null || hasAnyConstNull) {
+            this.CollectSoftNullZeroPhiLenOf(fn, rpo, rpoPos, idom, singleDef, defBlock, canon, hasAnyConstNull, isConstNull, isConstInt, constIntVal, blockNonNull, blockNonNull2, ref lenOf);
+        }
+        if (lenOf != null) {
+            this.PropagateLenNonNullBranches(fn, rpo, null, idom, predEdgeCount, defs, singleDef, defBlock, canon, cCopySrc, lenOf, null, isConstInt, constIntVal, null, false, blockNonNull, ref blockNonNull2);
+            this.PropagateShortCircuitPhiBranchesPass(fn, rpo, rpoPos, null, nl, nb, isConstNull, lenOf, isConstInt, constIntVal, singleDef, defBlock, canon, idom, predEdgeCount, blockNonNull, ref blockNonNull2, null, null);
+        }
         this.csSingleDef[cFid] = singleDef;
         this.csIdom[cFid] = idom;
         this.csBlockNonNull[cFid] = blockNonNull;
@@ -3560,6 +3852,9 @@ public partial class MirCodegen {
                 if (instCallee < 0) { return true; }
                 int rLoc = cFn.ArgPool[inst.ArgStart];
                 return this.IsLocalNonNullAtBlock(rLoc, cNonNull, cCopySrc, singleDef, idom, blockNonNull, blockNonNull2, b);
+            }
+            if (this.nonNullListTypes != null && this.IsInstCoreRtArrAtOnListType(cFn, inst, 0, cNonNull, cCopySrc, singleDef, idom, blockNonNull, blockNonNull2, b)) {
+                return true;
             }
         }
         return false;
@@ -4795,53 +5090,65 @@ public partial class MirCodegen {
             this.CollectSoftNullTwoDefLenOf(fn, rpo, rpoPos, idom, predEdgeCount, defs, singleDef, defBlock, canon, isConstNull, isConstInt, constIntVal, ref lenOf);
         }
         if (lenOf != null) {
-            this.PropagateLenNonNullBranches(fn, rpo, foldedBranch, idom, predEdgeCount, defs, singleDef, defBlock, canon, lenOf, isNativeLen, isConstInt, constIntVal, blockNonNeg, blockNonNull, ref blockNonNull2);
+            this.PropagateLenNonNullBranches(fn, rpo, foldedBranch, idom, predEdgeCount, defs, singleDef, defBlock, canon, this.curCopySrc, lenOf, isNativeLen, isConstInt, constIntVal, blockNonNeg, true, blockNonNull, ref blockNonNull2);
+            this.PropagateShortCircuitPhiBranchesPass(fn, rpo, rpoPos, foldedBranch, nLocals, nBlocks, isConstNull, lenOf, isConstInt, constIntVal, singleDef, defBlock, canon, idom, predEdgeCount, blockNonNull, ref blockNonNull2, blockIsInstLoc, blockIsInstType);
         }
         this.curBlockNonNullLoc = blockNonNull;
         this.curBlockNonNullLoc2 = blockNonNull2;
         this.curBlockIsInstLoc = blockIsInstLoc;
         this.curBlockIsInstType = blockIsInstType;
 
-        if (allowFold) {
+        for (int foldPass = 0; foldPass < 3; foldPass = foldPass + 1) {
             bool anyNewFold = false;
-            for (int i = 0; i < postCount; i = i + 1) {
-                int b = rpo[i];
-                if (foldedBranch != null && foldedBranch[b] >= 0) { continue; }
-                int tested = -1;
-                bool nonNullOnTrue = false;
-                if (!MirCodegen.TryFindNullCmpBranch(fn, b, nLocals, isConstNull, out tested, out nonNullOnTrue)) { continue; }
-                if (this.mapper.IsPointerLikeType(fn.Locals[tested].TypeId) && this.IsDomProvenNonNull(b, tested)) {
-                    int tgt = nonNullOnTrue ? fn.Blocks[b].Term.TargetA : fn.Blocks[b].Term.TargetB;
-                    if (tgt >= 0 && tgt < nBlocks) {
-                        if (foldedBranch == null) {
-                            foldedBranch = new int[nBlocks];
-                            for (int j = 0; j < nBlocks; j = j + 1) { foldedBranch[j] = -1; }
+            if (allowFold) {
+                for (int i = 0; i < postCount; i = i + 1) {
+                    int b = rpo[i];
+                    if (foldedBranch != null && foldedBranch[b] >= 0) { continue; }
+                    int tested = -1;
+                    bool nonNullOnTrue = false;
+                    if (!MirCodegen.TryFindNullCmpBranch(fn, b, nLocals, isConstNull, out tested, out nonNullOnTrue)) { continue; }
+                    if (!this.mapper.IsPointerLikeType(fn.Locals[tested].TypeId)) { continue; }
+                    int cLoc = canon[tested];
+                    bool proven = this.IsDomProvenNonNull(b, tested) ||
+                        (this.curNonNull != null &&
+                            ((tested < this.curNonNull.Length && this.curNonNull[tested]) ||
+                             (singleDef[cLoc] && cLoc < this.curNonNull.Length && this.curNonNull[cLoc])));
+                    if (proven) {
+                        int tgt = nonNullOnTrue ? fn.Blocks[b].Term.TargetA : fn.Blocks[b].Term.TargetB;
+                        if (tgt >= 0 && tgt < nBlocks) {
+                            if (foldedBranch == null) {
+                                foldedBranch = new int[nBlocks];
+                                for (int j = 0; j < nBlocks; j = j + 1) { foldedBranch[j] = -1; }
+                            }
+                            foldedBranch[b] = tgt;
+                            anyNewFold = true;
                         }
-                        foldedBranch[b] = tgt;
-                        anyNewFold = true;
                     }
                 }
+                if (anyNewFold) {
+                    MirCodegen.BuildRpoAndIdom(fn, nBlocks, foldedBranch, out rpo, out rpoPos, out idom, out predEdgeCount);
+                    postCount = rpo.Length;
+                    this.curIdom = idom;
+                    this.curRpo = rpo;
+                    this.curRpoPos = rpoPos;
+                    this.curFoldedBranchTarget = foldedBranch;
+                }
             }
-            if (anyNewFold) {
-                MirCodegen.BuildRpoAndIdom(fn, nBlocks, foldedBranch, out rpo, out rpoPos, out idom, out predEdgeCount);
-                postCount = rpo.Length;
-                this.curIdom = idom;
-                this.curRpo = rpo;
-                this.curRpoPos = rpoPos;
-                this.curFoldedBranchTarget = foldedBranch;
+            bool anyPromoted = false;
+            if (this.curNonNull != null) {
+                anyPromoted = this.PromoteDomProvenNonNullLocals(fn, rpo, singleDef, canon);
             }
-        }
-
-        if (this.curNonNull != null) {
-            this.PromoteDomProvenNonNullLocals(fn, rpo, singleDef, canon);
+            if (!anyNewFold && !anyPromoted) { break; }
+            if (!allowFold) { break; }
         }
 
         this.InitDomGuardAndFieldCaches(nBlocks, hasAnyInstGetField && this.allowWholeProgramFieldFacts);
     }
 
-    private void PromoteDomProvenNonNullLocals(MirFunc fn, int[] rpo, bool[] singleDef, int[] canon) {
+    private bool PromoteDomProvenNonNullLocals(MirFunc fn, int[] rpo, bool[] singleDef, int[] canon) {
         int nLocals = fn.Locals.Count;
         int postCount = rpo.Length;
+        bool anyTotal = false;
         for (int pass = 0; pass < 4; pass = pass + 1) {
             bool anyPromoted = false;
             for (int i = 0; i < postCount; i = i + 1) {
@@ -4936,12 +5243,14 @@ public partial class MirCodegen {
                 }
             }
             if (!anyPromoted) { break; }
+            anyTotal = true;
             for (int l = 0; l < nLocals; l = l + 1) {
                 if (!this.curNonNull[l] && singleDef[l] && this.curNonNull[canon[l]]) {
                     this.curNonNull[l] = true;
                 }
             }
         }
+        return anyTotal;
     }
 
     private static bool TryFindNullCmpBranch(
@@ -5526,7 +5835,7 @@ public partial class MirCodegen {
                 for (int ci = 0; ci < 2; ci = ci + 1) {
                     int x = ci == 0 ? cand1 : cand2;
                     if (x < 0 || x >= nLocals || !singleDef[x] || !this.IsNonNullRefType(fn.Locals[x].TypeId)) { continue; }
-                    if (!fn.Locals[x].IsParam && (defBlock[x] < 0 || !this.BlockDominates(defBlock[x], b))) { continue; }
+                    if (!fn.Locals[x].IsParam && (defBlock[x] < 0 || !MirCodegen.BlockDominatesInIdom(idom, defBlock[x], b))) { continue; }
                     bool allOk = true;
                     for (int a = 0; a + 1 < inst.ArgLen; a = a + 2) {
                         int pred = fn.ArgPool[inst.ArgStart + a];
@@ -5814,6 +6123,112 @@ public partial class MirCodegen {
         return false;
     }
 
+    private bool TryGetSingleDefStructFieldLoad(MirFunc fn, int loc, bool[] singleDef, int[] defBlock, out int outBase, out int outSym) {
+        outBase = -1;
+        outSym = 0;
+        int nl = fn.Locals.Count;
+        if (loc < 0 || loc >= nl || !singleDef[loc] || defBlock[loc] < 0) { return false; }
+        List<MirInst> insts = fn.Blocks[defBlock[loc]].Insts;
+        for (int k = 0; k < insts.Count; k = k + 1) {
+            MirInst di = insts[k];
+            if (di.DstLocal != loc) { continue; }
+            if (di.Op == MirOp.GetField && di.SymId > 0 && di.SrcA >= 0 && di.SrcA < nl &&
+                singleDef[di.SrcA] && !this.mapper.IsPointerLikeType(fn.Locals[di.SrcA].TypeId)) {
+                outBase = di.SrcA;
+                outSym = di.SymId;
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    private bool IsImmutableStructFieldDomNonNeg(MirFunc fn, int b, int otherLoc, int[] idom, bool[] singleDef, int[] defBlock, int[] blockNonNeg) {
+        if (blockNonNeg == null || idom == null || otherLoc < 0 || otherLoc >= fn.Locals.Count || !singleDef[otherLoc]) { return false; }
+        int baseLoc = -1;
+        int fSym = 0;
+        if (!this.TryGetSingleDefStructFieldLoad(fn, otherLoc, singleDef, defBlock, out baseLoc, out fSym)) { return false; }
+        bool matched = false;
+        int cur = b;
+        while (cur >= 0 && cur < idom.Length) {
+            int nnLoc = blockNonNeg[cur];
+            if (nnLoc >= 0 && nnLoc != otherLoc) {
+                int nb = -1;
+                int ns = 0;
+                if (this.TryGetSingleDefStructFieldLoad(fn, nnLoc, singleDef, defBlock, out nb, out ns) && nb == baseLoc && ns == fSym) {
+                    matched = true;
+                    break;
+                }
+            }
+            int nxt = idom[cur];
+            if (nxt == cur) { break; }
+            cur = nxt;
+        }
+        if (!matched) { return false; }
+        for (int bi = 0; bi < fn.Blocks.Count; bi = bi + 1) {
+            List<MirInst> insts = fn.Blocks[bi].Insts;
+            for (int k = 0; k < insts.Count; k = k + 1) {
+                MirInst mi = insts[k];
+                if ((mi.Op == MirOp.SetField || mi.Op == MirOp.FieldAddr) && mi.SrcA == baseLoc) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private void PropagateShortCircuitPhiBranchesPass(
+        MirFunc fn,
+        int[] rpo,
+        int[] rpoPos,
+        int[] foldedBranch,
+        int nLocals,
+        int nBlocks,
+        bool[] isConstNull,
+        int[] lenOf,
+        bool[] isConstInt,
+        long[] constIntVal,
+        bool[] singleDef,
+        int[] defBlock,
+        int[] canon,
+        int[] idom,
+        int[] predEdgeCount,
+        int[] blockNonNull,
+        ref int[] blockNonNull2,
+        int[] blockIsInstLoc,
+        int[] blockIsInstType
+    ) {
+        int postCount = rpo.Length;
+        for (int i = 0; i < postCount; i = i + 1) {
+            int b = rpo[i];
+            if (foldedBranch != null && foldedBranch[b] >= 0) { continue; }
+            MirBlock blk = fn.Blocks[b];
+            if (blk.Term.Kind != MirTermKind.Branch) { continue; }
+            int cond = blk.Term.CondLocal;
+            if (cond < 0 || cond >= nLocals) { continue; }
+            bool invert = false;
+            for (int k = blk.Insts.Count - 1; k >= 0; k = k - 1) {
+                MirInst inst = blk.Insts[k];
+                if (inst.DstLocal != cond) { continue; }
+                if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) && inst.SrcA >= 0 && inst.SrcA < nLocals) {
+                    cond = inst.SrcA;
+                    continue;
+                }
+                if (inst.Op == MirOp.Unary && inst.TokenOp == TokenKind.Bang && inst.SrcA >= 0 && inst.SrcA < nLocals) {
+                    cond = inst.SrcA;
+                    invert = !invert;
+                    continue;
+                }
+                if (inst.Op == MirOp.Phi && inst.ArgLen >= 4) {
+                    this.PropagateShortCircuitPhiBranch(
+                        fn, b, inst, invert, nLocals, nBlocks, isConstNull, lenOf, isConstInt, constIntVal,
+                        singleDef, defBlock, canon, rpoPos, idom, predEdgeCount, blockNonNull, ref blockNonNull2, blockIsInstLoc, blockIsInstType);
+                }
+                break;
+            }
+        }
+    }
+
     private void PropagateLenNonNullBranches(
         MirFunc fn,
         int[] rpo,
@@ -5824,11 +6239,13 @@ public partial class MirCodegen {
         bool[] singleDef,
         int[] defBlock,
         int[] canon,
+        int[] copySrc,
         int[] lenOf,
         bool[] isNativeLen,
         bool[] isConstInt,
         long[] constIntVal,
         int[] blockNonNeg,
+        bool allowLoopIv,
         int[] blockNonNull,
         ref int[] blockNonNull2
     ) {
@@ -5860,45 +6277,55 @@ public partial class MirCodegen {
                     bool nonNullOnTrue = false;
                     if (!this.TryExtractLenNonNullFromCmp(fn, inst, invert, nLocals, canon, lenOf, isConstInt, constIntVal, out tested, out nonNullOnTrue)) {
                         TokenKind op = inst.TokenOp;
-                        if (op == TokenKind.Less || op == TokenKind.Greater) {
+                        if (op == TokenKind.Less || op == TokenKind.Greater || op == TokenKind.GreaterEq || op == TokenKind.LessEq) {
                             int lhs = inst.SrcA;
                             int rhs = inst.SrcB;
                             if (lhs >= 0 && lhs < nLocals && rhs >= 0 && rhs < nLocals) {
                                 int cL = canon[lhs];
                                 int cR = canon[rhs];
-                                if (lenOf[cL] < 0 && singleDef[cL] && this.curCopySrc != null && cL < this.curCopySrc.Length) {
-                                    int sL = this.curCopySrc[cL];
+                                if (lenOf[cL] < 0 && singleDef[cL] && copySrc != null && cL < copySrc.Length) {
+                                    int sL = copySrc[cL];
                                     if (sL >= 0 && sL < nLocals && lenOf[sL] >= 0) { cL = sL; }
                                 }
-                                if (lenOf[cR] < 0 && singleDef[cR] && this.curCopySrc != null && cR < this.curCopySrc.Length) {
-                                    int sR = this.curCopySrc[cR];
+                                if (lenOf[cR] < 0 && singleDef[cR] && copySrc != null && cR < copySrc.Length) {
+                                    int sR = copySrc[cR];
                                     if (sR >= 0 && sR < nLocals && lenOf[sR] >= 0) { cR = sR; }
                                 }
                                 int lenLoc = -1;
                                 int otherLoc = -1;
+                                bool candOnTrue = !invert;
                                 if (op == TokenKind.Less && lenOf[cR] >= 0) {
                                     lenLoc = cR;
                                     otherLoc = cL;
                                 } else if (op == TokenKind.Greater && lenOf[cL] >= 0) {
                                     lenLoc = cL;
                                     otherLoc = cR;
+                                } else if (op == TokenKind.GreaterEq && lenOf[cR] >= 0) {
+                                    lenLoc = cR;
+                                    otherLoc = cL;
+                                    candOnTrue = invert;
+                                } else if (op == TokenKind.LessEq && lenOf[cL] >= 0) {
+                                    lenLoc = cL;
+                                    otherLoc = cR;
+                                    candOnTrue = invert;
                                 }
                                 if (lenLoc >= 0 && otherLoc >= 0 &&
                                     this.IsSignedIntTypeId(fn.Locals[otherLoc].TypeId) &&
                                     fn.Locals[otherLoc].TypeId == fn.Locals[lenLoc].TypeId) {
                                     int ivLoc = otherLoc;
-                                    if (singleDef[ivLoc] && this.curCopySrc != null && ivLoc < this.curCopySrc.Length) {
-                                        int sIv = this.curCopySrc[ivLoc];
+                                    if (singleDef[ivLoc] && copySrc != null && ivLoc < copySrc.Length) {
+                                        int sIv = copySrc[ivLoc];
                                         if (sIv >= 0 && sIv < nLocals && defs[sIv] == 2) { ivLoc = sIv; }
                                     }
-                                    int candTarget = !invert ? blk.Term.TargetA : blk.Term.TargetB;
+                                    int candTarget = candOnTrue ? blk.Term.TargetA : blk.Term.TargetB;
                                     if (candTarget > 0 && candTarget < nBlocks && candTarget != b && predEdgeCount[candTarget] == 1) {
                                         bool nonNeg = (isNativeLen != null && isNativeLen[otherLoc]) ||
                                             (blockNonNeg != null && MirCodegen.IsDomProvenNonNullInCache(idom, blockNonNeg, null, b, otherLoc)) ||
-                                            this.IsNonNegPlusOneLoopIv(fn, b, candTarget, ivLoc, rpo, this.curRpoPos, defs, singleDef, defBlock, canon, isConstInt, constIntVal);
+                                            (blockNonNeg != null && this.IsImmutableStructFieldDomNonNeg(fn, b, otherLoc, idom, singleDef, defBlock, blockNonNeg)) ||
+                                            (allowLoopIv && this.IsNonNegPlusOneLoopIv(fn, b, candTarget, ivLoc, rpo, this.curRpoPos, defs, singleDef, defBlock, canon, isConstInt, constIntVal));
                                         if (nonNeg) {
                                             tested = lenOf[lenLoc];
-                                            nonNullOnTrue = !invert;
+                                            nonNullOnTrue = candOnTrue;
                                         }
                                     }
                                 }
@@ -5908,7 +6335,7 @@ public partial class MirCodegen {
                     if (tested >= 0) {
                         int cLoc = canon[tested];
                         if (singleDef[cLoc] && this.IsNonNullRefType(fn.Locals[cLoc].TypeId) &&
-                            (fn.Locals[cLoc].IsParam || defBlock[cLoc] == b || this.BlockDominates(defBlock[cLoc], b))) {
+                            (fn.Locals[cLoc].IsParam || defBlock[cLoc] == b || MirCodegen.BlockDominatesInIdom(idom, defBlock[cLoc], b))) {
                             int target = nonNullOnTrue ? blk.Term.TargetA : blk.Term.TargetB;
                             if (target > 0 && target < nBlocks && target != b && predEdgeCount[target] == 1) {
                                 MirCodegen.RecordBlockNonNull(target, cLoc, blockNonNull, ref blockNonNull2, nBlocks);
