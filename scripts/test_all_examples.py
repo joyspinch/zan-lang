@@ -162,12 +162,7 @@ def build_specs() -> list[dict]:
             "kind": "native",
             "srcs": zan_sources(ex / "desktop_companion" / "src", ex / "desktop_companion" / "src" / "DesktopCompanion.zan"),
             "proj": ex / "desktop_companion",
-            "extra": [
-                "--embed",
-                f"{ex / 'desktop_companion' / 'src' / 'PetOverlay.html'}=src/PetOverlay.html",
-                "--embed",
-                f"{ex / 'desktop_companion' / 'src' / 'CompanionPanel.html'}=src/CompanionPanel.html",
-            ],
+            "extra": [],
             "runs": [{"args": ["--self-test"], "rc": (0,), "expect_sub": "PASS DesktopCompanion Self-Test"}],
         },
         {
@@ -197,22 +192,8 @@ def build_specs() -> list[dict]:
             "kind": "native",
             "srcs": zan_sources(ex / "gui_charts", ex / "gui_charts" / "Charts.zan"),
             "proj": ex / "gui_charts",
-            "extra": chart_embed_args(ex / "gui_charts"),
-            "runs": [
-                {
-                    "args": ["--parsecheck"],
-                    "cwd_out": True,
-                    "rc": (0,),
-                    "expect_files": ["_scratch/parsecheck.txt"],
-                },
-                {
-                    "args": ["--census"],
-                    "cwd_out": True,
-                    "rc": (0,),
-                    "expect_files": ["_scratch/census.txt"],
-                    "forbid_file_sub": ("_scratch/census.txt", "EMPTY "),
-                },
-            ],
+            "extra": [],
+            "runs": [{"args": ["--self-test"], "rc": (0,), "expect_sub": "PASS GuiCharts Self-Test"}],
         },
         {
             "id": "gui_gallery",
@@ -227,10 +208,7 @@ def build_specs() -> list[dict]:
             "kind": "native",
             "srcs": zan_sources(ex / "hikvision_vms" / "src", ex / "hikvision_vms" / "src" / "HikvisionVms.zan"),
             "proj": ex / "hikvision_vms",
-            "extra": [
-                "--embed",
-                f"{ex / 'hikvision_vms' / 'src' / 'HikvisionVms.html'}=src/HikvisionVms.html",
-            ],
+            "extra": [],
             "runs": [{"args": ["--self-test"], "rc": (0,), "expect_sub": "PASS HikvisionVms Self-Test"}],
         },
         {
@@ -289,7 +267,7 @@ def build_specs() -> list[dict]:
                 ex / "render_stutter_free_demo" / "RenderStutterFreeDemo.zan",
             ),
             "proj": ex / "render_stutter_free_demo",
-            "extra": ["-D", "ZAN_GUI_WITH_CPU"],
+            "extra": [],
             "runs": [{"args": ["--bench", "20"], "rc": (0,), "expect_sub": "RESULT: PASS"}],
         },
         {

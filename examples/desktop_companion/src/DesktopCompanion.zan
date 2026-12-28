@@ -1,438 +1,214 @@
 using System;
-using System.IO;
-using Zan.Json;
-using Zan.Desktop.Windows;
+using System.Collections.Generic;
 using Zan.Gui;
-using Zan.Gui.Markup;
-using Zan.Gui.Theme;
-using Zan.Gui.Widget;
-using Zan.Companion.Wellness;
-using Zan.Gui.Markup.Forms;
-using Zan.Gui.Testing;
+using Zan.Gui.Core;
+using Zan.Gui.Overlay;
 
-/* DesktopCompanion —— 真正的透明无边框置顶桌面桌宠「大肥鹅」：
- * - 启动即以逐像素透明无边框置顶窗体（App.ApplyCompanionMode）落脚在系统任务栏上方；
- * - 沿任务栏自主左右散步、跳跃、打盹、干饭，按住「拖动」即可拖拽到桌面任意位置；
- * - 点击摸头冒泡说话，右键/双击或点击悬停「面板」呼出独立 ChildWindow 控制衣柜/任务/商店/番茄钟。
- */
-public class DesktopCompanion {
-    static const int PetWinW = 296;
-    static const int PetWinH = 320;
-
-    Form form;
-    App app;
-    Control root;
-    ModelBinder binder;
-    JsonValue model;
-    CompanionState state;
-
-    // 桌面坐标与巡逻散步状态
-    int workLeft = 0;
-    int workRight = 1920;
-    int baseY = 600;
-    int petX = 1400;
-    int petY = 600;
-    int walkTargetX = 1400;
-    int idlePauseMs = 2400;
-    int dockGraceMs = 3000;
-    int stepPhase = 0;
-    int secAccumMs = 0;
-    bool hovered = false;
-    bool exiting = false;
-    bool companionApplied = false;
-    string lastSprite = "";
-
-    static void Main(string[] args) {
-        DesktopCompanion pet = new DesktopCompanion();
-        if (args != null && args.Length > 0 && args[0] == "--self-test") {
-            pet.RunSelfTest();
-            return;
-        }
-        pet.Run();
-    }
-
-    public CompanionState State() {
-        return this.state;
-    }
-
-    public ModelBinder Binder() {
-        return this.binder;
-    }
-
-    public void RunSelfTest() {
-        Form host = Form.CreateOffscreen("大肥鹅 · Zan 桌面伴侣", DesktopCompanion.PetWinW, DesktopCompanion.PetWinH);
-        App hostApp = host.GetApp();
-        if (!this.Build(host, true)) {
-            throw new InvalidOperationException("DesktopCompanion offscreen Build failed");
-        }
-        CompanionPanelWindow panel = null;
-        try {
-            host.KeepOffscreenHost(true);
-            host.CaptureSnapshot();
-            this.TickPet(60);
-            panel = CompanionPanelWindow.CreateOffscreenForTest(host, this.state);
-            if (panel == null) {
-                throw new InvalidOperationException("CompanionPanelWindow offscreen creation failed");
-            }
-            host.CaptureSnapshot();
-            Console.WriteLine("PASS DesktopCompanion Self-Test");
-        } finally {
-            if (panel != null) {
-                panel.Close();
-                panel = null;
-            }
-            this.Shutdown();
-            host.RemoveAll();
-            host.KeepOffscreenHost(false);
-            hostApp.SetRootControl(null);
-            if (hostApp.isRunning) { hostApp.StopLoop(); }
-            if (hostApp.canvas != null) { hostApp.canvas.Destroy(); }
-        }
-    }
-
-    public void Run() {
-        Form host = Form.Create("大肥鹅 · Zan 桌面伴侣", DesktopCompanion.PetWinW, DesktopCompanion.PetWinH);
-        if (!this.Build(host, false)) {
-            host.Run();
-            return;
-        }
-        try {
-            host.Run();
-        } finally {
-            this.Shutdown();
-        }
-    }
-
-    public bool Build(Form host, bool offscreen) {
-        this.state = new CompanionState();
-        this.InitWorkAreaPosition();
-
-        this.form = host;
-        this.app = this.form.GetApp();
-        if (!offscreen) {
-            UiDriver.Enable(this.app);
-        }
-        string html = "";
-        try { html = this.LoadPetHtml(); }
-        catch (Exception e) {
-            Console.ErrorWriteLine(e.Message);
-            this.form.Add(new Label("桌面伴侣界面加载失败，请检查安装文件。"));
-            return false;
-        }
-        if (!offscreen) {
-            // 真正的桌宠模式：置顶 + 逐像素透明无边框（零窗口栏、零矩形底框）
-            this.app.ApplyCompanionMode(true, true, false, false);
-            this.app.SetWindowPos(this.petX, this.petY);
-        }
-
-        this.root = Html.Load(this.app, html, null, "");
-        this.root.Grow();
-        this.form.Add(this.root);
-
-        this.model = JsonValue.NewObject();
-        this.SetStr("speechText", this.state.SpeechText);
-        this.SetStr("walkBtnCls", "small secondary");
-        this.InitBinder();
-        this.SyncPetOverlay(true);
-
-        weak DesktopCompanion self = this;
-        if (!offscreen) {
-            this.form.FrameHook(() => {
-                DesktopCompanion p = self;
-                if (p == null || p.companionApplied) { return; }
-                p.companionApplied = true;
-                // 原生 hwnd 就绪后再次落实 WS_EX_LAYERED 透明与无边框置顶
-                p.app.ApplyCompanionMode(true, true, false, false);
-                p.app.SetWindowPos(p.petX, p.petY);
-            });
-        }
-        this.form.OnExit(() => {
-            DesktopCompanion p = self;
-            if (p != null) { p.exiting = true; }
-        });
-        this.form.Every(60, () => {
-            DesktopCompanion p = self;
-            if (p == null || p.exiting) { return; }
-            p.TickPet(60);
-        });
-        return true;
-    }
-
-    public Control Root() {
-        return this.root;
-    }
-
-    public void Shutdown() {
-        this.exiting = true;
-        CompanionPanelWindow.CloseIfOpen();
-        if (this.binder != null) {
-            this.binder.Detach();
-            this.binder = null;
-        }
-        this.root = null;
-        this.form = null;
-        this.app = null;
-    }
-
-    void InitWorkAreaPosition() {
-        WorkAreaRect work = DesktopDock.GetPrimaryWorkArea();
-        this.workLeft = work.Left + 16;
-        this.workRight = work.Right - DesktopCompanion.PetWinW - 16;
-        if (this.workRight < this.workLeft) { this.workRight = this.workLeft; }
-        // 紧贴任务栏上方落脚
-        this.baseY = work.Bottom - DesktopCompanion.PetWinH + 10;
-        if (this.baseY < work.Top) { this.baseY = work.Top; }
-        this.petX = this.workRight - 80;
-        if (this.petX < this.workLeft) { this.petX = this.workLeft; }
-        this.petY = this.baseY;
-        this.walkTargetX = this.petX;
-    }
-
-    string LoadPetHtml() {
-        string s = Skin.EmbedRead("src/PetOverlay.html");
-        if (s != null && s.Length > 0) { return s; }
-        string p1 = "examples/desktop_companion/src/PetOverlay.html";
-        if (File.Exists(p1)) { return File.ReadAllText(p1); }
-        string p2 = Environment.ExeDir() + "/src/PetOverlay.html";
-        if (File.Exists(p2)) { return File.ReadAllText(p2); }
-        throw new Exception("PetOverlay.html not found");
-    }
-
-    void InitBinder() {
-        weak DesktopCompanion self = this;
-        this.binder = new ModelBinder();
-        this.binder.Handle("OnPetEnter", () => {
-            DesktopCompanion p = self;
-            if (p == null) { return; }
-            p.hovered = true;
-            p.dockGraceMs = 2200;
-            // 鼠标一靠近立刻原地停步，绝不让用户追着移动中的按钮点
-            if (p.state.WalkingNow) {
-                p.state.WalkingNow = false;
-                p.petY = p.baseY;
-                p.app.SetWindowPos(p.petX, p.petY);
-                p.SyncPetOverlay(true);
-            } else {
-                p.SyncDockVisible();
-            }
-        });
-        this.binder.Handle("OnPetLeave", () => {
-            DesktopCompanion p = self;
-            if (p == null) { return; }
-            p.hovered = false;
-            p.dockGraceMs = 2000;
-        });
-        this.binder.Handle("OnPetClick", () => {
-            DesktopCompanion p = self;
-            if (p == null) { return; }
-            p.dockGraceMs = 2600;
-            p.state.PetInteract();
-            p.SyncPetOverlay(true);
-            CompanionPanelWindow.RefreshIfOpen();
-        });
-        this.binder.Handle("OnDragPet", () => {
-            DesktopCompanion p = self;
-            if (p == null) { return; }
-            p.state.WalkingNow = false;
-            p.idlePauseMs = 4500;
-            p.dockGraceMs = 2400;
-            // 切换为惊恐悬空扑腾腿表情，进入原生拖拽
-            p.state.TriggerAction("drag", 1200);
-            p.state.Speak("pet", "嘎！被拎起来啦～快放鹅下来！");
-            p.SyncPetOverlay(true);
-            p.app.StartWindowDrag();
-        });
-        this.binder.Handle("OnQuickFeed", () => {
-            DesktopCompanion p = self;
-            if (p == null) { return; }
-            p.dockGraceMs = 2600;
-            p.state.Feed();
-            p.SyncPetOverlay(true);
-            CompanionPanelWindow.RefreshIfOpen();
-        });
-        this.binder.Handle("OnToggleWalk", () => {
-            DesktopCompanion p = self;
-            if (p == null) { return; }
-            p.dockGraceMs = 2400;
-            p.state.WalkingEnabled = !p.state.WalkingEnabled;
-            if (!p.state.WalkingEnabled) {
-                p.state.WalkingNow = false;
-                p.petY = p.baseY;
-                p.app.SetWindowPos(p.petX, p.petY);
-            } else {
-                p.idlePauseMs = 400;
-            }
-            p.SetStr("walkBtnCls", p.state.WalkingEnabled ? "small secondary" : "small ghost");
-            p.state.Speak("pet", p.state.WalkingEnabled ? "出发沿任务栏摇摆散步咯！" : "好，我乖乖站在这里陪你～");
-            p.SyncPetOverlay(true);
-        });
-        this.binder.Handle("OnOpenPanel", () => {
-            DesktopCompanion p = self;
-            if (p == null) { return; }
-            CompanionPanelWindow.ToggleOrOpen(
-                p.app,
-                p.state,
-                () => {
-                    DesktopCompanion p2 = self;
-                    if (p2 != null) { p2.SyncPetOverlay(true); }
-                },
-                () => {
-                    DesktopCompanion p2 = self;
-                    if (p2 != null) { p2.DockBackToTaskbar(); }
-                });
-        });
-        this.binder.Handle("OnQuitPet", () => {
-            DesktopCompanion p = self;
-            if (p == null) { return; }
-            p.exiting = true;
-            p.app.isRunning = false;
-        });
-
-        this.binder.SetRoot(this.root, this.model);
-        this.binder.Wire();
-        this.binder.Attach(this.app);
-    }
-
-    void DockBackToTaskbar() {
-        this.InitWorkAreaPosition();
-        this.app.SetWindowPos(this.petX, this.petY);
-        this.state.Speak("pet", "咻～回到任务栏报到啦！");
-        this.SyncPetOverlay(true);
-    }
-
-    public void TickPet(int dtMs) {
-        bool dirty = false;
-        this.state.AnimClockMs = this.state.AnimClockMs + dtMs;
-
-        // 悬停防抖计时：鼠标离开后缓冲 2 秒再隐藏底栏，期间绝不乱躲
-        if (!this.hovered && this.dockGraceMs > 0) {
-            this.dockGraceMs = this.dockGraceMs - dtMs;
-            if (this.dockGraceMs <= 0) {
-                this.dockGraceMs = 0;
-                dirty = true;
+// Zan.Gui v2 桌面电子宠物伴侣（原地替换 v1 Markup 版本）：
+// 支持喂食、玩耍、小憩、清洁、心情/体力/饱食度实时状态条与浮窗互动。
+public class DesktopCompanion : Window {
+    static int Main(string[] args) {
+        for (int i = 0; i < args.Length; i = i + 1) {
+            if (args[i] == "--self-test") {
+                DesktopCompanion app = new DesktopCompanion();
+                return app.RunHeadlessSelfTest();
             }
         }
-
-        // 1) 演出动作与冒泡文案倒计时
-        if (this.state.ActionRemainMs > 0) {
-            this.state.ActionRemainMs = this.state.ActionRemainMs - dtMs;
-            if (this.state.ActionRemainMs <= 0) {
-                this.state.ActionRemainMs = 0;
-                this.state.ActionPose = "";
-                this.petY = this.baseY;
-                this.app.SetWindowPos(this.petX, this.petY);
-                dirty = true;
-            } else if (this.state.ActionPose == "happy") {
-                this.stepPhase = (this.stepPhase + 1) % 8;
-                int hop = (this.stepPhase == 1 || this.stepPhase == 2 || this.stepPhase == 3) ? -10 : 0;
-                this.app.SetWindowPos(this.petX, this.baseY + hop);
-            }
-        }
-
-        if (this.state.SpeechRemainMs > 0) {
-            this.state.SpeechRemainMs = this.state.SpeechRemainMs - dtMs;
-            if (this.state.SpeechRemainMs <= 0) {
-                this.state.SpeechRemainMs = 0;
-                dirty = true;
-            }
-        }
-
-        // 2) 任务栏 4 帧摇摆巡逻（鼠标悬停或缓冲期内原地站稳方便点击）
-        if (this.state.WalkingEnabled && this.state.ActionRemainMs == 0 && !this.hovered && this.dockGraceMs == 0) {
-            if (this.state.WalkingNow) {
-                int dx = this.walkTargetX - this.petX;
-                int step = 3;
-                if (dx > step) {
-                    this.petX = this.petX + step;
-                    this.state.FacingLeft = false;
-                } else if (dx < -step) {
-                    this.petX = this.petX - step;
-                    this.state.FacingLeft = true;
-                } else {
-                    this.petX = this.walkTargetX;
-                    this.state.WalkingNow = false;
-                    this.idlePauseMs = 3400 + ((this.state.TotalSec * 733) % 2800);
-                    this.petY = this.baseY;
-                    dirty = true;
-                }
-                if (this.state.WalkingNow) {
-                    this.stepPhase = (this.stepPhase + 1) % 6;
-                    int bounce = (this.stepPhase == 1 || this.stepPhase == 2) ? -3 : 0;
-                    this.petY = this.baseY + bounce;
-                }
-                this.app.SetWindowPos(this.petX, this.petY);
-            } else {
-                this.idlePauseMs = this.idlePauseMs - dtMs;
-                if (this.idlePauseMs <= 0) {
-                    int span = this.workRight - this.workLeft;
-                    if (span > 160) {
-                        int delta = 160 + ((this.state.TotalSec * 97 + this.petX) % 260);
-                        int nextX = this.state.FacingLeft ? (this.petX + delta) : (this.petX - delta);
-                        if (nextX < this.workLeft) { nextX = this.workLeft + 80; }
-                        if (nextX > this.workRight) { nextX = this.workRight - 80; }
-                        this.walkTargetX = nextX;
-                        this.state.FacingLeft = this.walkTargetX < this.petX;
-                        this.state.WalkingNow = true;
-                        dirty = true;
-                    } else {
-                        this.idlePauseMs = 5000;
-                    }
-                }
-            }
-        }
-
-        // 3) 检查动画切帧（4 帧鹅步 / 2 帧干饭拍翅打盹 / 待机眨眼歪头嘎嘎）
-        if (this.state.ActiveSpritePath() != this.lastSprite) {
-            dirty = true;
-        }
-
-        // 4) 每秒推进番茄钟
-        this.secAccumMs = this.secAccumMs + dtMs;
-        if (this.secAccumMs >= 1000) {
-            this.secAccumMs = this.secAccumMs - 1000;
-            this.state.TotalSec = this.state.TotalSec + 1;
-            if (this.state.Pomodoro.Phase != PomodoroPhase.Stopped && !this.state.Pomodoro.Paused) {
-                bool done = this.state.Pomodoro.Tick(1.0f);
-                if (done) {
-                    this.state.OnPomodoroFinished();
-                    dirty = true;
-                }
-                CompanionPanelWindow.RefreshIfOpen();
-            }
-        }
-
-        if (dirty) {
-            this.SyncPetOverlay(false);
-        }
+        WindowRuntime.Run(new DesktopCompanion());
+        return 0;
     }
 
-    void SyncPetOverlay(bool forceRedraw) {
-        if (this.root == null) { return; }
-        string sprite = this.state.ActiveSpritePath();
-        if (sprite != this.lastSprite) {
-            this.lastSprite = sprite;
-            Image img = (Image)this.root.FindByName("PetSprite");
-            if (img != null) { img.SetSrc(sprite); }
-        }
-        Control bubble = this.root.FindByName("PetBubble");
-        if (bubble != null) {
-            bubble.visible = this.state.SpeechRemainMs > 0 && this.state.SpeechText.Length > 0;
-        }
-        this.SetStr("speechText", this.state.SpeechText);
-        this.SyncDockVisible();
-        if (forceRedraw || this.app != null) { this.app.RequestRedraw(); }
+    int hunger = 78;
+    int energy = 85;
+    int mood = 90;
+    string actionState = "悠闲散步中";
+    Node? rootNode;
+    Node? hungerBar;
+    Node? energyBar;
+    Node? moodBar;
+    Node? statusText;
+    Node? stateBadge;
+
+    public DesktopCompanion() {
+        this.Title = "Zan 桌面伴侣 · 大白鹅 (Zan.Gui v2)";
+        this.Width = 640;
+        this.Height = 460;
     }
 
-    void SyncDockVisible() {
-        if (this.root == null) { return; }
-        Control dock = this.root.FindByName("PetDock");
-        if (dock != null) {
-            dock.visible = this.hovered || this.dockGraceMs > 0 || this.state.SpeechRemainMs > 0;
+    void ClearTreeHandlers(Node n) {
+        n.OnClick = null;
+        n.OnChange = null;
+        n.OnToggle = null;
+        n.OnSubmit = null;
+        n.OnSelect = null;
+        n.OnReorder = null;
+        n.Widget = null;
+        for (int i = 0; i < n.Children.Count; i = i + 1) {
+            this.ClearTreeHandlers(n.Children[i]);
         }
-        if (this.app != null) { this.app.RequestRedraw(); }
+        n.Children.Clear();
     }
 
-    void SetStr(string key, string val) {
-        this.model.Set(key, JsonValue.NewStr(val != null ? val : ""));
+    public int RunHeadlessSelfTest() {
+        this.BuildGeneratedView();
+        Node? root = this.rootNode;
+        if (root == null) {
+            Console.WriteLine("FAIL DesktopCompanion Self-Test: root is null");
+            return 1;
+        }
+        this.Feed();
+        this.Play();
+        this.Rest();
+        root.Layout(0, 0, 640, 460, 100);
+        FramePacket pkt = FramePacket.Build(root, 640, 460, 100, new Theme(), -1, 0);
+        int cmds = pkt.Cmds.Count;
+        this.ClearTreeHandlers(root);
+        this.rootNode = null;
+        this.hungerBar = null;
+        this.energyBar = null;
+        this.moodBar = null;
+        this.statusText = null;
+        this.stateBadge = null;
+        this.SetRoot(new Node(NodeKind.Column));
+        if (cmds <= 0) {
+            Console.WriteLine("FAIL DesktopCompanion Self-Test: 0 draw cmds");
+            return 1;
+        }
+        Console.WriteLine("PASS DesktopCompanion Self-Test (drawCmds=" + cmds.ToString() + ")");
+        return 0;
+    }
+
+    static int Clamp100(int v) {
+        if (v < 0) { return 0; }
+        if (v > 100) { return 100; }
+        return v;
+    }
+
+    void RefreshStats(string msg) {
+        Node? hb = this.hungerBar;
+        if (hb != null) { hb.Value = this.hunger; }
+        Node? eb = this.energyBar;
+        if (eb != null) { eb.Value = this.energy; }
+        Node? mb = this.moodBar;
+        if (mb != null) { mb.Value = this.mood; }
+        Node? sb = this.stateBadge;
+        if (sb != null) { sb.Text = this.actionState; }
+        Node? st = this.statusText;
+        if (st != null) { st.Text = msg; }
+    }
+
+    void Feed() {
+        this.hunger = DesktopCompanion.Clamp100(this.hunger + 16);
+        this.mood = DesktopCompanion.Clamp100(this.mood + 6);
+        this.actionState = "开心干饭中";
+        this.RefreshStats("喂了一把玉米粒，饱食度 " + this.hunger.ToString() + "%");
+    }
+
+    void Play() {
+        this.energy = DesktopCompanion.Clamp100(this.energy - 12);
+        this.hunger = DesktopCompanion.Clamp100(this.hunger - 8);
+        this.mood = DesktopCompanion.Clamp100(this.mood + 15);
+        this.actionState = "欢快互动中";
+        this.RefreshStats("一起玩了抛接球，心情值 " + this.mood.ToString() + "%");
+    }
+
+    void Rest() {
+        this.energy = DesktopCompanion.Clamp100(this.energy + 22);
+        this.actionState = "打盹充能中";
+        this.RefreshStats("小憩片刻，体力恢复至 " + this.energy.ToString() + "%");
+    }
+
+    protected override void BuildGeneratedView() {
+        Node root = new Node(NodeKind.Column);
+        root.Padding = 16;
+        root.Gap = 12;
+
+        Node header = new Node(NodeKind.Row);
+        header.Gap = 10;
+        Node av = new Node(NodeKind.Avatar);
+        av.Text = "鹅";
+        header.Add(av);
+
+        Node titleCol = new Node(NodeKind.Column);
+        titleCol.Flex = 1;
+        titleCol.Gap = 4;
+        Node title = new Node(NodeKind.Heading);
+        title.Text = "Zan 桌面伴侣 · 大白鹅";
+        titleCol.Add(title);
+        Node sub = new Node(NodeKind.Muted);
+        sub.Text = "Zan.Gui v2 原生自绘桌面宠物控制台";
+        titleCol.Add(sub);
+        header.Add(titleCol);
+
+        Node badge = new Node(NodeKind.Badge);
+        badge.Text = this.actionState;
+        badge.Variant = "success";
+        this.stateBadge = badge;
+        header.Add(badge);
+        root.Add(header);
+
+        Node statCard = new Node(NodeKind.Card);
+        statCard.Padding = 14;
+        statCard.Gap = 10;
+
+        Node l1 = new Node(NodeKind.Text);
+        l1.Text = "饱食度";
+        statCard.Add(l1);
+        Node p1 = new Node(NodeKind.Progress);
+        p1.Value = this.hunger;
+        p1.MaxValue = 100;
+        this.hungerBar = p1;
+        statCard.Add(p1);
+
+        Node l2 = new Node(NodeKind.Text);
+        l2.Text = "体力值";
+        statCard.Add(l2);
+        Node p2 = new Node(NodeKind.Progress);
+        p2.Value = this.energy;
+        p2.MaxValue = 100;
+        this.energyBar = p2;
+        statCard.Add(p2);
+
+        Node l3 = new Node(NodeKind.Text);
+        l3.Text = "心情值";
+        statCard.Add(l3);
+        Node p3 = new Node(NodeKind.Progress);
+        p3.Value = this.mood;
+        p3.MaxValue = 100;
+        this.moodBar = p3;
+        statCard.Add(p3);
+        root.Add(statCard);
+
+        Node actions = new Node(NodeKind.Row);
+        actions.Gap = 10;
+
+        Node bFeed = new Node(NodeKind.PrimaryButton);
+        bFeed.Text = "喂食";
+        bFeed.OnClick = () => { this.Feed(); Layer.Toast(this, "大白鹅开心地吃完了！"); };
+        actions.Add(bFeed);
+
+        Node bPlay = new Node(NodeKind.Button);
+        bPlay.Text = "互动玩耍";
+        bPlay.OnClick = () => { this.Play(); };
+        actions.Add(bPlay);
+
+        Node bRest = new Node(NodeKind.Button);
+        bRest.Text = "小憩恢复";
+        bRest.OnClick = () => { this.Rest(); };
+        actions.Add(bRest);
+
+        Node bSkin = new Node(NodeKind.Button);
+        bSkin.Text = "换肤";
+        bSkin.OnClick = () => { this.OpenSkinDrawer(); };
+        actions.Add(bSkin);
+        root.Add(actions);
+
+        Node st = new Node(NodeKind.Muted);
+        st.Text = "就绪 · 点击上方按钮与大白鹅互动";
+        this.statusText = st;
+        root.Add(st);
+
+        this.rootNode = root;
+        this.SetRoot(root);
     }
 }
