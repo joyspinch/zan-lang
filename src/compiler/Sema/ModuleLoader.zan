@@ -558,9 +558,6 @@ public class ModuleLoader {
         neededIdents.Add("ICollection");
         neededIdents.Add("IList");
         neededIdents.Add("IDictionary");
-        neededIdents.Add("IReadOnlyList");
-        neededIdents.Add("IReadOnlyCollection");
-        neededIdents.Add("IReadOnlyDictionary");
         neededIdents.Add("Convert");
         neededIdents.Add("Console");
         neededIdents.Add("Math");
@@ -591,12 +588,8 @@ public class ModuleLoader {
         neededIdents.Add("ValueTuple");
         neededIdents.Add("Action");
         neededIdents.Add("Func");
-        neededIdents.Add("Predicate");
-        neededIdents.Add("Comparison");
         neededIdents.Add("Task");
         neededIdents.Add("ValueTask");
-        neededIdents.Add("CancellationToken");
-        neededIdents.Add("CancellationTokenSource");
         neededIdents.Add("Result");
         neededIdents.Add("Option");
         neededIdents.Add("List");
@@ -608,11 +601,7 @@ public class ModuleLoader {
         neededIdents.Add("KeyValuePair");
         neededIdents.Add("StringBuilder");
         neededIdents.Add("Environment");
-        neededIdents.Add("OperatingSystem");
-        neededIdents.Add("GC");
         neededIdents.Add("Buffer");
-        neededIdents.Add("BitConverter");
-        neededIdents.Add("BitOperations");
         neededIdents.Add("Marshal");
         neededIdents.Add("NativeMemory");
         neededIdents.Add("Unsafe");
@@ -635,8 +624,15 @@ public class ModuleLoader {
         HeaderPreprocessor scanner = new HeaderPreprocessor(source, this.baseDefines, this.activeDefinesList);
         scan.newIds.Clear();
         scanner.ScanReferencedIdents(scan.neededIdents, scan.newIds);
-        for (int i = 0; i < scan.newIds.Count && scan.pendingByType.Count > 0; i++) {
-            ModuleLoader.ResolvePendingIdent(scan.newIds[i], scan);
+        for (int i = 0; i < scan.newIds.Count; i++) {
+            string id = scan.newIds[i];
+            if (id == "CancellationToken") {
+                if (scan.neededIdents.Add("TaskWait")) { ModuleLoader.ResolvePendingIdent("TaskWait", scan); }
+                if (scan.neededIdents.Add("Gate")) { ModuleLoader.ResolvePendingIdent("Gate", scan); }
+            }
+            if (scan.pendingByType.Count > 0) {
+                ModuleLoader.ResolvePendingIdent(id, scan);
+            }
         }
     }
 
@@ -941,6 +937,11 @@ internal class HeaderPreprocessor {
         int braceDepth = 0;
         int nsBraceDepth = 0;
         int lastPunct = 0;
+        int angleDepth = 0;
+        int lastIdentStart = -1;
+        int lastIdentLen = 0;
+        int methodBeforeParenStart = -1;
+        int methodBeforeParenLen = 0;
         HashSet<string> seenDeclTypes = new HashSet<string>();
 
         while (this.pos < this.len) {
@@ -957,11 +958,14 @@ internal class HeaderPreprocessor {
                 continue;
             }
 
-            if (ch == 123) { braceDepth = braceDepth + 1; lastPunct = 123; this.pos = this.pos + 1; continue; } // '{'
+            if (ch == 123) { braceDepth = braceDepth + 1; lastPunct = 123; angleDepth = 0; lastIdentStart = -1; lastIdentLen = 0; this.pos = this.pos + 1; continue; } // '{'
             if (ch == 125) {
                 if (braceDepth > 0) { braceDepth = braceDepth - 1; }
                 if (braceDepth < nsBraceDepth) { nsBraceDepth = braceDepth; }
                 lastPunct = 125;
+                angleDepth = 0;
+                lastIdentStart = -1;
+                lastIdentLen = 0;
                 this.pos = this.pos + 1;
                 continue;
             } // '}'
@@ -981,6 +985,10 @@ internal class HeaderPreprocessor {
                 lastPunct = 0;
                 int start = this.pos;
                 this.SkipIdent();
+                if (angleDepth == 0) {
+                    lastIdentStart = start;
+                    lastIdentLen = this.pos - start;
+                }
 
                 // `enum` and `this` are the shortest keywords tracked here.
                 if (this.pos - start < 4) { continue; }
@@ -1039,20 +1047,45 @@ internal class HeaderPreprocessor {
                     continue;
                 }
 
-                if ((ch == 'e' && this.WordIs(start, "extension")) ||
-                    (ch == 'M' && this.WordIs(start, "ModuleInitializer"))) {
+                if (ch == 'M' && this.WordIs(start, "ModuleInitializer")) {
                     info.AlwaysInclude = true;
+                    continue;
+                }
+                if (ch == 'e' && this.WordIs(start, "extension") && braceDepth <= nsBraceDepth + 1 && prevPunct != 46) {
+                    // Only treat `extension Foo` / `extension(T x)` declarations as extension blocks,
+                    // not local variables or parameters named `extension` (e.g. `Path.zan`).
+                    int savedAfterExt = this.pos;
+                    this.SkipSpacesAndComments();
+                    if (this.pos < this.len) {
+                        int nxt = this.src[this.pos] & 255;
+                        if (nxt == 40 || ModuleLoader.IsIdentStart(nxt)) {
+                            info.AlwaysInclude = true;
+                        }
+                    }
+                    this.pos = savedAfterExt;
                     continue;
                 }
                 if (prevPunct == 40 && ch == 't' && this.WordIs(start, "this")) {
                     // Extension method parameter `(this T x...)` — next token after `this` must be a type name
                     // (avoid false positives on `lock (this.sync)`, `Foo(this)`, `if (this == null)`, `if (this is X)`).
+                    // Index by extension method name so uncalled extension classes are not eagerly loaded;
+                    // fall back to AlwaysInclude for compiler-synthesized pattern methods.
                     int savedAfterThis = this.pos;
                     this.SkipSpacesAndComments();
                     if (this.pos < this.len && ModuleLoader.IsIdentStart(this.src[this.pos] & 255)) {
                         string nextW = this.ReadIdent();
                         if (nextW != "is" && nextW != "as") {
-                            info.AlwaysInclude = true;
+                            if (methodBeforeParenStart >= 0 && methodBeforeParenLen > 0) {
+                                string extMethod = this.src.Substring(methodBeforeParenStart, methodBeforeParenLen);
+                                if (extMethod == "GetEnumerator" || extMethod == "GetAwaiter" ||
+                                    extMethod == "Deconstruct" || extMethod == "Add") {
+                                    info.AlwaysInclude = true;
+                                } else if (seenDeclTypes.Add(extMethod)) {
+                                    info.DeclaredTypes.Add(extMethod);
+                                }
+                            } else {
+                                info.AlwaysInclude = true;
+                            }
                         }
                     }
                     this.pos = savedAfterThis;
@@ -1061,6 +1094,10 @@ internal class HeaderPreprocessor {
                 continue;
             }
 
+            if (ch == 60) { angleDepth = angleDepth + 1; }
+            else if (ch == 62) { if (angleDepth > 0) { angleDepth = angleDepth - 1; } }
+            else if (ch == 40) { methodBeforeParenStart = lastIdentStart; methodBeforeParenLen = lastIdentLen; angleDepth = 0; }
+            else if (ch == 59 || ch == 61 || ch == 44) { angleDepth = 0; lastIdentStart = -1; lastIdentLen = 0; }
             lastPunct = ch;
             this.pos = this.pos + 1;
         }
