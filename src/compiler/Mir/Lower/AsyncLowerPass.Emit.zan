@@ -919,6 +919,103 @@ public partial class AsyncLowerPass {
         return 0;
     }
 
+    private static bool IsBorrowableArcRefType(MirModule mod, int typeId) {
+        if (typeId <= 0 || mod.Types == null) { return false; }
+        int unref = mod.Types.UnwrapNullable(typeId);
+        SemaType ty = mod.Types.GetType(unref);
+        return ty.Kind == TypeKind.Class || ty.Kind == TypeKind.Interface ||
+            ty.Kind == TypeKind.Object || ty.Kind == TypeKind.String ||
+            ty.Kind == TypeKind.Array || ty.Kind == TypeKind.Task ||
+            (ty.Kind == TypeKind.Enum && !mod.Types.IsValueType(unref));
+    }
+
+    // Identifies non-ref ARC reference parameters that can be borrowed at +0 throughout
+    // synchronous launcher blocks (matching synchronous parameter ABI in MirLowerer.zan:645):
+    // caller guarantees argument liveness for the synchronous call duration, so we elide
+    // entry Retain + exit/unwind Release and only Retain into frameLocal on slow await suspend.
+    private static bool[] ComputeBorrowableParams(
+        MirModule mod,
+        MirFunc fn,
+        List<MirBlock> blocks,
+        bool[] inRegion,
+        int origLocalCount,
+        bool[] usedLocals
+    ) {
+        bool[] cand = new bool[origLocalCount];
+        int candCount = 0;
+        for (int i = 0; i < origLocalCount; i = i + 1) {
+            MirLocal pl = fn.Locals[i];
+            if (pl.IsParam && !pl.IsRef && pl.NeedsArc && usedLocals[i] &&
+                AsyncLowerPass.IsBorrowableArcRefType(mod, pl.TypeId)) {
+                cand[i] = true;
+                candCount = candCount + 1;
+            }
+        }
+        if (candCount == 0) { return cand; }
+        for (int b = 0; b < blocks.Count; b = b + 1) {
+            if (inRegion != null && !inRegion[b]) { continue; }
+            MirBlock blk = blocks[b];
+            if (blk.IsUnwind) { continue; }
+            MirTerm t = blk.Term;
+            bool isExit = t.Kind == MirTermKind.Return || t.Kind == MirTermKind.Throw;
+            if (t.Kind == MirTermKind.Return && t.RetLocal >= 0 && t.RetLocal < origLocalCount && cand[t.RetLocal]) {
+                cand[t.RetLocal] = false;
+            }
+            int[] relCnt = isExit ? new int[origLocalCount] : null;
+            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                MirInst inst = blk.Insts[i];
+                if (inst.DstLocal >= 0 && inst.DstLocal < origLocalCount && cand[inst.DstLocal]) {
+                    cand[inst.DstLocal] = false;
+                }
+                if (inst.SrcA >= 0 && inst.SrcA < origLocalCount && cand[inst.SrcA]) {
+                    if (inst.Op == MirOp.Move || inst.Op == MirOp.AddrOfLocal || inst.Op == MirOp.Retain) {
+                        cand[inst.SrcA] = false;
+                    } else if (inst.Op == MirOp.Release) {
+                        if (!isExit) { cand[inst.SrcA] = false; }
+                        else { relCnt[inst.SrcA] = relCnt[inst.SrcA] + 1; }
+                    }
+                }
+            }
+            if (isExit) {
+                for (int p = 0; p < origLocalCount; p = p + 1) {
+                    if (cand[p] && relCnt[p] != 1) { cand[p] = false; }
+                }
+            }
+        }
+        return cand;
+    }
+
+    private static int FilterBorrowedEhCleanup(MirFunc fn, int ehIdx, bool[] borrowParam, int origLocalCount, int[] remap) {
+        if (ehIdx <= 0 || ehIdx > fn.EhCleanups.Count) { return ehIdx; }
+        if (ehIdx < remap.Length && remap[ehIdx] >= 0) { return remap[ehIdx]; }
+        int[] items = fn.EhCleanups[ehIdx - 1];
+        int drop = 0;
+        for (int i = 0; i < items.Length; i = i + 1) {
+            int lid = items[i];
+            if (lid >= 0 && lid < origLocalCount && borrowParam[lid]) { drop = drop + 1; }
+        }
+        int newIdx = ehIdx;
+        if (drop > 0) {
+            if (drop == items.Length) {
+                newIdx = 0;
+            } else {
+                int[] kept = new int[items.Length - drop];
+                int w = 0;
+                for (int i = 0; i < items.Length; i = i + 1) {
+                    int lid = items[i];
+                    if (!(lid >= 0 && lid < origLocalCount && borrowParam[lid])) {
+                        kept[w] = lid;
+                        w = w + 1;
+                    }
+                }
+                fn.EhCleanups.Add(kept);
+                newIdx = fn.EhCleanups.Count;
+            }
+        }
+        if (ehIdx < remap.Length) { remap[ehIdx] = newIdx; }
+        return newIdx;
+    }
+
     private static void RewriteAsSyncPrefixLauncher(
         MirModule mod,
         MirFunc fn,
@@ -934,6 +1031,11 @@ public partial class AsyncLowerPass {
         for (int b = 0; b < origBlockCount; b = b + 1) {
             origBlocks.Add(fn.Blocks[b]);
         }
+        bool[] borrowParam = AsyncLowerPass.ComputeBorrowableParams(
+            mod, fn, origBlocks, syncPrefix.InPrefix, origLocalCount, usedLocals
+        );
+        int[] ehRemap = new int[fn.EhCleanups.Count + 1];
+        for (int e = 0; e < ehRemap.Length; e = e + 1) { ehRemap[e] = -1; }
         fn.Blocks.Clear();
 
         SourceSpan sp = origLocalCount > 0 ? fn.Locals[0].Span : SourceSpan.Invalid();
@@ -970,6 +1072,9 @@ public partial class AsyncLowerPass {
             for (int l = 0; l < origLocalCount; l = l + 1) {
                 if (syncPrefix.LiveIn[tRow + l] && layout.SlotOffsets[l] >= 0) {
                     MirLocal loc = fn.Locals[l];
+                    if (borrowParam[l]) {
+                        bBlk.Insts.Add(MirInst.MakeArcOp(MirOp.Retain, l, loc.TypeId, loc.Span));
+                    }
                     bBlk.Insts.Add(MirInst.MakeSetField(
                         frameLocal, l, loc.TypeId, 0, layout.SlotOffsets[l], MirInstFlags.RawByteOffset(), loc.Span
                     ));
@@ -988,14 +1093,16 @@ public partial class AsyncLowerPass {
         }
 
         MirBlock entry = fn.Blocks[entryBb];
-        for (int i = 0; i < origLocalCount; i = i + 1) {
-            MirLocal pl = fn.Locals[i];
-            if (pl.IsParam && !pl.IsRef && pl.NeedsArc && usedLocals[i]) {
-                entry.Insts.Add(MirInst.MakeArcOp(MirOp.Retain, i, pl.TypeId, pl.Span));
-            }
-        }
         entry.Term = MirTerm.MakeTryEnter(prefixMap[0], catchAllBb, 0, sp);
         entry.HasTerminator = true;
+
+        MirBlock pfxEntry = fn.Blocks[prefixMap[0]];
+        for (int i = 0; i < origLocalCount; i = i + 1) {
+            MirLocal pl = fn.Locals[i];
+            if (pl.IsParam && !pl.IsRef && pl.NeedsArc && usedLocals[i] && !borrowParam[i]) {
+                pfxEntry.Insts.Add(MirInst.MakeArcOp(MirOp.Retain, i, pl.TypeId, pl.Span));
+            }
+        }
 
         MirBlock catchBlk = fn.Blocks[catchAllBb];
         catchBlk.Insts.Add(MirInst.MakeLandingPad(sp));
@@ -1010,7 +1117,14 @@ public partial class AsyncLowerPass {
             MirBlock src = origBlocks[b];
             MirBlock dst = fn.Blocks[prefixMap[b]];
             for (int i = 0; i < src.Insts.Count; i = i + 1) {
-                dst.Insts.Add(src.Insts[i]);
+                MirInst inst = src.Insts[i];
+                if (inst.Op == MirOp.Release && inst.SrcA >= 0 && inst.SrcA < origLocalCount && borrowParam[inst.SrcA]) {
+                    continue;
+                }
+                if (inst.EhCleanup > 0) {
+                    inst.EhCleanup = AsyncLowerPass.FilterBorrowedEhCleanup(fn, inst.EhCleanup, borrowParam, origLocalCount, ehRemap);
+                }
+                dst.Insts.Add(inst);
             }
             MirTerm t = src.Term;
             if (t.Kind == MirTermKind.Return) {
@@ -1071,6 +1185,11 @@ public partial class AsyncLowerPass {
 
         SourceSpan sp = fn.Locals.Count > 0 ? fn.Locals[0].Span : SourceSpan.Invalid();
         int origLocalCount = fn.Locals.Count;
+        bool[] borrowParam = AsyncLowerPass.ComputeBorrowableParams(
+            mod, fn, fn.Blocks, null, origLocalCount, usedLocals
+        );
+        int[] ehRemap = new int[fn.EhCleanups.Count + 1];
+        for (int e = 0; e < ehRemap.Length; e = e + 1) { ehRemap[e] = -1; }
         int fastFrameSize = AsyncLowerPass.ComputeFastFrameSize(mod, elemRetTypeId);
         int frameLocal = fn.AddTemp(fn.ReturnTypeId, true, sp);
         int faultExLocal = fn.AddTemp(mod.Types.TypeObject, false, sp);
@@ -1078,8 +1197,21 @@ public partial class AsyncLowerPass {
         MirBlock oldEntry = fn.Blocks[0];
         int bodyStartBb = fn.AddBlock();
         MirBlock bodyStart = fn.Blocks[bodyStartBb];
+        for (int i = 0; i < origLocalCount; i = i + 1) {
+            MirLocal pl = fn.Locals[i];
+            if (pl.IsParam && !pl.IsRef && pl.NeedsArc && usedLocals[i] && !borrowParam[i]) {
+                bodyStart.Insts.Add(MirInst.MakeArcOp(MirOp.Retain, i, pl.TypeId, pl.Span));
+            }
+        }
         for (int i = 0; i < oldEntry.Insts.Count; i = i + 1) {
-            bodyStart.Insts.Add(oldEntry.Insts[i]);
+            MirInst inst = oldEntry.Insts[i];
+            if (inst.Op == MirOp.Release && inst.SrcA >= 0 && inst.SrcA < origLocalCount && borrowParam[inst.SrcA]) {
+                continue;
+            }
+            if (inst.EhCleanup > 0) {
+                inst.EhCleanup = AsyncLowerPass.FilterBorrowedEhCleanup(fn, inst.EhCleanup, borrowParam, origLocalCount, ehRemap);
+            }
+            bodyStart.Insts.Add(inst);
         }
         bodyStart.Term = oldEntry.Term;
         bodyStart.HasTerminator = oldEntry.HasTerminator;
@@ -1094,18 +1226,29 @@ public partial class AsyncLowerPass {
         catchBlk.HasTerminator = true;
 
         oldEntry.Insts.Clear();
-        for (int i = 0; i < origLocalCount; i = i + 1) {
-            MirLocal pl = fn.Locals[i];
-            if (pl.IsParam && !pl.IsRef && pl.NeedsArc && usedLocals[i]) {
-                oldEntry.Insts.Add(MirInst.MakeArcOp(MirOp.Retain, i, pl.TypeId, pl.Span));
-            }
-        }
         oldEntry.Term = MirTerm.MakeTryEnter(bodyStartBb, catchAllBb, 0, sp);
         oldEntry.HasTerminator = true;
 
         for (int b = 1; b < fn.Blocks.Count; b = b + 1) {
             if (b == catchAllBb) { continue; }
             MirBlock blk = fn.Blocks[b];
+            if (b != bodyStartBb) {
+                int w = 0;
+                for (int i = 0; i < blk.Insts.Count; i = i + 1) {
+                    MirInst inst = blk.Insts[i];
+                    if (inst.Op == MirOp.Release && inst.SrcA >= 0 && inst.SrcA < origLocalCount && borrowParam[inst.SrcA]) {
+                        continue;
+                    }
+                    if (inst.EhCleanup > 0) {
+                        inst.EhCleanup = AsyncLowerPass.FilterBorrowedEhCleanup(fn, inst.EhCleanup, borrowParam, origLocalCount, ehRemap);
+                    }
+                    blk.Insts[w] = inst;
+                    w = w + 1;
+                }
+                while (blk.Insts.Count > w) {
+                    blk.Insts.RemoveAt(blk.Insts.Count - 1);
+                }
+            }
             if (blk.Term.Kind == MirTermKind.Return) {
                 AsyncLowerPass.EmitFastCompletedReturn(
                     mod, blk, blk.Term, frameLocal, fn.ReturnTypeId, elemRetTypeId, fastFrameSize

@@ -41,6 +41,9 @@ public class AsyncCodegen {
     // Immortal completed void Task singleton ARC header:
     // rc = RcImmortal (0xFFFFFFFF), tw = ObjTwMark (0x40000000) | ObjTwPad16 (0x20000000) | ObjTwImmortal (0x04000000).
     private const ulong ZcofArcHdrImmortal = 0x64000000FFFFFFFFUL;
+    private const ulong ImmortalI64Bias = 1UL;   // [-1..256] -> [0..257]
+    private const ulong ImmortalI64Count = 258UL;
+    private const ulong ImmortalTaskStride = 128UL;
 
     private LlvmContext ctx;
     private LlvmModule mod;
@@ -49,6 +52,8 @@ public class AsyncCodegen {
     private bool helpersEmitted;
 
     private nint initStateGlobal;
+    private nint immortalI64ElemTy;
+    private nint immortalI64TasksGlobal;
     private nint completedVoidTaskPtr;
     private nint completedBoolTrueTaskPtr;
     private nint completedNeg1TaskPtr;
@@ -56,6 +61,10 @@ public class AsyncCodegen {
     private nint taskFromI64Ty;
     private nint taskFromRefFn;
     private nint taskFromRefTy;
+    private nint socketRecvOvFn;
+    private nint socketRecvOvTy;
+    private nint socketRecvToOvFn;
+    private nint socketRecvToOvTy;
     private nint ensureInitFn;
     private nint ensureInitTy;
     private nint trampolineFn;
@@ -102,6 +111,8 @@ public class AsyncCodegen {
         this.mdUnlikelyBranch = 0;
         this.mdLikelyBranch = 0;
         this.initStateGlobal = 0;
+        this.immortalI64ElemTy = 0;
+        this.immortalI64TasksGlobal = 0;
         this.completedVoidTaskPtr = 0;
         this.completedBoolTrueTaskPtr = 0;
         this.completedNeg1TaskPtr = 0;
@@ -109,6 +120,10 @@ public class AsyncCodegen {
         this.taskFromI64Ty = 0;
         this.taskFromRefFn = 0;
         this.taskFromRefTy = 0;
+        this.socketRecvOvFn = 0;
+        this.socketRecvOvTy = 0;
+        this.socketRecvToOvFn = 0;
+        this.socketRecvToOvTy = 0;
         this.ensureInitFn = 0;
         this.ensureInitTy = 0;
         this.trampolineFn = 0;
@@ -143,6 +158,7 @@ public class AsyncCodegen {
 
     public void PreCreateShardedGlobals(LlvmBuilder builder) {
         this.EnsureHelpers(builder);
+        this.EnsureImmortalI64TasksGlobal();
         this.EmitCompletedVoidTaskPtr();
         this.EmitCompletedBoolTrueTaskPtr();
         this.EmitCompletedNeg1TaskPtr();
@@ -174,9 +190,13 @@ public class AsyncCodegen {
         }
     }
 
-    // Emits a 128-byte module-local immortal completed Task singleton (non-constant so
-    // Task.Cancel writing OffCancelFlag never faults) and returns frame = global + 16.
-    private nint EmitImmortalCompletedTaskGlobal(string name, ulong resultI64) {
+    // Emits a 258-entry [-1..256] array of 128-byte immortal pre-completed Task singletons
+    // (non-constant so Task.Cancel writing OffCancelFlag never faults). Each entry starts
+    // with a 16-byte immortal ARC prefix (no ZCOF magic => ignored by slab recycler).
+    private nint EnsureImmortalI64TasksGlobal() {
+        if (this.immortalI64TasksGlobal != 0) {
+            return this.immortalI64TasksGlobal;
+        }
         nint i8Ty = this.ctx.Int8Type();
         nint i32Ty = this.ctx.Int32Type();
         nint i64Ty = this.ctx.Int64Type();
@@ -193,33 +213,56 @@ public class AsyncCodegen {
         fieldTys[8] = i64Ty;  // frame[+40..+47]: OffResult = resultI64
         fieldTys[9] = tailTy; // frame[+48..+111]: zeroed tail
         nint singletonTy = this.ctx.StructType(fieldTys, false);
+        this.immortalI64ElemTy = singletonTy;
 
+        nint zero64 = this.ctx.ConstInt(i64Ty, 0UL, false);
+        nint hdrImm = this.ctx.ConstInt(i64Ty, ZcofArcHdrImmortal, false);
+        nint neg1_32 = this.ctx.ConstInt(i32Ty, 0xFFFFFFFFUL, false);
+        nint one32 = this.ctx.ConstInt(i32Ty, 1UL, false);
+        nint one64 = this.ctx.ConstInt(i64Ty, 1UL, false);
+        nint zeroTail = this.ctx.ConstNull(tailTy);
+
+        int count = (int)ImmortalI64Count;
+        nint[] elems = new nint[count];
         nint[] initVals = new nint[10];
-        initVals[0] = this.ctx.ConstInt(i64Ty, 0UL, false);
-        initVals[1] = this.ctx.ConstInt(i64Ty, ZcofArcHdrImmortal, false);
-        initVals[2] = this.ctx.ConstInt(i64Ty, 0UL, false);
-        initVals[3] = this.ctx.ConstInt(i64Ty, 0UL, false);
-        initVals[4] = this.ctx.ConstInt(i32Ty, 0xFFFFFFFFUL, false);
-        initVals[5] = this.ctx.ConstInt(i32Ty, 1UL, false);
-        initVals[6] = this.ctx.ConstInt(i64Ty, 1UL, false);
-        initVals[7] = this.ctx.ConstInt(i64Ty, 0UL, false);
-        initVals[8] = this.ctx.ConstInt(i64Ty, resultI64, false);
-        initVals[9] = this.ctx.ConstNull(tailTy);
-        nint initVal = this.ctx.ConstStruct(initVals, false);
+        initVals[0] = zero64;
+        initVals[1] = hdrImm;
+        initVals[2] = zero64;
+        initVals[3] = zero64;
+        initVals[4] = neg1_32;
+        initVals[5] = one32;
+        initVals[6] = one64;
+        initVals[7] = zero64;
+        initVals[9] = zeroTail;
+        for (int k = 0; k < count; k = k + 1) {
+            ulong resBits = (ulong)((long)k - (long)ImmortalI64Bias);
+            initVals[8] = this.ctx.ConstInt(i64Ty, resBits, false);
+            elems[k] = this.ctx.ConstStruct(initVals, false);
+        }
 
-        nint g = this.mod.AddGlobal(singletonTy, name);
-        this.mod.SetInitializer(g, initVal);
+        nint arrTy = this.ctx.ArrayType(singletonTy, ImmortalI64Count);
+        nint g = this.mod.AddGlobal(arrTy, "zan_immortal_i64_tasks");
+        this.mod.SetInitializer(g, this.ctx.ConstArray(singletonTy, elems));
         this.mod.SetLinkage(g, LlvmLinkage.Internal);
         this.mod.SetAlignment(g, 16U);
-
-        return this.ctx.ConstInBoundsGep2(i8Ty, g, this.ctx.ConstInt(i64Ty, 16UL, false));
+        this.immortalI64TasksGlobal = g;
+        return g;
     }
 
-    // Returns a constant pointer (+16 past the 16-byte immortal ARC prefix) to a module-local
-    // pre-completed void Task singleton (OffResult = 0, also reused for Task<bool> false).
+    private nint ConstImmortalI64TaskAt(ulong idx) {
+        nint g = this.EnsureImmortalI64TasksGlobal();
+        return this.ctx.ConstInBoundsGep2(
+            this.ctx.Int8Type(),
+            g,
+            this.ctx.ConstInt(this.ctx.Int64Type(), idx * ImmortalTaskStride + 16UL, false)
+        );
+    }
+
+    // Returns a constant pointer (+16 past the 16-byte immortal ARC prefix) to the
+    // pre-completed void/0/null Task singleton (index 1 in zan_immortal_i64_tasks).
     public nint EmitCompletedVoidTaskPtr() {
         if (this.completedVoidTaskPtr == 0) {
-            this.completedVoidTaskPtr = this.EmitImmortalCompletedTaskGlobal("zan_completed_void_task", 0UL);
+            this.completedVoidTaskPtr = this.ConstImmortalI64TaskAt(ImmortalI64Bias);
         }
         return this.completedVoidTaskPtr;
     }
@@ -240,20 +283,21 @@ public class AsyncCodegen {
 
     private nint EmitCompletedBoolTrueTaskPtr() {
         if (this.completedBoolTrueTaskPtr == 0) {
-            this.completedBoolTrueTaskPtr = this.EmitImmortalCompletedTaskGlobal("zan_completed_bool_true_task", 1UL);
+            this.completedBoolTrueTaskPtr = this.ConstImmortalI64TaskAt(ImmortalI64Bias + 1UL);
         }
         return this.completedBoolTrueTaskPtr;
     }
 
     private nint EmitCompletedNeg1TaskPtr() {
         if (this.completedNeg1TaskPtr == 0) {
-            this.completedNeg1TaskPtr = this.EmitImmortalCompletedTaskGlobal("zan_completed_neg1_task", 0xFFFFFFFFFFFFFFFFUL);
+            this.completedNeg1TaskPtr = this.ConstImmortalI64TaskAt(0UL);
         }
         return this.completedNeg1TaskPtr;
     }
 
-    // Returns an immortal completed singleton for 0, 1, or -1 (shared across i32/i64), or
-    // allocates a fresh lock-free completed frame for other integer values.
+    // Returns an O(1) table-indexed immortal completed singleton for any integer in [-1..256]
+    // (covering EOF, error -1, booleans, small byte counts, HTTP status codes, etc.), or
+    // allocates a fresh lock-free completed frame for values outside [-1..256].
     public nint EmitTaskFromSmallInt(LlvmBuilder builder, nint valI64) {
         this.EnsureHelpers(builder);
         this.EnsureTaskFromI64Helper(builder);
@@ -273,29 +317,28 @@ public class AsyncCodegen {
         nint savedBb = builder.GetInsertBlock();
         nint ptrTy = this.ctx.PtrType();
         nint i64Ty = this.ctx.Int64Type();
+        nint tableG = this.EnsureImmortalI64TasksGlobal();
         this.taskFromI64Fn = this.AddInternalFunc1("zan_task_from_i64", ptrTy, i64Ty, out this.taskFromI64Ty);
 
         nint entryBb = this.mod.AppendBasicBlock(this.taskFromI64Fn, "entry");
-        nint ret0Bb = this.mod.AppendBasicBlock(this.taskFromI64Fn, "ret.0");
-        nint ret1Bb = this.mod.AppendBasicBlock(this.taskFromI64Fn, "ret.1");
-        nint retNeg1Bb = this.mod.AppendBasicBlock(this.taskFromI64Fn, "ret.neg1");
+        nint fastBb = this.mod.AppendBasicBlock(this.taskFromI64Fn, "ret.imm");
         nint allocBb = this.mod.AppendBasicBlock(this.taskFromI64Fn, "alloc");
 
         builder.PositionAtEnd(entryBb);
         nint val = this.mod.GetParam(this.taskFromI64Fn, 0U);
-        nint sw = builder.BuildSwitch(val, allocBb, 3U);
-        builder.AddCase(sw, this.ctx.ConstInt(i64Ty, 0UL, false), ret0Bb);
-        builder.AddCase(sw, this.ctx.ConstInt(i64Ty, 1UL, false), ret1Bb);
-        builder.AddCase(sw, this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFFFUL, true), retNeg1Bb);
+        nint idx = builder.BuildAdd(val, this.ctx.ConstInt(i64Ty, ImmortalI64Bias, false), "tfi.idx");
+        nint inRange = builder.BuildICmp(
+            LlvmIntPredicate.Ult,
+            idx,
+            this.ctx.ConstInt(i64Ty, ImmortalI64Count, false),
+            "tfi.hit"
+        );
+        builder.BuildCondBr(inRange, fastBb, allocBb);
 
-        builder.PositionAtEnd(ret0Bb);
-        builder.BuildRet(this.EmitCompletedVoidTaskPtr());
-
-        builder.PositionAtEnd(ret1Bb);
-        builder.BuildRet(this.EmitCompletedBoolTrueTaskPtr());
-
-        builder.PositionAtEnd(retNeg1Bb);
-        builder.BuildRet(this.EmitCompletedNeg1TaskPtr());
+        builder.PositionAtEnd(fastBb);
+        nint elemPtr = builder.BuildInBoundsGep2(this.immortalI64ElemTy, tableG, idx, "tfi.elem");
+        nint singTask = this.GepByte(builder, elemPtr, 16UL, "tfi.sing");
+        builder.BuildRet(singTask);
 
         builder.PositionAtEnd(allocBb);
         nint task = this.EmitFrameAlloc(builder, 0, (int)MinFrameSize);
@@ -494,30 +537,145 @@ public class AsyncCodegen {
         return task;
     }
 
-    public nint EmitSocketRecvOv(LlvmBuilder builder, nint fdI64, nint bufPtr, nint lenI32) {
+    private void EnsureSocketRecvOvHelper(LlvmBuilder builder) {
+        if (this.socketRecvOvFn != 0) { return; }
+        nint savedBb = builder.GetInsertBlock();
+        nint voidTy = this.ctx.VoidType();
+        nint ptrTy = this.ctx.PtrType();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        this.EnsureTaskFromI64Helper(builder);
+        this.socketRecvOvFn = this.AddInternalFunc3("zan_socket_recv_ov", ptrTy, i64Ty, ptrTy, i32Ty, out this.socketRecvOvTy);
+
+        nint entryBb = this.mod.AppendBasicBlock(this.socketRecvOvFn, "entry");
+        nint fastBb = this.mod.AppendBasicBlock(this.socketRecvOvFn, "recv.fast");
+        nint parkBb = this.mod.AppendBasicBlock(this.socketRecvOvFn, "recv.park");
+
+        builder.PositionAtEnd(entryBb);
+        builder.BuildCall2(this.ensureInitTy, this.ensureInitFn, "");
+        nint fd = this.mod.GetParam(this.socketRecvOvFn, 0U);
+        nint buf = this.mod.GetParam(this.socketRecvOvFn, 1U);
+        nint len = this.mod.GetParam(this.socketRecvOvFn, 2U);
+        nint fastTy = 0;
+        nint fastFn = this.rt.GetExternFn3("zan_io_try_fast_recv_ov", i64Ty, i64Ty, ptrTy, i32Ty, out fastTy);
+        nint rc = builder.BuildCall2(fastTy, fastFn, fd, buf, len, "io.fast.rc");
+        nint hit = builder.BuildICmp(LlvmIntPredicate.Sge, rc, this.ctx.ConstInt(i64Ty, 0UL, false), "io.fast.hit");
+        builder.BuildCondBr(hit, fastBb, parkBb);
+
+        builder.PositionAtEnd(fastBb);
+        nint immTask = builder.BuildCall2(this.taskFromI64Ty, this.taskFromI64Fn, rc, "io.fast.t");
+        builder.BuildRet(immTask);
+
+        builder.PositionAtEnd(parkBb);
         nint task = this.AllocRetainedReactorTask(builder);
         nint outPtr = this.GepByte(builder, task, OffResult, "io.recvn");
-        nint fnTy = 0;
-        nint fn = this.rt.GetIoRecvCo(out fnTy);
-        builder.BuildCall2(fnTy, fn, fdI64, bufPtr, lenI32, task, this.trampolineFn, outPtr, "");
-        return task;
-    }
-
-    public nint EmitSocketRecvToOv(LlvmBuilder builder, nint fdI64, nint bufPtr, nint lenI32, nint timeoutI64) {
-        nint task = this.AllocRetainedReactorTask(builder);
-        nint outPtr = this.GepByte(builder, task, OffResult, "io.recvton");
-        nint fnTy = 0;
-        nint fn = this.rt.GetIoRecvToCo(out fnTy);
+        nint isWb = builder.BuildICmp(LlvmIntPredicate.Eq, rc, this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFFFUL, true), "io.wb");
+        nint wbI32 = builder.BuildSelect(isWb, this.ctx.ConstInt(i32Ty, 1UL, false), this.ctx.ConstInt(i32Ty, 0UL, false), "io.wb32");
+        nint[] pTys = new nint[7];
+        pTys[0] = i64Ty;
+        pTys[1] = ptrTy;
+        pTys[2] = i32Ty;
+        pTys[3] = i32Ty;
+        pTys[4] = ptrTy;
+        pTys[5] = ptrTy;
+        pTys[6] = ptrTy;
+        nint parkTy = 0;
+        nint parkFn = this.rt.GetExternFn("zan_io_recv_park_co", voidTy, pTys, out parkTy);
         nint[] args = new nint[7];
-        args[0] = fdI64;
-        args[1] = bufPtr;
-        args[2] = lenI32;
-        args[3] = timeoutI64;
+        args[0] = fd;
+        args[1] = buf;
+        args[2] = len;
+        args[3] = wbI32;
         args[4] = task;
         args[5] = this.trampolineFn;
         args[6] = outPtr;
-        builder.BuildCall2(fnTy, fn, args, "");
-        return task;
+        builder.BuildCall2(parkTy, parkFn, args, "");
+        builder.BuildRet(task);
+
+        if (savedBb != 0) {
+            builder.PositionAtEnd(savedBb);
+        }
+    }
+
+    private void EnsureSocketRecvToOvHelper(LlvmBuilder builder) {
+        if (this.socketRecvToOvFn != 0) { return; }
+        nint savedBb = builder.GetInsertBlock();
+        nint voidTy = this.ctx.VoidType();
+        nint ptrTy = this.ctx.PtrType();
+        nint i32Ty = this.ctx.Int32Type();
+        nint i64Ty = this.ctx.Int64Type();
+        this.EnsureTaskFromI64Helper(builder);
+        nint[] fnParms = new nint[4];
+        fnParms[0] = i64Ty;
+        fnParms[1] = ptrTy;
+        fnParms[2] = i32Ty;
+        fnParms[3] = i64Ty;
+        this.socketRecvToOvTy = this.ctx.FunctionType(ptrTy, fnParms, false);
+        this.socketRecvToOvFn = this.AddInternalFuncWithType("zan_socket_recv_to_ov", this.socketRecvToOvTy);
+
+        nint entryBb = this.mod.AppendBasicBlock(this.socketRecvToOvFn, "entry");
+        nint fastBb = this.mod.AppendBasicBlock(this.socketRecvToOvFn, "recvto.fast");
+        nint parkBb = this.mod.AppendBasicBlock(this.socketRecvToOvFn, "recvto.park");
+
+        builder.PositionAtEnd(entryBb);
+        builder.BuildCall2(this.ensureInitTy, this.ensureInitFn, "");
+        nint fd = this.mod.GetParam(this.socketRecvToOvFn, 0U);
+        nint buf = this.mod.GetParam(this.socketRecvToOvFn, 1U);
+        nint len = this.mod.GetParam(this.socketRecvToOvFn, 2U);
+        nint toMs = this.mod.GetParam(this.socketRecvToOvFn, 3U);
+        nint fastTy = 0;
+        nint fastFn = this.rt.GetExternFn3("zan_io_try_fast_recv_ov", i64Ty, i64Ty, ptrTy, i32Ty, out fastTy);
+        nint rc = builder.BuildCall2(fastTy, fastFn, fd, buf, len, "io.fastto.rc");
+        nint hit = builder.BuildICmp(LlvmIntPredicate.Sge, rc, this.ctx.ConstInt(i64Ty, 0UL, false), "io.fastto.hit");
+        builder.BuildCondBr(hit, fastBb, parkBb);
+
+        builder.PositionAtEnd(fastBb);
+        nint immTask = builder.BuildCall2(this.taskFromI64Ty, this.taskFromI64Fn, rc, "io.fastto.t");
+        builder.BuildRet(immTask);
+
+        builder.PositionAtEnd(parkBb);
+        nint task = this.AllocRetainedReactorTask(builder);
+        nint outPtr = this.GepByte(builder, task, OffResult, "io.recvton");
+        nint isWb = builder.BuildICmp(LlvmIntPredicate.Eq, rc, this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFFFUL, true), "io.to.wb");
+        nint wbI32 = builder.BuildSelect(isWb, this.ctx.ConstInt(i32Ty, 1UL, false), this.ctx.ConstInt(i32Ty, 0UL, false), "io.to.wb32");
+        nint[] pTys = new nint[8];
+        pTys[0] = i64Ty;
+        pTys[1] = ptrTy;
+        pTys[2] = i32Ty;
+        pTys[3] = i64Ty;
+        pTys[4] = i32Ty;
+        pTys[5] = ptrTy;
+        pTys[6] = ptrTy;
+        pTys[7] = ptrTy;
+        nint parkTy = 0;
+        nint parkFn = this.rt.GetExternFn("zan_io_recv_to_park_co", voidTy, pTys, out parkTy);
+        nint[] args = new nint[8];
+        args[0] = fd;
+        args[1] = buf;
+        args[2] = len;
+        args[3] = toMs;
+        args[4] = wbI32;
+        args[5] = task;
+        args[6] = this.trampolineFn;
+        args[7] = outPtr;
+        builder.BuildCall2(parkTy, parkFn, args, "");
+        builder.BuildRet(task);
+
+        if (savedBb != 0) {
+            builder.PositionAtEnd(savedBb);
+        }
+    }
+
+    public nint EmitSocketRecvOv(LlvmBuilder builder, nint fdI64, nint bufPtr, nint lenI32) {
+        this.EnsureHelpers(builder);
+        this.EnsureSocketRecvOvHelper(builder);
+        return builder.BuildCall2(this.socketRecvOvTy, this.socketRecvOvFn, fdI64, bufPtr, lenI32, "io.recv.ov");
+    }
+
+    public nint EmitSocketRecvToOv(LlvmBuilder builder, nint fdI64, nint bufPtr, nint lenI32, nint timeoutI64) {
+        this.EnsureHelpers(builder);
+        this.EnsureSocketRecvToOvHelper(builder);
+        return builder.BuildCall2(this.socketRecvToOvTy, this.socketRecvToOvFn, fdI64, bufPtr, lenI32, timeoutI64, "io.recvto.ov");
     }
 
     public nint EmitSocketAcceptOv(LlvmBuilder builder, nint fdI64) {

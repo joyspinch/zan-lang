@@ -1,0 +1,235 @@
+using System;
+using System.Platform;
+
+class Socket {
+}
+
+class Holder {
+    public byte[] Buf;
+    public string Tag;
+
+    public Holder(int n, string tag) {
+        this.Buf = new byte[n];
+        for (int i = 0; i < n; i = i + 1) {
+            this.Buf[i] = (byte)((i * 7 + 3) & 255);
+        }
+        this.Tag = tag;
+    }
+}
+
+class Slot {
+    public Holder Cur;
+    public Slot(Holder h) {
+        this.Cur = h;
+    }
+}
+
+class Program {
+#if !WINDOWS
+#if APPLE
+    const int O_NONBLOCK = 4;
+#else
+    const int O_NONBLOCK = 2048;
+#endif
+    const int F_GETFL = 3;
+    const int F_SETFL = 4;
+
+    [DllImport("crt", EntryPoint = "socketpair")]
+    static extern int PosixSocketPair(int domain, int type, int protocol, nint sv);
+
+    [DllImport("crt", EntryPoint = "fcntl")]
+    static extern int PosixFcntl(int fd, int cmd, int arg);
+
+    [DllImport("crt", EntryPoint = "close")]
+    static extern int PosixClose(int fd);
+
+    static void SetNonBlock(int fd) {
+        int fl = PosixFcntl(fd, F_GETFL, 0);
+        if (fl >= 0) {
+            _ = PosixFcntl(fd, F_SETFL, fl | O_NONBLOCK);
+        }
+    }
+#endif
+
+    static async Task<int> PrefixBorrow(Holder h, byte[] b, int mode) {
+        if (mode == 0) {
+            return h.Buf.Length + b.Length + (int)h.Buf[0];
+        }
+        if (mode == 1) {
+            byte[] scratch = new byte[12];
+            scratch[0] = b[0];
+            if (scratch[0] == b[0]) {
+                throw new InvalidOperationException("pfx:" + h.Tag + ":" + Convert.ToString(scratch.Length));
+            }
+            return 0;
+        }
+        await Task.Yield();
+        return h.Buf.Length + b.Length + 100;
+    }
+
+    static async Task<int> ZeroAwaitBorrow(Holder h, byte[] b, bool fail) {
+        if (fail) {
+            byte[] scratch = new byte[9];
+            scratch[0] = h.Buf[0];
+            throw new InvalidOperationException("za:" + h.Tag + ":" + Convert.ToString(scratch.Length + b.Length));
+        }
+        return h.Buf.Length * 2 + b.Length;
+    }
+
+    static async Task<byte[]> ReturnParamDirect(byte[] p, bool fast) {
+        if (fast) {
+            return p;
+        }
+        await Task.Yield();
+        return p;
+    }
+
+    static int ReplaceSlot(Slot s, Holder h) {
+        s.Cur = new Holder(5, "new");
+        return h.Buf.Length;
+    }
+
+    static async Task<int> PrefixMutateCallerField(Slot s, Holder h, bool fast) {
+        int n = ReplaceSlot(s, h);
+        if (fast) {
+            return n + h.Tag.Length;
+        }
+        await Task.Yield();
+        return n + h.Tag.Length + 10;
+    }
+
+    static async Task<int> SmallIntTask(int v, bool slow) {
+        if (!slow) {
+            return v;
+        }
+        await Task.Yield();
+        return v;
+    }
+
+#if !WINDOWS
+    static async Task<int> FastOrParkRecv(nint fd, byte[] dst, int len, int timeoutMs) {
+        long fast = NetRuntime.ReactorTryFastRecv(fd, (nint)dst, len);
+        if (fast >= 0L) {
+            return (int)fast;
+        }
+        if (timeoutMs > 0) {
+            return await Socket.RecvToOv(fd, dst, len, timeoutMs);
+        }
+        return await Socket.RecvOv(fd, dst, len);
+    }
+
+    static async Task DelayedWrite(int wfd, byte[] payload, int delayMs) {
+        await Task.Delay(delayMs);
+        _ = NetRuntime.ReactorSendPtr((nint)wfd, (nint)payload, (long)payload.Length, 0);
+    }
+#endif
+
+    static async void Main() {
+        bool borrowOk = true;
+        for (int iter = 0; iter < 16; iter = iter + 1) {
+            Holder h = new Holder(20, "alpha");
+            byte[] b = new byte[12];
+            b[0] = 42;
+            int rFast = await PrefixBorrow(h, b, 0);
+            int rSlow = await PrefixBorrow(h, b, 2);
+            int rZa = await ZeroAwaitBorrow(h, b, false);
+            if (rFast != 35 || rSlow != 132 || rZa != 52) {
+                borrowOk = false;
+            }
+
+            string err1 = "";
+            try {
+                _ = await PrefixBorrow(h, b, 1);
+            } catch (Exception ex) {
+                err1 = ex.Message;
+            }
+            string err2 = "";
+            try {
+                _ = await ZeroAwaitBorrow(h, b, true);
+            } catch (Exception ex) {
+                err2 = ex.Message;
+            }
+            if (err1 != "pfx:alpha:12" || err2 != "za:alpha:21") {
+                borrowOk = false;
+            }
+
+            byte[] echoFast = await ReturnParamDirect(b, true);
+            byte[] echoSlow = await ReturnParamDirect(b, false);
+            if (echoFast.Length != 12 || echoSlow.Length != 12 || echoFast[0] != 42 || echoSlow[0] != 42) {
+                borrowOk = false;
+            }
+
+            Slot s1 = new Slot(new Holder(17, "old1"));
+            int mf1 = await PrefixMutateCallerField(s1, s1.Cur, true);
+            Slot s2 = new Slot(new Holder(19, "old2"));
+            int mf2 = await PrefixMutateCallerField(s2, s2.Cur, false);
+            if (mf1 != 21 || mf2 != 33 || s1.Cur.Tag != "new" || s2.Cur.Tag != "new") {
+                borrowOk = false;
+            }
+        }
+        Console.WriteLine("borrow: " + Convert.ToString(borrowOk ? 1 : 0));
+
+        int[] vals = new int[] { -2, -1, 0, 1, 2, 64, 128, 255, 256, 257, 1024 };
+        bool smallOk = true;
+        for (int i = 0; i < vals.Length; i = i + 1) {
+            int v = vals[i];
+            Task<int> tSpawn = SmallIntTask(v, false);
+            List<long> grp = new List<long>();
+            grp.Add(Task.Spawn(tSpawn));
+            TaskJoin.CancelAll(grp);
+            _ = await Task.WhenAll(grp);
+            int a = await SmallIntTask(v, false);
+            int b2 = await SmallIntTask(v, true);
+            if (a != v || b2 != v) {
+                smallOk = false;
+            }
+        }
+        Console.WriteLine("immortal-i64: " + Convert.ToString(smallOk ? 1 : 0));
+
+#if WINDOWS
+        Console.WriteLine("io-fast-rto: 1");
+#else
+        long pairBits = 0L;
+        nint sv = NativeMemory.AddressOf(ref pairBits);
+        bool ioOk = false;
+        if (PosixSocketPair(1, 1, 0, sv) == 0) {
+            int rfd = NativeMemory.Read<int>(sv);
+            int wfd = NativeMemory.Read<int>(sv + (nint)4);
+            SetNonBlock(rfd);
+            SetNonBlock(wfd);
+
+            byte[] tx = new byte[64];
+            for (int i = 0; i < 64; i = i + 1) { tx[i] = (byte)(i + 1); }
+            byte[] rx = new byte[64];
+
+            // 1. Data already in socket buffer -> inline fast recv + immortal Task<int>(64).
+            long sn1 = NetRuntime.ReactorSendPtr((nint)wfd, (nint)tx, 64L, 0);
+            int rn1 = await FastOrParkRecv((nint)rfd, rx, 64, 0);
+
+            // 2. Empty socket -> ReactorTryFastRecv EAGAIN + RecvOv park + delayed peer write.
+            Task wTask1 = DelayedWrite(wfd, tx, 10);
+            int rn2 = await FastOrParkRecv((nint)rfd, rx, 64, 0);
+            await wTask1;
+
+            // 3. Empty socket with 2000ms RTO -> parks with WT_RTO node, peer writes after 10ms -> O(1) RTO unlink.
+            Task wTask2 = DelayedWrite(wfd, tx, 10);
+            int rn3 = await FastOrParkRecv((nint)rfd, rx, 64, 2000);
+            await wTask2;
+
+            // 4. Empty socket with 35ms RTO and silent peer -> RtoDetachExpiredLocked wakes with -1.
+            int rn4 = await FastOrParkRecv((nint)rfd, rx, 64, 35);
+
+            // 5. Connection still healthy after RTO expiry: subsequent RecvToOv succeeds cleanly.
+            Task wTask3 = DelayedWrite(wfd, tx, 10);
+            int rn5 = await FastOrParkRecv((nint)rfd, rx, 64, 2000);
+            await wTask3;
+
+            _ = PosixClose(rfd);
+            _ = PosixClose(wfd);
+
+            ioOk = (sn1 == 64L && rn1 == 64 && rn2 == 64 && rn3 == 64 && rn4 == -1 && rn5 == 64 && rx[0] == 1 && rx[63] == 64);
+        }
+        Console.WriteLine("io-fast-rto: " + Convert.ToString(ioOk ? 1 : 0));
+#endif
+    }
+}

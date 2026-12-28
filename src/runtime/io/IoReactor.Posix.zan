@@ -12,7 +12,7 @@ public static partial class IoReactor {
     const int SLOT_CHUNK_MASK = 255;
     const int SLOT_DIR_CAP = 4096;
 
-    // Waiter layout (56 bytes)
+    // Waiter layout (64 bytes)
     const long WT_CO = 0L;
     const long WT_STEP = 8L;
     const long WT_RBUF = 16L;
@@ -20,22 +20,24 @@ public static partial class IoReactor {
     const long WT_OUTN = 32L;
     const long WT_ACCEPT = 40L;
     const long WT_NEXT = 48L;
-    const ulong WT_SIZE = 56UL;
+    const long WT_RTO = 56L;
+    const ulong WT_SIZE = 64UL;
 
-    // Slot layout (128 bytes): r@0..55, w@56..111, has_r@112, has_w@113, in_epoll@114
+    // Slot layout (144 bytes): r@0..63, w@64..127, has_r@128, has_w@129, in_epoll@130
     const long SL_R = 0L;
-    const long SL_W = 56L;
-    const long SL_HAS_R = 112L;
-    const long SL_HAS_W = 113L;
-    const long SL_INEP = 114L;
+    const long SL_W = 64L;
+    const long SL_HAS_R = 128L;
+    const long SL_HAS_W = 129L;
+    const long SL_INEP = 130L;
     // io_uring one-shot polls, one per direction. Zero means no in-flight poll.
-    const long SL_POLL_R = 116L;
-    const long SL_POLL_W = 120L;
-    const long SL_LISTENER_EP = 124L; // epoll fd + 1, zero for non-listeners
-    const ulong SL_SIZE = 128UL;
+    const long SL_POLL_R = 132L;
+    const long SL_POLL_W = 136L;
+    const long SL_LISTENER_EP = 140L; // epoll fd + 1, zero for non-listeners
+    const ulong SL_SIZE = 144UL;
 
-    // Shard layout (128 bytes = 2x64B / 1x128B cache-line isolated across x86_64 & Apple Silicon):
-    // mx@0..63, poll_fd@64, wake_rfd@68, wake_wfd@72, rto@80, dead@88, uring@96, rto_cnt@104, in_poll@108, poll_seq@112, rto_free_cnt@116, rto_free@120
+    // Shard layout (192 bytes = 3x64B cache-line isolated across x86_64 & Apple Silicon):
+    // mx@0..63, poll_fd@64, wake_rfd@68, wake_wfd@72, rto@80, dead@88, uring@96, rto_cnt@104,
+    // in_poll@108, poll_seq@112, rto_free_cnt@116, rto_free@120, rto_tail@128, rto_min_due@136
     const long SH_MX = 0L;
     internal const long SH_POLLFD = 64L;
     const long SH_WAKER = 68L;
@@ -48,17 +50,22 @@ public static partial class IoReactor {
     const long SH_POLL_SEQ = 112L;
     const long SH_RTO_FREE_CNT = 116L;
     const long SH_RTO_FREE = 120L;
+    const long SH_RTO_TAIL = 128L;
+    const long SH_RTO_MIN_DUE = 136L;
+    const long RTO_DUE_INF = 0x7FFFFFFFFFFFFFFFL;
     const int RTO_POOL_CAP = 512;
-    const ulong SH_SIZE = 128UL;
+    const ulong SH_SIZE = 192UL;
 
-    // Rto layout (48 bytes)
+    // Rto layout (64 bytes, O(1) doubly-linked list node)
     const long RTO_FD = 0L;
     const long RTO_FRAME = 8L;
     const long RTO_STEP = 16L;
     const long RTO_OUTN = 24L;
     const long RTO_DUE = 32L;
     const long RTO_NEXT = 40L;
-    const ulong RTO_SIZE = 48UL;
+    const long RTO_PREV = 48L;
+    const long RTO_LINKED = 56L;
+    const ulong RTO_SIZE = 64UL;
 
     // Dead layout (40 bytes)
     const long DEAD_CO = 0L;
@@ -169,6 +176,7 @@ public static partial class IoReactor {
             NativeMemory.AsRef<int>((sh) + (nint)(SH_POLLFD)) = -1;
             NativeMemory.AsRef<int>((sh) + (nint)(SH_WAKER)) = -1;
             NativeMemory.AsRef<int>((sh) + (nint)(SH_WAKEW)) = -1;
+            Atomic.StoreAt<long>(sh + (nint)SH_RTO_MIN_DUE, RTO_DUE_INF, MemoryOrder.Relaxed);
         }
         s_shardPrimed = 1;
     }
@@ -658,34 +666,54 @@ public static partial class IoReactor {
         IoPlat.CFree(dir);
     }
 
-    static void RtoDropLocked(nint sh, nint frame, ref nint freeRto) {
-        nint prev = (nint)0;
-        nint cur = NativeMemory.AsRef<nint>((sh) + (nint)(SH_RTO));
-        while (cur != (nint)0) {
-            nint next = NativeMemory.AsRef<nint>((cur) + (nint)(RTO_NEXT));
-            if (NativeMemory.AsRef<nint>((cur) + (nint)(RTO_FRAME)) == frame) {
-                if (prev != (nint)0) NativeMemory.AsRef<nint>((prev) + (nint)(RTO_NEXT)) = next;
-                else NativeMemory.AsRef<nint>((sh) + (nint)(SH_RTO)) = next;
-                Atomic.FetchAddAt<int>(sh + (nint)SH_RTO_CNT, -1, MemoryOrder.AcqRel);
-                int fcnt = NativeMemory.AsRef<int>((sh) + (nint)(SH_RTO_FREE_CNT));
-                if (fcnt < RTO_POOL_CAP) {
-                    NativeMemory.AsRef<nint>((cur) + (nint)(RTO_NEXT)) = NativeMemory.AsRef<nint>((sh) + (nint)(SH_RTO_FREE));
-                    NativeMemory.AsRef<nint>((sh) + (nint)(SH_RTO_FREE)) = cur;
-                    NativeMemory.AsRef<int>((sh) + (nint)(SH_RTO_FREE_CNT)) = fcnt + 1;
-                } else {
-                    NativeMemory.AsRef<nint>((cur) + (nint)(RTO_NEXT)) = freeRto;
-                    freeRto = cur;
-                }
-                return;
-            }
-            prev = cur;
-            cur = next;
+    static bool RtoHasDue(nint sh) {
+        if (Atomic.LoadAt<int>(sh + (nint)SH_RTO_CNT, MemoryOrder.Acquire) <= 0) return false;
+        long minDue = Atomic.LoadAt<long>(sh + (nint)SH_RTO_MIN_DUE, MemoryOrder.Acquire);
+        return minDue <= IoPlat.NowMs();
+    }
+
+    static void RtoDropNodeLocked(nint sh, nint cur, ref nint freeRto) {
+        if (cur == (nint)0 || NativeMemory.AsRef<int>((cur) + (nint)(RTO_LINKED)) == 0) return;
+        nint prev = NativeMemory.AsRef<nint>((cur) + (nint)(RTO_PREV));
+        nint next = NativeMemory.AsRef<nint>((cur) + (nint)(RTO_NEXT));
+        if (prev != (nint)0) NativeMemory.AsRef<nint>((prev) + (nint)(RTO_NEXT)) = next;
+        else NativeMemory.AsRef<nint>((sh) + (nint)(SH_RTO)) = next;
+        if (next != (nint)0) NativeMemory.AsRef<nint>((next) + (nint)(RTO_PREV)) = prev;
+        else NativeMemory.AsRef<nint>((sh) + (nint)(SH_RTO_TAIL)) = prev;
+        NativeMemory.AsRef<nint>((cur) + (nint)(RTO_PREV)) = (nint)0;
+        NativeMemory.AsRef<nint>((cur) + (nint)(RTO_NEXT)) = (nint)0;
+        NativeMemory.AsRef<int>((cur) + (nint)(RTO_LINKED)) = 0;
+        int rem = Atomic.FetchAddAt<int>(sh + (nint)SH_RTO_CNT, -1, MemoryOrder.AcqRel) - 1;
+        if (rem <= 0) {
+            Atomic.StoreAt<long>(sh + (nint)SH_RTO_MIN_DUE, RTO_DUE_INF, MemoryOrder.Release);
+        }
+        int fcnt = NativeMemory.AsRef<int>((sh) + (nint)(SH_RTO_FREE_CNT));
+        if (fcnt < RTO_POOL_CAP) {
+            NativeMemory.AsRef<nint>((cur) + (nint)(RTO_NEXT)) = NativeMemory.AsRef<nint>((sh) + (nint)(SH_RTO_FREE));
+            NativeMemory.AsRef<nint>((sh) + (nint)(SH_RTO_FREE)) = cur;
+            NativeMemory.AsRef<int>((sh) + (nint)(SH_RTO_FREE_CNT)) = fcnt + 1;
+        } else {
+            NativeMemory.AsRef<nint>((cur) + (nint)(RTO_NEXT)) = freeRto;
+            freeRto = cur;
         }
     }
 
     static void RtoArmNodeLocked(nint sh, nint e) {
-        NativeMemory.AsRef<nint>((e) + (nint)(RTO_NEXT)) = NativeMemory.AsRef<nint>((sh) + (nint)(SH_RTO));
-        NativeMemory.AsRef<nint>((sh) + (nint)(SH_RTO)) = e;
+        nint tail = NativeMemory.AsRef<nint>((sh) + (nint)(SH_RTO_TAIL));
+        NativeMemory.AsRef<nint>((e) + (nint)(RTO_PREV)) = tail;
+        NativeMemory.AsRef<nint>((e) + (nint)(RTO_NEXT)) = (nint)0;
+        NativeMemory.AsRef<int>((e) + (nint)(RTO_LINKED)) = 1;
+        if (tail != (nint)0) {
+            NativeMemory.AsRef<nint>((tail) + (nint)(RTO_NEXT)) = e;
+        } else {
+            NativeMemory.AsRef<nint>((sh) + (nint)(SH_RTO)) = e;
+        }
+        NativeMemory.AsRef<nint>((sh) + (nint)(SH_RTO_TAIL)) = e;
+        long due = NativeMemory.AsRef<long>((e) + (nint)(RTO_DUE));
+        long curMin = Atomic.LoadAt<long>(sh + (nint)SH_RTO_MIN_DUE, MemoryOrder.Relaxed);
+        if (due < curMin) {
+            Atomic.StoreAt<long>(sh + (nint)SH_RTO_MIN_DUE, due, MemoryOrder.Release);
+        }
         Atomic.FetchAddAt<int>(sh + (nint)SH_RTO_CNT, 1, MemoryOrder.AcqRel);
     }
 
@@ -811,9 +839,12 @@ public static partial class IoReactor {
             NativeMemory.AsRef<byte>((s) + (nint)(hasOff)) = 0;
         }
         nint sh = ShardOfFd((nint)fd);
-        if (NativeMemory.AsRef<nint>((sh) + (nint)(SH_RTO)) != (nint)0) {
-            for (int i = 0; i < n; i++) {
-                RtoDropLocked(sh, NativeMemory.AsRef<nint>((outBuf + (nint)((long)i * (long)WT_SIZE)) + (nint)(WT_CO)), ref freeRto);
+        for (int i = 0; i < n; i++) {
+            nint wi = outBuf + (nint)((long)i * (long)WT_SIZE);
+            nint rtoNode = NativeMemory.AsRef<nint>((wi) + (nint)(WT_RTO));
+            if (rtoNode != (nint)0) {
+                NativeMemory.AsRef<nint>((wi) + (nint)(WT_RTO)) = (nint)0;
+                RtoDropNodeLocked(sh, rtoNode, ref freeRto);
             }
         }
         return n;
@@ -874,7 +905,11 @@ public static partial class IoReactor {
             long hasOff = isR ? SL_HAS_R : SL_HAS_W;
             if (NativeMemory.AsRef<byte>((s) + (nint)(hasOff)) == 0) continue;
             nint inl = s + (nint)(isR ? SL_R : SL_W);
-            RtoDropLocked(sh, NativeMemory.AsRef<nint>((inl) + (nint)(WT_CO)), ref freeRto);
+            nint r0 = NativeMemory.AsRef<nint>((inl) + (nint)(WT_RTO));
+            if (r0 != (nint)0) {
+                NativeMemory.AsRef<nint>((inl) + (nint)(WT_RTO)) = (nint)0;
+                RtoDropNodeLocked(sh, r0, ref freeRto);
+            }
             if (failedCnt < failedMax) {
                 IoPlat.CMemcpy(failedBuf + (nint)((long)failedCnt * (long)WT_SIZE), inl, WT_SIZE);
                 failedCnt++;
@@ -883,7 +918,11 @@ public static partial class IoReactor {
             nint x = NativeMemory.AsRef<nint>((inl) + (nint)(WT_NEXT));
             while (x != (nint)0) {
                 nint nx = NativeMemory.AsRef<nint>((x) + (nint)(WT_NEXT));
-                RtoDropLocked(sh, NativeMemory.AsRef<nint>((x) + (nint)(WT_CO)), ref freeRto);
+                nint rx = NativeMemory.AsRef<nint>((x) + (nint)(WT_RTO));
+                if (rx != (nint)0) {
+                    NativeMemory.AsRef<nint>((x) + (nint)(WT_RTO)) = (nint)0;
+                    RtoDropNodeLocked(sh, rx, ref freeRto);
+                }
                 NativeMemory.AsRef<nint>((x) + (nint)(WT_NEXT)) = failedHeap;
                 failedHeap = x;
                 failed++;
@@ -993,12 +1032,12 @@ public static partial class IoReactor {
         }
         nint extraW = (nint)0;
         nint preRto = (nint)0;
-        bool rtoArmed = false;
+        nint armedRto = (nint)0;
         for (;;) {
             nint freeWaiters = (nint)0;
             nint freeRto = (nint)0;
             ShardLock(sh);
-            if (!rtoArmed && rtoDueMs >= 0L) {
+            if (armedRto == (nint)0 && rtoDueMs >= 0L) {
                 nint rn = NativeMemory.AsRef<nint>((sh) + (nint)(SH_RTO_FREE));
                 if (rn != (nint)0) {
                     NativeMemory.AsRef<nint>((sh) + (nint)(SH_RTO_FREE)) = NativeMemory.AsRef<nint>((rn) + (nint)(RTO_NEXT));
@@ -1022,7 +1061,7 @@ public static partial class IoReactor {
                 NativeMemory.AsRef<nint>((rn) + (nint)(RTO_OUTN)) = outN;
                 NativeMemory.AsRef<long>((rn) + (nint)(RTO_DUE)) = rtoDueMs;
                 RtoArmNodeLocked(sh, rn);
-                rtoArmed = true;
+                armedRto = rn;
             }
             nint s = GetSlot(ifd);
             // EAGAIN already validated this socket. CloseNotify clears SL_INEP under
@@ -1030,7 +1069,7 @@ public static partial class IoReactor {
             bool knownOpen = recvWouldBlock && s != (nint)0 && NativeMemory.AsRef<byte>(s + (nint)SL_INEP) != 0;
             if (Atomic.Load(ref s_broken, MemoryOrder.Acquire) != 0 || s == (nint)0 ||
                 (!knownOpen && IoPlat.SocketAlive(fd) == 0)) {
-                if (rtoArmed) RtoDropLocked(sh, co, ref freeRto);
+                if (armedRto != (nint)0) RtoDropNodeLocked(sh, armedRto, ref freeRto);
                 ShardUnlock(sh);
                 FreeRtoList(freeRto);
                 if (extraW != (nint)0) IoPlat.CFree(extraW);
@@ -1054,9 +1093,9 @@ public static partial class IoReactor {
                     ShardUnlock(sh);
                     extraW = IoPlat.CCalloc(1UL, WT_SIZE);
                     if (extraW == (nint)0) {
-                        if (rtoArmed) {
+                        if (armedRto != (nint)0) {
                             ShardLock(sh);
-                            RtoDropLocked(sh, co, ref freeRto);
+                            RtoDropNodeLocked(sh, armedRto, ref freeRto);
                             ShardUnlock(sh);
                             FreeRtoList(freeRto);
                         }
@@ -1080,12 +1119,14 @@ public static partial class IoReactor {
             NativeMemory.AsRef<int>((w) + (nint)(WT_RLEN)) = rlen;
             NativeMemory.AsRef<nint>((w) + (nint)(WT_OUTN)) = outN;
             NativeMemory.AsRef<nint>((w) + (nint)(WT_ACCEPT)) = outAcc;
+            NativeMemory.AsRef<nint>((w) + (nint)(WT_RTO)) = armedRto;
             Atomic.FetchAdd(ref s_ioCount, 1, MemoryOrder.AcqRel);
 
             bool armed = ArmSlot(ifd, s);
             if (!armed) {
+                NativeMemory.AsRef<nint>((w) + (nint)(WT_RTO)) = (nint)0;
                 UnlinkWaiterLocked(s, isR, w, ref freeWaiters);
-                if (rtoArmed) RtoDropLocked(sh, co, ref freeRto);
+                if (armedRto != (nint)0) RtoDropNodeLocked(sh, armedRto, ref freeRto);
                 Atomic.FetchAdd(ref s_ioCount, -1, MemoryOrder.AcqRel);
             }
             ShardUnlock(sh);
@@ -1099,21 +1140,33 @@ public static partial class IoReactor {
     }
 
     static nint RtoDetachExpiredLocked(nint sh, ref nint freeWaiters, ref nint freeRto, nint failedBuf, int failedMax, ref int failedCnt, ref nint failedHeap) {
-        if (NativeMemory.AsRef<nint>((sh) + (nint)(SH_RTO)) == (nint)0) return (nint)0;
-        long now = IoPlat.NowMs();
-        nint detached = (nint)0;
-        nint prev = (nint)0;
         nint cur = NativeMemory.AsRef<nint>((sh) + (nint)(SH_RTO));
+        if (cur == (nint)0) {
+            Atomic.StoreAt<long>(sh + (nint)SH_RTO_MIN_DUE, RTO_DUE_INF, MemoryOrder.Release);
+            return (nint)0;
+        }
+        long now = IoPlat.NowMs();
+        if (Atomic.LoadAt<long>(sh + (nint)SH_RTO_MIN_DUE, MemoryOrder.Relaxed) > now) return (nint)0;
+        nint detached = (nint)0;
+        long nextMin = RTO_DUE_INF;
+        nint lastKept = (nint)0;
         while (cur != (nint)0) {
             if (failedCnt + 2 > failedMax) break;
             nint next = NativeMemory.AsRef<nint>((cur) + (nint)(RTO_NEXT));
-            if (NativeMemory.AsRef<long>((cur) + (nint)(RTO_DUE)) > now) {
-                prev = cur;
+            long due = NativeMemory.AsRef<long>((cur) + (nint)(RTO_DUE));
+            if (due > now) {
+                if (due < nextMin) nextMin = due;
+                lastKept = cur;
                 cur = next;
                 continue;
             }
+            nint prev = NativeMemory.AsRef<nint>((cur) + (nint)(RTO_PREV));
             if (prev != (nint)0) NativeMemory.AsRef<nint>((prev) + (nint)(RTO_NEXT)) = next;
             else NativeMemory.AsRef<nint>((sh) + (nint)(SH_RTO)) = next;
+            if (next != (nint)0) NativeMemory.AsRef<nint>((next) + (nint)(RTO_PREV)) = prev;
+            else NativeMemory.AsRef<nint>((sh) + (nint)(SH_RTO_TAIL)) = prev;
+            NativeMemory.AsRef<nint>((cur) + (nint)(RTO_PREV)) = (nint)0;
+            NativeMemory.AsRef<int>((cur) + (nint)(RTO_LINKED)) = 0;
             Atomic.FetchAddAt<int>(sh + (nint)SH_RTO_CNT, -1, MemoryOrder.AcqRel);
 
             int fd = NativeMemory.AsRef<int>((cur) + (nint)(RTO_FD));
@@ -1121,6 +1174,7 @@ public static partial class IoReactor {
             nint s = GetSlot(fd);
             nint w = s != (nint)0 ? FindReadWaiter(s, frame) : (nint)0;
             if (w != (nint)0) {
+                NativeMemory.AsRef<nint>((w) + (nint)(WT_RTO)) = (nint)0;
                 UnlinkWaiterLocked(s, true, w, ref freeWaiters);
 #if !APPLE
                 nint uring = NativeMemory.AsRef<nint>(sh + (nint)SH_URING);
@@ -1138,7 +1192,16 @@ public static partial class IoReactor {
             }
             NativeMemory.AsRef<nint>((cur) + (nint)(RTO_NEXT)) = detached;
             detached = cur;
-            cur = next;
+            if (lastKept != (nint)0 && NativeMemory.AsRef<int>((lastKept) + (nint)(RTO_LINKED)) != 0) {
+                cur = NativeMemory.AsRef<nint>((lastKept) + (nint)(RTO_NEXT));
+            } else {
+                lastKept = (nint)0;
+                nextMin = RTO_DUE_INF;
+                cur = NativeMemory.AsRef<nint>((sh) + (nint)(SH_RTO));
+            }
+        }
+        if (cur == (nint)0) {
+            Atomic.StoreAt<long>(sh + (nint)SH_RTO_MIN_DUE, NativeMemory.AsRef<nint>((sh) + (nint)(SH_RTO)) == (nint)0 ? RTO_DUE_INF : nextMin, MemoryOrder.Release);
         }
         return detached;
     }
@@ -1161,7 +1224,7 @@ public static partial class IoReactor {
     }
 
     internal static int RtoTimeoutScan(nint sh) {
-        if (Atomic.LoadAt<int>(sh + (nint)SH_RTO_CNT, MemoryOrder.Acquire) <= 0) return 0;
+        if (!RtoHasDue(sh)) return 0;
         IoBuf1024 failedBuf = new IoBuf1024();
         nint fbp = NativeMemory.AddressOf(ref failedBuf);
         int failedCnt = 0;
@@ -1175,22 +1238,6 @@ public static partial class IoReactor {
         FreeRtoList(freeRto);
         int wf = WakeFailedWaiters(fbp, failedCnt, failedHeap);
         return WakeExpiredRtoList(expList) + wf;
-    }
-
-    static long RtoWaitMsLocked(nint sh, long callerMs) {
-        nint cur = NativeMemory.AsRef<nint>((sh) + (nint)(SH_RTO));
-        if (cur == (nint)0) return callerMs;
-        long nearest = -1L;
-        while (cur != (nint)0) {
-            long due = NativeMemory.AsRef<long>((cur) + (nint)(RTO_DUE));
-            if (nearest < 0L || due < nearest) nearest = due;
-            cur = NativeMemory.AsRef<nint>((cur) + (nint)(RTO_NEXT));
-        }
-        if (nearest < 0L) return callerMs;
-        long now = IoPlat.NowMs();
-        long wait = nearest <= now ? 0L : (now < 0L && nearest > 0x7FFFFFFFFFFFFFFFL + now ? 0x7FFFFFFFFFFFFFFFL : nearest - now);
-        if (callerMs < 0L) return wait;
-        return wait < callerMs ? wait : callerMs;
     }
 
     [Export("zan_io_init")]
@@ -1258,6 +1305,7 @@ public static partial class IoReactor {
             }
             nint e = NativeMemory.AsRef<nint>((sh) + (nint)(SH_RTO));
             NativeMemory.AsRef<nint>((sh) + (nint)(SH_RTO)) = (nint)0;
+            NativeMemory.AsRef<nint>((sh) + (nint)(SH_RTO_TAIL)) = (nint)0;
             while (e != (nint)0) {
                 nint en = NativeMemory.AsRef<nint>((e) + (nint)(RTO_NEXT));
                 NativeMemory.AsRef<nint>((e) + (nint)(RTO_NEXT)) = rtoList;
@@ -1274,6 +1322,7 @@ public static partial class IoReactor {
                 rf = rfn;
             }
             Atomic.StoreAt<int>(sh + (nint)SH_RTO_CNT, 0, MemoryOrder.Release);
+            Atomic.StoreAt<long>(sh + (nint)SH_RTO_MIN_DUE, RTO_DUE_INF, MemoryOrder.Release);
         }
         if (detachedDead > 0) Atomic.FetchAdd(ref s_deadCount, -detachedDead, MemoryOrder.AcqRel);
         for (int i = 0; i < n; i++) {
@@ -1320,21 +1369,60 @@ public static partial class IoReactor {
         Register(fd, interest, frame, step, (nint)0, 0, (nint)0, (nint)0, -1L, false);
     }
 
-    static bool TryFastRecv(nint fd, nint buf, int len, nint frame, nint step, nint outN, ref bool wouldBlock) {
-        if ((long)fd < 0L || (long)fd > 0x7FFFFFFFL || buf == (nint)0 || len <= 0 || outN == (nint)0) return false;
+    static long TryFastRecvCore(nint fd, nint buf, int len, bool recordEagain, bool consumeEagain) {
+        long fdL = (long)fd;
+        if (fdL < 0L || fdL > 0x7FFFFFFFL || buf == (nint)0 || len <= 0) return -2L;
+        if (Atomic.Load(ref s_started, MemoryOrder.Acquire) == 0) IoInit();
         nint tls = IoPlat.GetTls(true);
-        if (tls == (nint)0) return false;
+        if (tls == (nint)0) return -2L;
+        long tag = fdL + 1L;
+        long prevTag = NativeMemory.AsRef<long>((tls) + (nint)(IoConst.TLS_LAST_EAGAIN_FD));
+        if (consumeEagain && prevTag == tag) {
+            NativeMemory.AsRef<long>((tls) + (nint)(IoConst.TLS_LAST_EAGAIN_FD)) = 0L;
+            return -1L;
+        }
+        if (prevTag != 0L) {
+            NativeMemory.AsRef<long>((tls) + (nint)(IoConst.TLS_LAST_EAGAIN_FD)) = 0L;
+        }
         int budget = NativeMemory.AsRef<int>((tls) + (nint)(IoConst.TLS_FAST_BUDGET));
-        if (budget <= 0) return false;
-        long rn = IoPlat.SockRecv((int)fd, buf, (ulong)len, IoConst.MSG_DONTWAIT);
+        if (budget <= 0) return -2L;
+        long rn = IoPlat.SockRecv((int)fdL, buf, (ulong)len, IoConst.MSG_DONTWAIT);
         if (rn < 0L) {
             int e = IoPlat.GetErrno();
-            wouldBlock = e == IoConst.EAGAIN || e == IoConst.EWOULDBLOCK;
-            if (wouldBlock || e == IoConst.EINTR) return false;
+            if (e == IoConst.EAGAIN || e == IoConst.EWOULDBLOCK) {
+                if (recordEagain) {
+                    NativeMemory.AsRef<long>((tls) + (nint)(IoConst.TLS_LAST_EAGAIN_FD)) = tag;
+                }
+                return -1L;
+            }
+            if (e == IoConst.EINTR) return -2L;
+            rn = 0L;
         }
         NativeMemory.AsRef<int>((tls) + (nint)(IoConst.TLS_FAST_BUDGET)) = budget - 1;
-        NativeMemory.AsRef<long>(outN) = rn < 0L ? 0L : rn;
-        IoPlat.WakeCoWithTls(frame, step, tls);
+        return rn;
+    }
+
+    [Export("zan_io_try_fast_recv")]
+    public static long TryFastRecvExport(nint fd, nint buf, int len) {
+        return TryFastRecvCore(fd, buf, len, true, false);
+    }
+
+    [Export("zan_io_try_fast_recv_ov")]
+    public static long TryFastRecvOvExport(nint fd, nint buf, int len) {
+        return TryFastRecvCore(fd, buf, len, false, true);
+    }
+
+    static bool TryFastRecv(nint fd, nint buf, int len, nint frame, nint step, nint outN, ref bool wouldBlock) {
+        if (outN == (nint)0) return false;
+        long rc = TryFastRecvCore(fd, buf, len, false, true);
+        if (rc < 0L) {
+            wouldBlock = rc == -1L;
+            return false;
+        }
+        NativeMemory.AsRef<long>(outN) = rc;
+        nint tls = IoPlat.GetTls(false);
+        if (tls != (nint)0) IoPlat.WakeCoWithTls(frame, step, tls);
+        else IoPlat.WakeCo(frame, step);
         return true;
     }
 
@@ -1344,6 +1432,12 @@ public static partial class IoReactor {
         bool wouldBlock = false;
         if (TryFastRecv(fd, buf, len, frame, step, outN, ref wouldBlock)) return;
         Register(fd, IoConst.ZAN_IO_READ, frame, step, buf, len, outN, (nint)0, -1L, wouldBlock);
+    }
+
+    [Export("zan_io_recv_park_co")]
+    public static void RecvParkCo(nint fd, nint buf, int len, int knownWb, nint frame, nint step, nint outN) {
+        if (Atomic.Load(ref s_started, MemoryOrder.Acquire) == 0) IoInit();
+        Register(fd, IoConst.ZAN_IO_READ, frame, step, buf, len, outN, (nint)0, -1L, knownWb != 0);
     }
 
     [Export("zan_io_recv_to_co")]
@@ -1358,6 +1452,16 @@ public static partial class IoReactor {
         Register(fd, IoConst.ZAN_IO_READ, frame, step, buf, len, outN, (nint)0, due, wouldBlock);
     }
 
+    [Export("zan_io_recv_to_park_co")]
+    public static void RecvToParkCo(nint fd, nint buf, int len, long timeoutMs, int knownWb, nint frame, nint step, nint outN) {
+        if (Atomic.Load(ref s_started, MemoryOrder.Acquire) == 0) IoInit();
+        long now = IoPlat.NowMs();
+        long add = timeoutMs > 0L ? timeoutMs : 0L;
+        long due = (now > 0L && add > 0x7FFFFFFFFFFFFFFFL - now) ? 0x7FFFFFFFFFFFFFFFL : (now + add);
+        if (due < 0L) due = 0L;
+        Register(fd, IoConst.ZAN_IO_READ, frame, step, buf, len, outN, (nint)0, due, knownWb != 0);
+    }
+
     [Export("zan_io_accept_co")]
     public static void AcceptCo(nint fd, nint frame, nint step, nint outFd) {
         IoInit();
@@ -1369,15 +1473,14 @@ public static partial class IoReactor {
         nint sh = ShardAt(shard);
         IoBuf1024 failedBuf = new IoBuf1024();
         nint fbp = NativeMemory.AddressOf(ref failedBuf);
-        if (Atomic.Load(ref s_deadCount, MemoryOrder.Acquire) > 0 ||
-            Atomic.LoadAt<int>(sh + (nint)SH_RTO_CNT, MemoryOrder.Acquire) > 0) {
+        if (Atomic.Load(ref s_deadCount, MemoryOrder.Acquire) > 0 || RtoHasDue(sh)) {
             ShardLock(sh);
             nint deadInit = DetachDeadLocked(sh);
             if (deadInit != (nint)0) {
                 ShardUnlock(sh);
                 return WakeDeadList(deadInit);
             }
-            if (Atomic.LoadAt<int>(sh + (nint)SH_RTO_CNT, MemoryOrder.Acquire) > 0) {
+            if (RtoHasDue(sh)) {
                 nint initFreeW = (nint)0;
                 nint initFreeR = (nint)0;
                 int initFailedCnt = 0;
@@ -1405,7 +1508,7 @@ public static partial class IoReactor {
 
         IoBuf4096 events = new IoBuf4096(); // 256 * 12 = 3072 bytes
         nint evp = NativeMemory.AddressOf(ref events);
-        IoBuf512 readyLocal = new IoBuf512(); // 8 * 56 = 448 bytes
+        IoBuf512 readyLocal = new IoBuf512(); // 8 * 64 = 512 bytes
         nint rlp = NativeMemory.AddressOf(ref readyLocal);
 #if ZAN_CO_DRIVER
         IoBuf4096 readyBatch = new IoBuf4096(); // 256 * 16 = 4096 bytes
@@ -1413,10 +1516,29 @@ public static partial class IoReactor {
 #endif
         for (;;) {
             long wait = IoDns.WaitMs(timeoutMs);
-            if (Atomic.LoadAt<int>(sh + (nint)SH_RTO_CNT, MemoryOrder.Acquire) > 0) {
-                ShardLock(sh);
-                wait = RtoWaitMsLocked(sh, wait);
-                ShardUnlock(sh);
+            if (wait != 0L && Atomic.LoadAt<int>(sh + (nint)SH_RTO_CNT, MemoryOrder.Acquire) > 0) {
+                long minDue = Atomic.LoadAt<long>(sh + (nint)SH_RTO_MIN_DUE, MemoryOrder.Acquire);
+                if (minDue != RTO_DUE_INF) {
+                    long now = IoPlat.NowMs();
+                    if (minDue <= now) {
+                        ShardLock(sh);
+                        nint preW = (nint)0;
+                        nint preR = (nint)0;
+                        int preFc = 0;
+                        nint preFh = (nint)0;
+                        nint preExp = RtoDetachExpiredLocked(sh, ref preW, ref preR, fbp, 16, ref preFc, ref preFh);
+                        ShardUnlock(sh);
+                        FreeWaiterList(preW);
+                        FreeRtoList(preR);
+                        int wr = WakeExpiredRtoList(preExp) + WakeFailedWaiters(fbp, preFc, preFh);
+                        if (wr != 0) return wr;
+                        minDue = Atomic.LoadAt<long>(sh + (nint)SH_RTO_MIN_DUE, MemoryOrder.Acquire);
+                    }
+                    if (minDue != RTO_DUE_INF) {
+                        long rtoWait = minDue <= now ? 0L : (now < 0L && minDue > 0x7FFFFFFFFFFFFFFFL + now ? 0x7FFFFFFFFFFFFFFFL : minDue - now);
+                        if (wait < 0L || rtoWait < wait) wait = rtoWait;
+                    }
+                }
             }
             if (wait > 0x7FFFFFFFL) wait = 0x7FFFFFFFL;
 #if APPLE
@@ -1433,7 +1555,7 @@ public static partial class IoReactor {
             nint uring = NativeMemory.AsRef<nint>((sh) + (nint)(SH_URING));
             if (uring != (nint)0) {
                 if (wait == 0L && Atomic.LoadAt<uint>(uring + (nint)UR_PENDING, MemoryOrder.Acquire) == 0U &&
-                    UringCqEmpty(uring) && Atomic.LoadAt<int>(sh + (nint)SH_RTO_CNT, MemoryOrder.Acquire) <= 0) {
+                    UringCqEmpty(uring) && !RtoHasDue(sh)) {
                     if (Atomic.Load(ref IoDns.s_inflight, MemoryOrder.Acquire) > 0) {
                         int w2 = IoDns.TimeoutScan();
                         if (w2 != 0) return w2;
@@ -1458,15 +1580,15 @@ public static partial class IoReactor {
                 // can submit our SQEs instead of its cancellation before closing the fd.
                 UringFlushSubmit(uring);
                 bool block = wait != 0L && NativeMemory.AsRef<uint>(uring + (nint)UR_PENDING) == 0U && UringCqEmpty(uring);
-                if (block) Atomic.FetchAddAt<int>(sh + (nint)SH_IN_POLL, 1, MemoryOrder.AcqRel);
-                ShardUnlock(sh);
                 if (block) {
+                    Atomic.FetchAddAt<int>(sh + (nint)SH_IN_POLL, 1, MemoryOrder.AcqRel);
+                    ShardUnlock(sh);
                     UringWait(pfd, waitTimeout);
                     Atomic.FetchAddAt<int>(sh + (nint)SH_IN_POLL, -1, MemoryOrder.AcqRel);
+                    ShardLock(sh);
                 }
-                ShardLock(sh);
                 n = UringDrainCqes(uring, evp, 256);
-                if (n <= 0 && Atomic.LoadAt<int>(sh + (nint)SH_RTO_CNT, MemoryOrder.Acquire) <= 0) {
+                if (n <= 0 && !RtoHasDue(sh)) {
                     ShardUnlock(sh);
                     if (Atomic.Load(ref IoDns.s_inflight, MemoryOrder.Acquire) > 0) {
                         int w2 = IoDns.TimeoutScan();
@@ -1477,7 +1599,7 @@ public static partial class IoReactor {
                 }
             } else {
                 n = IoPlat.PosixEpollWait(pfd, evp, 256, (int)wait);
-                if (n <= 0 && Atomic.LoadAt<int>(sh + (nint)SH_RTO_CNT, MemoryOrder.Acquire) <= 0) {
+                if (n <= 0 && !RtoHasDue(sh)) {
                     if (Atomic.Load(ref IoDns.s_inflight, MemoryOrder.Acquire) > 0) {
                         int w2 = IoDns.TimeoutScan();
                         if (w2 != 0) return w2;
@@ -1489,7 +1611,7 @@ public static partial class IoReactor {
             }
 #endif
 #if APPLE
-            if (n <= 0 && Atomic.LoadAt<int>(sh + (nint)SH_RTO_CNT, MemoryOrder.Acquire) <= 0) {
+            if (n <= 0 && !RtoHasDue(sh)) {
                 if (Atomic.Load(ref IoDns.s_inflight, MemoryOrder.Acquire) > 0) {
                     int w2 = IoDns.TimeoutScan();
                     if (w2 != 0) return w2;
@@ -1583,9 +1705,12 @@ public static partial class IoReactor {
                                 retryRead = true;
                                 break;
                             }
-                            IoPlat.CMemcpy(rlp + (nint)((long)nr * (long)WT_SIZE), rw, WT_SIZE);
+                            nint dstW = rlp + (nint)((long)nr * (long)WT_SIZE);
+                            IoPlat.CMemcpy(dstW, rw, WT_SIZE);
+                            nint rtoNode = NativeMemory.AsRef<nint>((dstW) + (nint)(WT_RTO));
+                            NativeMemory.AsRef<nint>((rw) + (nint)(WT_RTO)) = (nint)0;
                             nr++;
-                            RtoDropLocked(sh, NativeMemory.AsRef<nint>((rw) + (nint)(WT_CO)), ref freeRto);
+                            if (rtoNode != (nint)0) RtoDropNodeLocked(sh, rtoNode, ref freeRto);
                             UnlinkWaiterLocked(s, true, rw, ref freeWaiters);
                         }
                     }
@@ -1643,7 +1768,7 @@ public static partial class IoReactor {
                     return WakeDeadList(deadRetry);
                 }
             }
-            nint expTail = Atomic.LoadAt<int>(sh + (nint)SH_RTO_CNT, MemoryOrder.Acquire) > 0
+            nint expTail = RtoHasDue(sh)
                 ? RtoDetachExpiredLocked(sh, ref freeWaiters, ref freeRto, fbp, 16, ref failedCnt, ref failedHeap)
                 : (nint)0;
             ShardUnlock(sh);
@@ -1732,9 +1857,23 @@ public static partial class IoReactor {
                 Atomic.Load(ref IoDns.s_inflight, MemoryOrder.Acquire) > 0) ? 1 : 0;
     }
 
+    internal static bool ShardHasReady(int shard) {
+        if (s_shardArr == (nint)0 || shard < 0 || shard >= IoConst.ZAN_IO_MAXSHARD) return false;
+        if (Atomic.Load(ref s_deadCount, MemoryOrder.Acquire) > 0) return true;
+        nint sh = ShardAt(shard);
+#if !APPLE
+        nint uring = NativeMemory.AsRef<nint>((sh) + (nint)(SH_URING));
+        if (uring != (nint)0 && !UringCqEmpty(uring)) return true;
+#endif
+        return RtoHasDue(sh);
+    }
+
     internal static void ResetFastBudget() {
         nint tls = IoPlat.GetTls(false);
-        if (tls != (nint)0) NativeMemory.AsRef<int>((tls) + (nint)(IoConst.TLS_FAST_BUDGET)) = IoConst.ZAN_IO_FAST_BURST;
+        if (tls != (nint)0) {
+            NativeMemory.AsRef<int>((tls) + (nint)(IoConst.TLS_FAST_BUDGET)) = IoConst.ZAN_IO_FAST_BURST;
+            NativeMemory.AsRef<long>((tls) + (nint)(IoConst.TLS_LAST_EAGAIN_FD)) = 0L;
+        }
     }
 #endif
 }
