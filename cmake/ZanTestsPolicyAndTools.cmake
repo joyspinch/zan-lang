@@ -1259,6 +1259,26 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/tests/runtime/strict_div_zero.zan")
       -DEXPECT_EXIT=0
       -P "${CMAKE_SOURCE_DIR}/tests/run_runtime_error.cmake")
   set_tests_properties(runtime_learn_soft_fail_div_zero PROPERTIES TIMEOUT 60)
+  add_test(NAME runtime_learn_publish_fail_fast_oob
+    COMMAND ${CMAKE_COMMAND}
+      -DZANC=${_zanc2_tool_compiler}
+      "-DZANC_ARGS=--strictness;learn;--publish"
+      "-DSRC=${CMAKE_SOURCE_DIR}/tests/runtime/dynamic_array_oob.zan"
+      "-DOUT_EXE=${CMAKE_BINARY_DIR}/cases/runtime_learn_publish_fail_fast_oob${_exe_ext}"
+      "-DEXPECT_REGEX=array index out of bounds"
+      -DEXPECT_EXIT=70
+      -P "${CMAKE_SOURCE_DIR}/tests/run_runtime_error.cmake")
+  set_tests_properties(runtime_learn_publish_fail_fast_oob PROPERTIES TIMEOUT 60)
+  add_test(NAME runtime_learn_release_fail_fast_oob
+    COMMAND ${CMAKE_COMMAND}
+      -DZANC=${_zanc2_tool_compiler}
+      "-DZANC_ARGS=--strictness;learn;--release"
+      "-DSRC=${CMAKE_SOURCE_DIR}/tests/runtime/dynamic_array_oob.zan"
+      "-DOUT_EXE=${CMAKE_BINARY_DIR}/cases/runtime_learn_release_fail_fast_oob${_exe_ext}"
+      "-DEXPECT_REGEX=array index out of bounds"
+      -DEXPECT_EXIT=70
+      -P "${CMAKE_SOURCE_DIR}/tests/run_runtime_error.cmake")
+  set_tests_properties(runtime_learn_release_fail_fast_oob PROPERTIES TIMEOUT 60)
 endif()
 
 # ---- Golden compiler regression tests ----
@@ -1964,6 +1984,12 @@ if(Python3_Interpreter_FOUND)
     COMMAND ${Python3_EXECUTABLE} -I -B ${CMAKE_SOURCE_DIR}/scripts/check_release_version.py
       --repo ${CMAKE_SOURCE_DIR})
   set_tests_properties(policy_release_version_sync PROPERTIES TIMEOUT 30 LABELS "full;standard;smoke")
+
+  add_test(NAME policy_production_conformance
+    COMMAND ${Python3_EXECUTABLE} -I -B -X utf8 ${CMAKE_SOURCE_DIR}/scripts/run_production_conformance_matrix.py
+      --zanc ${_zanc2_tool_compiler} --root ${CMAKE_SOURCE_DIR}
+      --work ${CMAKE_BINARY_DIR}/test-out/production-conformance)
+  set_tests_properties(policy_production_conformance PROPERTIES TIMEOUT 300 LABELS "full;standard")
 endif()
 
 if(Python3_Interpreter_FOUND)

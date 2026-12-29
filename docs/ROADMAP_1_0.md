@@ -40,7 +40,7 @@
 - [x] **0.1 平台分级冻结（Tier 制度）** — Tier-1 锁定 `win-x64` / `macos-arm64` / `linux-x64`，Tier-2/3 不阻塞 1.0 主线。
 - [x] **0.2 官方包分级冻结（Core 20 vs Key Verticals 4 vs Preview 81）** — 基于 `tools/sdk_packages/zan.pkg` 全量 105 包落定精确白名单。
 - [x] **0.3 清理“伪实现 / 空壳接口”审计** — 实码审计确认 `HardwareHost` 与 `MobileBase` 主体已诚实返回 `null`/`-1`，精准锁定残留假成功缺陷（`MobileBase.ClipboardSet` 恒返回 `true`、`WebViewBackend.EnsureReadyAsync` `#else` 分支恒返回 `true`），已列入定向修复。
-- [x] **0.4 锁定默认安全语义契约（S9 对齐）** — 已在 `CompileOptions.zan`（`Production` / `--publish` / `--release` 默认启用 `StrictRuntime = true`，支持 `--no-strict-runtime` 或 `ZAN_RT_HARD=0` 显式退让）与 `CoreEh.zan` / `CoreMem.zan`（`EmitGuardJsonReportIfRequested` 在 `GuardFail` / `PanicMessage` / `PanicBounds` 退出前写出含 `image_base` 与 `frames` 的 `zan-crash-v1` `runtime_guard` JSON）完整合入并实机验证（`--publish --split-debug` 越界退出码 70 + `zan_symbolicate.py` 精确反解到 `.zan` 行号）。
+- [x] **0.4 锁定默认安全语义契约（S9 对齐）** — 已在 `CompileOptions.zan`（默认即快速失败 `StrictRuntime = true`，仅显式 `Learn` 模式且非发布档时允许软失败；`Production` / `--publish` / `--release` 始终强制 `StrictRuntime = true` 覆盖 `Learn`，支持 `--no-strict-runtime` 或 `ZAN_RT_HARD=0` 显式退让）与 `CoreEh.zan` / `CoreMem.zan`（`EmitGuardJsonReportIfRequested` 在 `GuardFail` / `PanicMessage` / `PanicBounds` 退出前写出含 `image_base` 与 `frames` 的 `zan-crash-v1` `runtime_guard` JSON）完整合入并实机验证（`--publish --split-debug` 越界退出码 70 + `zan_symbolicate.py` 精确反解到 `.zan` 行号）。
 
 **Exit Gate**：✅ Tier 分级表、Core 20 白名单、空壳审计清单与默认安全契约已落盘确认，**进入 Phase 1**。
 **严禁事项**：本阶段禁止改图形渲染器、禁止开新优化 Pass。

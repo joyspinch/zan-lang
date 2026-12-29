@@ -153,8 +153,10 @@ llc -mcpu=x86-64 -mattr=+sse3,+ssse3,+sse4.1,+sse4.2,+crc32,+aes,+avx,+avx2,+fma
 
 调试构建（`-g`）会强制 `-O0`，并在**未同时给 `--publish`** 时自动开启
 泄漏检测与 ARC 检疫（等于 `--check-leaks --arc-guard`），程序退出时报告
-未释放对象并隔离悬垂指针。`-g` **不会**自动开启 `--strict-runtime`。
-需要运行时守卫在发现错误时终止进程，可用 `-g --strict-runtime`。
+未释放对象并隔离悬垂指针。运行时守卫默认快速失败（`--strict-runtime` 在
+Standard/Production 模式下默认开启，仅 `--strictness learn` 默认软失败；
+且 `--publish`/`--release` 始终强制严格快速失败）。如需压回软模式，可显式传
+`--no-strict-runtime` 或设置 `ZAN_RT_HARD=0`。
 只需调试信息时，可用 `-g --no-arc-guard --no-check-leaks` 关闭这两项内存诊断。
 `--publish` 下这两个诊断默认关闭，但 over-release 网默认开启（除非显式
 给了 `--arc-guard` 或 `--no-arc-guard`）；`-g --publish` 仍会按发布链路
@@ -470,7 +472,7 @@ GUI 或常驻进程用 `--no-run` 只做编译诊断，或用 `--timeout` 给出
 ### 2.3 调试（Debug）
 | 参数 | 取值 / 默认 | 说明 |
 |---|---|---|
-| `-g, --debug` | 关 | DWARF 调试信息；强制 `-O0`；**未同时给 `--publish`** 时自动开 `--check-leaks`、`--arc-guard` 与 `--checked`。`--strict-runtime` 需显式开启。与 `--publish` 同用会按发布链路 strip，通常拿不到可用调试信息，不建议组合 |
+| `-g, --debug` | 关 | DWARF 调试信息；强制 `-O0`；**未同时给 `--publish`** 时自动开 `--check-leaks`、`--arc-guard` 与 `--checked`。运行时守卫沿用严格级别默认（非 `learn` 即快速失败）。与 `--publish` 同用会按发布链路 strip，通常拿不到可用调试信息，不建议组合 |
 | `--check-leaks` | `-g` 且非 publish | 程序退出时报告未释放对象 |
 | `--no-check-leaks` | — | 关闭泄漏报告 |
 | `--arc-guard` | `-g` 且非 publish | 释放检疫：保留已释放块并捕获悬垂 retain/release（内存随分配量增长，只用于诊断）；显式传入时在 `--publish` 下也生效 |
@@ -480,7 +482,7 @@ GUI 或常驻进程用 `--no-run` 只做编译诊断，或用 `--timeout` 给出
 | `--fp-contract` | 关 | 允许把同一表达式里的 `a*b+c` / `a*b-c` / `c-a*b` 融合为一条 FMA（`llvm.fmuladd`，同 clang 默认的 `-ffp-contract=on`：不跨语句）。浮点密集循环可快 20–30%（mandel 0.52 → 0.40s，与 C 持平）；代价是结果末位可能因 CPU 而异，故默认关（默认与 C# 一样跨平台逐位一致）。钉：`case_fp_contract` / `case_fp_contract_flag` |
 | `--checked` | `-g` 且非 publish | 全局 checked 算术（C# `/checked+` 等价）：全部整型算术溢出抛 `OverflowException`（含 `-` 取负、`++`/`--`、窄化强转）；`unchecked(){ }` 块局部豁免。非 `-g` 默认为 unchecked 环绕语义。钉：`case_checked_arith_default`/`case_checked_arith_flag`/`case_checked_arith_debug` |
 | `--no-checked` / `--unchecked` | — | 关闭全局 checked 算术（覆盖 `-g` 默认的 checked 模式）。钉：`case_checked_arith_debug_override` |
-| `--strict-runtime` | 关 | 守卫失败直接 `exit(70)`；`ZAN_RT_HARD` 非空且非 `0` 等效；`ZAN_RT_HARD=0` 显式压回软模式 |
+| `--strict-runtime` / `--no-strict-runtime` | **开**（仅 `--strictness learn` 且非发布档时默认关） | 守卫失败直接 `exit(70)`；`--publish`/`--release` 即使在 `learn` 工程下也强制开启；可用 `--no-strict-runtime` 或 `ZAN_RT_HARD=0` 显式压回软模式，`ZAN_RT_HARD` 非空且非 `0` 等效开启 |
 | `--deny-warnings` | 关 | 将编译警告视为致命错误（阻断构建） |
 | `--warn-level <none\|default\|error>` | `default` | `none` 不打印警告；`default` 正常；`error` 等同 `--deny-warnings`；非法值报错退出 2 |
 | `--suppress <list>` | — | 按编号抑制**警告**（逗号/空格分隔，字母前缀可省，如 `W0003,0003`）；与 `--deny-warnings`/`--warn-level=error` 同用时警告已升级为错误，不再被抑制 |
@@ -781,7 +783,7 @@ private async void Save() {
 | `ZAN_TRACE_SYNC` | 打印哪些外部符号把同步/协程运行时拉进来（排查"为什么带上了 co 调度器"） |
 | `ZAN_WARN_NARROW` | 收窄转换告警（默认静默） |
 | `ZAN_OBF` / `ZAN_NO_OBF` | `=1` 时默认开/关字符串混淆（`--publish`/`--release` 默认开启，可用 `ZAN_NO_OBF=1` 或 `--no-obfuscate-strings` 关闭）；CLI `--obfuscate-strings`/`--no-obfuscate-strings` 优先 |
-| `ZAN_RT_HARD` | 非空且非 `0`：守卫失败硬退出；`=0`：强制软模式（可覆盖 `--strict-runtime`） |
+| `ZAN_RT_HARD` | 非空且非 `0`：守卫失败硬退出（Standard/Production 默认已开）；`=0`：强制软模式（可覆盖默认严格模式或 `--strict-runtime`） |
 | `JAVA_HOME` | --emit-apk 签名用 JDK |
 | `ZAN_ANDROID_SIGNING_KEY` | zanc2 `--emit-apk` 原生 v2 签名的 P-256 调试私钥路径（PEM `EC PRIVATE KEY`，不存在则生成；缺省 `~/.zan/zanc2-debug-p256.pem`） |
 | `ZAN_ANDROID_KEYSTORE` / `ZAN_ANDROID_KEYSTORE_PASS` / `ZAN_ANDROID_KEY_ALIAS` | zanc2 `--emit-apk` 改用 Java apksigner 按此 keystore 签名（需 `JAVA_HOME` 或 PATH 上的 java，`apksigner.jar` 取自 apk-shell 目录） |
@@ -803,7 +805,7 @@ private async void Save() {
 | `ZAN_REPRODUCIBLE_PATHS` | **路径隐私与可复现构建**：设为 `1` 时对调试信息（DIFile）、泄漏/堆追踪站点及协程 profile 源码路径剥离宿主绝对路径前缀，仅保留 basename；`--publish` 模式默认自动开启 |
 | `ZAN_DEBUG_PREFIX_MAP` | **源码路径前缀重映射**：按 `old=new[;old2=new2]` 重映射调试与诊断中的源文件路径前缀（类似 `-fdebug-prefix-map`），优先于 `ZAN_REPRODUCIBLE_PATHS` 生效，且自动纳入 `BuildCache` 缓存键 |
 | `ZAN_LEAK_LOG` | `--check-leaks` 产物退出时把泄漏报表副本追加到此路径（默认工作目录下 `zan_leaks.log`；设为空串只打印不落盘）。测试驱动指向 `build/test-out/leaks/<用例>.log`，不再污染仓库根 |
-| `ZAN_RT_HARD` | 非空且非 `0` 时守卫失败硬退出（等效 `--strict-runtime`）；`=0` 显式强制软模式 |
+| `ZAN_RT_HARD` | 非空且非 `0` 时守卫失败硬退出（Standard/Production 默认已开）；`=0` 显式强制软模式 |
 | `ZAN_CO_WORKERS` | 原生 64 位协程调度器的工作线程数。默认按逻辑核数选取，Apple 平台默认上限 4，Linux 和 Windows 默认上限 16。使用 `async Main` 时应在启动进程前设置此变量。同步 `Main` 可在首次启动异步工作前调用 `AsyncRuntime.SetWorkers(n)` 覆盖环境变量。调度器启动后调用不会调整现有线程池，`Workers()` 只读回程序配置值。 |
 | `ZAN_CO_QUANTUM_MS` | 协程协作式抢占的时间片（毫秒，默认 2，0=关闭）：编译器在 async 函数的每个循环回边埋 `zan_co_poll`，超片的计算密集帧自动重排到队尾，不再饿死定时器/IO 回调/兄弟协程；片长记账走微秒级单调钟（Windows QPC，POSIX CLOCK_MONOTONIC），2ms 就是真 2ms |
 | `ZAN_CO_STACK` | Task.Spawn/Run 有栈 fiber 的栈大小（默认 128KB，范围 64KB~16MB） |
