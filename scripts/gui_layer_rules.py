@@ -100,9 +100,12 @@ def count_static_mutable_fields(code: str) -> int:
         s = line.strip()
         if not s or s.startswith(("using ", "namespace ")):
             continue
-        if not s.endswith(";") or "(" in s or "=>" in s:
+        if not s.endswith(";") or "=>" in s:
             continue
-        toks = s[:-1].split()
+        lhs = s[:-1].split("=", 1)[0]
+        if "(" in lhs:
+            continue
+        toks = lhs.split()
         if "static" in toks and "const" not in toks and "readonly" not in toks:
             hits += 1
     return hits
