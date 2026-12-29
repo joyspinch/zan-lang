@@ -686,11 +686,11 @@ foreach(_mode IN ITEMS default opt_out strict publish release)
   if(_mode STREQUAL "default")
     set(_case diag_discarded_task)
   elseif(_mode STREQUAL "opt_out")
-    list(APPEND _args --no-strict-tasks --release)
+    list(APPEND _args --no-strict-tasks --no-strict-sendable --release)
   elseif(_mode STREQUAL "strict")
     list(APPEND _args --strict-tasks)
   else()
-    list(APPEND _args --${_mode})
+    list(APPEND _args --${_mode} --no-strict-sendable)
   endif()
   if(_mode STREQUAL "default" OR _mode STREQUAL "opt_out")
     add_test(NAME ${_case} COMMAND ${CMAKE_COMMAND}
@@ -1249,6 +1249,16 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/tests/runtime/strict_div_zero.zan")
         ${_strict_div_zero_args})
     set_tests_properties(runtime_strict_div_zero_stage2 PROPERTIES TIMEOUT 60 LABELS stage2)
   endif()
+  add_test(NAME runtime_learn_soft_fail_div_zero
+    COMMAND ${CMAKE_COMMAND}
+      -DZANC=${_zanc2_tool_compiler}
+      "-DZANC_ARGS=--strictness;learn"
+      "-DSRC=${CMAKE_SOURCE_DIR}/tests/runtime/strict_div_zero.zan"
+      "-DOUT_EXE=${CMAKE_BINARY_DIR}/cases/runtime_learn_soft_fail_div_zero${_exe_ext}"
+      "-DEXPECT_REGEX=division by zero"
+      -DEXPECT_EXIT=0
+      -P "${CMAKE_SOURCE_DIR}/tests/run_runtime_error.cmake")
+  set_tests_properties(runtime_learn_soft_fail_div_zero PROPERTIES TIMEOUT 60)
 endif()
 
 # ---- Golden compiler regression tests ----
@@ -1943,6 +1953,17 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME policy_diag_codes_sync
     COMMAND ${Python3_EXECUTABLE} -I -B ${CMAKE_SOURCE_DIR}/scripts/gen_diag_codes.py --check)
   set_tests_properties(policy_diag_codes_sync PROPERTIES TIMEOUT 30 LABELS "full;standard;smoke")
+
+  add_test(NAME policy_readme_examples
+    COMMAND ${Python3_EXECUTABLE} -I -B -X utf8 ${CMAKE_SOURCE_DIR}/tests/test_readme_examples.py
+      --zanc ${_zanc2_tool_compiler} --root ${CMAKE_SOURCE_DIR}
+      --work ${CMAKE_BINARY_DIR}/test-out/readme-examples)
+  set_tests_properties(policy_readme_examples PROPERTIES TIMEOUT 120 LABELS "full;standard;smoke")
+
+  add_test(NAME policy_release_version_sync
+    COMMAND ${Python3_EXECUTABLE} -I -B ${CMAKE_SOURCE_DIR}/scripts/check_release_version.py
+      --repo ${CMAKE_SOURCE_DIR})
+  set_tests_properties(policy_release_version_sync PROPERTIES TIMEOUT 30 LABELS "full;standard;smoke")
 endif()
 
 if(Python3_Interpreter_FOUND)

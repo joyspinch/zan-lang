@@ -10,11 +10,11 @@ Modern systems programming language with **C# syntax**, **LLVM backend**, and **
 
 - **Familiar syntax** — C#/Java style, no cryptic symbols or lifetime annotations
 - **AOT compilation** — compiles directly to native machine code via LLVM
-- **ARC memory** — automatic reference counting with deterministic destruction
-- **Value semantics** — structs on stack, copy-on-write collections
-- **Easy FFI** — direct DllImport for system APIs and native libraries
+- **ARC memory** — automatic reference counting with deterministic destruction and no GC pauses
+- **Value semantics & shared collections** — structs are stack-allocated and copied by value; classes and collections (`List<T>`, `Dictionary<K,V>`, arrays) are ARC-managed shared references (see [`docs/SPEC.md`](docs/SPEC.md))
+- **Easy FFI** — direct `DllImport` for system APIs and native libraries
 - **Language tooling** — language server (`zan-lsp`) and debug adapter (`zan-dap`) for compatible editors
-- **Source-based stdlib** — standard library distributed as .zan source files
+- **Source-based stdlib** — standard library distributed as `.zan` source files
 
 ## Quick Example
 
@@ -24,15 +24,15 @@ using System;
 namespace HelloWorld;
 
 struct Point {
-    public float X;
-    public float Y;
+    public double X;
+    public double Y;
 
-    public float Length() => Math.Sqrt(X * X + Y * Y);
+    public double Length() => Math.Sqrt(X * X + Y * Y);
 }
 
 class Program {
     static void Main(string[] args) {
-        var p = Point { X = 3.0, Y = 4.0 };
+        var p = new Point { X = 3.0, Y = 4.0 };
         Console.WriteLine($"Point: ({p.X}, {p.Y}), Length: {p.Length()}");
     }
 }
@@ -40,14 +40,19 @@ class Program {
 
 ## Building
 
+The compiler is self-hosted in pure Zan (the Stage0 C compiler is retired), so a first-time build requires an existing pure-Zan bootstrap seed (`-DZAN_BOOTSTRAP_SEED=<path>` or the `ZAN_BOOTSTRAP_SEED` environment variable). Subsequent builds in an existing `build/` directory reuse `build/zanc` automatically.
+
 The default build and core tests require no SDK package downloads. Use
 `pwsh -File scripts/build.ps1 -Sdk` on Windows or configure CMake with
 `-DZAN_BUILD_SDK=ON` to restore the [SDK lockfile](tools/sdk_packages/zan.lock)
 and build the SDK companion tools. Package tests run in their own repositories.
-See [package migration](docs/PACKAGE_MIGRATION.md) and [using GitHub packages](docs/PM_GITHUB.md).
+See [package migration](docs/PACKAGE_MIGRATION.md), [using GitHub packages](docs/PM_GITHUB.md), and [build toolchain guide](docs/BUILD_TOOLCHAIN.md).
 
 ```bash
-cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+# Download a per-platform bootstrap seed for a fresh checkout:
+gh release download bootstrap-seed -p 'zanc-<os>-<arch>*'
+
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DZAN_BOOTSTRAP_SEED=/path/to/zanc
 cmake --build build
 ```
 
@@ -63,8 +68,7 @@ src/
 ├── lsp/               # Language server (zan-lsp)
 ├── dap/               # Debug adapter (zan-dap)
 ├── pm/                # Package manager (zan-pm)
-├── fmt/ doc/ check/   # Formatter (zan-fmt), doc generator (zan-doc), unified checker (zan-check)
-└── *_c/               # Frozen Stage0 C bootstrap archive (scheduled for retirement)
+└── fmt/ doc/ check/   # Formatter (zanfmt), doc generator (zandoc), unified checker (zan-check)
 stdlib/                # Standard library (.zan source)
 tools/sdk_packages/    # SDK package manifest and pinned commits
 packages/              # Restored package sources, ignored by Git

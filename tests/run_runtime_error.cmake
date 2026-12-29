@@ -24,15 +24,10 @@ if(NOT compile_rc EQUAL 0)
   message(FATAL_ERROR "compile failed (rc=${compile_rc})\n${compile_out}${compile_err}")
 endif()
 
-# Runtime-error cases pin the historical fail-fast contract. Production keeps
-# the fail-soft default, so opt this harness into hard mode explicitly —
-# except STRICT mode, which must fail fast with no env var at all.
-if(STRICT)
-  unset(ENV{ZAN_RT_HARD})
-else()
-  set(ENV{ZAN_RT_HARD} "1")
-endif()
-if(NOT EXPECT_EXIT)
+# Default (standard) and production modes fail fast (exit 70) with NO ZAN_RT_HARD
+# env var; only --strictness learn or --no-strict-runtime soft-fail.
+unset(ENV{ZAN_RT_HARD})
+if(NOT DEFINED EXPECT_EXIT OR EXPECT_EXIT STREQUAL "")
   set(EXPECT_EXIT 70)
 endif()
 execute_process(

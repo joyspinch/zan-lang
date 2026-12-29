@@ -550,7 +550,7 @@ add_test(NAME case_null_receiver_soft
     -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/null_receiver_soft.zan
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/null_receiver_soft.out
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/null_receiver_soft${_exe_ext}
-    "-DEXTRA_FLAGS=-O2"
+    "-DEXTRA_FLAGS=-O2;--no-strict-runtime"
     -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
 set_tests_properties(case_null_receiver_soft PROPERTIES TIMEOUT 600
   LABELS "full;standard")
@@ -565,7 +565,7 @@ add_test(NAME case_index_addr_guard
     -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/index_addr_guard.zan
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/codegen/index_addr_guard.out
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/index_addr_guard${_exe_ext}
-    "-DEXTRA_FLAGS=-O2;-g"
+    "-DEXTRA_FLAGS=-O2;-g;--no-strict-runtime"
     -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_case.cmake)
 set_tests_properties(case_index_addr_guard PROPERTIES TIMEOUT 600
   LABELS "full;standard")
@@ -1275,6 +1275,9 @@ foreach(_src ${_conf_srcs})
     # module). Plain conformance runs at -O0 and never reaches that code, so
     # the folded-branch + string-length-probe shape must be pinned at -O1.
     set(_extra_args "-O1")
+  elseif(_name STREQUAL "div_overflow_min1")
+    # Explicitly exercises the soft-fail continuation path (x/0 -> 0).
+    set(_extra_args "--no-strict-runtime")
   else()
     set(_extra_args "")
   endif()

@@ -7,7 +7,8 @@ Compares Zan (zanc2_stage2) against Go, Rust, and (when available) C# NativeAOT 
   3. Peak RSS memory (MB)
   4. Compute + array allocation workload throughput (ms, Sieve of Eratosthenes N=2,000,000 x 5)
   5. Loopback HTTP/1.1 keep-alive JSON throughput and P99 (Zan, Go, ASP.NET Core NativeAOT)
-  6. Zan GUI RHI frame jitter (240 frames, premultiplied target zero-blit & zero-readback gate)
+  6. Zan GUI CPU command-path & batcher jitter (240 frames, mock IGpuDevice — measures CPU-side
+     GpuRenderBackend/GpuCommandBatch overhead and single-draw-call batching, NOT hardware GPU frame time)
 """
 
 import argparse
@@ -161,68 +162,27 @@ fn main() {
 """
 
 ZAN_GUI_JITTER_SRC = """using System;
-using Zan.Gui.Engine.Core;
-using Zan.Gui.Graphics.Gpu;
-using Zan.Gui.Graphics.Gl;
+using System.Collections.Generic;
+using Zan.Gui.Gpu;
 
 namespace Bench;
 
+// Mock IGpuDevice for headless CI: exercises CPU-side GpuRenderBackend + GpuCommandBatch
+// submission and batching overhead without claiming hardware GPU frame time or VRAM metrics.
 sealed class BenchMockGpuDevice : IGpuDevice {
-    private uint nextId = 1U;
-    public int BlitCount;
-    public int ReadPixelsCount;
-    public int DrawCalls;
+    public int SubmittedBatches;
+    public long SubmittedQuads;
 
-    public string Name() { return "bench-mock"; }
-    public bool Initialize() { return true; }
-    public string LastError() { return ""; }
-    public bool SupportsBlur() { return false; }
-    public bool IsGles() { return false; }
-    public int MaxTextureSize() { return 4096; }
-    public bool MakeCurrent() { return true; }
-    public void ReleaseCurrent() {}
-    public bool SupportsBlit() { return true; }
-    public bool SupportsMaxBlend() { return true; }
-    public bool SwapsRedBlue(int format) { return false; }
-    public uint CreateTexture(int width, int height, int format, int minFilter, int magFilter) {
-        uint id = this.nextId; this.nextId = this.nextId + 1U; return id;
+    public bool Init() { return true; }
+    public string BackendName() { return "bench-mock-cpu-path"; }
+    public bool IsHardwareReady() { return false; }
+    public void BeginFrame(nint hwnd, int widthPx, int heightPx) {}
+    public void SyncAtlas(GpuTextureAtlas atlas) {}
+    public void SubmitBatch(List<GpuQuad> quads, int widthPx, int heightPx) {
+        this.SubmittedBatches = this.SubmittedBatches + 1;
+        this.SubmittedQuads = this.SubmittedQuads + (long)quads.Count;
     }
-    public bool ResizeTexture(uint tex, int width, int height) { return tex != 0U; }
-    public void UploadTexture(uint tex, int x, int y, int w, int h, nint pixels, int rowLength) {}
-    public bool GenerateMipmaps(uint tex) { return false; }
-    public void SetTextureFilter(uint tex, int minFilter, int magFilter) {}
-    public bool TakeError() { return false; }
-    public void DestroyTexture(uint tex) {}
-    public uint CreateTarget(uint colorTex) {
-        uint id = this.nextId; this.nextId = this.nextId + 1U; return id;
-    }
-    public void DestroyTarget(uint target) {}
-    public void Clear(uint target, bool scissored, int x0, int y0, int x1, int y1, float r, float g, float b, float a) {}
-    public void Blit(uint srcTarget, int sx, int sy, uint dstTarget, int dx, int dy, int w, int h) {
-        this.BlitCount = this.BlitCount + 1;
-    }
-    public void ReadPixels(uint target, int x, int y, int w, int h, nint dst) {
-        this.ReadPixelsCount = this.ReadPixelsCount + 1;
-    }
-    public void BindTarget(uint target, int vpX, int vpY, int vpW, int vpH) {}
-    public void BindTexture(int unit, uint tex) {}
-    public void SetBlend(int blend) {}
-    public void DrawShapes(nint instances, int quadCount, float vpW, float vpH, bool straightOver) {
-        this.DrawCalls = this.DrawCalls + 1;
-    }
-    public void DrawBlurPass(GpuBlurPass p) {}
-    public void DrawBlurComposite(GpuBlurComposite c) {}
-    public void DrawColorMatrix(GpuBlurPass p, float[] m) {}
-    public void InvalidateState() {}
-    public void Flush() {}
-    public void Finish() {}
-    public int NativeBackendKind() { return 0; }
-    public nint NativeDevicePtr() { return (nint)0; }
-    public uint ImportExternalTexture(int backendKind, nint nativeDevice, nint nativeTex, int width, int height, uint resourceState) { return 0U; }
-    public void RestoreExternalTexture(uint tex) {}
-    public bool Present(uint target, nint hostWindow, int width, int height) { return true; }
-    public bool PresentRegion(uint target, nint hostWindow, int width, int height, int dx0, int dy0, int dx1, int dy1) { return true; }
-    public void DropWindow(nint hostWindow) {}
+    public void EndFrame(nint hwnd) {}
     public void Dispose() {}
 }
 
@@ -242,31 +202,36 @@ class Program {
 
     static void Main() {
         BenchMockGpuDevice dev = new BenchMockGpuDevice();
-        GuiGlBackend backend = new GuiGlBackend(true, dev);
-        backend.Context.DisallowRuntimeReadback = true;
-        GuiSurface surf = new GuiSurface(1280, 720);
-        backend.SetSurfacePremultipliedAlpha(surf, true);
+        dev.Init();
+        GpuRenderBackend backend = new GpuRenderBackend(dev);
 
         int warmup = 20;
         int frames = 240;
         double[] samplesUs = new double[frames];
+        int maxDrawCalls = 0;
+        int quadsPerFrame = 0;
 
         for (int f = 0; f < warmup + frames; f = f + 1) {
             long t0 = Stopwatch.GetTimestamp();
-            backend.ClearRect(surf, 0, 0, 1280, 720, 0xFF10141CU);
+            backend.BeginFrame((nint)0, 1280, 720);
+            backend.Clear(unchecked((int)0xFF10141CU));
             for (int q = 0; q < 32; q = q + 1) {
                 int x = (q * 37 + f * 3) % 1100;
                 int y = (q * 19 + f * 2) % 620;
                 if ((q & 1) == 0) {
-                    backend.FillRect(surf, x, y, 140, 48, 0xCC2A5298U);
+                    backend.FillRect(x, y, 140, 48, unchecked((int)0xCC2A5298U));
                 } else {
-                    backend.FillRound(surf, x, y, 120, 40, 8, 15, 0x9938B2ACU);
+                    backend.FillRoundRect(x, y, 120, 40, 8, unchecked((int)0x9938B2ACU));
                 }
             }
-            backend.Flush(surf);
+            backend.EndFrame((nint)0);
             long t1 = Stopwatch.GetTimestamp();
             if (f >= warmup) {
                 samplesUs[f - warmup] = Stopwatch.GetElapsedTimeMilliseconds(t0, t1) * 1000.0;
+                if (backend.Batch.DrawCalls > maxDrawCalls) {
+                    maxDrawCalls = backend.Batch.DrawCalls;
+                }
+                quadsPerFrame = backend.Batch.Quads.Count;
             }
         }
 
@@ -276,17 +241,18 @@ class Program {
         if (p99Idx >= frames) { p99Idx = frames - 1; }
         double p99Us = samplesUs[p99Idx];
         double maxUs = samplesUs[frames - 1];
-        long blits = backend.Batcher.DestinationSnapshotBlits + (long)dev.BlitCount;
-        long readbacks = backend.Context.ReadbackCount + (long)dev.ReadPixelsCount;
+        long totalQuads = dev.SubmittedQuads;
 
         backend.Dispose();
+        dev.Dispose();
         Console.WriteLine(
             "gui_frames=" + Convert.ToString(frames) +
             " median_us=" + Convert.ToString((long)(medUs * 10.0)) +
             " p99_us=" + Convert.ToString((long)(p99Us * 10.0)) +
             " max_us=" + Convert.ToString((long)(maxUs * 10.0)) +
-            " blits=" + Convert.ToString(blits) +
-            " readbacks=" + Convert.ToString(readbacks)
+            " quads_per_frame=" + Convert.ToString(quadsPerFrame) +
+            " max_draw_calls=" + Convert.ToString(maxDrawCalls) +
+            " total_quads=" + Convert.ToString(totalQuads)
         );
     }
 }
@@ -634,8 +600,9 @@ def main():
 
         report["results"]["zan"] = measure_pair(zan_hello_bin, zan_comp_bin, args)
 
-        # ---- 1b. Zan GUI RHI Frame Jitter (premultiplied target + Zero-Readback) ----
-        if not args.skip_gui_jitter and os.path.isdir(os.path.join(packages_dir, "Zan.Gui")):
+        # ---- 1b. Zan GUI CPU Command-Path & Batcher Jitter (mock GPU, not hardware GPU frame time) ----
+        has_zan_gui = any(os.path.isdir(os.path.join(packages_dir, d)) for d in ("Zan.Gui", "zan-gui"))
+        if not args.skip_gui_jitter and has_zan_gui:
             gui_src = os.path.join(tmp, "gui_jitter.zan")
             gui_bin = os.path.join(tmp, "gui_jitter" + exe_ext)
             with open(gui_src, "w", encoding="utf-8") as f:
@@ -646,7 +613,7 @@ def main():
             )
             gui_out = run_cmd([gui_bin]).stdout.strip()
             m = re.search(
-                r"gui_frames=(\d+)\s+median_us=(\d+)\s+p99_us=(\d+)\s+max_us=(\d+)\s+blits=(\d+)\s+readbacks=(\d+)",
+                r"gui_frames=(\d+)\s+median_us=(\d+)\s+p99_us=(\d+)\s+max_us=(\d+)\s+quads_per_frame=(\d+)\s+max_draw_calls=(\d+)\s+total_quads=(\d+)",
                 gui_out,
             )
             if not m:
@@ -655,13 +622,15 @@ def main():
             p99_us = int(m.group(3)) / 10.0
             max_us = int(m.group(4)) / 10.0
             report["gui_jitter"] = {
+                "scope": "cpu_command_path_mock_gpu",
                 "frames": int(m.group(1)),
                 "median_us": round(med_us, 1),
                 "p99_us": round(p99_us, 1),
                 "jitter_us": round(max(0.0, p99_us - med_us), 1),
                 "max_us": round(max_us, 1),
-                "snapshot_blits": int(m.group(5)),
-                "readbacks": int(m.group(6)),
+                "quads_per_frame": int(m.group(5)),
+                "max_draw_calls": int(m.group(6)),
+                "total_quads": int(m.group(7)),
             }
 
         # ---- 2. Go ----
@@ -746,19 +715,19 @@ def main():
     if report["gui_jitter"] is not None:
         gj = report["gui_jitter"]
         add_check(
-            "zan_gui_p99_le_2000us",
+            "zan_gui_cpu_batch_p99_le_2000us",
             gj["p99_us"] <= 2000.0,
-            f"GUI P99={gj['p99_us']} us, median={gj['median_us']} us, jitter={gj['jitter_us']} us (limit <= 2000 us)",
+            f"GUI CPU command-path P99={gj['p99_us']} us, median={gj['median_us']} us, jitter={gj['jitter_us']} us (mock GPU; limit <= 2000 us)",
         )
         add_check(
-            "zan_gui_zero_snapshot_blits",
-            gj["snapshot_blits"] == 0,
-            f"snapshot_blits={gj['snapshot_blits']} (expected 0 on premultiplied target)",
+            "zan_gui_single_draw_call_batching",
+            gj["max_draw_calls"] == 1,
+            f"max_draw_calls={gj['max_draw_calls']} per frame for {gj['quads_per_frame']} quads (expected 1)",
         )
         add_check(
-            "zan_gui_zero_readbacks",
-            gj["readbacks"] == 0,
-            f"readbacks={gj['readbacks']} (expected 0 under DisallowRuntimeReadback)",
+            "zan_gui_submitted_quads_verified",
+            gj["quads_per_frame"] == 33 and gj["total_quads"] == (gj["frames"] + 20) * 33,
+            f"quads_per_frame={gj['quads_per_frame']}, total_quads={gj['total_quads']}",
         )
 
     if "go" in report["results"]:
@@ -817,9 +786,9 @@ def main():
     if report["gui_jitter"] is not None:
         gj = report["gui_jitter"]
         print(
-            f"\nGUI RHI Frame Jitter ({gj['frames']} frames, premultiplied target): "
+            f"\nGUI CPU Command-Path & Batcher Jitter ({gj['frames']} frames, mock GPU — not hardware GPU frame time): "
             f"median={gj['median_us']} us, P99={gj['p99_us']} us, jitter={gj['jitter_us']} us, "
-            f"max={gj['max_us']} us, blits={gj['snapshot_blits']}, readbacks={gj['readbacks']}"
+            f"max={gj['max_us']} us, quads/frame={gj['quads_per_frame']}, max_draw_calls={gj['max_draw_calls']}"
         )
     print("\nRedline Checks:")
     all_ok = True

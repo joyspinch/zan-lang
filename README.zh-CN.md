@@ -6,19 +6,15 @@
 
 Zan 是一门面向现代系统级、桌面客户端与实时应用开发的强类型编程语言，融合了 **C# 亲和语法**、**LLVM 本地编译后端** 与 **ARC 确定性内存管理**。
 
----
-
 ## 核心特性 (Features)
 
 - **亲切舒适的语法**：采用主流 C# / Java 风格语法，告别晦涩的特殊符号与繁琐的生命周期标注。
 - **AOT 本地机器码编译**：通过 LLVM 后端直接编译为原生无依赖机器码（支持 Windows / Linux / macOS / Android / iOS）。
-- **ARC 确定性内存管理**：自动引用计数，对象生命周期结束即刻析构，彻底告别 GC 停顿（Zero GC Pauses），保证低延迟与稳定帧率。
-- **高性能值语义**：结构体分配在栈上，配合写时复制（Copy-on-Write）集合，兼顾安全与吞吐性能。
+- **ARC 确定性内存管理**：自动引用计数，对象生命周期结束即刻释放，避免 GC 停顿（Zero GC Pauses）。
+- **值语义与共享引用集合**：结构体按值分配在栈上；类与集合（`List<T>`、`Dictionary<K,V>`、数组）采用 ARC 管理的共享引用，与 C# 语义一致（详见 [`docs/SPEC.md`](docs/SPEC.md)）。
 - **极简原生 FFI**：支持直接通过 `DllImport` 调用系统底层 API 与 C 语言原生动态库。
 - **语言开发工具**：提供语言服务器 `zan-lsp`（代码补全/诊断）与调试适配器 `zan-dap`，可接入支持相应协议的编辑器。
 - **源码级标准库 (Stdlib)**：标准库以纯 `.zan` 源码形式组织，按需即时拉入编译，零冗余分发。
-
----
 
 ## 代码速览 (Quick Example)
 
@@ -30,54 +26,34 @@ using System;
 namespace HelloWorld;
 
 struct Point {
-    public float X;
-    public float Y;
+    public double X;
+    public double Y;
 
-    public float Length() => Math.Sqrt(X * X + Y * Y);
+    public double Length() => Math.Sqrt(X * X + Y * Y);
 }
 
 class Program {
     static void Main(string[] args) {
-        var p = Point { X = 3.0, Y = 4.0 };
+        var p = new Point { X = 3.0, Y = 4.0 };
         Console.WriteLine($"Point: ({p.X}, {p.Y}), Length: {p.Length()}");
     }
 }
 ```
 
-### 声明式 GUI 示例
-
-```csharp
-using Gui;
-using Gui.Widget;
-
-class MainWindow : Window {
-    public MainWindow() {
-        Title = "Hello Zan GUI";
-        Width = 400;
-        Height = 300;
-
-        Content = new VStack {
-            Spacing = 16,
-            Children = {
-                new Text("欢迎使用 Zan 现代化声明式 GUI"),
-                new Button("点击我") {
-                    OnClick = () => Console.WriteLine("Button Clicked!")
-                }
-            }
-        };
-    }
-}
-```
-
----
+更多桌面 GUI、游戏、Web 与服务端完整可运行工程，请直接查看 [`examples/`](examples/) 与 [`templates/`](templates/)。
 
 ## 编译与构建 (Building)
 
-本项目基于 CMake 构建，依赖 **LLVM 17+** 开发库环境。
+编译器已完全采用纯 Zan 自举实现（Stage0 C 编译器已退役）。**全新环境首次构建**需提供纯 Zan 自举种子（`-DZAN_BOOTSTRAP_SEED=<路径>` 或设置环境变量 `ZAN_BOOTSTRAP_SEED`）；已有 `build/zanc` 的工作区在增量重配时会自动复用。
+
+本项目基于 CMake 构建，依赖 **LLVM 17+** 开发库环境（详见 [`docs/BUILD_TOOLCHAIN.md`](docs/BUILD_TOOLCHAIN.md)）。
 
 ```bash
+# 全新环境下载对应平台的自举种子
+gh release download bootstrap-seed -p 'zanc-<os>-<arch>*'
+
 # 生成 Ninja 构建文件
-cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DZAN_BOOTSTRAP_SEED=/path/to/zanc
 
 # 编译编译器与全套底层工具链
 cmake --build build
@@ -92,15 +68,13 @@ cmake --build build
 
 ```bash
 # 编译并直接运行（自动拉入所需标准库）
-build/zanc src/main.zan -o _scratch/app.exe && _scratch/app.exe
+build/zanc src/main.zan --auto-stdlib -o _scratch/app && _scratch/app
 
-# 发布模式构建（代码优化与符号剥离）
-build/zanc src/main.zan --publish -o app.exe
+# 发布模式构建（代码优化、严格安全检查与符号剥离）
+build/zanc src/main.zan --auto-stdlib --publish -o app
 ```
 
 详细命令行用法与跨平台交叉编译参考：[zanc 命令全解文档 (docs/ZANC_CLI.md)](docs/ZANC_CLI.md)。
-
----
 
 ## 项目结构 (Project Structure)
 
@@ -112,17 +86,15 @@ src/
 ├── lsp/               # 语言服务器 (zan-lsp)
 ├── dap/               # 调试适配器 (zan-dap)
 ├── pm/                # 包管理器 (zan-pm)
-├── fmt/ doc/ check/   # 格式化器 (zan-fmt)、文档生成 (zan-doc)、统一静态检查 (zan-check)
-└── *_c/               # 冻结的 Stage0 C 自举归档 (正推进正式退役)
+└── fmt/ doc/ check/   # 格式化器 (zanfmt)、文档生成 (zandoc)、统一静态检查 (zan-check)
 stdlib/                # 标准库 (.zan 源码)
-packages/              # 可复用 Zan.* 包生态 (GUI、Game、Render3D、Net、Data、Web、Office、AI 等)
+tools/sdk_packages/    # SDK 包清单与锁文件
+packages/              # 恢复后的包源码目录（Git 忽略）
 templates/             # 预置工程模板 (控制台、GUI、游戏、服务端、类库等)
 examples/              # 官方精选可运行示例程序
 tests/                 # 完备的自动化测试套件 (语言一致性、ABI、运行时、GUI、LSP、DAP)
 docs/                  # 语言规范、架构设计与操作文档
 ```
-
----
 
 ## 许可证 (License)
 

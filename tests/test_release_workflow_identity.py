@@ -88,6 +88,13 @@ def validate(text):
         raise ValueError("Expected exactly three platform identity chains")
     if "New-Item -ItemType Directory -Force llvm-dist" in text:
         raise ValueError("SDK extraction must not add ignored-toolchain-sized untracked source trees")
+    if "verify-version" not in jobs:
+        raise ValueError("Missing verify-version job in release workflow")
+    if "scripts/check_release_version.py" not in jobs["verify-version"]:
+        raise ValueError("verify-version job must invoke scripts/check_release_version.py")
+    for platform_job in ("linux", "macos", "windows"):
+        if "needs: [verify-version]" not in jobs[platform_job]:
+            raise ValueError(f"{platform_job}: must depend on verify-version")
     release = jobs["release"]
     for marker in ("pattern: seed-*", "linux-x64 linux-arm64 macos-x64 macos-arm64 windows-x64",
                    'mv "seed-$target/zanc2_stage2$ext" "zanc-$target$ext"',
