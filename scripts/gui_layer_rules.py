@@ -53,17 +53,24 @@ CATEGORY_DESC = {
     "static_field": "Core/Widget/Component 静态可变字段",
 }
 
-# 目录（../zan-packages-split/zan-gui/src/Gui/ 下第一段；"" 为根目录文件）→ 层级。
+# 目录（../zan-packages-split/zan-gui/src/Zan/Gui/ 下第一段）→ 层级（Zan.Gui 2.0 六层有向无环架构）。
+# 根目录按职责分层：基础模型（Gui/Models:0，Theme/ImageData）、内核公开契约（Gui/Api:2，PaintContext/CustomWidget/NativeEmbed）与顶层门面（Gui/Facade:5，Window/WindowRuntime/TrayIcon）。
 # 同级之间允许互相引用；Testing 是旁路层：它可以依赖任何层，任何层都不得依赖它。
+GUI_API_FILES = {"CustomWidget.zan", "NativeEmbed.zan", "PaintContext.zan"}
+GUI_FACADE_FILES = {"TrayIcon.zan", "Window.zan", "WindowRuntime.zan"}
 LAYER_LEVELS = {
-    "Gui": 0,
-    "Math": 0,
-    "Platform": 1,
-    "Graphics": 2,
-    "Core/Styling": 3, "Core/Layout": 3,
-    "Core": 4, "Core/Diagnostics": 4,
-    "Core/Binding": 5, "Core/Animation": 5,
-    "Widgets": 6,
+    "Themes": 0,
+    "Gui/Models": 0,
+    "Native": 1,
+    "Core": 2,
+    "Gui/Api": 2,
+    "Render": 3,
+    "Gpu": 3,
+    "Widgets": 4,
+    "Components": 4,
+    "Overlay": 5,
+    "Runtime": 5,
+    "Gui/Facade": 5,
 }
 TESTING = "Testing"
 EXTERNAL = "External"
@@ -84,7 +91,7 @@ LEGACY_ATTR_RE = re.compile(r"\b(data-(?:dock|fx|fy|fw|fh|span))\s*=")
 # 静态可变字段（B-ID171 ④）：static 修饰、无 const/readonly 的字段声明。
 # 判定在 strip_code 后逐行做：行尾分号收尾、行内无括号（方法/属性/事件不命中）、
 # 无 `=>`（表达式体成员），`static` 为独立 token。只对 Core/Widget/Component 层计数。
-STATIC_FIELD_LAYERS = ("Core", "Widgets")
+STATIC_FIELD_LAYERS = ("Core", "Widgets", "Overlay", "Components", "Runtime")
 
 
 def count_static_mutable_fields(code: str) -> int:
@@ -141,6 +148,9 @@ def is_type_usage(line: str, start: int, end: int) -> bool:
     if prev_word and prev_word not in KEYWORDS:
         return False
     if k >= 0 and line[k] in ">]":
+        return False
+    # 枚举成员声明（如 `Upload,`、`Upload = 1,` 或行尾枚举项）不是类型引用
+    if k < 0 and (j >= len(line) or line[j] in ",=}"):
         return False
     return True
 
@@ -208,18 +218,39 @@ def strip_code(text: str) -> str:
 # 层与类型表
 # ---------------------------------------------------------------------------
 
+def resolve_packages_dir() -> Optional[str]:
+    env_pkgs = os.environ.get("ZAN_PACKAGES_DIR")
+    candidates = []
+    if env_pkgs:
+        candidates.append(env_pkgs)
+    candidates.append(os.path.join(REPO_ROOT, "packages"))
+    candidates.append(os.path.join(os.path.dirname(REPO_ROOT), "zan-packages-split"))
+    return next((c for c in candidates if os.path.isdir(c)), None)
+
+
+def resolve_gui_src_dir() -> Optional[str]:
+    env_pkgs = os.environ.get("ZAN_PACKAGES_DIR")
+    candidates = []
+    if env_pkgs:
+        candidates.append(os.path.join(env_pkgs, "zan-gui", "src", "Zan", "Gui"))
+        candidates.append(os.path.join(env_pkgs, "Zan.Gui", "src", "Zan", "Gui"))
+    candidates.append(os.path.normpath(os.path.join(REPO_ROOT, GUI_ROOT)))
+    candidates.append(os.path.join(REPO_ROOT, "packages", "Zan.Gui", "src", "Zan", "Gui"))
+    return next((c for c in candidates if os.path.isdir(c)), None)
+
+
 def gui_layer_of(rel: str) -> Optional[str]:
     if not rel.startswith(GUI_ROOT) or not rel.endswith(".zan"):
         return None
     rest = rel[len(GUI_ROOT):]
     parts = rest.split("/")
-    seg = parts[0] if len(parts) > 1 else ""
-    if seg == "":
-        return "Gui"
-    if seg == "Core" and len(parts) > 2:
-        sub = "Core/" + parts[1]
-        if sub in LAYER_LEVELS:
-            return sub
+    if len(parts) == 1:
+        if parts[0] in GUI_FACADE_FILES:
+            return "Gui/Facade"
+        if parts[0] in GUI_API_FILES:
+            return "Gui/Api"
+        return "Gui/Models"
+    seg = parts[0]
     if seg == TESTING or seg in LAYER_LEVELS:
         return seg
     return None
@@ -259,13 +290,7 @@ class TypeTable:
         external: Set[str] = set()
         ns_internal: Dict[str, Set[str]] = {}
         ns_external: Set[str] = set()
-        env_pkgs = os.environ.get("ZAN_PACKAGES_DIR")
-        candidates = []
-        if env_pkgs:
-            candidates.append(env_pkgs)
-        candidates.append(os.path.join(REPO_ROOT, "packages"))
-        candidates.append(os.path.join(os.path.dirname(REPO_ROOT), "zan-packages-split"))
-        packages = next((c for c in candidates if os.path.isdir(c)), None)
+        packages = resolve_packages_dir()
         if packages is None:
             return table
         for pkg in sorted(os.listdir(packages)):
@@ -344,7 +369,7 @@ def file_metrics(rel: str, text: str, table: Optional[TypeTable]) -> Dict[str, C
 
     if layer is None:
         return metrics
-    if layer in ("Widgets",):
+    if layer in ("Widgets", "Components"):
         count = len(RENDER_ENTRY_RE.findall(code))
         if count:
             metrics["render_entry"]["Render(App"] += count
@@ -455,6 +480,21 @@ def check_staged(changes=None) -> List[str]:
 # 全树：报告与重写基线
 # ---------------------------------------------------------------------------
 
+def external_gui_files() -> List[str]:
+    gui_src = resolve_gui_src_dir()
+    if gui_src is None:
+        return []
+    files: List[str] = []
+    for dirpath, dirs, names in os.walk(gui_src):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        for name in sorted(names):
+            if not name.endswith(".zan"):
+                continue
+            sub_rel = norm_rel(os.path.relpath(os.path.join(dirpath, name), gui_src))
+            files.append(GUI_ROOT + sub_rel)
+    return files
+
+
 def worktree_files() -> List[str]:
     files: List[str] = []
     for top in sorted(os.listdir(REPO_ROOT)):
@@ -472,6 +512,7 @@ def worktree_files() -> List[str]:
                 rel = norm_rel(os.path.relpath(os.path.join(dirpath, name), REPO_ROOT))
                 if in_scope(rel):
                     files.append(rel)
+    files.extend(external_gui_files())
     return files
 
 
@@ -489,6 +530,12 @@ def collect(files: Iterable[str], reader, table: TypeTable) -> Dict[str, Dict[st
 
 def read_worktree(rel: str) -> Optional[str]:
     try:
+        if rel.startswith(GUI_ROOT):
+            gui_src = resolve_gui_src_dir()
+            if gui_src is not None:
+                full = os.path.join(gui_src, rel[len(GUI_ROOT):])
+                with open(full, "rb") as f:
+                    return normalize(f.read())
         with open(os.path.join(REPO_ROOT, rel), "rb") as f:
             return normalize(f.read())
     except OSError:
@@ -561,6 +608,10 @@ def report() -> int:
     with open(os.path.join(REPO_ROOT, BASELINE_REL), "r", encoding="utf-8") as f:
         baseline = load_baseline_text(f.read())
     table = TypeTable.build()
+    gui_files = external_gui_files()
+    unclassified = [rel for rel in gui_files if gui_layer_of(rel) is None]
+    for rel in unclassified:
+        print("[未分类] %s 未命中 LAYER_LEVELS，请更新分层规则" % rel)
     current = collect(worktree_files(), read_worktree, table)
     exceeded = 0
     reducible = Counter()
@@ -578,11 +629,12 @@ def report() -> int:
                 if now.get(key, 0) < allowed:
                     reducible[cat] += allowed - now.get(key, 0)
     print_totals(baseline)
+    print("Zan.Gui 源码覆盖：%d 个文件，未分类 %d 个。" % (len(gui_files), len(unclassified)))
     if any(reducible.values()):
         print("可收紧：" + "，".join("%s 少 %d 处" % (cat, n) for cat, n in reducible.items() if n) +
               "（对改动文件运行 --update 锁定）")
     print("超出基线 %d 项。" % exceeded)
-    return 1 if exceeded else 0
+    return 1 if (exceeded or unclassified) else 0
 
 
 def main() -> int:
