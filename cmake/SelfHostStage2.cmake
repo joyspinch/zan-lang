@@ -100,7 +100,7 @@ set(_stage1_link "${CMAKE_BINARY_DIR}/zanc2.next${CMAKE_EXECUTABLE_SUFFIX}")
 set(_stage2_link "${CMAKE_BINARY_DIR}/zanc2_stage2.next${CMAKE_EXECUTABLE_SUFFIX}")
 set(_promote_compiler ${_promote_file} "${_zanc2_stage2_exe}" "${_zanc_promoted_exe}")
 add_custom_command(OUTPUT "${_zanc2_exe}"
-  COMMAND "${_bootstrap_compiler}" ${_zanc2_srcs} ${_zanc2_stage1_stdlib} ${_bootstrap_flags} -O2 -o "${_stage1_link}"
+  COMMAND "${_bootstrap_compiler}" ${_zanc2_srcs} ${_zanc2_stage1_stdlib} ${_bootstrap_flags} -O2 --codegen-units=0 -o "${_stage1_link}"
   COMMAND ${_install_compiler} "${_stage1_link}" "${_zanc2_exe}"
   DEPENDS zanc_host_toolchain ${_publisher_dep} ${_bootstrap_deps} ${_zanc2_srcs} ${_stdlib_srcs}
   COMMENT "Building pure-Zan compiler (zanc2)"
@@ -126,7 +126,7 @@ add_custom_command(OUTPUT "${_zanc2_stage2_exe}"
   COMMAND "${_zanc2_exe}"
           ${_zanc2_srcs}
           ${_zanc2_stdlib} --runtime-obj "${_zanc2_rt_core_obj}" ${_selfhost_icon_args}
-          -O2 -o "${_stage2_link}"
+          -O2 --codegen-units=0 -o "${_stage2_link}"
   COMMAND ${_install_compiler} "${_stage2_link}" "${_zanc2_stage2_exe}"
   DEPENDS zanc_host_toolchain ${_publisher_dep} ${_zanc2_tgt} "${_zanc2_exe}" "${_zanc2_rt_core_obj}" ${_zanc2_srcs} ${_stdlib_srcs} ${_selfhost_icon}
   COMMENT "Self-hosting zanc2 -> zanc2_stage2"

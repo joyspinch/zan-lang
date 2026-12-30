@@ -41,9 +41,13 @@ public class ModuleSharder {
     private const int LinkPrivate = 9;
     private const int VisHidden = 1;
 
-    /// MIR instructions per automatic codegen unit; smaller programs stay single-unit.
-    private const int AutoUnitMirInsts = 40000;
+    /// Automatic codegen unit thresholds (bucketed to keep unit count stable across edits).
+    private const long AutoMinMirInsts = 16000L;
+    private const long AutoMidMirInsts = 40000L;
+    private const long AutoHighMirInsts = 160000L;
     private const int AutoMaxUnits = 16;
+    /// Classes with more than this many methods shard per-method to avoid single-unit bottlenecks.
+    private const int LargeGroupSplitThreshold = 32;
     /// Non-owned functions at or below this LLVM instruction count keep an inlinable copy.
     private const int InlineCopyMaxInsts = 24;
     /// Non-owned MIR functions strictly above this non-Nop MIR instruction count are
@@ -137,10 +141,9 @@ public class ModuleSharder {
         if (requested == 1 || !LlvmLib.HasShardingSymbols() || mir == null) { return 1; }
         int nf = mir.Funcs.Count;
         List<int> idx = new List<int>();
-        List<long> weights = new List<long>();
         List<string> keys = new List<string>();
+        List<string> stableNames = new List<string>();
         long totalMir = 0L;
-        long totalWeight = 0L;
         for (int f = 0; f < nf && f < fnVals.Length; f = f + 1) {
             MirFunc fn = mir.Funcs[f];
             if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 || fnVals[f] == 0) { continue; }
@@ -148,22 +151,22 @@ public class ModuleSharder {
             for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
                 n = n + (long)fn.Blocks[b].Insts.Count + 1L;
             }
-            long w = n + (n * n) / 2048L;
             idx.Add(f);
-            weights.Add(w);
             keys.Add(ModuleSharder.GroupKey(fnNames[f]));
+            stableNames.Add(ModuleSharder.StableFuncKey(fnNames[f]));
             totalMir = totalMir + n;
-            totalWeight = totalWeight + w;
         }
         int u = requested;
         if (u <= 0) {
-            u = (int)(totalMir / (long)AutoUnitMirInsts);
-            if (u > AutoMaxUnits) { u = AutoMaxUnits; }
+            if (totalMir < AutoMinMirInsts) { u = 1; }
+            else if (totalMir < AutoMidMirInsts) { u = 4; }
+            else if (totalMir < AutoHighMirInsts) { u = 8; }
+            else { u = AutoMaxUnits; }
         }
         if (u > idx.Count) { u = idx.Count; }
         if (u < 2) { return 1; }
         this.units = u;
-        int[] owner = ModuleSharder.Partition(keys, weights, totalWeight, u);
+        int[] owner = ModuleSharder.PartitionStable(keys, stableNames, u);
         this.mirOwner = new int[nf];
         for (int f = 0; f < nf; f = f + 1) { this.mirOwner[f] = -1; }
         for (int i = 0; i < idx.Count; i = i + 1) {
@@ -487,100 +490,57 @@ public class ModuleSharder {
         NativeMemory.InvokeVoid(LlvmLib.FnSetVisibility, v, VisHidden);
     }
 
-    /// Methods of one class usually call each other; keep them in one unit.
-    /// `zan_fn_<id>_<Ns_Class_Method>` → `Ns_Class`; other names group alone.
-    private static string GroupKey(string name) {
+    /// Strips the per-compilation MIR numeric prefix `zan_fn_<id>_` so function keys
+    /// remain stable across incremental edits that add or reorder functions.
+    private static string StableFuncKey(string name) {
         if (name == null) { return ""; }
         if (!name.StartsWith("zan_fn_")) { return name; }
         int p = 7;
         while (p < name.Length && name[p] >= '0' && name[p] <= '9') { p = p + 1; }
         if (p >= name.Length || name[p] != '_') { return name; }
-        string rest = name.Substring(p + 1, name.Length - p - 1);
+        return name.Substring(p + 1, name.Length - p - 1);
+    }
+
+    /// Methods of one class usually call each other; keep them in one unit.
+    /// `zan_fn_<id>_<Ns_Class_Method>` → `Ns_Class`; other names group alone.
+    private static string GroupKey(string name) {
+        string rest = ModuleSharder.StableFuncKey(name);
+        if (rest.Length == 0 || rest == name) { return rest; }
         int cut = rest.LastIndexOf('_');
         return cut > 0 ? rest.Substring(0, cut) : rest;
     }
 
-    /// Greedy longest-processing-time bin packing of class groups; groups larger
-    /// than half a unit are split into consecutive chunks first. Deterministic:
-    /// ties break on first appearance order.
-    private static int[] Partition(List<string> keys, List<long> size, long total, int units) {
-        int nf = keys.Count;
-        int[] owner = new int[nf];
-        Dictionary<string, int> groupOf = new Dictionary<string, int>();
-        List<List<int>> groups = new List<List<int>>();
-        for (int i = 0; i < nf; i = i + 1) {
-            int gi = 0;
-            if (!groupOf.TryGetValue(keys[i], out gi)) {
-                gi = groups.Count;
-                groupOf[keys[i]] = gi;
-                groups.Add(new List<int>());
-            }
-            groups[gi].Add(i);
+    /// 64-bit FNV-1a hash for deterministic, body-size-independent unit assignment.
+    private static ulong HashKey64(string s) {
+        ulong h = 14695981039346656037UL;
+        if (s == null) { return h; }
+        for (int i = 0; i < s.Length; i = i + 1) {
+            h = h ^ (ulong)s[i];
+            h = h * 1099511628211UL;
         }
-        long cap = total / (long)(units * 4) + 1L;
-        List<List<int>> pieces = new List<List<int>>();
-        List<long> pieceSize = new List<long>();
-        for (int g = 0; g < groups.Count; g = g + 1) {
-            List<int> cur = new List<int>();
-            long curSize = 0L;
-            List<int> members = groups[g];
-            for (int j = 0; j < members.Count; j = j + 1) {
-                long sz = size[members[j]];
-                if (cur.Count > 0 && curSize + sz > cap) {
-                    pieces.Add(cur);
-                    pieceSize.Add(curSize);
-                    cur = new List<int>();
-                    curSize = 0L;
-                }
-                cur.Add(members[j]);
-                curSize = curSize + sz;
-            }
-            if (cur.Count > 0) {
-                pieces.Add(cur);
-                pieceSize.Add(curSize);
-            }
-        }
-        int np = pieces.Count;
-        int[] order = new int[np];
-        for (int i = 0; i < np; i = i + 1) { order[i] = i; }
-        ModuleSharder.SortBySizeDesc(order, pieceSize);
-        long[] load = new long[units];
-        for (int oi = 0; oi < np; oi = oi + 1) {
-            int pi = order[oi];
-            int best = 0;
-            for (int u = 1; u < units; u = u + 1) {
-                if (load[u] < load[best]) { best = u; }
-            }
-            load[best] = load[best] + pieceSize[pi];
-            List<int> members = pieces[pi];
-            for (int j = 0; j < members.Count; j = j + 1) {
-                owner[members[j]] = best;
-            }
-        }
-        return owner;
+        return h;
     }
 
-    /// Stable bottom-up merge sort of indices by size, descending.
-    private static void SortBySizeDesc(int[] order, List<long> size) {
-        int n = order.Length;
-        int[] tmp = new int[n];
-        for (int width = 1; width < n; width = width * 2) {
-            for (int lo = 0; lo < n; lo = lo + width * 2) {
-                int mid = lo + width < n ? lo + width : n;
-                int hi = lo + width * 2 < n ? lo + width * 2 : n;
-                int a = lo;
-                int b = mid;
-                int k = lo;
-                while (a < mid && b < hi) {
-                    if (size[order[b]] > size[order[a]]) { tmp[k] = order[b]; b = b + 1; }
-                    else { tmp[k] = order[a]; a = a + 1; }
-                    k = k + 1;
-                }
-                while (a < mid) { tmp[k] = order[a]; a = a + 1; k = k + 1; }
-                while (b < hi) { tmp[k] = order[b]; b = b + 1; k = k + 1; }
-            }
-            for (int i = 0; i < n; i = i + 1) { order[i] = tmp[i]; }
+    /// Content-stable hash partition of class groups (or per-method for very large
+    /// classes). Independent of function body sizes so editing one function never
+    /// reshuffles unrelated units and invalidates their ZmodArtifact object cache.
+    private static int[] PartitionStable(List<string> keys, List<string> stableNames, int units) {
+        int nf = keys.Count;
+        int[] owner = new int[nf];
+        Dictionary<string, int> groupCount = new Dictionary<string, int>();
+        for (int i = 0; i < nf; i = i + 1) {
+            int cnt = 0;
+            groupCount.TryGetValue(keys[i], out cnt);
+            groupCount[keys[i]] = cnt + 1;
         }
+        ulong uMod = (ulong)units;
+        for (int i = 0; i < nf; i = i + 1) {
+            int cnt = 0;
+            groupCount.TryGetValue(keys[i], out cnt);
+            string hk = cnt > LargeGroupSplitThreshold ? stableNames[i] : keys[i];
+            owner[i] = (int)(ModuleSharder.HashKey64(hk) % uMod);
+        }
+        return owner;
     }
 
     private static bool IsLocalLinkage(int linkage) {

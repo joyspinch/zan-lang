@@ -253,7 +253,7 @@ def build(compiler: str, srcs, runtime_obj: str, out: str):
     with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(out))) as work:
         fresh = os.path.join(work, os.path.basename(out))
         cmd = [compiler, *srcs, "--auto-stdlib", "--stdlib-path", str(ROOT / "stdlib"),
-               "--no-packages", "--no-build-cache", "--runtime-obj", runtime_obj, "-O2", "-o", fresh]
+               "--no-packages", "--no-build-cache", "--runtime-obj", runtime_obj, "-O2", "--codegen-units=0", "-o", fresh]
         if os.name == "nt":
             cmd.extend(["--icon", str(ROOT / "assets/zan.ico")])
         # Core is shared. Each compiler builds its own companion units.
