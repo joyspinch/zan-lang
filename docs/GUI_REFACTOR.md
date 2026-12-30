@@ -5,8 +5,8 @@
 以 [窗口入门](guides/QUICKSTART_GUI_5MIN.md)、[前端标准 §5](standards/FRONTEND_CONSTITUTION.md) 和 [独立包组件目录](https://github.com/joyspinch/zan-gui/blob/main/docs/COMPONENTS.md) 为准。`Window` 接收实例状态与事件，`zan-gui-gen` 从同名 HTML 和 CSS 生成节点模板。逻辑线程维护节点树，渲染线程回放帧数据。
 
 1. 先在共享层处理 `ControlMetrics`、`BoxInsets`、文本测量与命中。保留显式零值和组合控件重建时的配置。以同一组数据对照四档尺寸、四档缩放和宽窄恢复。
-2. 再用 `Themes/theme.css` 定义语义色与材料。默认目录提供六套外观，六个兼容键继续可解析。玄漆描金的内金线、金属按钮和边缘流光分别检查，静止后仍要能辨认材质。
-3. 在包根运行 `bash build.sh`。新增控件时扩充对应的几何、配置、交互与像素回归。覆盖数按实测记录，区分自动化和目标平台手工验收。
+2. 再用 `Themes/theme.css` 定义语义色与材料。默认目录提供七套外观，六个兼容键继续可解析。玄漆描金的内金线、金属按钮和边缘流光分别检查，静止后仍要能辨认材质。青瓷开片以卡片釉光和浅裂纹区别于浅色主题，复用相同控件尺寸。
+3. 在包根运行 `bash build.sh`。新增控件时扩充对应的几何、配置、交互与像素回归。逐项样本见独立包 `tests/fixtures/atlas/`。两组输入有时只改变文案或配置，仍须单独验证交互、旧版对照和目标设备的呈现。
 
 ## 旧版 App 与 Control 架构记录
 

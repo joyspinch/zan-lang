@@ -8,6 +8,7 @@
 
 | 改动 | 文件 | 观察与断言 |
 |---|---|---|
+| 阴影与容器反馈 | `ShadowTransitionTest.zan` | 固定颜色和模糊，比较纵向偏移、反向恢复、零值、脏区包络、宿主命中和仅按下时着色 |
 | 单行控件、清除和图标 | `ControlSpacingTest.zan`、`VisualRegressionMatrixTest.zan` | 同档高度、文字基线、尾部空间、禁用态、重复回放与裁切 |
 | 主题目录、局部 CSS | `CssLayoutRegressionTest.zan`、`SkinInteractionTest.zan` | 四边和零值、局部周期、目录与兼容键、抽屉末项和切换后状态 |
 | 色彩、纹理、光泽 | `PaletteTest.zan` | 文字和轨道对比度、反射方向、动态边缘与静止内容、静态模式、覆盖优先级 |
@@ -15,6 +16,12 @@
 | 反馈与浮层 | `FeedbackGeometryTest.zan`、`OverlayGeometryTest.zan` | 进度跨位、折叠、三行提示、消息堆叠、短窗正文、模态焦点与输入隔离 |
 | 菜单与表单 | `ContextMenuRoutingTest.zan`、`MenuAndFormTest.zan`、`FormExtraTest.zan` | 冒泡与拦截、面板边界、键盘、关闭和校验 |
 | 刷新与遮挡 | `InteractionPerfGateTest.zan` | 定时唤醒间隔、局部脏区、覆盖层顺序和表面刷新范围。由 `GuiHeadlessTest.zan` 调用，不能证明硬件帧率 |
+
+### 逐组件对照
+
+`tests/fixtures/atlas/ComponentAtlasTest.zan` 在 macOS 上使用平台字体。每种节点准备两组输入，所有可选皮肤在四档缩放下对比外框与命中范围，100% 下用 CPU 回放。新增节点时同步更新枚举上限、`tests/fixtures/atlas/AtlasSamples.zan` 和样本断言。静态组合走生成器，检查 `pad`、`gap` 保留显式零值。
+
+构建后从包根执行 `mkdir -p build/atlas` 和 `ZAN_GUI_ATLAS=1 build/gui_headless_test > build/atlas.tsv`。每条 ATLAS 行记录样本名、宽、高、绘制命令数、命中数和背景色。RGB8 原图在 `build/atlas`，每边另含 16 像素。逐项记录两组输入实际修改的属性。文案差异不能替代交互状态，原生嵌入占位不能替代真窗口。对照旧版须固定提交、输入、平台字体和采样时刻。
 
 ### 重现短窗换肤
 

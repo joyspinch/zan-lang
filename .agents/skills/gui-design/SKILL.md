@@ -25,7 +25,7 @@ description: 用 Zan.Gui 标准控件设计、实现和评审桌面窗口、表�
 | 现代交互体验（任务流/Undo/键盘/微文案/Critique） | `references/interaction-ux.md` |
 | 光学几何 / 排版降噪 / 弹簧微交互 / 空状态 | `references/aesthetic-craft.md` |
 | 选风格方向 / 现代工作台与东方美学 / 场景节奏 | `references/style-directions.md` |
-| 六套可选皮肤、兼容键、材质与静态模式 | `references/skin-materials.md` |
+| 七套可选皮肤、兼容键、材质与静态模式 | `references/skin-materials.md` |
 | 页面搭配模式与审美反模式 | `references/composition.md` |
 | 按截图严格还原界面 / 交互闭环基线 | `references/screenshot-restore.md` |
 | CSS 方言支持矩阵与解析坑 | `references/css-dialect.md` |
