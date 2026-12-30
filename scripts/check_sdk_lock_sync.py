@@ -46,9 +46,14 @@ def main() -> int:
 
     unpushed_lock: list[tuple[str, str]] = []
     head_drift: list[tuple[str, str, str]] = []
+    missing_repos: list[str] = []
     dirty_repos: list[str] = []
     ahead_counts: dict[str, int] = {}
     deps_map: dict[str, list[str]] = {}
+
+    if not split_dir.is_dir():
+        print(f"ERROR: split package directory does not exist: {split_dir}", file=sys.stderr)
+        return 2
 
     for pkg_name, meta in sorted(pkgs.items()):
         dname = pkg_to_dir(pkg_name)
@@ -57,6 +62,7 @@ def main() -> int:
         dep_names = list(raw_deps.keys()) if isinstance(raw_deps, dict) else list(raw_deps)
         deps_map[dname] = [pkg_to_dir(d) for d in dep_names]
         if not (repo / ".git").exists():
+            missing_repos.append(pkg_name)
             continue
         locked = meta.get("gitCommit", "")
         rc_head, head = git_out(repo, "rev-parse", "HEAD")
@@ -114,17 +120,27 @@ def main() -> int:
         order.append(rem)
 
     print(f"Locked packages: {len(pkgs)}")
+    print(f"Missing split repos: {len(missing_repos)}")
     print(f"Repos ahead of origin/main: {len(order)}")
     print(f"Locked commits NOT reachable from origin/main: {len(unpushed_lock)}")
     print(f"Locked commits differing from local HEAD: {len(head_drift)}")
     print(f"Dirty split repos: {len(dirty_repos)}")
+
+    if missing_repos:
+        sample = ", ".join(missing_repos[:10])
+        suffix = f" ... (+{len(missing_repos) - 10} more)" if len(missing_repos) > 10 else ""
+        print(f"ERROR: {len(missing_repos)} locked package repo(s) missing under {split_dir}: {sample}{suffix}", file=sys.stderr)
+
+    if len(pkgs) == 0:
+        print(f"ERROR: lockfile contains 0 packages: {lock_path}", file=sys.stderr)
+        return 2
 
     if args.print_push_script and order:
         print("\n# Dependency-ordered push commands:")
         for idx, dname in enumerate(order, 1):
             print(f"git -C {split_dir / dname} push origin main  # {idx}. +{ahead_counts[dname]}")
 
-    return 1 if unpushed_lock else 0
+    return 1 if (unpushed_lock or missing_repos) else 0
 
 
 if __name__ == "__main__":

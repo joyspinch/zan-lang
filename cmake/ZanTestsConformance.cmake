@@ -1242,7 +1242,7 @@ foreach(_src ${_conf_srcs})
     file(GLOB_RECURSE _common_json_files "${CMAKE_SOURCE_DIR}/src/common/*.zan")
     set(_extra_args "${_common_json_files};--auto-stdlib;--no-packages;--check-leaks")
   elseif(_name STREQUAL "dap_mi_values")
-    set(_mi_dir "${CMAKE_SOURCE_DIR}/src/dap")
+    set(_mi_dir "${CMAKE_SOURCE_DIR}/src/dap/Backends")
     set(_extra_args "--auto-stdlib;--no-packages;--check-leaks")
     foreach(_mi_file MiParser MiRecord MiRecordKind MiValue MiField MiValueKind)
       list(APPEND _extra_args "${_mi_dir}/${_mi_file}.zan")
@@ -1275,8 +1275,8 @@ foreach(_src ${_conf_srcs})
     # module). Plain conformance runs at -O0 and never reaches that code, so
     # the folded-branch + string-length-probe shape must be pinned at -O1.
     set(_extra_args "-O1")
-  elseif(_name STREQUAL "div_overflow_min1")
-    # Explicitly exercises the soft-fail continuation path (x/0 -> 0).
+  elseif(_name MATCHES "^(div_overflow_min1|arr_index_guard|array_oob_read_safe|array_oob_store_safe|chost_narrowing_qdot_span_oob|cs_b14_checked|cs_b15_checked_unsigned|div_zero_catch|guard_version_loops|local_guard_reuse_contract|loop_unswitch_null_recv|mdarray_swap_span_window_split|null_receiver_store_soft|null_string_index|selfhost_wave12_iface_null_checked_neg|selfhost_wave14_null_method_group_vcall_refl|selfhost_wave15_lambda_overload_struct_place_coll_null|soft_scratch_isolation|str_index_guard|syntax_compute_switch_span_fmt|this_nonnull_and_op_call_null)$")
+    # Explicitly exercises the legacy/Learn soft-fail continuation path outside try.
     set(_extra_args "--no-strict-runtime")
   else()
     set(_extra_args "")
