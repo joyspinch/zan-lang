@@ -10,7 +10,7 @@ using Zan.Gui.Charts.Render;
 // 驱动实时模拟行情跳动的 ChartWidget 子类（利用 CustomWidget.WantsTick ~60Hz 调度）
 internal class LiveTickerChartWidget : ChartWidget {
     public bool Paused = false;
-    public int IntervalMs = 360;
+    public int IntervalMs = 1000;
     public Action? OnMarketTick = null;
     private int accumMs = 0;
 
@@ -20,12 +20,15 @@ internal class LiveTickerChartWidget : ChartWidget {
 
     public override bool OnTick(long nowMs, int deltaMs) {
         bool animDirty = base.OnTick(nowMs, deltaMs);
+        if (this.Paused) {
+            this.WantsTick = animDirty;
+            return animDirty;
+        }
         this.WantsTick = true;
-        if (this.Paused) { return animDirty; }
         int dt = deltaMs > 0 ? deltaMs : 16;
         this.accumMs = this.accumMs + dt;
         if (this.accumMs >= this.IntervalMs) {
-            this.accumMs = this.accumMs - this.IntervalMs;
+            this.accumMs = this.accumMs % this.IntervalMs;
             Action? cb = this.OnMarketTick;
             if (cb != null) { cb(); }
             return true;
@@ -85,7 +88,7 @@ public class StockBoard : Window {
     int activeIdx = 0;
     int overlayMode = 0; // 0=MA5/20, 1=BOLL, 2=VWAP, 3=HeikinAshi
     int subMode = 0;     // 0=MACD, 1=RSI, 2=KDJ
-    int speedIdx = 0;    // 0=1x(360ms), 1=2x(180ms), 2=4x(90ms)
+    int speedIdx = 0;    // 0=1x(1000ms), 1=2x(500ms), 2=4x(250ms)
     bool useOhlcBar = false;
     bool bullUpRed = true;
     bool hollowBull = false;
@@ -111,6 +114,7 @@ public class StockBoard : Window {
         this.MinHeight = 620;
         this.Width = 1360;
         this.Height = 820;
+        this.AnimatedBackdrop = false;
     }
 
     double NextRandSigned() {
@@ -192,7 +196,7 @@ public class StockBoard : Window {
                 }
             }
         }
-        this.RebuildActiveCharts();
+        this.RebuildActiveCharts(false);
     }
 
     string FormatWatchItem(StockSymbolState st) {
@@ -201,7 +205,7 @@ public class StockBoard : Window {
         return st.Code + " " + st.Name + "  " + ChartScale.FormatValue(st.LastPrice()) + " (" + sign + ChartScale.FormatValue(pct) + "%)";
     }
 
-    void RebuildActiveCharts() {
+    void RebuildActiveCharts(bool forceAll = true) {
         if (this.activeIdx < 0 || this.activeIdx >= this.stocks.Count) { return; }
         StockSymbolState st = this.stocks[this.activeIdx];
         ChartKind barKind = this.useOhlcBar ? ChartKind.OhlcBar : ChartKind.Candlestick;
@@ -239,93 +243,99 @@ public class StockBoard : Window {
         }
         this.mainModel.BumpDataVersion();
 
-        // 2. 下方技术指标联动副图（MACD / RSI / KDJ）
-        this.indModel.Categories.Clear();
-        this.indModel.Series.Clear();
-        this.indModel.MarkLines.Clear();
-        this.indModel.BullUpRed = this.bullUpRed;
-        for (int i = 0; i < st.RawBars.Points.Count; i = i + 1) {
-            this.indModel.Categories.Add(st.RawBars.Points[i].Label);
+        // 2. 下方技术指标联动副图（MACD / RSI / KDJ，分频刷新以保留底图缓存命中）
+        if (forceAll || (this.totalTicks % 2 == 0)) {
+            this.indModel.Categories.Clear();
+            this.indModel.Series.Clear();
+            this.indModel.MarkLines.Clear();
+            this.indModel.BullUpRed = this.bullUpRed;
+            for (int i = 0; i < st.RawBars.Points.Count; i = i + 1) {
+                this.indModel.Categories.Add(st.RawBars.Points[i].Label);
+            }
+            if (this.subMode == 0) {
+                this.indModel.Title = "技术副图 · MACD (12, 26, 9)";
+                this.indModel.Kind = ChartKind.Line;
+                List<ChartSeries> macd = ChartIndicators.MACD(st.RawBars, 12, 26, 9);
+                this.indModel.Series.Add(macd[2]); // HIST 柱
+                this.indModel.Series.Add(macd[0]); // DIF
+                this.indModel.Series.Add(macd[1]); // DEA
+                this.indModel.AddMarkLine(ChartMarkLine.Horizontal("零轴", 0.0, unchecked((int)0xFF64748BU)));
+            } else if (this.subMode == 1) {
+                this.indModel.Title = "技术副图 · RSI (14)";
+                this.indModel.Kind = ChartKind.Line;
+                this.indModel.Series.Add(ChartIndicators.RSI(st.RawBars, 14, "RSI14", unchecked((int)0xFF8B5CF6U)));
+                this.indModel.AddMarkLine(ChartMarkLine.Horizontal("超买", 70.0, unchecked((int)0xFFEF4444U)));
+                this.indModel.AddMarkLine(ChartMarkLine.Horizontal("超卖", 30.0, unchecked((int)0xFF10B981U)));
+            } else {
+                this.indModel.Title = "技术副图 · KDJ (9, 3, 3)";
+                this.indModel.Kind = ChartKind.Line;
+                List<ChartSeries> kdj = ChartIndicators.KDJ(st.RawBars, 9, 3, 3);
+                this.indModel.Series.Add(kdj[0]);
+                this.indModel.Series.Add(kdj[1]);
+                this.indModel.Series.Add(kdj[2]);
+            }
+            this.indModel.BumpDataVersion();
         }
-        if (this.subMode == 0) {
-            this.indModel.Title = "技术副图 · MACD (12, 26, 9)";
-            this.indModel.Kind = ChartKind.Line;
-            List<ChartSeries> macd = ChartIndicators.MACD(st.RawBars, 12, 26, 9);
-            this.indModel.Series.Add(macd[2]); // HIST 柱
-            this.indModel.Series.Add(macd[0]); // DIF
-            this.indModel.Series.Add(macd[1]); // DEA
-            this.indModel.AddMarkLine(ChartMarkLine.Horizontal("零轴", 0.0, unchecked((int)0xFF64748BU)));
-        } else if (this.subMode == 1) {
-            this.indModel.Title = "技术副图 · RSI (14)";
-            this.indModel.Kind = ChartKind.Line;
-            this.indModel.Series.Add(ChartIndicators.RSI(st.RawBars, 14, "RSI14", unchecked((int)0xFF8B5CF6U)));
-            this.indModel.AddMarkLine(ChartMarkLine.Horizontal("超买", 70.0, unchecked((int)0xFFEF4444U)));
-            this.indModel.AddMarkLine(ChartMarkLine.Horizontal("超卖", 30.0, unchecked((int)0xFF10B981U)));
-        } else {
-            this.indModel.Title = "技术副图 · KDJ (9, 3, 3)";
-            this.indModel.Kind = ChartKind.Line;
-            List<ChartSeries> kdj = ChartIndicators.KDJ(st.RawBars, 9, 3, 3);
-            this.indModel.Series.Add(kdj[0]);
-            this.indModel.Series.Add(kdj[1]);
-            this.indModel.Series.Add(kdj[2]);
-        }
-        this.indModel.BumpDataVersion();
 
         // 3. 右上：买卖十档盘口深度图 (Depth)
         double mid = st.LastPrice();
-        double stepPx = mid * 0.0012;
-        if (stepPx < 0.01) { stepPx = 0.01; }
-        this.depthModel.Title = "实时盘口深度 (Bid / Ask)";
-        this.depthModel.Kind = ChartKind.Depth;
-        this.depthModel.BullUpRed = this.bullUpRed;
-        this.depthModel.ShowLegend = true;
-        this.depthModel.Series.Clear();
-        ChartSeries bids = this.depthModel.AddSeries("买盘深度", ChartKind.Depth);
-        ChartSeries asks = this.depthModel.AddSeries("卖盘深度", ChartKind.Depth);
-        double cumBid = 0.0;
-        double cumAsk = 0.0;
-        for (int lv = 1; lv <= 10; lv = lv + 1) {
-            double bVol = st.BaseVolume * (0.25 + (double)lv * 0.14 + Math.Abs(Math.Sin((double)(this.totalTicks + lv))) * 0.2);
-            double aVol = st.BaseVolume * (0.25 + (double)lv * 0.13 + Math.Abs(Math.Cos((double)(this.totalTicks + lv))) * 0.2);
-            cumBid = cumBid + bVol;
-            cumAsk = cumAsk + aVol;
-            bids.AddXY(mid - (double)lv * stepPx, cumBid);
-            asks.AddXY(mid + (double)lv * stepPx, cumAsk);
+        if (forceAll || (this.totalTicks % 2 == 0)) {
+            double stepPx = mid * 0.0012;
+            if (stepPx < 0.01) { stepPx = 0.01; }
+            this.depthModel.Title = "实时盘口深度 (Bid / Ask)";
+            this.depthModel.Kind = ChartKind.Depth;
+            this.depthModel.BullUpRed = this.bullUpRed;
+            this.depthModel.ShowLegend = true;
+            this.depthModel.Series.Clear();
+            ChartSeries bids = this.depthModel.AddSeries("买盘深度", ChartKind.Depth);
+            ChartSeries asks = this.depthModel.AddSeries("卖盘深度", ChartKind.Depth);
+            double cumBid = 0.0;
+            double cumAsk = 0.0;
+            for (int lv = 1; lv <= 10; lv = lv + 1) {
+                double bVol = st.BaseVolume * (0.25 + (double)lv * 0.14 + Math.Abs(Math.Sin((double)(this.totalTicks + lv))) * 0.2);
+                double aVol = st.BaseVolume * (0.25 + (double)lv * 0.13 + Math.Abs(Math.Cos((double)(this.totalTicks + lv))) * 0.2);
+                cumBid = cumBid + bVol;
+                cumAsk = cumAsk + aVol;
+                bids.AddXY(mid - (double)lv * stepPx, cumBid);
+                asks.AddXY(mid + (double)lv * stepPx, cumAsk);
+            }
+            // 买盘按价格升序排列以便阶梯面积图从左至右递减到现价
+            for (int i = 0; i < bids.Points.Count / 2; i = i + 1) {
+                int j = bids.Points.Count - 1 - i;
+                ChartPoint tmp = bids.Points[i];
+                bids.Points[i] = bids.Points[j];
+                bids.Points[j] = tmp;
+            }
+            this.depthModel.BumpDataVersion();
         }
-        // 买盘按价格升序排列以便阶梯面积图从左至右递减到现价
-        for (int i = 0; i < bids.Points.Count / 2; i = i + 1) {
-            int j = bids.Points.Count - 1 - i;
-            ChartPoint tmp = bids.Points[i];
-            bids.Points[i] = bids.Points[j];
-            bids.Points[j] = tmp;
-        }
-        this.depthModel.BumpDataVersion();
 
-        // 4. 右下：主力资金净流入瀑布图 (Waterfall)
+        // 4. 右下：主力资金净流入瀑布图 (Waterfall，每 3 个 Tick 刷新一次)
         double pct = st.ChangePct();
-        double bias = pct >= 0.0 ? 1.0 : -1.0;
-        double superIn = st.BaseVolume * 0.32 * bias + Math.Sin((double)this.totalTicks * 0.3) * st.BaseVolume * 0.12;
-        double bigIn = st.BaseVolume * 0.22 * bias + Math.Cos((double)this.totalTicks * 0.2) * st.BaseVolume * 0.1;
-        double midIn = -st.BaseVolume * 0.11 * bias;
-        double smallIn = -st.BaseVolume * 0.16 * bias;
-        this.flowModel.Title = "资金净流向瀑布 (万)";
-        this.flowModel.Kind = ChartKind.Waterfall;
-        this.flowModel.BullUpRed = this.bullUpRed;
-        this.flowModel.ShowLegend = false;
-        this.flowModel.Categories.Clear();
-        this.flowModel.Categories.Add("超大单");
-        this.flowModel.Categories.Add("大单");
-        this.flowModel.Categories.Add("中单");
-        this.flowModel.Categories.Add("散户");
-        this.flowModel.Categories.Add("净流入");
-        this.flowModel.Series.Clear();
-        this.flowModel.AddSeries("资金流", ChartKind.Waterfall)
-            .AddWaterfall(superIn, "超大单")
-            .AddWaterfall(bigIn, "大单")
-            .AddWaterfall(midIn, "中单")
-            .AddWaterfall(smallIn, "散户")
-            .AddWaterfall(0.0, "净流入", true);
-        this.flowModel.BumpDataVersion();
+        if (forceAll || (this.totalTicks % 3 == 0)) {
+            double bias = pct >= 0.0 ? 1.0 : -1.0;
+            double superIn = st.BaseVolume * 0.32 * bias + Math.Sin((double)this.totalTicks * 0.3) * st.BaseVolume * 0.12;
+            double bigIn = st.BaseVolume * 0.22 * bias + Math.Cos((double)this.totalTicks * 0.2) * st.BaseVolume * 0.1;
+            double midIn = -st.BaseVolume * 0.11 * bias;
+            double smallIn = -st.BaseVolume * 0.16 * bias;
+            this.flowModel.Title = "资金净流向瀑布 (万)";
+            this.flowModel.Kind = ChartKind.Waterfall;
+            this.flowModel.BullUpRed = this.bullUpRed;
+            this.flowModel.ShowLegend = false;
+            this.flowModel.Categories.Clear();
+            this.flowModel.Categories.Add("超大单");
+            this.flowModel.Categories.Add("大单");
+            this.flowModel.Categories.Add("中单");
+            this.flowModel.Categories.Add("散户");
+            this.flowModel.Categories.Add("净流入");
+            this.flowModel.Series.Clear();
+            this.flowModel.AddSeries("资金流", ChartKind.Waterfall)
+                .AddWaterfall(superIn, "超大单")
+                .AddWaterfall(bigIn, "大单")
+                .AddWaterfall(midIn, "中单")
+                .AddWaterfall(smallIn, "散户")
+                .AddWaterfall(0.0, "净流入", true);
+            this.flowModel.BumpDataVersion();
+        }
 
         // 5. 刷新顶部报价条与左侧自选列表
         Node? qTitle = this.quoteTitleNode;
@@ -489,8 +499,9 @@ public class StockBoard : Window {
             LiveTickerChartWidget? mw = this.mainWidget;
             if (mw != null) {
                 mw.Paused = !mw.Paused;
+                mw.WantsTick = !mw.Paused;
                 playBtn.Text = mw.Paused ? "恢复行情" : "暂停行情";
-                this.SetStatus(mw.Paused ? "已暂停实时模拟行情推送" : "已恢复实时模拟行情推送");
+                this.SetStatus(mw.Paused ? "已暂停行情推送（进入事件驱动休眠）" : "已恢复实时模拟行情推送");
             }
         };
         toolbar.Add(playBtn);
@@ -499,12 +510,12 @@ public class StockBoard : Window {
         spdBtn.Text = "速度: 1x";
         spdBtn.OnClick = () => {
             this.speedIdx = (this.speedIdx + 1) % 3;
-            int iv = this.speedIdx == 0 ? 360 : (this.speedIdx == 1 ? 180 : 90);
+            int iv = this.speedIdx == 0 ? 1000 : (this.speedIdx == 1 ? 500 : 250);
             string tag = this.speedIdx == 0 ? "1x" : (this.speedIdx == 1 ? "2x" : "4x");
             LiveTickerChartWidget? mw = this.mainWidget;
             if (mw != null) { mw.IntervalMs = iv; }
             spdBtn.Text = "速度: " + tag;
-            this.SetStatus("已切换模拟行情推送速度：" + tag);
+            this.SetStatus("已切换模拟行情推送速度：" + tag + " (" + iv.ToString() + "ms)");
         };
         toolbar.Add(spdBtn);
 
