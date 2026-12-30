@@ -40,7 +40,7 @@ def validate(text):
             if "Get-Command $tool -ErrorAction Stop" not in body or "-Artifact @($sdkInputs.artifacts)" not in body:
                 raise ValueError(name + ": named tools/artifacts missing")
             before_capture = body[:capture.start()]
-            if ("Join-Path (Split-Path -Parent $llvmTool) 'LLVM-C.dll'" not in before_capture or
+            if ("Join-Path (Split-Path -Parent $llvmArTool) 'LLVM-C.dll'" not in before_capture or
                     "$releaseNative += $llvmBackend" not in before_capture):
                 raise ValueError(name + ": configured LLVM-C backend must be observed before build")
             preparation = ("package_windows_sdk.ps1 -Action Prepare", "package_windows_sdk.ps1 -Action Plan",

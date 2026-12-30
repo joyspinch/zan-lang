@@ -310,6 +310,71 @@ def inspect_pe_file(path: pathlib.Path) -> dict:
     }
 
 
+def verify_windows_icon(exe: pathlib.Path, icon: pathlib.Path) -> None:
+    """Compare every ICO image (or the source PNG) with the linked RT_ICON resources."""
+    data = exe.read_bytes()
+    raw = icon.read_bytes()
+    try:
+        if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            images = [raw]
+        else:
+            reserved, kind, count = struct.unpack_from("<HHH", raw)
+            if reserved or kind != 1 or not count:
+                raise ReleaseIntegrityError(f"Invalid ICO: {icon}")
+            images = []
+            for i in range(count):
+                size, offset = struct.unpack_from("<II", raw, 14 + 16 * i)
+                if not size or offset + size > len(raw):
+                    raise ReleaseIntegrityError(f"Truncated ICO: {icon}")
+                images.append(raw[offset:offset + size])
+
+        coff = struct.unpack_from("<I", data, 60)[0] + 4
+        sections = struct.unpack_from("<H", data, coff + 2)[0]
+        optional = coff + 20
+        table = optional + struct.unpack_from("<H", data, coff + 16)[0]
+        directories = optional + (112 if struct.unpack_from("<H", data, optional)[0] == 0x20B else 96)
+
+        def position(rva: int, size: int) -> int:
+            for i in range(sections):
+                start, length, file_offset = struct.unpack_from("<III", data, table + 40 * i + 12)
+                if start <= rva and rva + size <= start + length:
+                    addr = file_offset + rva - start
+                    if addr + size <= len(data):
+                        return addr
+            raise ReleaseIntegrityError(f"Invalid icon resource in {exe.name}")
+
+        rva, span = struct.unpack_from("<II", data, directories + 16)
+        base = position(rva, span)
+        directory = memoryview(data)[base:base + span]
+
+        def entries(offset: int):
+            count = sum(struct.unpack_from("<HH", directory, offset + 12))
+            for j in range(count):
+                yield struct.unpack_from("<II", directory, offset + 16 + 8 * j)
+
+        resources = {3: {}, 14: {}}
+        for resource_type, names in entries(0):
+            if resource_type not in resources or not names >> 31:
+                continue
+            for ident, languages in entries(names & 0x7fffffff):
+                if not languages >> 31:
+                    continue
+                for _, ptr in entries(languages & 0x7fffffff):
+                    addr, size = struct.unpack_from("<II", directory, ptr)
+                    start = position(addr, size)
+                    resources[resource_type][ident] = data[start:start + size]
+        for group in resources[14].values():
+            reserved, kind, count = struct.unpack_from("<HHH", group)
+            if reserved or kind != 1 or count != len(images):
+                continue
+            linked = [resources[3].get(struct.unpack_from("<H", group, 18 + 14 * i)[0]) for i in range(count)]
+            if linked == images:
+                return
+    except struct.error as exc:
+        raise ReleaseIntegrityError(f"Malformed icon or PE resource: {exe.name}") from exc
+    raise ReleaseIntegrityError(f"{exe.name} does not contain the expected product icon {icon.name}")
+
+
 def verify_pe_bundle_integrity(
     target_path: pathlib.Path,
     expected_arch: str = "win-x64",
@@ -1194,6 +1259,24 @@ def _default_host_target() -> str:
     return "linux-x64"
 
 
+def windows_release_flags(spec: AppReleaseSpec, ico: Optional[pathlib.Path], png: Optional[pathlib.Path],
+                          *, runtime_sources: bool = False) -> List[str]:
+    """A configured product icon takes precedence over project conventions."""
+    assets = spec.app_repo / "assets"
+    icon = ico or png
+    if icon is None:
+        icon = next((candidate for ext in ("ico", "png") for name in (spec.default_exec, "icon")
+                     if (candidate := assets / f"{name}.{ext}").is_file()), None)
+    if not icon or not icon.is_file():
+        raise ReleaseIntegrityError(f"Missing Windows product icon for {spec.default_exec}: {icon or assets}")
+    flags = ["--publish", "-Oz", "--strip", "--codegen-units", "1", "--subsystem", "windows", "--icon", str(icon)]
+    if not spec.companion_win_dlls:
+        flags.extend(["--link-mode", "static"])
+        if runtime_sources:
+            flags.append("--runtime-from-source")
+    return flags
+
+
 def run_profile_release_cli(spec: AppReleaseSpec, argv: Optional[Sequence[str]] = None) -> int:
     app_repo = spec.app_repo.resolve()
     profiles_dir = app_repo / "release" / "profiles"
@@ -1218,7 +1301,7 @@ def run_profile_release_cli(spec: AppReleaseSpec, argv: Optional[Sequence[str]] 
     parser.add_argument("--win-cert-thumbprint", default="", help="Windows 证书存储 SHA1 指纹")
     parser.add_argument("--pack-update", action="store_true", help="同时生成 Zan.AppUpdate 自动更新包 (release.zip + manifest.json)")
     parser.add_argument("--update-signing-key", help="签名 manifest.json 的 RSA 私钥 PEM 路径")
-    parser.add_argument("--publish", action="store_true", help="显式启用 --publish (--strict-null) 严格发布门禁")
+    parser.add_argument("--publish", action="store_true", help="启用严格发布检查，Windows 发布已默认启用")
     parser.add_argument("--dry-run", action="store_true", help="仅预演配置解析、源文件收集与防损门禁参数，不执行编译")
     args = parser.parse_args(argv)
 
@@ -1293,14 +1376,20 @@ def run_profile_release_cli(spec: AppReleaseSpec, argv: Optional[Sequence[str]] 
     }
 
     tc = discover_zan_toolchain(app_repo.parent)
-    roots = ["--no-packages", "--search-root", str(tc["stdlibDir"])]
-    for src_dir in sorted(tc["packagesDir"].glob("*/src")):
-        if src_dir.parent.name == "zan-mvc":
-            continue
-        roots.extend(["--search-root", str(src_dir)])
-    if tc["privatePackagesDir"]:
-        for src_dir in sorted(tc["privatePackagesDir"].glob("*/src")):
+    if args.target.startswith("win-"):
+        # Package manifests control dependency loading, generators and embedded resources.
+        roots = ["--auto-stdlib", "--stdlib-path", str(tc["stdlibDir"]), "--pkg-dir", str(tc["packagesDir"])]
+        if tc["privatePackagesDir"]:
+            roots.extend(["--pkg-dir", str(tc["privatePackagesDir"])])
+    else:
+        roots = ["--no-packages", "--search-root", str(tc["stdlibDir"])]
+        for src_dir in sorted(tc["packagesDir"].glob("*/src")):
+            if src_dir.parent.name == "zan-mvc":
+                continue
             roots.extend(["--search-root", str(src_dir)])
+        if tc["privatePackagesDir"]:
+            for src_dir in sorted(tc["privatePackagesDir"].glob("*/src")):
+                roots.extend(["--search-root", str(src_dir)])
     for pattern in spec.extra_search_globs:
         for pkg_src in sorted(app_repo.glob(pattern)):
             if pkg_src.is_dir():
@@ -1320,6 +1409,15 @@ def run_profile_release_cli(spec: AppReleaseSpec, argv: Optional[Sequence[str]] 
 
     is_win = args.target.startswith("win-")
     is_mac = args.target.startswith("macos-")
+    # A brand override in either format wins over the application's default ICO.
+    if app_cfg.get("iconPng") and not app_cfg.get("iconIco"):
+        icon_ico = None
+    # Full source SDKs can remove unused runtime code in the single -Oz unit.
+    # Keep the compiler default for binary SDKs and other architectures.
+    win_flags = windows_release_flags(
+        spec, icon_ico, icon_png,
+        runtime_sources=args.target == "win-x64" and (tc["sdkDir"] / "src/runtime/Core/CoreAbi.zan").is_file(),
+    ) if is_win else []
     default_out = app_repo / "build" / "release" / (
         profile_name if args.target == _default_host_target() else f"{profile_name}-{args.target}"
     )
@@ -1347,30 +1445,56 @@ def run_profile_release_cli(spec: AppReleaseSpec, argv: Optional[Sequence[str]] 
     if app_bundle is not None and app_bundle.exists():
         shutil.rmtree(app_bundle)
     out_bin.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", suffix=f"_{spec.app_key}_release.json", delete=False, encoding="utf-8") as tf:
+    with tempfile.NamedTemporaryFile("w", dir=out_dir.parent, suffix=f"_{spec.app_key}_release.json", delete=False, encoding="utf-8") as tf:
         json.dump(rel_json, tf, ensure_ascii=False, indent=2)
         tf.write("\n")
         tmp_json = pathlib.Path(tf.name)
 
     try:
-        cmd = [str(tc["zanc"]), "--target", args.target] + (["--publish"] if (spec.publish_flag or args.publish) else []) + roots
+        cmd = [str(tc["zanc"]), "--target", args.target] + roots
+        if not is_win and (spec.publish_flag or args.publish):
+            cmd.append("--publish")
         if spec.entry_file:
             cmd.extend(["--entry", str(app_repo / spec.entry_file)])
         if is_win:
-            cmd.extend(["--subsystem", "windows"])
-            if icon_ico and icon_ico.is_file():
-                cmd.extend(["--icon", str(icon_ico)])
+            cmd.extend(win_flags)
             shim_obj = ensure_win_x64_crt_shim(app_repo / "build" / ".crt_shim", tc["env"]) if args.target == "win-x64" else None
             if shim_obj:
                 cmd.extend(["--link-obj", str(shim_obj)])
         for emb in spec.embeds:
             cmd.extend(["--embed", emb])
-        cmd.extend(["--embed", f"{tmp_json}=zan_release.json", "-o", str(out_bin)])
-        cmd.extend(sources)
-
-        if out_bin.exists():
-            out_bin.unlink()
-        subprocess.run(cmd, cwd=str(app_repo), env=tc["env"], check=True)
+        cmd.extend(["--embed", f"{tmp_json}=zan_release.json"])
+        if is_win and not spec.companion_win_dlls:
+            for existing in out_dir.rglob("*"):
+                if existing != out_bin and existing.is_file() and existing.suffix.lower() in (".dll", ".exe"):
+                    raise ReleaseIntegrityError(f"Single-file release requires a clean binary directory: {existing}")
+            # Only promote a verified executable. Never remove files in an existing distribution.
+            with tempfile.TemporaryDirectory(dir=out_dir.parent, prefix="win-stage-") as stage:
+                candidate = pathlib.Path(stage) / out_bin.name
+                subprocess.run(cmd + ["-o", str(candidate)] + sources, cwd=str(app_repo), env=tc["env"], check=True)
+                verify_windows_icon(candidate, pathlib.Path(win_flags[win_flags.index("--icon") + 1]))
+                # Only a duplicate of an explicitly embedded loader may remain in staging.
+                for extra in candidate.parent.iterdir():
+                    if extra == candidate:
+                        continue
+                    if extra.name.lower() != "webview2loader.dll" or not any(
+                        (app_repo / src).is_file() and (app_repo / src).read_bytes() == extra.read_bytes()
+                        and key and key.encode() in candidate.read_bytes()
+                        for src, _, key in (item.partition("=") for item in spec.embeds)
+                    ):
+                        raise ReleaseIntegrityError(f"Unexpected Windows build output: {extra.name}")
+                # Validate the executable alone, without its build-time dependencies.
+                isolated = candidate.parent / "single"
+                isolated.mkdir()
+                candidate = candidate.replace(isolated / candidate.name)
+                verify_pe_bundle_integrity(isolated, args.target, [candidate.name])
+                candidate.replace(out_bin)
+        else:
+            if out_bin.exists():
+                out_bin.unlink()
+            subprocess.run(cmd + ["-o", str(out_bin)] + sources, cwd=str(app_repo), env=tc["env"], check=True)
+            if is_win:
+                verify_windows_icon(out_bin, pathlib.Path(win_flags[win_flags.index("--icon") + 1]))
 
         # Stage declared companion Windows DLLs (e.g., WebView2Loader.dll / libsqlite3-0.dll) if needed
         if is_win:
@@ -1425,7 +1549,10 @@ def run_profile_release_cli(spec: AppReleaseSpec, argv: Optional[Sequence[str]] 
             copy_legal_docs(app_repo, out_dir)
             if upd_pub:
                 (out_dir / "update_pubkey.pem").write_text(upd_pub, encoding="utf-8")
-            integrity_report = verify_pe_bundle_integrity(out_dir, expected_arch=args.target)
+            integrity_report = verify_pe_bundle_integrity(
+                out_dir, expected_arch=args.target,
+                allowed_binaries=None if spec.companion_win_dlls else [out_bin.name],
+            )
             if args.win_cert_pfx or args.win_cert_thumbprint or os.environ.get("ZAN_WIN_CERT_PFX") or os.environ.get("ZAN_WIN_CERT_THUMBPRINT"):
                 signing_report = sign_windows_authenticode(
                     out_dir, pfx_path=args.win_cert_pfx, thumbprint=args.win_cert_thumbprint

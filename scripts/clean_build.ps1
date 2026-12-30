@@ -1,4 +1,4 @@
-﻿# Sweep build/: the test artifacts that pile up there.
+# Sweep build/: the test artifacts that pile up there.
 #
 # Why this exists: every conformance / arc / leakcheck case compiles its own
 # executable and every ctest run leaves a LastTest.log.tmpXXXXXX behind. After
@@ -70,9 +70,9 @@ if (-not (Test-Path -LiteralPath $buildFull)) {
 # build\ 根里必须留下的东西。分类写清楚，改的人能一眼看出为什么。
 $keepExe = @(
     # 真产物（编译器 / 语言服务 / 调试适配器）
-    'zanc.exe', 'zanc2.exe', 'zanc2_stage2.exe', 'zan-mvc.exe', 'zan-gui-aot.exe', 'zan-lsp.exe', 'zan-dap.exe', 'zan-pm.exe', 'zan-check.exe',
+    'zanc.exe', 'zanc2.exe', 'zanc2_stage2.exe', 'zan-lsp.exe', 'zan-dap.exe', 'zan-pm.exe', 'zan-check.exe',
     # 工具链：stage_dev_toolchain.ps1 要随 SDK 打包
-    'ld.lld.exe', 'ld.exe', 'llvm-nm.exe', 'opt.exe', 'llc.exe', 'llvm-ar.exe',
+    'ld.lld.exe', 'llvm-ar.exe',
     # 脚本产出的工具（build_repomap / gen_knowledge / build_mge / ...）
     'repomap.exe', 'zan-lsp-client.exe', 'zan-mcp.exe', 'zandoc.exe',
     'zanfmt.exe', 'genknowledge.exe', 'mge.exe', 'tool_genindex.exe',

@@ -163,11 +163,6 @@ foreach ($t in $tpls) {
         $argv = @($inputs) + @('--auto-stdlib', '--target', 'web', '--publish', '-o', ("`"$out`""))
     }
     $compiler = $Zanc
-    if ($proj['mvcRoutes']) {
-        $compiler = Join-Path (Split-Path -Parent $Zanc) ('zan-mvc' + [IO.Path]::GetExtension($Zanc))
-        if (-not (Test-Path -LiteralPath $compiler)) { throw "MVC build tool not found: $compiler" }
-        $argv = @($Zanc, $proj['mvcRoutes']) + $argv
-    }
     $r = Invoke-Compiler -compiler $compiler -argv $argv -timeoutMs ($TimeoutSec * 1000)
 
     $bad = ($r.exit -ne 0) -or ($r.text -match '\b[1-9]\d*\s+error\(s\)') -or ($r.text -match '(?m)^\S.*?:\d+:\d+:\s*error:')

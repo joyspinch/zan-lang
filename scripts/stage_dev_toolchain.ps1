@@ -56,18 +56,15 @@ if ($seededBuild) {
     }
 }
 Add-StageInput (Join-Path $SelfhostBuild $selfhostCompiler) 'zanc.exe' -Required
-foreach ($exe in @('zan-pm.exe', 'zan-gui-aot.exe', 'zan-lsp.exe', 'zan-dap.exe', 'zanfmt.exe', 'zandoc.exe', 'zan-check.exe', 'ld.exe', 'ld.lld.exe')) {
+foreach ($exe in @('zan-pm.exe', 'zan-lsp.exe', 'zan-dap.exe', 'zanfmt.exe', 'zandoc.exe', 'zan-check.exe', 'ld.lld.exe')) {
     Add-StageInput (Join-Path $Build $exe) $exe -Required
 }
 if ($IncludeSelfhost -or $selfhostCompiler -ne 'zanc.exe') {
-    foreach ($exe in @('llvm-nm.exe', 'opt.exe', 'llc.exe')) {
-        Add-StageInput (Join-Path $Build $exe) $exe -Required
-    }
     $llvmDll = Join-Path $SelfhostBuild 'LLVM-C.dll'
     $cache = Join-Path $SelfhostBuild 'CMakeCache.txt'
     if (Test-Path -LiteralPath $cache -PathType Leaf) {
-        $llc = Select-String -LiteralPath $cache -Pattern '^ZAN_LLVM_LLC_EXECUTABLE:[^=]+=(.+)$' | Select-Object -First 1
-        if ($llc) { $llvmDll = Join-Path (Split-Path -Parent $llc.Matches[0].Groups[1].Value) 'LLVM-C.dll' }
+        $arEntry = Select-String -LiteralPath $cache -Pattern '^ZAN_LLVM_AR_EXECUTABLE:[^=]+=(.+)$' | Select-Object -First 1
+        if ($arEntry) { $llvmDll = Join-Path (Split-Path -Parent $arEntry.Matches[0].Groups[1].Value) 'LLVM-C.dll' }
     }
     Add-StageInput $llvmDll 'LLVM-C.dll' -Required
 }

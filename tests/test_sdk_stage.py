@@ -50,8 +50,7 @@ class SdkStageTests(unittest.TestCase):
     def stage_fixture(self):
         build = self.base / "build"
         names = ["zanc.exe", "zanc2.exe", "zanc2_stage2.exe", "zan-pm.exe", "zan-lsp.exe", "zan-dap.exe", "zanfmt.exe",
-                 "zandoc.exe", "zan-check.exe", "zan-gui-aot.exe", "ld.exe", "ld.lld.exe", "llvm-ar.exe", "llvm-nm.exe", "opt.exe", "llc.exe",
-                 "LLVM-C.dll"]
+                 "zandoc.exe", "zan-check.exe", "ld.lld.exe", "llvm-ar.exe", "LLVM-C.dll"]
         names += ["mingw/lib/" + n for n in ("crt2.o", "libmingw32.a", "libkernel32.a")]
         names += ["linux-musl/" + n for n in ("libc.a", "crt1.o", "crti.o", "crtn.o")]
         for name in names:
@@ -90,9 +89,7 @@ class SdkStageTests(unittest.TestCase):
         build = self.stage_fixture()
         dest = self.base / "stage"
         marker = self.write(dest / "marker", "preserve")
-        for source, reported in (("zan-lsp.exe", "zan-lsp.exe"), ("zan-gui-aot.exe", "zan-gui-aot.exe"),
-                                 ("llvm-nm.exe", "llvm-nm.exe"),
-                                 ("opt.exe", "opt.exe"), ("llc.exe", "llc.exe"), ("LLVM-C.dll", "LLVM-C.dll")):
+        for source, reported in (("zan-lsp.exe", "zan-lsp.exe"), ("LLVM-C.dll", "LLVM-C.dll")):
             with self.subTest(name=source):
                 (build / source).unlink()
                 result = self.call(POWERSHELL, "-NoProfile", "-File", ROOT / "scripts/stage_dev_toolchain.ps1",
@@ -130,8 +127,7 @@ class SdkStageTests(unittest.TestCase):
                   "-Dest", dest, "-IncludeSelfhost", "-InputList", inputs, env=env)
         self.assertEqual(old.read_bytes(), (build / "zan-lsp.exe").read_bytes())
         mappings = {row["destination"]: Path(row["source"]) for row in SDK.load(inputs)}
-        for name, source in (("zanc.exe", "zanc2_stage2.exe"), ("llvm-nm.exe", "llvm-nm.exe"),
-                             ("opt.exe", "opt.exe"), ("llc.exe", "llc.exe"), ("LLVM-C.dll", "LLVM-C.dll")):
+        for name, source in (("zanc.exe", "zanc2_stage2.exe"), ("LLVM-C.dll", "LLVM-C.dll")):
             with self.subTest(name=name):
                 self.assertEqual(mappings[name].resolve(), (build / source).resolve())
                 self.assertEqual((dest / name).read_bytes(), (build / source).read_bytes())
@@ -163,7 +159,7 @@ class SdkStageTests(unittest.TestCase):
         llvm_bin = self.base / "llvm/bin"
         (build / "LLVM-C.dll").unlink()
         dll = self.write(llvm_bin / "LLVM-C.dll", "configured backend")
-        self.write(seeded / "CMakeCache.txt", f"ZAN_LLVM_LLC_EXECUTABLE:FILEPATH={(llvm_bin / 'llc.exe').as_posix()}\n")
+        self.write(seeded / "CMakeCache.txt", f"ZAN_LLVM_AR_EXECUTABLE:FILEPATH={(llvm_bin / 'llvm-ar.exe').as_posix()}\n")
         dest, inputs = self.base / "stage", self.base / "inputs.json"
         command = (POWERSHELL, "-NoProfile", "-File", ROOT / "scripts/stage_dev_toolchain.ps1",
                    "-Build", build, "-Dest", dest, "-IncludeSelfhost", "-SelfhostBuild", seeded)
@@ -1117,8 +1113,7 @@ fi
     def test_windows_workflow_prepares_before_seal_and_packages_platform_root(self):
         text = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         windows = text[text.index("  windows:"):text.index("  release:")]
-        self.assertIn("foreach ($key in @('NM', 'OPT', 'LLC'))", windows)
-        self.assertIn("ZAN_LLVM_${key}_EXECUTABLE", windows)
+        self.assertIn("ZAN_LLVM_AR_EXECUTABLE", windows)
         capture = windows.index("-Action Capture")
         build = windows.index("cmake --build build -j")
         prepare = windows.index("package_windows_sdk.ps1 -Action Prepare")
@@ -1126,7 +1121,7 @@ fi
         self.assertIn("-Action Plan -IncludeRuntimeBundles", windows)
         self.assertLess(windows.index("--target pure_zan_runtime"), plan)
         seal = windows.index("-Action Seal")
-        self.assertLess(windows.index("$releaseNative += $llvmTool"), capture)
+        self.assertLess(windows.index("$releaseNative += $llvmBackend"), capture)
         self.assertLess(capture, build)
         self.assertLess(build, prepare)
         self.assertLess(prepare, plan)

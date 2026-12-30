@@ -35,7 +35,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-if not sys.platform.startswith("darwin"):
+if __name__ == "__main__" and not sys.platform.startswith("darwin"):
     ps1 = os.path.join(ROOT, "scripts", "gate_templates.ps1")
     if os.path.exists(ps1):
         pwsh = "powershell" if sys.platform == "win32" else "pwsh"
@@ -43,7 +43,6 @@ if not sys.platform.startswith("darwin"):
         sys.exit(res.returncode)
 
 ZANC = os.path.join(ROOT, "build", "zanc2")
-ZAN_MVC = os.path.join(ROOT, "build", "zan-mvc")
 WORK = os.path.join(ROOT, "build", "test_all_templates")
 NAME = "TplProbe"
 TEXT_EXTS = {".zan", ".proj", ".pkg", ".json", ".css", ".html", ".md", ".txt"}
@@ -57,7 +56,8 @@ def manifest_value(text, key):
 def scaffold(src_dir, out_dir, is_gui):
     if os.path.exists(out_dir):
         shutil.rmtree(out_dir)
-    for dirpath, _, files in os.walk(src_dir):
+    for dirpath, dirs, files in os.walk(src_dir):
+        dirs[:] = [d for d in dirs if d not in {".zan-cache", ".zan-packages", ".git", "build"}]
         rel_dir = os.path.relpath(dirpath, src_dir)
         for f in files:
             rel = os.path.normpath(os.path.join(rel_dir, f))
@@ -99,6 +99,12 @@ def build_command(proj_text, out_dir):
             srcs.append(z)
 
     args = ["--auto-stdlib", "--package-project", ROOT]
+    # A source checkout may have the standalone package repositories but no
+    # restored SDK. Prefer the restored SDK whenever it exists.
+    split = os.path.abspath(os.path.join(ROOT, "..", "zan-packages-split"))
+    if (not os.path.isdir(os.path.join(ROOT, "packages")) and
+            os.path.isfile(os.path.join(split, "zan-gui", "zan.pkg"))):
+        args += ["--pkg-dir", split]
     embeds = manifest_value(proj_text, "gen.embed")
     for res in filter(None, (r.strip() for r in embeds.split(","))):
         res = res.replace("{{NAME}}", NAME)
@@ -113,9 +119,6 @@ def build_command(proj_text, out_dir):
         artifact = os.path.join(out_dir, "out")
 
     compiler = [ZANC]
-    mvc = manifest_value(proj_text, "mvcRoutes")
-    if mvc:
-        compiler = [ZAN_MVC, ZANC, mvc]
     check = os.path.join(artifact, "app.wasm") if kind == "web" else artifact
     return compiler + srcs + ["-o", artifact] + args, check
 

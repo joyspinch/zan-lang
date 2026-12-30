@@ -90,6 +90,59 @@ def build_synthetic_macho(
 
 
 class ReleasePipelineTests(unittest.TestCase):
+    def test_windows_profile_defaults_to_optimized_static_gui_with_product_icon(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td)
+            spec = pipeline.AppReleaseSpec("demo", "Demo", "Demo", "org.zan.demo", repo)
+            with self.assertRaisesRegex(pipeline.ReleaseIntegrityError, "product icon"):
+                pipeline.windows_release_flags(spec, None, None)
+            icon = repo / "assets" / "Demo.png"
+            icon.parent.mkdir()
+            icon.touch()
+            flags = pipeline.windows_release_flags(spec, None, None)
+            self.assertIn("--publish", flags)
+            self.assertIn("-Oz", flags)
+            self.assertIn("--strip", flags)
+            self.assertNotIn("--runtime-from-source", flags)
+            self.assertIn("--runtime-from-source", pipeline.windows_release_flags(spec, None, None, runtime_sources=True))
+            for key, value in (("--codegen-units", "1"), ("--link-mode", "static"),
+                               ("--subsystem", "windows"), ("--icon", str(icon))):
+                self.assertEqual(flags[flags.index(key) + 1], value)
+            with self.assertRaisesRegex(pipeline.ReleaseIntegrityError, "product icon"):
+                pipeline.windows_release_flags(spec, repo / "missing.ico", None)
+            spec.companion_win_dlls = ("native.dll",)
+            flags = pipeline.windows_release_flags(spec, None, None, runtime_sources=True)
+            self.assertNotIn("--link-mode", flags)
+            self.assertNotIn("--runtime-from-source", flags)
+
+    def test_windows_product_icon_checks_group_and_payload(self):
+        with tempfile.TemporaryDirectory() as td:
+            exe = pathlib.Path(td) / "test.exe"
+            icon = exe.with_suffix(".png")
+            image = b"\x89PNG\r\n\x1a\nimage"
+            icon.write_bytes(image)
+            data = bytearray(build_synthetic_pe(imports=()))
+            data.extend(bytes(1024 - len(data)))
+            opt = 0x40 + 24
+            struct.pack_into("<II", data, opt + 112 + 16, 0x2000, 512)
+            struct.pack_into("<IIII", data, opt + 240 + 8, 512, 0x2000, 512, 512)
+            struct.pack_into("<HIIII", data, 512 + 14, 2, 3, 0x80000020, 14, 0x80000050)
+            for offset, entry in ((32, 128), (80, 144)):
+                struct.pack_into("<HII", data, 512 + offset + 14, 1, 1, 0x80000000 + offset + 24)
+                struct.pack_into("<HII", data, 512 + offset + 38, 1, 1033, entry)
+            struct.pack_into("<II", data, 512 + 128, 0x20a0, len(image))
+            struct.pack_into("<II", data, 512 + 144, 0x20c0, 20)
+            data[672:672 + len(image)] = image
+            struct.pack_into("<HHH12xH", data, 704, 0, 1, 1, 1)
+            exe.write_bytes(data)
+            pipeline.verify_windows_icon(exe, icon)
+            for index in (672, 722):  # Corrupt the image, then the group reference.
+                changed = data.copy()
+                changed[index] ^= 1
+                exe.write_bytes(changed)
+                with self.assertRaises(pipeline.ReleaseIntegrityError):
+                    pipeline.verify_windows_icon(exe, icon)
+
     def test_pe_system_and_companion_dll_verification(self):
         with tempfile.TemporaryDirectory() as td:
             d = pathlib.Path(td)

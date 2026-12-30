@@ -20,7 +20,7 @@ NAME = 'Demo'
 
 
 def scaffold(src, dst):
-    shutil.copytree(src, dst)
+    shutil.copytree(src, dst, ignore=shutil.ignore_patterns(".zan-cache", ".zan-packages", ".git", "build"))
     for root, _, files in os.walk(dst):
         for fn in files:
             p = os.path.join(root, fn)
@@ -51,6 +51,11 @@ def main():
     a = ap.parse_args()
     zanc, check, drivers = (os.path.realpath(x) for x in (a.zanc, a.check, a.drivers))
     tdir = os.path.join(os.path.realpath(a.root), 'templates', a.family)
+    package_args = []
+    split = os.path.realpath(os.path.join(a.root, "..", "zan-packages-split"))
+    if (not os.path.isdir(os.path.join(a.root, "packages")) and
+            os.path.isfile(os.path.join(split, "zan-gui", "zan.pkg"))):
+        package_args = ["--zanc-arg", "--pkg-dir", "--zanc-arg", split]
     step = 'ui' if a.family == 'gui' else 'replay'
     skip = ['--no-replay'] if step == 'ui' else ['--no-ui']
     work = os.path.realpath(a.work)
@@ -68,7 +73,7 @@ def main():
         scaffold(src, dst)
         report = os.path.join(work, name + '.json')
         subprocess.run([check, 'src', '--zanc', zanc, '--no-run', *skip, '--zanc-arg',
-                        '--driver-dir', '--zanc-arg', drivers, '--out', report],
+                        '--driver-dir', '--zanc-arg', drivers, *package_args, '--out', report],
                        cwd=dst, capture_output=True, text=True, timeout=3000)
         steps = {s['name']: s for s in json.load(open(report, encoding='utf-8'))['steps']}
         ui = steps.get(step, {})
