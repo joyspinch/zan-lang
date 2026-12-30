@@ -269,9 +269,20 @@ def test_server_http_template(zanc: str, pkg_dir: str, tmp: str, env: dict):
 
         st, _, body = http_req(port, "GET", loc)
         assert st == 404, f"post-delete get expected 404, got {st} {body!r}"
+
+        # UTF-8 char-count boundary & initial done=true contract
+        st, _, body = http_req(port, "POST", "/api/todos", json.dumps({"title": "汉" * 200, "done": True}))
+        created_cn = json.loads(body) if st == 201 else {}
+        assert st == 201 and created_cn.get("done") is True, (
+            f"200 Chinese chars + done=true failed: {st} {body!r}"
+        )
+        st, _, body = http_req(port, "POST", "/api/todos", json.dumps({"title": "汉" * 201}))
+        assert st == 400, f"201 Chinese chars expected 400, got {st} {body!r}"
+        st, _, body = http_req(port, "POST", "/api/todos", json.dumps({"title": "a" * 200}))
+        assert st == 201, f"200 ASCII chars expected 201, got {st} {body!r}"
     finally:
         stop_process_group(proc)
-    print("[PASS] server-http template E2E (health + CRUD 201/200/200/204/404)")
+    print("[PASS] server-http template E2E (health + CRUD 201/200/200/204/404 + UTF-8 200/201 + done=true)")
 
 
 def test_server_tcp_template(zanc: str, pkg_dir: str, tmp: str, env: dict):
@@ -413,8 +424,11 @@ def test_server_ws_template(zanc: str, pkg_dir: str, tmp: str, env: dict):
 
 def main() -> int:
     ap = argparse.ArgumentParser()
+    default_pkg_dir = os.path.abspath(os.path.join(ROOT, "..", "zan-packages-split"))
+    if not os.path.isdir(default_pkg_dir):
+        default_pkg_dir = os.path.join(ROOT, "packages")
     ap.add_argument("--zanc", default=os.path.join(ROOT, "build", "zanc"))
-    ap.add_argument("--pkg-dir", default=os.path.abspath(os.path.join(ROOT, "..", "zan-packages-split")))
+    ap.add_argument("--pkg-dir", default=default_pkg_dir)
     opts = ap.parse_args()
 
     env = build_env()

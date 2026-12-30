@@ -173,6 +173,18 @@ if(ZAN_BUILD_SDK)
       -DEXE_EXT=${_exe_ext}
       -P ${CMAKE_SOURCE_DIR}/tests/run_templates.cmake)
   set_tests_properties(templates_build PROPERTIES TIMEOUT 3000)
+
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if(Python3_FOUND AND NOT WIN32)
+    add_test(NAME server_templates_e2e
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/tests/test_server_templates_e2e.py
+        --zanc ${_zanc2_tool_compiler})
+    set_tests_properties(server_templates_e2e PROPERTIES
+      TIMEOUT 600
+      WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+      LABELS "full;server")
+  endif()
 endif()
 
 if(WIN32)
