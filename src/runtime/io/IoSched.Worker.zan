@@ -165,10 +165,10 @@ public static partial class IoSched {
     static bool CoNextLocalOrInj(nint w, ref nint outFrame, ref nint outStep) {
         uint tk = NativeMemory.AsRef<uint>((w) + (nint)(WK_TICK)) + 1U;
         NativeMemory.AsRef<uint>((w) + (nint)(WK_TICK)) = tk;
-        bool globalTick = (tk % ZAN_GLOBAL_TICK) == 0U;
-        if (globalTick && IoReactor.HasPending() != 0) {
+        if ((tk & 31U) == 0U && IoReactor.HasPendingShard(WorkerShardOf(w))) {
             CoPollIo(w, 0L, false);
         }
+        bool globalTick = (tk % ZAN_GLOBAL_TICK) == 0U;
         if (globalTick && Atomic.Load(ref s_injLen, MemoryOrder.Acquire) > 0) {
             IoBuf1024 batch = new IoBuf1024(); // 64 * 16 bytes
             nint bp = NativeMemory.AddressOf(ref batch);
@@ -437,8 +437,8 @@ public static partial class IoSched {
     }
 
     static bool AllIdle() {
-        if (CntOutstanding() != 0 || AnyWorkerRunning() ||
-            IoReactor.HasPending() != 0 || IoPlat.TimerPending() != 0)
+        if (IoReactor.HasPending() != 0 || IoPlat.TimerPending() != 0 ||
+            CntOutstanding() != 0 || AnyWorkerRunning())
             return false;
         IoPlat.MutexLock(NativeMemory.AddressOf(ref s_coLock));
         bool idle = !(IoPlat.TimerPending() != 0 || CntOutstanding() != 0 ||
@@ -534,7 +534,8 @@ public static partial class IoSched {
             }
             // Shard-affine fast path: drain this worker's own IO shard BEFORE stealing from other
             // shards, preventing orphaned kqueue/epoll polling and cross-shard ShardLock contention.
-            if (IoReactor.HasPending() != 0) {
+            int selfShard = WorkerShardOf(w);
+            if (IoReactor.HasPendingShard(selfShard)) {
                 CoPollIo(w, 0L, false);
                 if (CoNextLocalOrInj(w, ref frame, ref step)) {
                     SearchEnd(w, true);
@@ -549,7 +550,7 @@ public static partial class IoSched {
                 CoRun(w, frame, step);
                 continue;
             }
-            long tnext = PumpTimersNow();
+            long tnext = IoPlat.TimerPending() > 0 ? PumpTimersNow() : -1L;
             if (CoNextTask(w, ref frame, ref step)) {
                 SearchEnd(w, true);
                 idleSeen = -1;
@@ -558,7 +559,7 @@ public static partial class IoSched {
             }
             if (idleSeen == -1 && s_coWorkers > 1) {
                 bool gotWork = false;
-                bool hasIo = IoReactor.HasPending() != 0;
+                bool hasIo = IoReactor.HasPendingShard(selfShard);
                 bool anyRun = AnyWorkerRunning();
                 if (anyRun) {
                     _ = SearchBegin(w);
@@ -639,7 +640,7 @@ public static partial class IoSched {
             if (rw >= 0L && rw < to) to = rw;
 #endif
             ParkBegin(w);
-            long tnow = IoPlat.TimerNextTimeout();
+            long tnow = IoPlat.TimerPending() > 0 ? IoPlat.TimerNextTimeout() : -1L;
             if (tnow >= 0L && tnow < to) to = tnow;
             if (Atomic.Load(ref s_coStop, MemoryOrder.SeqCst) != 0 || tnow == 0L || CoHasRunnable()) {
                 ParkEnd(w);
