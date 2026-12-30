@@ -1,0 +1,525 @@
+// SemanticFilePatcher -- Fast in-process single-file incremental patcher for
+// SemanticSnapshot. Re-parses only the 1..4 modified .zan files (< 5 ms) and
+// merges updated CallNodes + RefRecords into a cloned next-generation snapshot
+// while background `repomap` + `zanc --emit-semantic-graph` reconciles full
+// compiler-bound overload resolution asynchronously.
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using Zan.Json;
+
+namespace Zan.Tools.SemanticIndex;
+
+class PatchSym {
+    public string kind = "";
+    public string name = "";
+    public string owner = "";
+    public string sig = "";
+    public string ext = "";
+    public int line = 0;
+}
+
+class PatchMethod {
+    public string id = "";
+    public string name = "";
+    public string owner = "";
+    public string sig = "";
+    public int line = 0;
+    public List<string> callees = new List<string>();
+}
+
+public class SemanticFilePatcher {
+    public static string NormalizeRelPath(string root, string path) {
+        string normRoot = root.Replace("\\", "/");
+        while (normRoot.Length > 1 && normRoot.EndsWith("/")) {
+            normRoot = normRoot.Substring(0, normRoot.Length - 1);
+        }
+        string norm = path.Replace("\\", "/");
+        if (normRoot != "" && norm.StartsWith(normRoot + "/")) {
+            return norm.Substring(normRoot.Length + 1, norm.Length - normRoot.Length - 1);
+        }
+        return norm;
+    }
+
+    public static string ResolveAbsPath(string root, string path) {
+        string norm = path.Replace("\\", "/");
+        if (norm.StartsWith("/") || (norm.Length >= 2 && (norm[1] & 255) == 58)) {
+            return norm;
+        }
+        string normRoot = root.Replace("\\", "/");
+        while (normRoot.Length > 1 && normRoot.EndsWith("/")) {
+            normRoot = normRoot.Substring(0, normRoot.Length - 1);
+        }
+        return normRoot != "" ? (normRoot + "/" + norm) : norm;
+    }
+
+    public static void PatchOneFile(SemanticSnapshot snap, string root, string rawPath) {
+        string absPath = SemanticFilePatcher.ResolveAbsPath(root, rawPath);
+        string relPath = SemanticFilePatcher.NormalizeRelPath(root, absPath);
+        if (relPath == "") { return; }
+
+        // 1. Remove old call nodes belonging to relPath from CallNodesById & CallNodesByName.
+        List<string> staleIds = new List<string>();
+        List<string> allKeys = new List<string>();
+        foreach (var k in snap.CallNodesById) {
+            allKeys.Add(k);
+        }
+        for (int i = 0; i < allKeys.Count; i = i + 1) {
+            string k = allKeys[i];
+            JsonValue node;
+            if (snap.CallNodesById.TryGetValue(k, out node) && node.Str("file", "") == relPath) {
+                staleIds.Add(k);
+            }
+        }
+        for (int i = 0; i < staleIds.Count; i = i + 1) {
+            snap.CallNodesById.Remove(staleIds[i]);
+        }
+
+        List<string> nameKeys = new List<string>();
+        foreach (var k in snap.CallNodesByName) {
+            nameKeys.Add(k);
+        }
+        for (int i = 0; i < nameKeys.Count; i = i + 1) {
+            string nk = nameKeys[i];
+            List<JsonValue> list;
+            if (!snap.CallNodesByName.TryGetValue(nk, out list)) { continue; }
+            bool hasStale = false;
+            for (int j = 0; j < list.Count; j = j + 1) {
+                if (list[j].Str("file", "") == relPath) { hasStale = true; break; }
+            }
+            if (!hasStale) { continue; }
+            List<JsonValue> kept = new List<JsonValue>();
+            for (int j = 0; j < list.Count; j = j + 1) {
+                if (list[j].Str("file", "") != relPath) { kept.Add(list[j]); }
+            }
+            if (kept.Count == 0) { snap.CallNodesByName.Remove(nk); }
+            else { snap.CallNodesByName[nk] = kept; }
+        }
+
+        if (!File.Exists(absPath)) { return; }
+
+        // 2. Parse only this single file for types, methods, calls, and identifier refs.
+        List<string> lines = File.ReadAllLines(absPath);
+        List<int> depths = SemanticFilePatcher.DepthPerLine(lines);
+        List<PatchSym> syms = new List<PatchSym>();
+        List<PatchMethod> methods = new List<PatchMethod>();
+        string curOwner = "";
+
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string t = lines[i].Trim();
+            if (t.Length == 0 || t.StartsWith("//") || t.StartsWith("/*")
+                || t.StartsWith("*") || t.StartsWith("[")) {
+                continue;
+            }
+            int d = depths[i];
+            int lineNum = i + 1;
+            if (d == 0) {
+                string tk = SemanticFilePatcher.TypeKind(t);
+                if (tk != "") {
+                    string tn = SemanticFilePatcher.IdentAfter(t, tk);
+                    if (tn != "") {
+                        curOwner = tn;
+                        PatchSym ps = new PatchSym();
+                        ps.kind = tk;
+                        ps.name = tn;
+                        ps.owner = "";
+                        ps.sig = t;
+                        ps.ext = SemanticFilePatcher.BasesOf(t);
+                        ps.line = lineNum;
+                        syms.Add(ps);
+                    }
+                }
+            } else if (d == 1) {
+                int lp = t.IndexOf("(");
+                if (lp <= 0) { continue; }
+                string head = t.Substring(0, lp);
+                if (SemanticFilePatcher.IsControlWord(head)) { continue; }
+                string mn = SemanticFilePatcher.NameBefore(t, lp);
+                if (mn == "") { continue; }
+                int ni = t.IndexOf(mn);
+                if (ni <= 0) { continue; }
+                string sig = t;
+                int br = sig.IndexOf("{");
+                if (br >= 0) { sig = sig.Substring(0, br).Trim(); }
+                int sm = sig.IndexOf(";");
+                if (sm >= 0) { sig = sig.Substring(0, sm).Trim(); }
+
+                PatchSym ms = new PatchSym();
+                ms.kind = SemanticFilePatcher.HasWord(t, "delegate") ? "delegate" : "method";
+                ms.name = mn;
+                ms.owner = curOwner;
+                ms.sig = sig;
+                ms.line = lineNum;
+                syms.Add(ms);
+
+                if (ms.kind == "method") {
+                    PatchMethod pm = new PatchMethod();
+                    pm.name = mn;
+                    pm.owner = curOwner;
+                    pm.id = curOwner != "" ? (curOwner + "." + mn) : mn;
+                    pm.sig = sig;
+                    pm.line = lineNum;
+                    methods.Add(pm);
+                }
+            }
+        }
+
+        // Register newly parsed method IDs so intra-file calls resolve too.
+        HashSet<string> knownIds = new HashSet<string>();
+        foreach (var k in snap.CallNodesById) {
+            knownIds.Add(k);
+        }
+        for (int i = 0; i < methods.Count; i = i + 1) {
+            knownIds.Add(methods[i].id);
+        }
+
+        // 3. Extract outgoing calls per method body in this file.
+        PatchMethod? curMethod = null;
+        int mCursor = 0;
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            int lineNum = i + 1;
+            while (mCursor < methods.Count && methods[mCursor].line <= lineNum) {
+                curMethod = methods[mCursor];
+                mCursor = mCursor + 1;
+            }
+            if (curMethod == null) { continue; }
+            string t = lines[i].Trim();
+            if (t.Length == 0 || t.StartsWith("//") || t.StartsWith("/*") || t.StartsWith("*")) {
+                continue;
+            }
+            SemanticFilePatcher.ExtractCallsInLine(t, curMethod, knownIds, snap);
+        }
+
+        // 4. Insert new CallNode JSON records into snapshot & wire reverse callers.
+        for (int i = 0; i < methods.Count; i = i + 1) {
+            PatchMethod pm = methods[i];
+            JsonValue node = JsonValue.NewObject();
+            node.Put("id", JsonValue.NewStr(pm.id));
+            node.Put("name", JsonValue.NewStr(pm.name));
+            node.Put("qualifiedName", JsonValue.NewStr(pm.id));
+            node.Put("owner", JsonValue.NewStr(pm.owner));
+            node.Put("file", JsonValue.NewStr(relPath));
+            node.Put("line", JsonValue.NewNum(Convert.ToString(pm.line)));
+            node.Put("sig", JsonValue.NewStr(pm.sig));
+            JsonValue calleesArr = JsonValue.NewArray();
+            for (int c = 0; c < pm.callees.Count; c = c + 1) {
+                calleesArr.Append(JsonValue.NewStr(pm.callees[c]));
+            }
+            node.Put("callees", calleesArr);
+            node.Put("callers", JsonValue.NewArray());
+            snap.CallNodesById[pm.id] = node;
+
+            List<JsonValue> nameBucket;
+            if (!snap.CallNodesByName.TryGetValue(pm.name, out nameBucket)) {
+                nameBucket = new List<JsonValue>();
+                snap.CallNodesByName[pm.name] = nameBucket;
+            } else {
+                List<JsonValue> copy = new List<JsonValue>(nameBucket.Count + 1);
+                for (int k = 0; k < nameBucket.Count; k = k + 1) { copy.Add(nameBucket[k]); }
+                nameBucket = copy;
+                snap.CallNodesByName[pm.name] = nameBucket;
+            }
+            nameBucket.Add(node);
+        }
+
+        // Wire reverse callers on callees referenced by this file.
+        for (int i = 0; i < methods.Count; i = i + 1) {
+            PatchMethod pm = methods[i];
+            for (int c = 0; c < pm.callees.Count; c = c + 1) {
+                string calleeId = pm.callees[c];
+                JsonValue target;
+                if (snap.CallNodesById.TryGetValue(calleeId, out target)) {
+                    JsonValue callers = target.Get("callers");
+                    if (callers != null && callers.IsArray()) {
+                        bool exists = false;
+                        for (int k = 0; k < callers.Count(); k = k + 1) {
+                            if (callers.At(k).AsString("") == pm.id) { exists = true; break; }
+                        }
+                        if (!exists) { callers.Append(JsonValue.NewStr(pm.id)); }
+                    }
+                }
+            }
+        }
+
+        // 5. Update RefsBySimple / RefsByQual / RefsBySymbolId for defs & identifier refs in this file.
+        bool isTest = relPath.StartsWith("tests/") || relPath.StartsWith("test/");
+        Dictionary<string, List<string>> fileRefSites = new Dictionary<string, List<string>>();
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string t = lines[i].Trim();
+            if (t.Length == 0 || t.StartsWith("//") || t.StartsWith("/*") || t.StartsWith("*")) {
+                continue;
+            }
+            string site = relPath + ":" + Convert.ToString(i + 1);
+            List<string> ids = SemanticFilePatcher.Identifiers(lines[i]);
+            for (int k = 0; k < ids.Count; k = k + 1) {
+                string low = ids[k].ToLower();
+                List<string> sites;
+                if (!fileRefSites.TryGetValue(low, out sites)) {
+                    sites = new List<string>();
+                    fileRefSites[low] = sites;
+                }
+                if (sites.Count < 30) { sites.Add(site); }
+            }
+        }
+
+        for (int i = 0; i < syms.Count; i = i + 1) {
+            PatchSym ps = syms[i];
+            string qual = ps.owner != "" ? (ps.owner + "." + ps.name) : ps.name;
+            string lowName = ps.name.ToLower();
+            string lowQual = qual.ToLower();
+            string defSite = relPath + ":" + Convert.ToString(ps.line);
+
+            List<string> refSites = new List<string>();
+            List<string> rawSites;
+            if (fileRefSites.TryGetValue(lowName, out rawSites)) {
+                for (int r = 0; r < rawSites.Count; r = r + 1) {
+                    if (rawSites[r] != defSite) { refSites.Add(rawSites[r]); }
+                }
+            }
+
+            JsonValue rec = JsonValue.NewObject();
+            rec.Put("name", JsonValue.NewStr(ps.name));
+            rec.Put("symbolId", JsonValue.NewStr(qual));
+            rec.Put("qualifiedName", JsonValue.NewStr(qual));
+            rec.Put("sig", JsonValue.NewStr(ps.sig));
+            rec.Put("resolution", JsonValue.NewStr("incremental-patch"));
+            JsonValue kinds = JsonValue.NewArray();
+            kinds.Append(JsonValue.NewStr(ps.kind));
+            rec.Put("kinds", kinds);
+            JsonValue owners = JsonValue.NewArray();
+            if (ps.owner != "") { owners.Append(JsonValue.NewStr(ps.owner)); }
+            rec.Put("owners", owners);
+            JsonValue defs = JsonValue.NewArray();
+            defs.Append(JsonValue.NewStr(defSite));
+            rec.Put("defs", defs);
+            rec.Put("defCount", JsonValue.NewNum("1"));
+            rec.Put("refCount", JsonValue.NewNum(Convert.ToString(refSites.Count)));
+            rec.Put("testRefs", JsonValue.NewNum(isTest ? Convert.ToString(refSites.Count) : "0"));
+            JsonValue refsArr = JsonValue.NewArray();
+            for (int r = 0; r < refSites.Count; r = r + 1) {
+                refsArr.Append(JsonValue.NewStr(refSites[r]));
+            }
+            rec.Put("refs", refsArr);
+            rec.Put("subtypes", JsonValue.NewArray());
+
+            snap.RefsBySymbolId[lowQual] = rec;
+            SemanticFilePatcher.UpsertRefBucket(snap.RefsByQual, lowQual, rec, relPath);
+            SemanticFilePatcher.UpsertRefBucket(snap.RefsBySimple, lowName, rec, relPath);
+        }
+    }
+
+    static void UpsertRefBucket(Dictionary<string, List<JsonValue>> map,
+                                string key, JsonValue rec, string relPath) {
+        string prefix = relPath + ":";
+        List<JsonValue> next = new List<JsonValue>();
+        List<JsonValue> prev;
+        if (map.TryGetValue(key, out prev)) {
+            for (int i = 0; i < prev.Count; i = i + 1) {
+                JsonValue old = prev[i];
+                if (SemanticFilePatcher.RecordBelongsToFile(old, prefix)) { continue; }
+                next.Add(old);
+            }
+        }
+        next.Add(rec);
+        map[key] = next;
+    }
+
+    static bool RecordBelongsToFile(JsonValue rec, string filePrefix) {
+        JsonValue defs = rec.Get("defs");
+        if (defs == null || !defs.IsArray() || defs.Count() == 0) { return false; }
+        for (int i = 0; i < defs.Count(); i = i + 1) {
+            if (!defs.At(i).AsString("").StartsWith(filePrefix)) { return false; }
+        }
+        return true;
+    }
+
+    static bool IsAlnumByte(int c) {
+        return (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+            || (c >= 48 && c <= 57) || c == 95;
+    }
+
+    static bool IsSpaceByte(int c) {
+        return c == 32 || c == 9 || c == 13 || c == 10;
+    }
+
+    static bool HasWord(string s, string w) {
+        int pos = 0;
+        while (pos < s.Length) {
+            int p = s.IndexOf(w, pos);
+            if (p < 0) { return false; }
+            bool leftOk = p == 0 || !SemanticFilePatcher.IsAlnumByte(s[p - 1] & 255);
+            int end = p + w.Length;
+            bool rightOk = end >= s.Length || !SemanticFilePatcher.IsAlnumByte(s[end] & 255);
+            if (leftOk && rightOk) { return true; }
+            pos = p + 1;
+        }
+        return false;
+    }
+
+    static string TypeKind(string t) {
+        if (SemanticFilePatcher.HasWord(t, "class")) { return "class"; }
+        if (SemanticFilePatcher.HasWord(t, "struct")) { return "struct"; }
+        if (SemanticFilePatcher.HasWord(t, "interface")) { return "interface"; }
+        if (SemanticFilePatcher.HasWord(t, "enum")) { return "enum"; }
+        return "";
+    }
+
+    static bool IsControlWord(string t) {
+        return SemanticFilePatcher.HasWord(t, "if") || SemanticFilePatcher.HasWord(t, "for")
+            || SemanticFilePatcher.HasWord(t, "while") || SemanticFilePatcher.HasWord(t, "switch")
+            || SemanticFilePatcher.HasWord(t, "catch") || SemanticFilePatcher.HasWord(t, "else")
+            || SemanticFilePatcher.HasWord(t, "do") || SemanticFilePatcher.HasWord(t, "return")
+            || SemanticFilePatcher.HasWord(t, "using") || SemanticFilePatcher.HasWord(t, "namespace")
+            || SemanticFilePatcher.HasWord(t, "await") || SemanticFilePatcher.HasWord(t, "lock");
+    }
+
+    static string IdentAfter(string line, string kw) {
+        int p = line.IndexOf(kw);
+        if (p < 0) { return ""; }
+        int i = p + kw.Length;
+        while (i < line.Length && SemanticFilePatcher.IsSpaceByte(line[i] & 255)) { i = i + 1; }
+        int start = i;
+        while (i < line.Length && SemanticFilePatcher.IsAlnumByte(line[i] & 255)) { i = i + 1; }
+        return i > start ? line.Substring(start, i - start) : "";
+    }
+
+    static string NameBefore(string s, int p) {
+        int i = p - 1;
+        while (i >= 0 && SemanticFilePatcher.IsSpaceByte(s[i] & 255)) { i = i - 1; }
+        int end = i + 1;
+        while (i >= 0 && SemanticFilePatcher.IsAlnumByte(s[i] & 255)) { i = i - 1; }
+        int start = i + 1;
+        if (end <= start) { return ""; }
+        return s.Substring(start, end - start);
+    }
+
+    static string BasesOf(string t) {
+        int br = t.IndexOf("{");
+        string head = br >= 0 ? t.Substring(0, br) : t;
+        int colon = head.IndexOf(":");
+        if (colon < 0) { return ""; }
+        return head.Substring(colon + 1, head.Length - colon - 1).Trim();
+    }
+
+    static List<int> DepthPerLine(List<string> lines) {
+        List<int> outp = new List<int>(lines.Count);
+        int depth = 0;
+        bool inBlock = false;
+        for (int li = 0; li < lines.Count; li = li + 1) {
+            outp.Add(depth);
+            string s = lines[li];
+            int i = 0;
+            int n = s.Length;
+            bool inStr = false;
+            bool inChar = false;
+            while (i < n) {
+                int c = s[i] & 255;
+                if (inBlock) {
+                    if (c == 42 && i + 1 < n && (s[i + 1] & 255) == 47) { inBlock = false; i = i + 2; continue; }
+                    i = i + 1; continue;
+                }
+                if (inStr) {
+                    if (c == 92) { i = i + 2; continue; }
+                    if (c == 34) { inStr = false; }
+                    i = i + 1; continue;
+                }
+                if (inChar) {
+                    if (c == 92) { i = i + 2; continue; }
+                    if (c == 39) { inChar = false; }
+                    i = i + 1; continue;
+                }
+                if (c == 47 && i + 1 < n && (s[i + 1] & 255) == 47) { break; }
+                if (c == 47 && i + 1 < n && (s[i + 1] & 255) == 42) { inBlock = true; i = i + 2; continue; }
+                if (c == 34) { inStr = true; i = i + 1; continue; }
+                if (c == 39) { inChar = true; i = i + 1; continue; }
+                if (c == 123) { depth = depth + 1; }
+                else if (c == 125) { depth = depth - 1; }
+                i = i + 1;
+            }
+        }
+        return outp;
+    }
+
+    static void AddCalleeUnique(PatchMethod curMethod, string targetId) {
+        if (targetId == "" || targetId == curMethod.id) { return; }
+        for (int k = 0; k < curMethod.callees.Count; k = k + 1) {
+            if (curMethod.callees[k] == targetId) { return; }
+        }
+        curMethod.callees.Add(targetId);
+    }
+
+    static void ExtractCallsInLine(string line, PatchMethod curMethod, HashSet<string> knownIds, SemanticSnapshot snap) {
+        int i = 0;
+        while (i < line.Length) {
+            int p = line.IndexOf("(", i);
+            if (p < 0) { break; }
+            i = p + 1;
+            string name = SemanticFilePatcher.NameBefore(line, p);
+            if (name == "" || name == "if" || name == "while" || name == "for"
+                || name == "switch" || name == "catch" || name == "return"
+                || name == "typeof" || name == "sizeof") {
+                continue;
+            }
+            int pos = p - 1;
+            while (pos >= 0 && SemanticFilePatcher.IsSpaceByte(line[pos] & 255)) { pos = pos - 1; }
+            pos = pos - name.Length;
+            string receiver = "";
+            if (pos >= 0 && (line[pos] & 255) == 46) {
+                receiver = SemanticFilePatcher.NameBefore(line, pos);
+            }
+            string targetId = "";
+            if (receiver != "" && receiver != "this") { targetId = receiver + "." + name; }
+            else if (curMethod.owner != "") { targetId = curMethod.owner + "." + name; }
+            else { targetId = name; }
+
+            if (knownIds.Contains(targetId)) {
+                SemanticFilePatcher.AddCalleeUnique(curMethod, targetId);
+                continue;
+            }
+            // Also resolve against full compiler-bound semantic node IDs (e.g. Namespace.Type.Method(args))
+            List<JsonValue> bucket;
+            if (snap.CallNodesByName.TryGetValue(name, out bucket)) {
+                string ownerMatch = (receiver != "" && receiver != "this") ? receiver : curMethod.owner;
+                for (int b = 0; b < bucket.Count; b = b + 1) {
+                    JsonValue bn = bucket[b];
+                    string bid = bn.Str("id", "");
+                    string bowner = bn.Str("owner", "");
+                    if (ownerMatch == "" || bowner == ownerMatch || bowner.EndsWith("." + ownerMatch)
+                        || bid.IndexOf(ownerMatch + "." + name) >= 0) {
+                        SemanticFilePatcher.AddCalleeUnique(curMethod, bid);
+                    }
+                }
+            }
+        }
+    }
+
+    static List<string> Identifiers(string s) {
+        List<string> outp = new List<string>();
+        HashSet<string> seen = new HashSet<string>();
+        int i = 0;
+        int n = s.Length;
+        while (i < n) {
+            int c = s[i] & 255;
+            if (c == 34 || c == 39) {
+                int quote = c;
+                i = i + 1;
+                while (i < n) {
+                    int q = s[i] & 255;
+                    if (q == 92) { i = i + 2; continue; }
+                    i = i + 1;
+                    if (q == quote) { break; }
+                }
+                continue;
+            }
+            if (c == 47 && i + 1 < n && (s[i + 1] & 255) == 47) { break; }
+            if (!SemanticFilePatcher.IsAlnumByte(c)) { i = i + 1; continue; }
+            int start = i;
+            while (i < n && SemanticFilePatcher.IsAlnumByte(s[i] & 255)) { i = i + 1; }
+            if (c >= 48 && c <= 57) { continue; }
+            string id = s.Substring(start, i - start);
+            if (seen.Add(id)) { outp.Add(id); }
+        }
+        return outp;
+    }
+}

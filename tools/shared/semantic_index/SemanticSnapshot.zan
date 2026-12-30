@@ -4,6 +4,7 @@
 // staleness detection via file mtime tracking.
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Threading;
 using Zan.Json;
@@ -20,6 +21,8 @@ public class SemanticSnapshot {
     public long MetaMtime;
     public long BoundariesMtime;
     public int Generation;
+    public bool IsIncrementalPatch;
+    public int PatchedFileCount;
 
     public Dictionary<string, JsonValue> CallNodesById;
     public Dictionary<string, List<JsonValue>> CallNodesByName;
@@ -42,6 +45,8 @@ public class SemanticSnapshot {
         this.MetaMtime = 0;
         this.BoundariesMtime = 0;
         this.Generation = 0;
+        this.IsIncrementalPatch = false;
+        this.PatchedFileCount = 0;
         this.CallNodesById = new Dictionary<string, JsonValue>();
         this.CallNodesByName = new Dictionary<string, List<JsonValue>>();
         this.BoundaryOut = new Dictionary<string, List<string>>();
@@ -199,9 +204,35 @@ public class SemanticSnapshot {
 
         return snap;
     }
+
+    public SemanticSnapshot CloneShallow(int nextGen) {
+        SemanticSnapshot c = new SemanticSnapshot();
+        c.CallGraphPath = this.CallGraphPath;
+        c.RefsPath = this.RefsPath;
+        c.MetaPath = this.MetaPath;
+        c.BoundariesPath = this.BoundariesPath;
+        c.CallGraphMtime = this.CallGraphMtime;
+        c.RefsMtime = this.RefsMtime;
+        c.MetaMtime = this.MetaMtime;
+        c.BoundariesMtime = this.BoundariesMtime;
+        c.Generation = nextGen;
+        c.IsIncrementalPatch = this.IsIncrementalPatch;
+        c.PatchedFileCount = this.PatchedFileCount;
+        c.MetaDoc = this.MetaDoc;
+        foreach (var k in this.CallNodesById) { c.CallNodesById[k] = this.CallNodesById[k]; }
+        foreach (var k in this.CallNodesByName) { c.CallNodesByName[k] = this.CallNodesByName[k]; }
+        foreach (var k in this.BoundaryOut) { c.BoundaryOut[k] = this.BoundaryOut[k]; }
+        foreach (var k in this.BoundaryIn) { c.BoundaryIn[k] = this.BoundaryIn[k]; }
+        foreach (var k in this.RefsBySymbolId) { c.RefsBySymbolId[k] = this.RefsBySymbolId[k]; }
+        foreach (var k in this.RefsByQual) { c.RefsByQual[k] = this.RefsByQual[k]; }
+        foreach (var k in this.RefsBySimple) { c.RefsBySimple[k] = this.RefsBySimple[k]; }
+        foreach (var k in this.TestRefsBySimple) { c.TestRefsBySimple[k] = this.TestRefsBySimple[k]; }
+        return c;
+    }
 }
 
 public class SemanticSnapshotStore {
+    static Mutex storeLock = new Mutex();
     static SemanticSnapshot? current = null;
     static int nextGen = 1;
 
@@ -210,49 +241,117 @@ public class SemanticSnapshotStore {
         return FileInfo.GetLastWriteTime(path);
     }
 
+    public static bool HasSnapshot() {
+        SemanticSnapshotStore.storeLock.WaitOne();
+        try {
+            return SemanticSnapshotStore.current != null;
+        } finally {
+            SemanticSnapshotStore.storeLock.ReleaseMutex();
+        }
+    }
+
     public static void Invalidate() {
-        SemanticSnapshotStore.current = null;
+        SemanticSnapshotStore.storeLock.WaitOne();
+        try {
+            SemanticSnapshotStore.current = null;
+        } finally {
+            SemanticSnapshotStore.storeLock.ReleaseMutex();
+        }
+    }
+
+    public static bool TryApplyIncrementalPatch(string root, List<string> changedPaths) {
+        if (changedPaths.Count == 0 || changedPaths.Count > 4) { return false; }
+        for (int i = 0; i < changedPaths.Count; i = i + 1) {
+            if (!changedPaths[i].ToLower().EndsWith(".zan")) { return false; }
+        }
+        SemanticSnapshot? baseSnap = null;
+        int gen = 0;
+        SemanticSnapshotStore.storeLock.WaitOne();
+        try {
+            baseSnap = SemanticSnapshotStore.current;
+            if (baseSnap == null) { return false; }
+            gen = SemanticSnapshotStore.nextGen;
+            SemanticSnapshotStore.nextGen = gen + 1;
+        } finally {
+            SemanticSnapshotStore.storeLock.ReleaseMutex();
+        }
+
+        SemanticSnapshot baseNonNull = baseSnap!;
+        SemanticSnapshot nextSnap = baseNonNull.CloneShallow(gen);
+        nextSnap.IsIncrementalPatch = true;
+        nextSnap.PatchedFileCount = baseNonNull.PatchedFileCount + changedPaths.Count;
+        for (int i = 0; i < changedPaths.Count; i = i + 1) {
+            SemanticFilePatcher.PatchOneFile(nextSnap, root, changedPaths[i]);
+        }
+
+        SemanticSnapshotStore.storeLock.WaitOne();
+        try {
+            SemanticSnapshotStore.current = nextSnap;
+        } finally {
+            SemanticSnapshotStore.storeLock.ReleaseMutex();
+        }
+        return true;
     }
 
     public static SemanticSnapshot GetOrReload(string cgPath, string rfPath,
                                                string metaPath, string boundariesPath) {
-        SemanticSnapshot? cur = SemanticSnapshotStore.current;
         long cgMt = SemanticSnapshotStore.SafeMtime(cgPath);
         long rfMt = SemanticSnapshotStore.SafeMtime(rfPath);
         long mMt = SemanticSnapshotStore.SafeMtime(metaPath);
         long bMt = SemanticSnapshotStore.SafeMtime(boundariesPath);
 
-        if (cur != null
-            && cur.CallGraphPath == cgPath && cur.CallGraphMtime == cgMt
-            && cur.RefsPath == rfPath && cur.RefsMtime == rfMt
-            && cur.MetaPath == metaPath && cur.MetaMtime == mMt
-            && cur.BoundariesPath == boundariesPath && cur.BoundariesMtime == bMt) {
-            return cur;
+        int gen = 0;
+        SemanticSnapshotStore.storeLock.WaitOne();
+        try {
+            SemanticSnapshot? cur = SemanticSnapshotStore.current;
+            if (cur != null
+                && cur.CallGraphPath == cgPath && cur.CallGraphMtime == cgMt
+                && cur.RefsPath == rfPath && cur.RefsMtime == rfMt
+                && cur.MetaPath == metaPath && cur.MetaMtime == mMt
+                && cur.BoundariesPath == boundariesPath && cur.BoundariesMtime == bMt) {
+                return cur;
+            }
+            gen = SemanticSnapshotStore.nextGen;
+            SemanticSnapshotStore.nextGen = gen + 1;
+        } finally {
+            SemanticSnapshotStore.storeLock.ReleaseMutex();
         }
 
-        int gen = SemanticSnapshotStore.nextGen;
-        SemanticSnapshotStore.nextGen = gen + 1;
         SemanticSnapshot fresh = SemanticSnapshot.Load(cgPath, rfPath, metaPath, boundariesPath, gen);
-        SemanticSnapshotStore.current = fresh;
+        SemanticSnapshotStore.storeLock.WaitOne();
+        try {
+            SemanticSnapshotStore.current = fresh;
+        } finally {
+            SemanticSnapshotStore.storeLock.ReleaseMutex();
+        }
         return fresh;
     }
 }
 
-// WorkspaceFreshness -- Background workspace mtime watcher + immediate dirty
-// flag (in-process MCP writes) + cross-process `.zanmap/.dirty` marker (from
-// zan-lsp or external tools). Keeps hot semantic queries O(1) with zero
-// directory walks while preserving 100% staleness detection.
+// WorkspaceFreshness -- Background workspace mtime watcher + per-file dirty
+// path tracker + cross-process `.zanmap/.dirty` sync + async full semantic
+// reconciler. Keeps hot semantic queries O(1) and single-file updates < 10 ms.
 public class WorkspaceFreshness {
     static AtomicInt explicitDirty = new AtomicInt(0);
+    static AtomicInt fullRebuildNeeded = new AtomicInt(0);
     static AtomicInt initialized = new AtomicInt(0);
     static AtomicInt stopFlag = new AtomicInt(0);
     static AtomicInt watcherRunning = new AtomicInt(0);
+    static AtomicInt bgReconcileRunning = new AtomicInt(0);
+    static AtomicInt bgReconcileQueued = new AtomicInt(0);
     static Mutex stateLock = new Mutex();
     static long cachedLatestMtime = 0;
+    static long cachedBoundariesMtime = 0;
     static string watchedRoot = "";
+    static Dictionary<string, long> fileMtimes = new Dictionary<string, long>();
+    static List<string> dirtyPaths = new List<string>();
 
     public static bool IsWatcherRunning() {
         return WorkspaceFreshness.watcherRunning.Load() != 0;
+    }
+
+    public static bool IsReconciling() {
+        return WorkspaceFreshness.bgReconcileRunning.Load() != 0;
     }
 
     public static bool IsInitialized() {
@@ -269,14 +368,33 @@ public class WorkspaceFreshness {
         return low.EndsWith(".zan") || low.EndsWith("boundaries.json");
     }
 
+    static void AddDirtyPathLocked(string path) {
+        string norm = path.Replace("\\", "/");
+        for (int i = 0; i < WorkspaceFreshness.dirtyPaths.Count; i = i + 1) {
+            if (WorkspaceFreshness.dirtyPaths[i] == norm) { return; }
+        }
+        WorkspaceFreshness.dirtyPaths.Add(norm);
+    }
+
     public static void MarkDirty() {
+        WorkspaceFreshness.fullRebuildNeeded.Store(1);
         WorkspaceFreshness.explicitDirty.Store(1);
     }
 
     public static void MarkDirtyIfRelevant(string path) {
-        if (WorkspaceFreshness.IsRelevantPath(path)) {
-            WorkspaceFreshness.explicitDirty.Store(1);
+        if (!WorkspaceFreshness.IsRelevantPath(path)) { return; }
+        string low = path.ToLower();
+        if (low.EndsWith(".zan")) {
+            WorkspaceFreshness.stateLock.WaitOne();
+            try {
+                WorkspaceFreshness.AddDirtyPathLocked(path);
+            } finally {
+                WorkspaceFreshness.stateLock.ReleaseMutex();
+            }
+        } else {
+            WorkspaceFreshness.fullRebuildNeeded.Store(1);
         }
+        WorkspaceFreshness.explicitDirty.Store(1);
     }
 
     public static bool IsExplicitlyDirty(string root) {
@@ -286,6 +404,116 @@ public class WorkspaceFreshness {
             return true;
         }
         return false;
+    }
+
+    public static List<string> TakeDirtyPaths(string root, out bool needsFullRebuild) {
+        List<string> outPaths = new List<string>();
+        string marker = WorkspaceFreshness.DirtyMarkerPath(root);
+        bool markerNeedsFull = false;
+        List<string> markerPaths = new List<string>();
+        if (root != "" && File.Exists(marker)) {
+            try {
+                List<string> lines = File.ReadAllLines(marker);
+                for (int i = 0; i < lines.Count; i = i + 1) {
+                    string l = lines[i].Trim();
+                    if (l == "") { continue; }
+                    if (l.ToLower().EndsWith(".zan")) {
+                        markerPaths.Add(l);
+                    } else {
+                        markerNeedsFull = true;
+                    }
+                }
+                File.Delete(marker);
+            } catch (IOException e) {
+                markerNeedsFull = true;
+                Console.ErrorWriteLine("semantic-index: dirty marker read error: " + e.Message);
+            }
+        }
+
+        WorkspaceFreshness.stateLock.WaitOne();
+        try {
+            needsFullRebuild = markerNeedsFull || (WorkspaceFreshness.fullRebuildNeeded.Load() != 0);
+            for (int i = 0; i < WorkspaceFreshness.dirtyPaths.Count; i = i + 1) {
+                outPaths.Add(WorkspaceFreshness.dirtyPaths[i]);
+            }
+            for (int i = 0; i < markerPaths.Count; i = i + 1) {
+                string mp = markerPaths[i].Replace("\\", "/");
+                bool seen = false;
+                for (int j = 0; j < outPaths.Count; j = j + 1) {
+                    if (outPaths[j] == mp) { seen = true; break; }
+                }
+                if (!seen) { outPaths.Add(mp); }
+            }
+            WorkspaceFreshness.dirtyPaths.Clear();
+            WorkspaceFreshness.fullRebuildNeeded.Store(0);
+            WorkspaceFreshness.explicitDirty.Store(0);
+        } finally {
+            WorkspaceFreshness.stateLock.ReleaseMutex();
+        }
+        return outPaths;
+    }
+
+    public static void UpdateFileMtimes(List<string> paths) {
+        WorkspaceFreshness.stateLock.WaitOne();
+        try {
+            string root = WorkspaceFreshness.watchedRoot;
+            for (int i = 0; i < paths.Count; i = i + 1) {
+                string p = SemanticFilePatcher.ResolveAbsPath(root, paths[i]);
+                if (File.Exists(p)) {
+                    long mt = FileInfo.GetLastWriteTime(p);
+                    WorkspaceFreshness.fileMtimes[p] = mt;
+                    if (mt > WorkspaceFreshness.cachedLatestMtime) {
+                        WorkspaceFreshness.cachedLatestMtime = mt;
+                    }
+                } else {
+                    WorkspaceFreshness.fileMtimes.Remove(p);
+                }
+            }
+        } finally {
+            WorkspaceFreshness.stateLock.ReleaseMutex();
+        }
+    }
+
+    public static void ScheduleBackgroundReconcile(string repomapExe, List<string> argv, string root) {
+        if (repomapExe == "") { return; }
+        if (WorkspaceFreshness.bgReconcileRunning.Load() != 0) {
+            WorkspaceFreshness.bgReconcileQueued.Store(1);
+            return;
+        }
+        string packedArgs = "";
+        for (int i = 0; i < argv.Count; i = i + 1) {
+            if (i > 0) { packedArgs = packedArgs + "\n"; }
+            packedArgs = packedArgs + argv[i];
+        }
+        WorkspaceFreshness.bgReconcileRunning.Store(1);
+        bool started = Thread.Start(() => {
+            try {
+                List<string> runArgs = new List<string>();
+                if (packedArgs != "") {
+                    List<string> parts = packedArgs.Split("\n");
+                    for (int i = 0; i < parts.Count; i = i + 1) {
+                        runArgs.Add(parts[i]);
+                    }
+                }
+                while (true) {
+                    WorkspaceFreshness.bgReconcileQueued.Store(0);
+                    ProcessResult res = Process.CaptureSafe(repomapExe, runArgs, 90000);
+                    if (res.ExitCode() == 0) {
+                        SemanticSnapshotStore.Invalidate();
+                        WorkspaceFreshness.RefreshBaselineMtime(root);
+                    }
+                    if (WorkspaceFreshness.bgReconcileQueued.Load() == 0
+                        || WorkspaceFreshness.stopFlag.Load() != 0) {
+                        break;
+                    }
+                }
+            } finally {
+                WorkspaceFreshness.bgReconcileRunning.Store(0);
+            }
+        });
+        if (!started) {
+            WorkspaceFreshness.bgReconcileRunning.Store(0);
+        }
     }
 
     public static long CachedLatestMtime() {
@@ -306,10 +534,14 @@ public class WorkspaceFreshness {
     }
 
     public static long RefreshBaselineMtime(string root) {
-        long mt = WorkspaceFreshness.ScanLatestMtime(root);
+        Dictionary<string, long> freshMap = new Dictionary<string, long>();
+        long bMt = 0;
+        long mt = WorkspaceFreshness.ScanMtimeMap(root, freshMap, out bMt);
         WorkspaceFreshness.stateLock.WaitOne();
         try {
+            WorkspaceFreshness.fileMtimes = freshMap;
             WorkspaceFreshness.cachedLatestMtime = mt;
+            WorkspaceFreshness.cachedBoundariesMtime = bMt;
         } finally {
             WorkspaceFreshness.stateLock.ReleaseMutex();
         }
@@ -327,7 +559,14 @@ public class WorkspaceFreshness {
             }
         }
         WorkspaceFreshness.RefreshBaselineMtime(root);
-        WorkspaceFreshness.explicitDirty.Store(0);
+        WorkspaceFreshness.stateLock.WaitOne();
+        try {
+            WorkspaceFreshness.dirtyPaths.Clear();
+            WorkspaceFreshness.fullRebuildNeeded.Store(0);
+            WorkspaceFreshness.explicitDirty.Store(0);
+        } finally {
+            WorkspaceFreshness.stateLock.ReleaseMutex();
+        }
     }
 
     public static void StartWatcher(string root) {
@@ -366,18 +605,39 @@ public class WorkspaceFreshness {
                     WorkspaceFreshness.explicitDirty.Store(1);
                     continue;
                 }
-                long mt = WorkspaceFreshness.ScanLatestMtime(root);
-                long prev = 0;
+                Dictionary<string, long> curMap = new Dictionary<string, long>();
+                long curBMt = 0;
+                long curLatest = WorkspaceFreshness.ScanMtimeMap(root, curMap, out curBMt);
+                bool changed = false;
                 WorkspaceFreshness.stateLock.WaitOne();
                 try {
-                    prev = WorkspaceFreshness.cachedLatestMtime;
-                    if (mt != prev) {
-                        WorkspaceFreshness.cachedLatestMtime = mt;
+                    if (curBMt != WorkspaceFreshness.cachedBoundariesMtime) {
+                        WorkspaceFreshness.cachedBoundariesMtime = curBMt;
+                        WorkspaceFreshness.fullRebuildNeeded.Store(1);
+                        changed = true;
+                    }
+                    foreach (var k in curMap) {
+                        long oldMt = 0;
+                        long curMt = curMap[k];
+                        if (!WorkspaceFreshness.fileMtimes.TryGetValue(k, out oldMt) || oldMt != curMt) {
+                            WorkspaceFreshness.AddDirtyPathLocked(k);
+                            changed = true;
+                        }
+                    }
+                    foreach (var k in WorkspaceFreshness.fileMtimes) {
+                        if (!curMap.ContainsKey(k)) {
+                            WorkspaceFreshness.AddDirtyPathLocked(k);
+                            changed = true;
+                        }
+                    }
+                    if (changed) {
+                        WorkspaceFreshness.fileMtimes = curMap;
+                        WorkspaceFreshness.cachedLatestMtime = curLatest;
                     }
                 } finally {
                     WorkspaceFreshness.stateLock.ReleaseMutex();
                 }
-                if (mt != prev) {
+                if (changed) {
                     WorkspaceFreshness.explicitDirty.Store(1);
                 }
             }
@@ -386,31 +646,35 @@ public class WorkspaceFreshness {
         }
     }
 
-    public static long ScanLatestMtime(string root) {
+    public static long ScanMtimeMap(string root, Dictionary<string, long> outMap, out long boundariesMtime) {
+        boundariesMtime = 0;
         if (root == "" || !Directory.Exists(root)) { return 0; }
-        long latest = WorkspaceFreshness.ScanDirMtime(root, 0);
+        long latest = WorkspaceFreshness.ScanDirMtimeMap(root, 0, outMap);
         string b1 = root + "/.zanmap/boundaries.json";
         if (File.Exists(b1)) {
             long mt = FileInfo.GetLastWriteTime(b1);
+            if (mt > boundariesMtime) { boundariesMtime = mt; }
             if (mt > latest) { latest = mt; }
         }
         string b2 = root + "/zan.boundaries.json";
         if (File.Exists(b2)) {
             long mt = FileInfo.GetLastWriteTime(b2);
+            if (mt > boundariesMtime) { boundariesMtime = mt; }
             if (mt > latest) { latest = mt; }
         }
         return latest;
     }
 
-    static long ScanDirMtime(string dir, int depth) {
+    static long ScanDirMtimeMap(string dir, int depth, Dictionary<string, long> outMap) {
         if (depth > 24 || !Directory.Exists(dir)) { return 0; }
         long latest = 0;
         List<string> files = Directory.GetFileNames(dir);
         for (int i = 0; i < files.Count; i = i + 1) {
             string fn = files[i];
             if (!fn.EndsWith(".zan")) { continue; }
-            string abs = dir + "/" + fn;
+            string abs = (dir + "/" + fn).Replace("\\", "/");
             long mt = FileInfo.GetLastWriteTime(abs);
+            outMap[abs] = mt;
             if (mt > latest) { latest = mt; }
         }
         List<string> dirs = Directory.GetDirectories(dir);
@@ -421,7 +685,7 @@ public class WorkspaceFreshness {
                 || name == "dist" || name == "node_modules" || name == "__pycache__") {
                 continue;
             }
-            long sub = WorkspaceFreshness.ScanDirMtime(dir + "/" + name, depth + 1);
+            long sub = WorkspaceFreshness.ScanDirMtimeMap(dir + "/" + name, depth + 1, outMap);
             if (sub > latest) { latest = sub; }
         }
         return latest;

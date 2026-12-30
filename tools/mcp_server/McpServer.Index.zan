@@ -944,11 +944,13 @@ partial class McpServer {
         if (genMtime <= 0 && exists) {
             genMtime = snap.CallGraphMtime;
         }
-        bool stale = !exists || dirtyNow || (latestSrc > 0 && latestSrc > genMtime);
+        bool stale = !exists || dirtyNow || (!snap.IsIncrementalPatch && latestSrc > 0 && latestSrc > genMtime);
 
         st.Put("exists", JsonValue.NewBool(exists));
         st.Put("stale", JsonValue.NewBool(stale));
         st.Put("watcherActive", JsonValue.NewBool(WorkspaceFreshness.IsWatcherRunning()));
+        st.Put("incrementalPatch", JsonValue.NewBool(snap.IsIncrementalPatch));
+        st.Put("reconciling", JsonValue.NewBool(WorkspaceFreshness.IsReconciling()));
         st.Put("snapshotGeneration", JsonValue.NewNum(Convert.ToString(snap.Generation)));
         st.Put("schemaVersion", JsonValue.NewStr(meta != null ? meta.Str("schemaVersion", "2.0") : "legacy"));
         st.Put("mode", JsonValue.NewStr(meta != null ? meta.Str("mode", "lexical-fallback") : (exists ? "lexical-fallback" : "missing")));
@@ -974,8 +976,11 @@ partial class McpServer {
         if (WorkspaceFreshness.IsExplicitlyDirty(McpServer.root)) {
             return true;
         }
-        long latestSrc = WorkspaceFreshness.GetCachedOrScanMtime(McpServer.root);
         SemanticSnapshot snap = McpServer.CurrentSemanticSnapshot();
+        if (snap.IsIncrementalPatch) {
+            return false;
+        }
+        long latestSrc = WorkspaceFreshness.GetCachedOrScanMtime(McpServer.root);
         long genMtime = snap.CallGraphMtime;
         JsonValue? meta = snap.MetaDoc;
         if (meta != null) {
@@ -1013,6 +1018,21 @@ partial class McpServer {
         if (!McpServer.NeedsWorkspaceIndexRefresh()) { return; }
         string repomap = McpServer.FindRepomapExe();
         if (repomap == "") { return; }
+
+        string wsCg = McpServer.root + "/.zanmap/callgraph.jsonl";
+        string wsRefs = McpServer.root + "/.zanmap/refs.json";
+        if (File.Exists(wsCg) && File.Exists(wsRefs) && SemanticSnapshotStore.HasSnapshot()) {
+            bool needsFull = false;
+            List<string> changed = WorkspaceFreshness.TakeDirtyPaths(McpServer.root, out needsFull);
+            if (!needsFull && changed.Count > 0 && changed.Count <= 4) {
+                if (SemanticSnapshotStore.TryApplyIncrementalPatch(McpServer.root, changed)) {
+                    WorkspaceFreshness.UpdateFileMtimes(changed);
+                    WorkspaceFreshness.ScheduleBackgroundReconcile(repomap, McpServer.BuildRepomapArgv(), McpServer.root);
+                    return;
+                }
+            }
+        }
+
         List<string> argv = McpServer.BuildRepomapArgv();
         await McpServer.RunProcessAsync(repomap, argv, McpServer.root, requestKey,
             McpServer.DEFAULT_PROCESS_TIMEOUT_MS, McpServer.DEFAULT_PROCESS_OUTPUT_BYTES, "");
