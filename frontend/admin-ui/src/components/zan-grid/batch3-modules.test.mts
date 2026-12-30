@@ -304,3 +304,12 @@ test('general-form-schema expands batch-rows, decorates {count}, builds fallback
   assert.equal(fallback.formItems?.[0].field, 'title');
   assert.equal(fallback.formItems?.[1].component, 'select');
 });
+
+test('legacy overview opens only permitted business modules and respects explicitly disabled links', () => {
+  const stats = [{ label: '待我审批', value: '0' }, { label: '部门活跃任务', value: '4' },
+    { label: '待我审批', path: '' }, { label: '未知任务' }];
+  const cards = buildOverviewKpis({ stats }, 0, false, 100, '', false);
+  const allowed = new Set(['/admin/flow/tasks', '/admin/system/users']);
+  assert.deepEqual(cards.map(card => metricTarget(card.path, allowed)),
+    ['/admin/system/users', '/admin/flow/tasks', undefined, undefined, undefined]);
+});

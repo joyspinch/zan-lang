@@ -20,6 +20,8 @@ test('resolveCrudActionUrl joins relative actions and preserves absolute paths',
 
 test('shellEndpoints declares all required Zan.Mvc shell contract routes', () => {
   assert.equal(shellEndpoints.login, '/api/shell/login');
+  assert.equal(shellEndpoints.forgotCode, '/api/shell/forgot/code');
+  assert.equal(shellEndpoints.forgotReset, '/api/shell/forgot/reset');
   assert.equal(shellEndpoints.logout, '/api/shell/logout');
   assert.equal(shellEndpoints.refreshToken, '/api/shell/refresh');
   assert.equal(shellEndpoints.userInfo, '/api/shell/me');

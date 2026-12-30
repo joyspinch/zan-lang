@@ -222,4 +222,20 @@ const toggleTaskDrawer = () => {
   .header-context > div > span.text-xs { display: none; }
   .zan-header { padding-inline: 4px; }
 }
+@media (max-width: 480px) {
+  .zan-header { --mobile-action: clamp(36px, 10.4vw, 42px); }
+  .header-actions { gap: 0; }
+  .zan-header > :deep(button.n-button),
+  .header-actions :deep(button.n-button),
+  .header-actions :deep(.profile),
+  .header-actions :deep(.zan-search) {
+    width: var(--mobile-action);
+    height: 40px;
+    padding-inline: 0;
+    justify-content: center;
+  }
+  .header-context:not(:empty) { max-width: 40%; }
+  #saas-tenant-badge { margin-right: 0; }
+  #saas-tenant-badge :deep(.n-tag) { padding-inline: 4px; }
+}
 </style>

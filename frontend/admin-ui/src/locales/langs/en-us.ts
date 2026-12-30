@@ -291,7 +291,13 @@ const local: App.I18n.Schema = {
         policy: '《Privacy Policy》'
       },
       resetPwd: {
-        title: 'Reset Password'
+        title: 'Reset Password',
+        email: 'Account email',
+        code: 'Email code',
+        password: 'New password',
+        back: 'Back to sign in',
+        success: 'Password reset. Please sign in again.',
+        invalid: 'Enter a valid email, six-digit code and new password.'
       },
       bindWeChat: {
         title: 'Bind WeChat'

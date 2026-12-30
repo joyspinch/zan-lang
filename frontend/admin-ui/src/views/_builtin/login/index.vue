@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
 import { loginModuleRecord } from '@/constants/app';
 import { useAppStore } from '@/store/modules/app';
 import { useShellStore } from '@/store/modules/shell';
@@ -7,7 +8,16 @@ import { useThemeStore } from '@/store/modules/theme';
 import { isAdminLoginMode } from '@/utils/external-auth';
 import { $t } from '@/locales';
 import ExternalAuthPanel from './modules/external-auth-panel.vue';
+import PasswordRecovery from './modules/password-recovery.vue';
 import PwdLogin from './modules/pwd-login.vue';
+
+const route = useRoute();
+const router = useRouter();
+const recovering = computed(() => route.query.recovery === '1');
+
+function switchRecovery(enabled: boolean) {
+  return router.replace({ query: { ...route.query, recovery: enabled ? '1' : undefined } });
+}
 
 const appStore = useAppStore();
 const themeStore = useThemeStore();
@@ -75,7 +85,8 @@ const displayTitle = computed(() => {
           </div>
         </header>
         <main class="pt-24px">
-          <NTabs v-if="hasExternalAuth" v-model:value="activeTab" type="segment" animated>
+          <PasswordRecovery v-if="recovering" @back="switchRecovery(false)" />
+          <NTabs v-else-if="hasExternalAuth" v-model:value="activeTab" type="segment" animated>
             <NTabPane name="external" :tab="shellStore.externalAuth?.modeLabel || '授权登录'">
               <ExternalAuthPanel />
             </NTabPane>
@@ -91,6 +102,9 @@ const displayTitle = computed(() => {
             </div>
             <PwdLogin />
           </template>
+          <NButton v-if="!recovering && activeTab === 'admin'" class="mt-16px" text type="primary" @click="switchRecovery(true)">
+            {{ $t('page.login.pwdLogin.forgetPassword') }}
+          </NButton>
         </main>
       </div>
     </div>

@@ -21,6 +21,24 @@ export function fetchLogin(userName: string, password: string, company?: string)
   });
 }
 
+export function requestPasswordCode(email: string, company: string) {
+  return request({
+    url: shellEndpoints.forgotCode,
+    method: 'post',
+    data: { email },
+    headers: company ? { 'X-Company-Code': company } : undefined
+  });
+}
+
+export function resetPassword(email: string, code: string, newPassword: string, company: string) {
+  return request({
+    url: shellEndpoints.forgotReset,
+    method: 'post',
+    data: { email, code, newPassword },
+    headers: company ? { 'X-Company-Code': company } : undefined
+  });
+}
+
 /** Logout and revoke server session cookie */
 export function fetchLogout() {
   return request({

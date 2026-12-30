@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { NButton, NCard, NDataTable, NProgress } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
+import WorkspaceLinks from './WorkspaceLinks.vue';
 import DashboardMetrics from './DashboardMetrics.vue';
 import type { QuickLinkItem } from './monitor-formatters';
 
@@ -35,8 +36,14 @@ const emit = defineEmits<{
     <DashboardMetrics v-if="showServerMetrics" class="mt-3" :cards="businessKpis" :allowed-paths="authorizedPaths" />
     <ResumeWork class="mt-3" />
 
-    <!-- Middle Analytical Cockpit: Live Traffic Chart (monitor-authorized only) + Quick Links -->
-    <div v-if="showServerMetrics || quickLinks.length > 0" class="mt-3 grid grid-cols-1 gap-3 lg:grid-cols-12">
+    <WorkspaceLinks
+      v-if="!showServerMetrics && (quickLinks.length || authorizedPaths.size)"
+      class="mt-4"
+      :links="quickLinks"
+      :allowed="authorizedPaths"
+      @navigate="path => emit('navigate', path)"
+    />
+    <div v-if="showServerMetrics" class="mt-3 grid grid-cols-1 gap-3 lg:grid-cols-12">
       <NCard v-if="showServerMetrics" size="small" class="panel-card lg:col-span-8" :bordered="false">
         <template #header>
           <div class="flex items-center gap-2">

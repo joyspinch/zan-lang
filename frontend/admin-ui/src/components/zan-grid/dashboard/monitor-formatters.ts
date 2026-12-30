@@ -98,6 +98,27 @@ export function buildLiveSeriesRows(series: Array<Record<string, any>>, nowSec =
   });
 }
 
+// Older summary providers supply a label and a value only.
+function businessIcon(label: string) {
+  if (/审批/.test(label)) return 'mdi:clipboard-check-outline';
+  if (/任务/.test(label)) return 'mdi:format-list-checks';
+  if (/报销|工资/.test(label)) return 'mdi:wallet-outline';
+  if (/合同/.test(label)) return 'mdi:file-document-outline';
+  if (/员工|账号/.test(label)) return 'mdi:account-outline';
+  return 'mdi:chart-bar';
+}
+
+// Backward compatibility with DashboardSummary providers that only send labels and counts.
+// Each destination opens the corresponding module, without implying a prefiltered result.
+const legacyMetricPaths = new Map<string, string>([
+  ['待我审批', '/admin/flow/tasks'],
+  ['全企业活跃任务', '/admin/collab/tasks'], ['部门活跃任务', '/admin/collab/tasks'], ['我的协作任务', '/admin/collab/tasks'],
+  ['企业待打款报销', '/admin/fin/expenses'], ['部门待打款报销', '/admin/fin/expenses'], ['我的待打款报销', '/admin/fin/expenses'],
+  ['企业履约中合同', '/admin/adm/contracts'], ['部门履约中合同', '/admin/adm/contracts'], ['我负责的履约合同', '/admin/adm/contracts'],
+  ['企业在职员工', '/admin/hr/employees'], ['部门在职员工', '/admin/hr/employees'],
+  ['待确认工资条', '/admin/hr/payroll/myslips']
+]);
+
 export function buildBusinessKpis(stats: unknown): KpiCardItem[] {
   if (!Array.isArray(stats)) return [];
   return stats.map((st, idx) => ({
@@ -105,8 +126,8 @@ export function buildBusinessKpis(stats: unknown): KpiCardItem[] {
     label: String(st?.label || '业务指标'),
     value: st?.value ?? '0',
     subText: String(st?.description || ''),
-    path: String(st?.path || '').trim(),
-    icon: String(st?.icon || 'mdi:chart-bar'),
+    path: String(st?.path ?? legacyMetricPaths.get(st?.label) ?? '').trim(),
+    icon: String(st?.icon || businessIcon(String(st?.label || ''))),
     tone: st?.tone
   }));
 }
@@ -123,6 +144,7 @@ export function buildOverviewKpis(
   const scopeDesc = overviewData.scopeLabel ? `${overviewData.scopeLabel} · 可管理账号` : '当前权限范围可管理账号';
   const userCard: KpiCardItem = {
     key: 'users',
+    path: '/admin/system/users',
     label: '系统用户',
     value: overviewData.users ?? '—',
     subText: showGlobalMetrics

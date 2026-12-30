@@ -28,6 +28,10 @@ interface InitRouteDecision {
 export function createRouteGuard(router: Router) {
   router.beforeEach(async (to, from, next) => {
     syncAccountKeyFromQuery(to.query);
+    if (to.path === '/forgot') {
+      next({ path: '/login', query: { ...to.query, recovery: '1' }, replace: true });
+      return;
+    }
 
     const decision = await initRoute(to);
 

@@ -15,6 +15,9 @@ import type { RequestInstanceState } from './type';
 const isHttpProxy = import.meta.env.DEV && import.meta.env.VITE_HTTP_PROXY === 'Y';
 const { baseURL } = getServiceBaseURL(import.meta.env, isHttpProxy);
 
+// Match the Zan.Mvc double-submit defaults. Axios restricts XSRF headers to same-origin URLs.
+const xsrf = { xsrfCookieName: 'csrf_token', xsrfHeaderName: 'X-CSRF-Token' };
+
 type RetriableRequestConfig = InternalAxiosRequestConfig & { _authRetried?: boolean };
 
 let logoutResetPromise: Promise<void> | null = null;
@@ -56,6 +59,7 @@ async function trySingleFlightRefresh(): Promise<string | null> {
       { refreshToken },
       {
         baseURL,
+        ...xsrf,
         timeout: 15_000,
         withCredentials: true
       }
@@ -113,6 +117,7 @@ async function handleUnauthorizedReplay(
 export const request = createFlatRequest(
   {
     baseURL,
+    ...xsrf,
     timeout: 60 * 1000
   },
   {

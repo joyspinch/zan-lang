@@ -287,7 +287,13 @@ const local: App.I18n.Schema = {
         policy: '《隐私权政策》'
       },
       resetPwd: {
-        title: '重置密码'
+        title: '重置密码',
+        email: '绑定邮箱',
+        code: '邮箱验证码',
+        password: '新密码',
+        back: '返回登录',
+        success: '密码已重置，请重新登录',
+        invalid: '请填写有效邮箱、六位验证码和新密码'
       },
       bindWeChat: {
         title: '绑定微信'

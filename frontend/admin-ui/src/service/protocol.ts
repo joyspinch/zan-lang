@@ -7,6 +7,8 @@
 
 export interface ShellProtocolEndpoints {
   login: string;
+  forgotCode: string;
+  forgotReset: string;
   logout: string;
   refreshToken: string;
   userInfo: string;
@@ -59,6 +61,8 @@ export interface BatchDeletePayload extends ProtocolRecord {
 
 export const shellEndpoints: ShellProtocolEndpoints = {
   login: '/api/shell/login',
+  forgotCode: '/api/shell/forgot/code',
+  forgotReset: '/api/shell/forgot/reset',
   logout: '/api/shell/logout',
   refreshToken: '/api/shell/refresh',
   userInfo: '/api/shell/me',

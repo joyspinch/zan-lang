@@ -528,6 +528,12 @@ declare namespace App {
           };
           resetPwd: {
             title: string;
+            email: string;
+            code: string;
+            password: string;
+            back: string;
+            success: string;
+            invalid: string;
           };
           bindWeChat: {
             title: string;
