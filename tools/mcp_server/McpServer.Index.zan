@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using Zan.Json;
 using System.Text;
+using Zan.Tools.SemanticIndex;
 
 partial class McpServer {
     static string ApiSearch(string query, int limit) {
@@ -340,39 +341,30 @@ partial class McpServer {
             return "error: reference index not found at " + McpServer.refsPath
                 + "; generate it with: " + McpServer.BuildRepomapHint();
         }
+        SemanticSnapshot snap = McpServer.CurrentSemanticSnapshot();
         string qLower = name.ToLower();
         string simple = McpServer.AfterLastDot(name).ToLower();
-        bool hasParen = McpServer.Find(name, "(") >= 0;
         bool hasDot = McpServer.Find(name, ".") >= 0;
-        List<string> lines = File.ReadAllLines(McpServer.refsPath);
-        List<JsonValue> exactSymHits = new List<JsonValue>();
-        List<JsonValue> qualHits = new List<JsonValue>();
-        List<JsonValue> simpleHits = new List<JsonValue>();
+        List<JsonValue> matched = new List<JsonValue>();
 
-        for (int i = 0; i < lines.Count; i = i + 1) {
-            string line = lines[i];
-            string nf = McpServer.NameField(line);
-            if (nf == "") { continue; }
-            if (nf != simple && nf != qLower && McpServer.Find(line.ToLower(), qLower) < 0) {
-                continue;
+        JsonValue exactHit;
+        if (snap.RefsBySymbolId.TryGetValue(qLower, out exactHit)) {
+            matched.Add(exactHit);
+        } else {
+            List<JsonValue> bucket;
+            if (hasDot && snap.RefsByQual.TryGetValue(qLower, out bucket)) {
+                matched = bucket;
+            } else if (hasDot && snap.RefsBySimple.TryGetValue(simple, out bucket)) {
+                string suffix = "." + qLower;
+                for (int i = 0; i < bucket.Count; i = i + 1) {
+                    string cq = bucket[i].Str("qualifiedName", "").ToLower();
+                    if (cq == qLower || cq.EndsWith(suffix)) { matched.Add(bucket[i]); }
+                }
             }
-            JsonValue? rec = McpServer.IndexRecord(line);
-            if (rec == null) { continue; }
-            string symId = rec.Str("symbolId", "").ToLower();
-            string qual = rec.Str("qualifiedName", "").ToLower();
-            string recName = rec.Str("name", "").ToLower();
-            if (symId != "" && symId == qLower) {
-                exactSymHits.Add(rec);
-            } else if (hasDot && qual != "" && (qual == qLower || qual.EndsWith("." + qLower))) {
-                qualHits.Add(rec);
-            } else if (recName == simple || (!hasParen && qual != "" && qual == qLower)) {
-                simpleHits.Add(rec);
+            if (matched.Count == 0 && snap.RefsBySimple.TryGetValue(simple, out bucket)) {
+                matched = bucket;
             }
         }
-
-        List<JsonValue> matched = exactSymHits;
-        if (matched.Count == 0 && qualHits.Count > 0) { matched = qualHits; }
-        if (matched.Count == 0) { matched = simpleHits; }
 
         if (matched.Count == 0) {
             JsonValue miss = JsonValue.NewObject();
@@ -718,13 +710,12 @@ partial class McpServer {
             return "error: reference index not found at " + McpServer.refsPath
                 + "; generate it with: " + McpServer.BuildRepomapHint();
         }
+        SemanticSnapshot snap = McpServer.CurrentSemanticSnapshot();
         string simple = McpServer.AfterLastDot(name).ToLower();
-        List<string> lines = File.ReadAllLines(McpServer.refsPath);
         JsonValue? rec = null;
-        for (int i = 0; i < lines.Count; i = i + 1) {
-            if (McpServer.NameField(lines[i]) != simple) { continue; }
-            rec = McpServer.IndexRecord(lines[i]);
-            if (rec != null) { break; }
+        List<JsonValue> bucket;
+        if (snap.RefsBySimple.TryGetValue(simple, out bucket) && bucket.Count > 0) {
+            rec = bucket[0];
         }
         JsonValue o = JsonValue.NewObject();
         o.Put("symbol", JsonValue.NewStr(name));
@@ -915,22 +906,34 @@ partial class McpServer {
         return latest;
     }
 
-    static JsonValue KnowledgeIndexStatusDoc() {
-        JsonValue st = JsonValue.NewObject();
+    static string WorkspaceBoundariesPath() {
+        string p1 = McpServer.root + "/.zanmap/boundaries.json";
+        if (File.Exists(p1)) { return p1; }
+        string p2 = McpServer.root + "/zan.boundaries.json";
+        if (File.Exists(p2)) { return p2; }
+        return "";
+    }
+
+    static SemanticSnapshot CurrentSemanticSnapshot() {
         string wsCg = McpServer.root + "/.zanmap/callgraph.jsonl";
         string wsRefs = McpServer.root + "/.zanmap/refs.json";
         string cg = File.Exists(wsCg) ? wsCg : McpServer.callGraphPath;
         string rf = File.Exists(wsRefs) ? wsRefs : McpServer.refsPath;
-        bool exists = File.Exists(cg) && File.Exists(rf);
-
         string metaPath = McpServer.WorkspaceMetaPath();
         if (!File.Exists(metaPath) && File.Exists(McpServer.knowledge + "/index.meta.json")) {
             metaPath = McpServer.knowledge + "/index.meta.json";
         }
-        JsonValue? meta = null;
-        if (File.Exists(metaPath)) {
-            meta = McpServer.ParseBody(File.ReadAllText(metaPath));
-        }
+        string bPath = McpServer.WorkspaceBoundariesPath();
+        return SemanticSnapshotStore.GetOrReload(cg, rf, metaPath, bPath);
+    }
+
+    static JsonValue KnowledgeIndexStatusDoc() {
+        SemanticSnapshot snap = McpServer.CurrentSemanticSnapshot();
+        JsonValue st = JsonValue.NewObject();
+        string cg = snap.CallGraphPath;
+        string rf = snap.RefsPath;
+        bool exists = cg != "" && rf != "" && File.Exists(cg) && File.Exists(rf);
+        JsonValue? meta = snap.MetaDoc;
 
         long latestSrc = McpServer.LatestWorkspaceZanMtime();
         long genMtime = 0;
@@ -938,12 +941,13 @@ partial class McpServer {
             genMtime = (long)meta.Int("generatedAtMtime", 0);
         }
         if (genMtime <= 0 && exists) {
-            genMtime = FileInfo.GetLastWriteTime(cg);
+            genMtime = snap.CallGraphMtime;
         }
         bool stale = !exists || (latestSrc > 0 && latestSrc > genMtime);
 
         st.Put("exists", JsonValue.NewBool(exists));
         st.Put("stale", JsonValue.NewBool(stale));
+        st.Put("snapshotGeneration", JsonValue.NewNum(Convert.ToString(snap.Generation)));
         st.Put("schemaVersion", JsonValue.NewStr(meta != null ? meta.Str("schemaVersion", "2.0") : "legacy"));
         st.Put("mode", JsonValue.NewStr(meta != null ? meta.Str("mode", "lexical-fallback") : (exists ? "lexical-fallback" : "missing")));
         st.Put("overloadResolved", JsonValue.NewBool(meta != null && meta.Bool("overloadResolved", false)));
@@ -965,13 +969,11 @@ partial class McpServer {
             McpServer.refsPath = wsRefs;
             long latestSrc = McpServer.LatestWorkspaceZanMtime();
             long genMtime = FileInfo.GetLastWriteTime(wsCg);
-            string metaPath = McpServer.WorkspaceMetaPath();
-            if (File.Exists(metaPath)) {
-                JsonValue? meta = McpServer.ParseBody(File.ReadAllText(metaPath));
-                if (meta != null) {
-                    long m = (long)meta.Int("generatedAtMtime", 0);
-                    if (m > genMtime) { genMtime = m; }
-                }
+            SemanticSnapshot snap = McpServer.CurrentSemanticSnapshot();
+            JsonValue? meta = snap.MetaDoc;
+            if (meta != null) {
+                long m = (long)meta.Int("generatedAtMtime", 0);
+                if (m > genMtime) { genMtime = m; }
             }
             if (latestSrc <= 0 || genMtime >= latestSrc) {
                 return false;
@@ -998,6 +1000,7 @@ partial class McpServer {
         string wsRefs = McpServer.root + "/.zanmap/refs.json";
         if (File.Exists(wsCg)) { McpServer.callGraphPath = wsCg; }
         if (File.Exists(wsRefs)) { McpServer.refsPath = wsRefs; }
+        SemanticSnapshotStore.Invalidate();
     }
 
     static async void EnsureKnowledgeIndexAsync(string requestKey) {
@@ -1208,14 +1211,11 @@ partial class McpServer {
             return "error: call graph not found at " + McpServer.callGraphPath
                 + "; generate it with: " + McpServer.BuildRepomapHint();
         }
-        Dictionary<string, JsonValue> byId = new Dictionary<string, JsonValue>();
-        Dictionary<string, List<JsonValue>> byName = new Dictionary<string, List<JsonValue>>();
-        if (!McpServer.LoadCallGraph(byId, byName)) {
-            return "error: failed to load call graph from " + McpServer.callGraphPath;
-        }
-        Dictionary<string, List<string>> boundaryOut = new Dictionary<string, List<string>>();
-        Dictionary<string, List<string>> boundaryIn = new Dictionary<string, List<string>>();
-        McpServer.LoadBoundaryEdges(boundaryOut, boundaryIn);
+        SemanticSnapshot snap = McpServer.CurrentSemanticSnapshot();
+        Dictionary<string, JsonValue> byId = snap.CallNodesById;
+        Dictionary<string, List<JsonValue>> byName = snap.CallNodesByName;
+        Dictionary<string, List<string>> boundaryOut = snap.BoundaryOut;
+        Dictionary<string, List<string>> boundaryIn = snap.BoundaryIn;
 
         List<JsonValue> ambiguous;
         JsonValue? rootNode = McpServer.ResolveCallNode(symbol, byId, byName, out ambiguous);
@@ -1350,14 +1350,12 @@ partial class McpServer {
             return "error: refs.json not found at " + McpServer.refsPath
                 + "; generate it with: " + McpServer.BuildRepomapHint();
         }
-        List<string> lines = File.ReadAllLines(McpServer.refsPath);
+        SemanticSnapshot snap = McpServer.CurrentSemanticSnapshot();
         string simple = McpServer.AfterLastDot(typeName).ToLower();
         JsonValue? targetRec = null;
-        for (int i = 0; i < lines.Count; i = i + 1) {
-            if (McpServer.NameField(lines[i]) == simple) {
-                targetRec = McpServer.IndexRecord(lines[i]);
-                if (targetRec != null) { break; }
-            }
+        List<JsonValue> bucket;
+        if (snap.RefsBySimple.TryGetValue(simple, out bucket) && bucket.Count > 0) {
+            targetRec = bucket[0];
         }
 
         StringBuilder sb = new StringBuilder();
@@ -1455,14 +1453,11 @@ partial class McpServer {
             return "error: call graph not found at " + McpServer.callGraphPath
                 + "; generate it with: " + McpServer.BuildRepomapHint();
         }
-        Dictionary<string, JsonValue> byId = new Dictionary<string, JsonValue>();
-        Dictionary<string, List<JsonValue>> byName = new Dictionary<string, List<JsonValue>>();
-        if (!McpServer.LoadCallGraph(byId, byName)) {
-            return "error: failed to load call graph from " + McpServer.callGraphPath;
-        }
-        Dictionary<string, List<string>> boundaryOut = new Dictionary<string, List<string>>();
-        Dictionary<string, List<string>> boundaryIn = new Dictionary<string, List<string>>();
-        McpServer.LoadBoundaryEdges(boundaryOut, boundaryIn);
+        SemanticSnapshot snap = McpServer.CurrentSemanticSnapshot();
+        Dictionary<string, JsonValue> byId = snap.CallNodesById;
+        Dictionary<string, List<JsonValue>> byName = snap.CallNodesByName;
+        Dictionary<string, List<string>> boundaryOut = snap.BoundaryOut;
+        Dictionary<string, List<string>> boundaryIn = snap.BoundaryIn;
 
         List<JsonValue> ambiguous;
         JsonValue? rootNode = McpServer.ResolveCallNode(symbol, byId, byName, out ambiguous);
@@ -1550,7 +1545,7 @@ partial class McpServer {
         for (int i = 0; i < affectedFiles.Count; i = i + 1) {
             if (McpServer.LooksLikeTestPath(affectedFiles[i])) { testFiles = testFiles + 1; }
         }
-        int testRefs = McpServer.LookupTestRefsCount(rootId);
+        int testRefs = snap.LookupTestRefs(rootId);
         JsonValue idxSt = McpServer.KnowledgeIndexStatusDoc();
         string idxMode = idxSt.Str("mode", "lexical-fallback");
         int coveragePct = idxSt.Int("coveragePercent", 0);

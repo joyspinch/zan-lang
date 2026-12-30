@@ -1,0 +1,238 @@
+// SemanticSnapshot -- Immutable in-memory semantic graph & reference snapshot
+// shared by MCP (and future unified zan-semanticd / LSP frontends).
+// Eliminates per-query disk I/O and JSONL re-parsing while guaranteeing 100%
+// staleness detection via file mtime tracking.
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Json;
+
+namespace Zan.Tools.SemanticIndex;
+
+public class SemanticSnapshot {
+    public string CallGraphPath;
+    public string RefsPath;
+    public string MetaPath;
+    public string BoundariesPath;
+    public long CallGraphMtime;
+    public long RefsMtime;
+    public long MetaMtime;
+    public long BoundariesMtime;
+    public int Generation;
+
+    public Dictionary<string, JsonValue> CallNodesById;
+    public Dictionary<string, List<JsonValue>> CallNodesByName;
+    public Dictionary<string, List<string>> BoundaryOut;
+    public Dictionary<string, List<string>> BoundaryIn;
+
+    public Dictionary<string, JsonValue> RefsBySymbolId;
+    public Dictionary<string, List<JsonValue>> RefsByQual;
+    public Dictionary<string, List<JsonValue>> RefsBySimple;
+    public Dictionary<string, int> TestRefsBySimple;
+    public JsonValue? MetaDoc;
+
+    public SemanticSnapshot() {
+        this.CallGraphPath = "";
+        this.RefsPath = "";
+        this.MetaPath = "";
+        this.BoundariesPath = "";
+        this.CallGraphMtime = 0;
+        this.RefsMtime = 0;
+        this.MetaMtime = 0;
+        this.BoundariesMtime = 0;
+        this.Generation = 0;
+        this.CallNodesById = new Dictionary<string, JsonValue>();
+        this.CallNodesByName = new Dictionary<string, List<JsonValue>>();
+        this.BoundaryOut = new Dictionary<string, List<string>>();
+        this.BoundaryIn = new Dictionary<string, List<string>>();
+        this.RefsBySymbolId = new Dictionary<string, JsonValue>();
+        this.RefsByQual = new Dictionary<string, List<JsonValue>>();
+        this.RefsBySimple = new Dictionary<string, List<JsonValue>>();
+        this.TestRefsBySimple = new Dictionary<string, int>();
+        this.MetaDoc = null;
+    }
+
+    public int LookupTestRefs(string symbol) {
+        string simple = SemanticSnapshot.AfterLastDot(symbol).ToLower();
+        int cnt = 0;
+        if (this.TestRefsBySimple.TryGetValue(simple, out cnt)) {
+            return cnt;
+        }
+        return 0;
+    }
+
+    public static string AfterLastDot(string s) {
+        int cut = s.LastIndexOf(".");
+        if (cut < 0) { return s; }
+        return s.Substring(cut + 1, s.Length - cut - 1);
+    }
+
+    static JsonValue? SafeParse(string text) {
+        if (text.Length == 0) { return null; }
+        try {
+            return JsonValue.Parse(text);
+        } catch (JsonException) {
+            return null;
+        }
+    }
+
+    static void AddUniqueStr(Dictionary<string, List<string>> map, string key, string val) {
+        List<string> list;
+        if (!map.TryGetValue(key, out list)) {
+            list = new List<string>();
+            map[key] = list;
+        }
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (list[i] == val) { return; }
+        }
+        list.Add(val);
+    }
+
+    static void AddJsonBucket(Dictionary<string, List<JsonValue>> map, string key, JsonValue rec) {
+        if (key == "") { return; }
+        List<JsonValue> list;
+        if (!map.TryGetValue(key, out list)) {
+            list = new List<JsonValue>();
+            map[key] = list;
+        }
+        list.Add(rec);
+    }
+
+    void IndexCallNode(JsonValue n) {
+        string id = n.Str("id", "");
+        string name = n.Str("name", "");
+        string qual = n.Str("qualifiedName", "");
+        if (id != "") { this.CallNodesById[id] = n; }
+        if (qual != "" && qual != id && !this.CallNodesById.ContainsKey(qual)) {
+            this.CallNodesById[qual] = n;
+        }
+        if (name != "") {
+            SemanticSnapshot.AddJsonBucket(this.CallNodesByName, name, n);
+        }
+    }
+
+    public static SemanticSnapshot Load(string cgPath, string rfPath,
+                                        string metaPath, string boundariesPath,
+                                        int generation) {
+        SemanticSnapshot snap = new SemanticSnapshot();
+        snap.CallGraphPath = cgPath;
+        snap.RefsPath = rfPath;
+        snap.MetaPath = metaPath;
+        snap.BoundariesPath = boundariesPath;
+        snap.Generation = generation;
+
+        if (cgPath != "" && File.Exists(cgPath)) {
+            snap.CallGraphMtime = FileInfo.GetLastWriteTime(cgPath);
+            if (cgPath.EndsWith(".jsonl")) {
+                List<string> lines = File.ReadAllLines(cgPath);
+                for (int i = 0; i < lines.Count; i = i + 1) {
+                    string l = lines[i];
+                    if (l.Length == 0) { continue; }
+                    JsonValue? n = SemanticSnapshot.SafeParse(l);
+                    if (n != null) { snap.IndexCallNode(n); }
+                }
+            } else {
+                JsonValue? doc = SemanticSnapshot.SafeParse(File.ReadAllText(cgPath));
+                if (doc != null) {
+                    JsonValue nodes = doc.Get("nodes");
+                    if (nodes != null && nodes.IsArray()) {
+                        for (int i = 0; i < nodes.Count(); i = i + 1) {
+                            JsonValue n = nodes.At(i);
+                            if (n != null) { snap.IndexCallNode(n); }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (rfPath != "" && File.Exists(rfPath)) {
+            snap.RefsMtime = FileInfo.GetLastWriteTime(rfPath);
+            List<string> lines = File.ReadAllLines(rfPath);
+            for (int i = 0; i < lines.Count; i = i + 1) {
+                string t = lines[i];
+                if (t.IndexOf("\"name\"") < 0) { continue; }
+                if (t.Length > 0 && (t[t.Length - 1] & 255) == 44) {
+                    t = t.Substring(0, t.Length - 1);
+                }
+                JsonValue? rec = SemanticSnapshot.SafeParse(t);
+                if (rec == null) { continue; }
+                string symId = rec.Str("symbolId", "").ToLower();
+                string qual = rec.Str("qualifiedName", "").ToLower();
+                string simple = rec.Str("name", "").ToLower();
+                if (symId != "") { snap.RefsBySymbolId[symId] = rec; }
+                if (qual != "") { SemanticSnapshot.AddJsonBucket(snap.RefsByQual, qual, rec); }
+                if (simple != "") {
+                    SemanticSnapshot.AddJsonBucket(snap.RefsBySimple, simple, rec);
+                    int prev = 0;
+                    snap.TestRefsBySimple.TryGetValue(simple, out prev);
+                    snap.TestRefsBySimple[simple] = prev + rec.Int("testRefs", 0);
+                }
+            }
+        }
+
+        if (metaPath != "" && File.Exists(metaPath)) {
+            snap.MetaMtime = FileInfo.GetLastWriteTime(metaPath);
+            snap.MetaDoc = SemanticSnapshot.SafeParse(File.ReadAllText(metaPath));
+        }
+
+        if (boundariesPath != "" && File.Exists(boundariesPath)) {
+            snap.BoundariesMtime = FileInfo.GetLastWriteTime(boundariesPath);
+            JsonValue? bdoc = SemanticSnapshot.SafeParse(File.ReadAllText(boundariesPath));
+            if (bdoc != null) {
+                JsonValue edges = bdoc.IsArray() ? bdoc : bdoc.Get("edges");
+                if (edges != null && edges.IsArray()) {
+                    for (int i = 0; i < edges.Count(); i = i + 1) {
+                        JsonValue e = edges.At(i);
+                        if (e == null) { continue; }
+                        string from = e.Str("from", "");
+                        string to = e.Str("to", "");
+                        string kind = e.Str("kind", "boundary");
+                        string note = e.Str("note", "");
+                        if (from == "" || to == "") { continue; }
+                        SemanticSnapshot.AddUniqueStr(snap.BoundaryOut, from, to + "|" + kind + "|1|" + note);
+                        SemanticSnapshot.AddUniqueStr(snap.BoundaryIn, to, from + "|" + kind + "|1|" + note);
+                    }
+                }
+            }
+        }
+
+        return snap;
+    }
+}
+
+public class SemanticSnapshotStore {
+    static SemanticSnapshot? current = null;
+    static int nextGen = 1;
+
+    static long SafeMtime(string path) {
+        if (path == "" || !File.Exists(path)) { return 0; }
+        return FileInfo.GetLastWriteTime(path);
+    }
+
+    public static void Invalidate() {
+        SemanticSnapshotStore.current = null;
+    }
+
+    public static SemanticSnapshot GetOrReload(string cgPath, string rfPath,
+                                               string metaPath, string boundariesPath) {
+        SemanticSnapshot? cur = SemanticSnapshotStore.current;
+        long cgMt = SemanticSnapshotStore.SafeMtime(cgPath);
+        long rfMt = SemanticSnapshotStore.SafeMtime(rfPath);
+        long mMt = SemanticSnapshotStore.SafeMtime(metaPath);
+        long bMt = SemanticSnapshotStore.SafeMtime(boundariesPath);
+
+        if (cur != null
+            && cur.CallGraphPath == cgPath && cur.CallGraphMtime == cgMt
+            && cur.RefsPath == rfPath && cur.RefsMtime == rfMt
+            && cur.MetaPath == metaPath && cur.MetaMtime == mMt
+            && cur.BoundariesPath == boundariesPath && cur.BoundariesMtime == bMt) {
+            return cur;
+        }
+
+        int gen = SemanticSnapshotStore.nextGen;
+        SemanticSnapshotStore.nextGen = gen + 1;
+        SemanticSnapshot fresh = SemanticSnapshot.Load(cgPath, rfPath, metaPath, boundariesPath, gen);
+        SemanticSnapshotStore.current = fresh;
+        return fresh;
+    }
+}
