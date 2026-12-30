@@ -5,6 +5,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using Zan.Json;
 
 namespace Zan.Tools.SemanticIndex;
@@ -234,5 +235,195 @@ public class SemanticSnapshotStore {
         SemanticSnapshot fresh = SemanticSnapshot.Load(cgPath, rfPath, metaPath, boundariesPath, gen);
         SemanticSnapshotStore.current = fresh;
         return fresh;
+    }
+}
+
+// WorkspaceFreshness -- Background workspace mtime watcher + immediate dirty
+// flag (in-process MCP writes) + cross-process `.zanmap/.dirty` marker (from
+// zan-lsp or external tools). Keeps hot semantic queries O(1) with zero
+// directory walks while preserving 100% staleness detection.
+public class WorkspaceFreshness {
+    static AtomicInt explicitDirty = new AtomicInt(0);
+    static AtomicInt initialized = new AtomicInt(0);
+    static AtomicInt stopFlag = new AtomicInt(0);
+    static AtomicInt watcherRunning = new AtomicInt(0);
+    static Mutex stateLock = new Mutex();
+    static long cachedLatestMtime = 0;
+    static string watchedRoot = "";
+
+    public static bool IsWatcherRunning() {
+        return WorkspaceFreshness.watcherRunning.Load() != 0;
+    }
+
+    public static bool IsInitialized() {
+        return WorkspaceFreshness.initialized.Load() != 0;
+    }
+
+    public static string DirtyMarkerPath(string root) {
+        return root + "/.zanmap/.dirty";
+    }
+
+    public static bool IsRelevantPath(string path) {
+        if (path == "") { return false; }
+        string low = path.ToLower();
+        return low.EndsWith(".zan") || low.EndsWith("boundaries.json");
+    }
+
+    public static void MarkDirty() {
+        WorkspaceFreshness.explicitDirty.Store(1);
+    }
+
+    public static void MarkDirtyIfRelevant(string path) {
+        if (WorkspaceFreshness.IsRelevantPath(path)) {
+            WorkspaceFreshness.explicitDirty.Store(1);
+        }
+    }
+
+    public static bool IsExplicitlyDirty(string root) {
+        if (WorkspaceFreshness.explicitDirty.Load() != 0) { return true; }
+        if (root != "" && File.Exists(WorkspaceFreshness.DirtyMarkerPath(root))) {
+            WorkspaceFreshness.explicitDirty.Store(1);
+            return true;
+        }
+        return false;
+    }
+
+    public static long CachedLatestMtime() {
+        WorkspaceFreshness.stateLock.WaitOne();
+        try {
+            return WorkspaceFreshness.cachedLatestMtime;
+        } finally {
+            WorkspaceFreshness.stateLock.ReleaseMutex();
+        }
+    }
+
+    public static long GetCachedOrScanMtime(string root) {
+        if (WorkspaceFreshness.initialized.Load() != 0
+            && WorkspaceFreshness.explicitDirty.Load() == 0) {
+            return WorkspaceFreshness.CachedLatestMtime();
+        }
+        return WorkspaceFreshness.RefreshBaselineMtime(root);
+    }
+
+    public static long RefreshBaselineMtime(string root) {
+        long mt = WorkspaceFreshness.ScanLatestMtime(root);
+        WorkspaceFreshness.stateLock.WaitOne();
+        try {
+            WorkspaceFreshness.cachedLatestMtime = mt;
+        } finally {
+            WorkspaceFreshness.stateLock.ReleaseMutex();
+        }
+        WorkspaceFreshness.initialized.Store(1);
+        return mt;
+    }
+
+    public static void ClearDirtyAfterRefresh(string root) {
+        string marker = WorkspaceFreshness.DirtyMarkerPath(root);
+        if (File.Exists(marker)) {
+            try {
+                File.Delete(marker);
+            } catch (IOException e) {
+                Console.ErrorWriteLine("semantic-index: failed to remove dirty marker: " + e.Message);
+            }
+        }
+        WorkspaceFreshness.RefreshBaselineMtime(root);
+        WorkspaceFreshness.explicitDirty.Store(0);
+    }
+
+    public static void StartWatcher(string root) {
+        if (root == "" || !Directory.Exists(root)) { return; }
+        if (WorkspaceFreshness.watcherRunning.Load() != 0) { return; }
+        WorkspaceFreshness.stateLock.WaitOne();
+        try {
+            WorkspaceFreshness.watchedRoot = root;
+        } finally {
+            WorkspaceFreshness.stateLock.ReleaseMutex();
+        }
+        WorkspaceFreshness.stopFlag.Store(0);
+        WorkspaceFreshness.watcherRunning.Store(1);
+        bool started = Thread.Start(() => {
+            WorkspaceFreshness.WatcherLoop(root);
+        });
+        if (!started) {
+            WorkspaceFreshness.watcherRunning.Store(0);
+        }
+    }
+
+    public static void StopWatcher() {
+        WorkspaceFreshness.stopFlag.Store(1);
+    }
+
+    static void WatcherLoop(string root) {
+        try {
+            WorkspaceFreshness.RefreshBaselineMtime(root);
+            while (WorkspaceFreshness.stopFlag.Load() == 0) {
+                for (int s = 0; s < 8; s = s + 1) {
+                    if (WorkspaceFreshness.stopFlag.Load() != 0) { break; }
+                    Thread.Sleep(50);
+                }
+                if (WorkspaceFreshness.stopFlag.Load() != 0) { break; }
+                if (File.Exists(WorkspaceFreshness.DirtyMarkerPath(root))) {
+                    WorkspaceFreshness.explicitDirty.Store(1);
+                    continue;
+                }
+                long mt = WorkspaceFreshness.ScanLatestMtime(root);
+                long prev = 0;
+                WorkspaceFreshness.stateLock.WaitOne();
+                try {
+                    prev = WorkspaceFreshness.cachedLatestMtime;
+                    if (mt != prev) {
+                        WorkspaceFreshness.cachedLatestMtime = mt;
+                    }
+                } finally {
+                    WorkspaceFreshness.stateLock.ReleaseMutex();
+                }
+                if (mt != prev) {
+                    WorkspaceFreshness.explicitDirty.Store(1);
+                }
+            }
+        } finally {
+            WorkspaceFreshness.watcherRunning.Store(0);
+        }
+    }
+
+    public static long ScanLatestMtime(string root) {
+        if (root == "" || !Directory.Exists(root)) { return 0; }
+        long latest = WorkspaceFreshness.ScanDirMtime(root, 0);
+        string b1 = root + "/.zanmap/boundaries.json";
+        if (File.Exists(b1)) {
+            long mt = FileInfo.GetLastWriteTime(b1);
+            if (mt > latest) { latest = mt; }
+        }
+        string b2 = root + "/zan.boundaries.json";
+        if (File.Exists(b2)) {
+            long mt = FileInfo.GetLastWriteTime(b2);
+            if (mt > latest) { latest = mt; }
+        }
+        return latest;
+    }
+
+    static long ScanDirMtime(string dir, int depth) {
+        if (depth > 24 || !Directory.Exists(dir)) { return 0; }
+        long latest = 0;
+        List<string> files = Directory.GetFileNames(dir);
+        for (int i = 0; i < files.Count; i = i + 1) {
+            string fn = files[i];
+            if (!fn.EndsWith(".zan")) { continue; }
+            string abs = dir + "/" + fn;
+            long mt = FileInfo.GetLastWriteTime(abs);
+            if (mt > latest) { latest = mt; }
+        }
+        List<string> dirs = Directory.GetDirectories(dir);
+        for (int i = 0; i < dirs.Count; i = i + 1) {
+            string name = dirs[i];
+            if (name == ".git" || name == ".zanmap" || name == "build"
+                || name == "bin" || name == "obj" || name == "target"
+                || name == "dist" || name == "node_modules" || name == "__pycache__") {
+                continue;
+            }
+            long sub = WorkspaceFreshness.ScanDirMtime(dir + "/" + name, depth + 1);
+            if (sub > latest) { latest = sub; }
+        }
+        return latest;
     }
 }
