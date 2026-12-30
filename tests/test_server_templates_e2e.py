@@ -6,9 +6,12 @@ startup, and pure-TCP HTTP code-trimming regression check.
 Covers:
   1. HttpServer Workers(1) and Workers(2) real startup + HTTP 200 + teardown
   2. Pure-TCP ProtocolServer -Oz code size & zero Zan_Net_Http_/WorkerHttp symbols
-  3. server-http template: scaffold -> build -> start -> health + full CRUD -> stop
-  4. server-tcp  template: scaffold -> build -> start -> coalesced PING/ECHO + QUIT -> stop
-  5. server-ws   template: scaffold -> build -> start -> /health + / + RFC6455 WS echo -> stop
+  3. server-http      template: scaffold -> build -> start -> health + full CRUD -> stop
+  4. server-tcp       template: scaffold -> build -> start -> coalesced PING/ECHO + QUIT -> stop
+  5. server-ws        template: scaffold -> build -> start -> /health + / + RFC6455 WS echo -> stop
+  6. server-licensing template: scaffold -> build -> start -> login + Products/Devices CRUD -> stop
+  7. server-iot       template: scaffold -> build -> start -> /health + login + /admin/iot/summary -> stop
+  8. server-collab    template: scaffold -> build -> start -> login + WMS/ECBI/OA CRUD + RelTo/Toggle -> stop
 """
 
 import argparse
@@ -422,6 +425,175 @@ def test_server_ws_template(zanc: str, pkg_dir: str, tmp: str, env: dict):
     print("[PASS] server-ws template E2E (/health + / + RFC6455 WS upgrade & chat)")
 
 
+class MvcAdminClient:
+    def __init__(self, port: int):
+        self.port = port
+        self.origin = "http" + "://127.0.0.1:" + str(port)
+        self.cookies: dict[str, str] = {}
+
+    def req(self, method: str, path: str, body=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            headers = {"Host": f"127.0.0.1:{self.port}", "Origin": self.origin}
+            if self.cookies:
+                headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in self.cookies.items())
+            if "csrf_token" in self.cookies:
+                headers["X-CSRF-Token"] = self.cookies["csrf_token"]
+            data = None
+            if body is not None:
+                data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                headers["Content-Type"] = "application/json"
+            conn.request(method, path, body=data, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", errors="replace")
+            for k, v in resp.getheaders():
+                if k.lower() == "set-cookie":
+                    pair = v.split(";", 1)[0]
+                    if "=" in pair:
+                        ck, cv = pair.split("=", 1)
+                        self.cookies[ck.strip()] = cv.strip()
+            try:
+                parsed = json.loads(raw)
+            except Exception:
+                parsed = raw
+            return resp.status, parsed
+        finally:
+            conn.close()
+
+    def login(self, password: str = "TestPass123!@#"):
+        st, j = self.req("POST", "/admin/login/submit", {"username": "admin", "password": password})
+        assert st == 200 and isinstance(j, dict) and j.get("code") in (0, "0", "0000"), (
+            f"admin login failed: {st} {j}"
+        )
+
+
+def start_mvc_template(exe: str, cwd: str, db_path: str, base_env: dict, extra_env: dict | None = None):
+    port = find_free_port()
+    run_env = base_env.copy()
+    run_env.update({
+        "ZAN_NO_BG": "1",
+        "ZAN_HOST": "127.0.0.1",
+        "ZAN_PORT": str(port),
+        "ZAN_BOOTSTRAP_ADMIN_PASSWORD": "TestPass123!@#",
+        "ZAN_DB_DRIVER": "sqlite",
+        "ZAN_DB_DSN": db_path,
+    })
+    if extra_env:
+        run_env.update(extra_env)
+    proc = subprocess.Popen(
+        [exe],
+        cwd=cwd,
+        env=run_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    wait_port_open(port, proc, timeout_s=15.0)
+    return port, proc
+
+
+def test_server_licensing_template(zanc: str, pkg_dir: str, tmp: str, env: dict):
+    out_dir, exe = build_template("server/server-licensing", zanc, pkg_dir, tmp, env)
+    port, proc = start_mvc_template(exe, out_dir, os.path.join(tmp, "licensing.db"), env)
+    try:
+        cli = MvcAdminClient(port)
+        cli.login()
+
+        # Products CrudScreenController: save, unique check, list, OpsToggle, delete
+        st, j = cli.req("POST", "/admin/lic/products/save", {
+            "productId": "gate-app", "name": "Gate App", "note": "e2e", "status": "1"
+        })
+        assert st == 200, f"licensing product save failed: {st} {j}"
+        st, j = cli.req("POST", "/admin/lic/products/save", {
+            "productId": "gate-app", "name": "Dup App", "status": "1"
+        })
+        assert st == 400, f"licensing product unique check expected 400: {st} {j}"
+        st, j = cli.req("POST", "/admin/lic/products/list", {"kw": "gate-app", "page": 1, "limit": 20})
+        assert st == 200 and len(j["data"]["data"]) == 1, f"licensing product list failed: {st} {j}"
+        pid = int(j["data"]["data"][0]["id"])
+        assert j["data"]["data"][0]["status"] == "1"
+        st, j = cli.req("POST", "/admin/lic/products/field", {"id": pid, "field": "status", "value": "~"})
+        assert st == 200, f"licensing product toggle failed: {st} {j}"
+        st, j = cli.req("POST", "/admin/lic/products/list", {"kw": "gate-app", "page": 1, "limit": 20})
+        assert j["data"]["data"][0]["status"] == "0", f"licensing product status not toggled: {j}"
+        st, j = cli.req("POST", "/admin/lic/products/delete", {"id": pid})
+        assert st == 200, f"licensing product delete failed: {st} {j}"
+
+        # Devices CrudScreenController: conf lookup + list + seats
+        st, j = cli.req("PUT", "/admin/lic/devices/conf")
+        assert st == 200, f"licensing devices conf failed: {st} {j}"
+        st, j = cli.req("POST", "/admin/lic/devices/list", {"page": 1, "limit": 20})
+        assert st == 200, f"licensing devices list failed: {st} {j}"
+        st, j = cli.req("GET", "/admin/lic/devices/seats")
+        assert st == 200, f"licensing devices seats failed: {st} {j}"
+    finally:
+        stop_process_group(proc)
+    print("[PASS] server-licensing template E2E (login + Products CRUD/Unique/Toggle + Devices)")
+
+
+def test_server_iot_template(zanc: str, pkg_dir: str, tmp: str, env: dict):
+    out_dir, exe = build_template("server/server-iot", zanc, pkg_dir, tmp, env)
+    mqtt_port = find_free_port()
+    port, proc = start_mvc_template(
+        exe, out_dir, os.path.join(tmp, "iot.db"), env,
+        extra_env={"MQTT_HOST": "127.0.0.1", "MQTT_PORT": str(mqtt_port)},
+    )
+    try:
+        st, _, body = http_req(port, "GET", "/iot/metrics")
+        assert st == 200, f"iot /iot/metrics failed: {st} {body!r}"
+        cli = MvcAdminClient(port)
+        cli.login()
+        st, j = cli.req("GET", "/admin/iot/summary")
+        assert st == 200 and isinstance(j, dict) and "data" in j, f"iot summary failed: {st} {j}"
+    finally:
+        stop_process_group(proc)
+    print("[PASS] server-iot template E2E (/iot/metrics + login + /admin/iot/summary)")
+
+
+def test_server_collab_template(zanc: str, pkg_dir: str, tmp: str, env: dict):
+    out_dir, exe = build_template("server/server-collab", zanc, pkg_dir, tmp, env)
+    port, proc = start_mvc_template(exe, out_dir, os.path.join(tmp, "collab.db"), env)
+    try:
+        cli = MvcAdminClient(port)
+        cli.login()
+
+        # Warehouses: save, kw search, toggle, NoDelete
+        st, j = cli.req("POST", "/admin/wms/warehouses/save", {
+            "name": "门禁一号仓", "code": "WH-G1", "location": "上海", "status": "1"
+        })
+        assert st == 200, f"collab warehouse save failed: {st} {j}"
+        st, j = cli.req("POST", "/admin/wms/warehouses/list", {"kw": "门禁", "page": 1, "limit": 20})
+        wh_id = int(j["data"]["data"][0]["id"])
+        st, j = cli.req("POST", "/admin/wms/warehouses/field", {"id": wh_id, "field": "status", "value": "~"})
+        assert st == 200, f"collab warehouse toggle failed: {st} {j}"
+        st, j = cli.req("POST", "/admin/wms/warehouses/delete", {"id": wh_id})
+        assert st == 400, f"collab warehouse NoDelete expected 400: {st} {j}"
+
+        # Platforms + Shops: Lookup + RelTo backfill + toggle
+        st, j = cli.req("POST", "/admin/ecbi/platforms/save", {"name": "门禁平台", "code": "gate", "status": "1"})
+        assert st == 200, f"collab platform save failed: {st} {j}"
+        st, j = cli.req("POST", "/admin/ecbi/platforms/list", {"page": 1, "limit": 20})
+        plat_id = int(j["data"]["data"][-1]["id"])
+        st, j = cli.req("POST", "/admin/ecbi/shops/save", {"name": "门禁店铺", "platformId": str(plat_id)})
+        assert st == 200, f"collab shop save failed: {st} {j}"
+        st, j = cli.req("POST", "/admin/ecbi/shops/list", {"page": 1, "limit": 20})
+        shop_row = j["data"]["data"][-1]
+        assert shop_row["platform"] == "门禁平台" and shop_row["status"] == "1", f"collab shop RelTo failed: {shop_row}"
+
+        # Spaces: save, OnRows docCount, delete
+        st, j = cli.req("POST", "/admin/oa/spaces/save", {"name": "门禁空间", "description": "e2e"})
+        assert st == 200, f"collab space save failed: {st} {j}"
+        st, j = cli.req("POST", "/admin/oa/spaces/list", {"page": 1, "limit": 20})
+        sp_row = j["data"]["data"][-1]
+        assert sp_row["docCount"] == "0", f"collab space docCount failed: {sp_row}"
+        st, j = cli.req("POST", "/admin/oa/spaces/delete", {"id": int(sp_row["id"])})
+        assert st == 200, f"collab space delete failed: {st} {j}"
+    finally:
+        stop_process_group(proc)
+    print("[PASS] server-collab template E2E (login + WMS/ECBI/OA CrudScreen + RelTo/Toggle)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     default_pkg_dir = os.path.abspath(os.path.join(ROOT, "..", "zan-packages-split"))
@@ -439,6 +611,9 @@ def main() -> int:
         test_server_http_template(opts.zanc, opts.pkg_dir, tmp, env)
         test_server_tcp_template(opts.zanc, opts.pkg_dir, tmp, env)
         test_server_ws_template(opts.zanc, opts.pkg_dir, tmp, env)
+        test_server_licensing_template(opts.zanc, opts.pkg_dir, tmp, env)
+        test_server_iot_template(opts.zanc, opts.pkg_dir, tmp, env)
+        test_server_collab_template(opts.zanc, opts.pkg_dir, tmp, env)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("\nALL SERVER E2E GATES PASSED")
