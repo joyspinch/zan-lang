@@ -664,7 +664,7 @@ public partial class MirLowerer {
         return 0;
     }
 
-    private int TryLowerContainerBuiltinCall(int nodeId, AstNode callee, int exprType) {
+    private int TryLowerContainerBuiltinCall(int nodeId, in AstNode callee, int exprType) {
         if (this.Interner == null || callee.NameId <= 0 || callee.A < 0) { return -1; }
         AstNode n = this.Arena.GetNode(nodeId);
         string memName = this.Interner.Get(callee.NameId);
@@ -888,7 +888,7 @@ public partial class MirLowerer {
         return resAddr;
     }
 
-    private int LowerStackAllocCount(AstNode n) {
+    private int LowerStackAllocCount(in AstNode n) {
         int rawCount = n.B >= 0
             ? this.LowerExpr(n.B)
             : this.EmitDefaultValue(this.Sema.Types.TypeI32, n.Span);
@@ -1118,7 +1118,7 @@ public partial class MirLowerer {
 
     private bool TryResolveSimdVecCallTarget(
         int callNodeId,
-        AstNode callee,
+        in AstNode callee,
         int exprType,
         out int vecTypeId,
         out bool isInstanceRecv
@@ -1184,11 +1184,7 @@ public partial class MirLowerer {
         return resLocal;
     }
 
-    private int LowerSimdVecLoadFromSpan(int vecTypeId, int elemType, int spanLocal, int spanType, SourceSpan span) {
-        int resLocal = this.AllocTemp(vecTypeId, span);
-        int zeroVec = this.EmitSimdVecIntrinsic("Zero", vecTypeId, new List<int>(), span);
-        this.Emit(MirInst.MakeCopy(resLocal, vecTypeId, zeroVec, span));
-
+    private void EmitSimdSpanMemOp(int elemType, int spanLocal, int spanType, bool isStore, int vecTypeId, int vecOrResLocal, SourceSpan span) {
         int arrType = this.Sema.Types.MakeArray(elemType, 1);
         int arrLocal = this.ReadSpanField(spanLocal, spanType, "arr", arrType, span);
         int ptrLocal = this.ReadSpanField(spanLocal, spanType, "ptr", this.Sema.Types.TypeNInt, span);
@@ -1209,10 +1205,7 @@ public partial class MirLowerer {
         int elemPtrTy = this.Sema.Types.MakePtr(elemType);
         int arrAddr = this.AllocTemp(elemPtrTy, span);
         this.Emit(MirInst.MakeIndexAddr(arrAddr, elemPtrTy, arrLocal, offLocal, span));
-        List<int> aArgs = new List<int>();
-        aArgs.Add(arrAddr);
-        int aLoaded = this.EmitSimdVecIntrinsic("LoadPtr", vecTypeId, aArgs, span);
-        this.Emit(MirInst.MakeCopy(resLocal, vecTypeId, aLoaded, span));
+        this.EmitSimdPtrMemOp(isStore, vecTypeId, vecOrResLocal, arrAddr, span);
         this.Terminate(MirTerm.MakeGoto(mergeBB, span));
 
         this.SwitchToBlock(ptrCheckBB);
@@ -1227,13 +1220,30 @@ public partial class MirLowerer {
         this.Emit(MirInst.MakeCast(basePtr, elemPtrTy, ptrLocal, span));
         int elemAddr = this.AllocTemp(elemPtrTy, span);
         this.Emit(MirInst.MakeBinary(elemAddr, elemPtrTy, TokenKind.Plus, basePtr, offLocal, MirInstFlags.None(), span));
-        List<int> pArgs = new List<int>();
-        pArgs.Add(elemAddr);
-        int pLoaded = this.EmitSimdVecIntrinsic("LoadPtr", vecTypeId, pArgs, span);
-        this.Emit(MirInst.MakeCopy(resLocal, vecTypeId, pLoaded, span));
+        this.EmitSimdPtrMemOp(isStore, vecTypeId, vecOrResLocal, elemAddr, span);
         this.Terminate(MirTerm.MakeGoto(mergeBB, span));
 
         this.SwitchToBlock(mergeBB);
+    }
+
+    private void EmitSimdPtrMemOp(bool isStore, int vecTypeId, int vecOrResLocal, int addrLocal, SourceSpan span) {
+        List<int> args = new List<int>();
+        if (isStore) {
+            args.Add(vecOrResLocal);
+            args.Add(addrLocal);
+            this.EmitSimdVecIntrinsic("StorePtr", this.Sema.Types.TypeVoid, args, span);
+        } else {
+            args.Add(addrLocal);
+            int loaded = this.EmitSimdVecIntrinsic("LoadPtr", vecTypeId, args, span);
+            this.Emit(MirInst.MakeCopy(vecOrResLocal, vecTypeId, loaded, span));
+        }
+    }
+
+    private int LowerSimdVecLoadFromSpan(int vecTypeId, int elemType, int spanLocal, int spanType, SourceSpan span) {
+        int resLocal = this.AllocTemp(vecTypeId, span);
+        int zeroVec = this.EmitSimdVecIntrinsic("Zero", vecTypeId, new List<int>(), span);
+        this.Emit(MirInst.MakeCopy(resLocal, vecTypeId, zeroVec, span));
+        this.EmitSimdSpanMemOp(elemType, spanLocal, spanType, false, vecTypeId, resLocal, span);
         return resLocal;
     }
 
@@ -1263,55 +1273,11 @@ public partial class MirLowerer {
     }
 
     private int LowerSimdVecStoreToSpan(int vecLocal, int elemType, int spanLocal, int spanType, SourceSpan span) {
-        int arrType = this.Sema.Types.MakeArray(elemType, 1);
-        int arrLocal = this.ReadSpanField(spanLocal, spanType, "arr", arrType, span);
-        int ptrLocal = this.ReadSpanField(spanLocal, spanType, "ptr", this.Sema.Types.TypeNInt, span);
-        int offLocal = this.ReadSpanField(spanLocal, spanType, "offset", this.Sema.Types.TypeI32, span);
-
-        int nullArr = this.AllocTemp(arrType, span);
-        this.Emit(MirInst.MakeConstNull(nullArr, arrType, span));
-        int hasArr = this.AllocTemp(this.Sema.Types.TypeBool, span);
-        this.Emit(MirInst.MakeCmp(hasArr, this.Sema.Types.TypeBool, TokenKind.BangEq, arrLocal, nullArr, MirInstFlags.None(), span));
-
-        int arrBB = this.curFunc.AddBlock();
-        int ptrCheckBB = this.curFunc.AddBlock();
-        int ptrBB = this.curFunc.AddBlock();
-        int mergeBB = this.curFunc.AddBlock();
-        this.Terminate(MirTerm.MakeBranch(hasArr, arrBB, ptrCheckBB, span));
-
-        this.SwitchToBlock(arrBB);
-        int elemPtrTy = this.Sema.Types.MakePtr(elemType);
-        int arrAddr = this.AllocTemp(elemPtrTy, span);
-        this.Emit(MirInst.MakeIndexAddr(arrAddr, elemPtrTy, arrLocal, offLocal, span));
-        List<int> aArgs = new List<int>();
-        aArgs.Add(vecLocal);
-        aArgs.Add(arrAddr);
-        this.EmitSimdVecIntrinsic("StorePtr", this.Sema.Types.TypeVoid, aArgs, span);
-        this.Terminate(MirTerm.MakeGoto(mergeBB, span));
-
-        this.SwitchToBlock(ptrCheckBB);
-        int zeroNint = this.AllocTemp(this.Sema.Types.TypeNInt, span);
-        this.Emit(MirInst.MakeConstInt(zeroNint, this.Sema.Types.TypeNInt, 0L, span));
-        int hasPtr = this.AllocTemp(this.Sema.Types.TypeBool, span);
-        this.Emit(MirInst.MakeCmp(hasPtr, this.Sema.Types.TypeBool, TokenKind.BangEq, ptrLocal, zeroNint, MirInstFlags.None(), span));
-        this.Terminate(MirTerm.MakeBranch(hasPtr, ptrBB, mergeBB, span));
-
-        this.SwitchToBlock(ptrBB);
-        int basePtr = this.AllocTemp(elemPtrTy, span);
-        this.Emit(MirInst.MakeCast(basePtr, elemPtrTy, ptrLocal, span));
-        int elemAddr = this.AllocTemp(elemPtrTy, span);
-        this.Emit(MirInst.MakeBinary(elemAddr, elemPtrTy, TokenKind.Plus, basePtr, offLocal, MirInstFlags.None(), span));
-        List<int> pArgs = new List<int>();
-        pArgs.Add(vecLocal);
-        pArgs.Add(elemAddr);
-        this.EmitSimdVecIntrinsic("StorePtr", this.Sema.Types.TypeVoid, pArgs, span);
-        this.Terminate(MirTerm.MakeGoto(mergeBB, span));
-
-        this.SwitchToBlock(mergeBB);
+        this.EmitSimdSpanMemOp(elemType, spanLocal, spanType, true, 0, vecLocal, span);
         return this.EmitDefaultValue(this.Sema.Types.TypeVoid, span);
     }
 
-    private int TryLowerSimdVecCall(int nodeId, AstNode callee, int exprType) {
+    private int TryLowerSimdVecCall(int nodeId, in AstNode callee, int exprType) {
         int vecTypeId = 0;
         bool isInstance = false;
         if (!this.TryResolveSimdVecCallTarget(nodeId, callee, exprType, out vecTypeId, out isInstance)) {
@@ -1607,7 +1573,7 @@ public partial class MirLowerer {
         return name == "op_call" || name == "op_(";
     }
 
-    private bool IsExtensionMethodCall(AstNode callee, int callSymId, int explicitArgCount) {
+    private bool IsExtensionMethodCall(in AstNode callee, int callSymId, int explicitArgCount) {
         if (callee.Kind != AstKind.MemberAccess || callSymId <= 0) { return false; }
         Symbol cs = this.Sema.Symbols.GetSymbol(callSymId);
         if (!cs.IsValid() || !cs.IsStatic() || cs.Kind != SymbolKind.Method) { return false; }
@@ -1876,7 +1842,7 @@ public partial class MirLowerer {
         return -1;
     }
 
-    private int TryLowerPrimitiveOrObjectBuiltinCall(int nodeId, AstNode callee, int exprType) {
+    private int TryLowerPrimitiveOrObjectBuiltinCall(int nodeId, in AstNode callee, int exprType) {
         if (this.Interner == null || callee.NameId <= 0 || callee.A < 0) { return -1; }
         AstNode n = this.Arena.GetNode(nodeId);
         string memName = this.Interner.Get(callee.NameId);

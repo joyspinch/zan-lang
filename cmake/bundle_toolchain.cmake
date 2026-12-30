@@ -69,7 +69,7 @@ foreach(_l IN LISTS _zan_required_libs)
         set(_zan_bundle_complete FALSE)
     endif()
 endforeach()
-if(EXISTS "${DEST}/ld.exe" AND EXISTS "${LIBDST}/crt2.o" AND _zan_bundle_complete)
+if(EXISTS "${LIBDST}/crt2.o" AND _zan_bundle_complete)
     message(STATUS "toolchain bundle already present at ${DEST}; skipping")
     return()
 endif()
@@ -100,10 +100,7 @@ list(FILTER SYSLIB EXCLUDE REGEX "/lib(LLVM|clang|lld)[^/]*\\.a$")
 
 file(MAKE_DIRECTORY "${LIBDST}")
 
-# 1) The linker (GNU ld from binutils, ~1.7 MB, freely redistributable).
-file(COPY "${MINGW_ROOT}/bin/ld.exe" DESTINATION "${DEST}")
-
-# 2) The MinGW-w64 runtime: CRT startup objects + import/static libs.
+# 1) The MinGW-w64 runtime: CRT startup objects + import/static libs (linked by ld.lld.exe).
 file(COPY ${SYSLIB} DESTINATION "${LIBDST}")
 
 # 3) libgcc + the CRT objects + the archives the pure-Zan links ask for.

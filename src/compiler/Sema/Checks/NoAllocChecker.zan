@@ -26,6 +26,7 @@ public class NoAllocChecker {
     private HashSet<int> noEscapeLambdas;
     private int consoleNameId;
     private bool curIsNoRuntime;
+    private int curRetTypeId;
 
     private NoAllocChecker(AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag,
                            SourceMap sourceMap, List<string> entryFiles) {
@@ -44,6 +45,7 @@ public class NoAllocChecker {
         this.noEscapeLambdas = new HashSet<int>();
         this.consoleNameId = interner.Intern("Console");
         this.curIsNoRuntime = false;
+        this.curRetTypeId = 0;
     }
 
     public static void Check(AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag,
@@ -67,6 +69,8 @@ public class NoAllocChecker {
             if (isNoAlloc || isNoRuntime) {
                 if (decl.B >= 0) {
                     this.curIsNoRuntime = !isNoAlloc && isNoRuntime;
+                    SemaType ft = this.sema.Types.GetType(s.TypeId);
+                    this.curRetTypeId = ft.Kind == TypeKind.Func ? ft.ElemTypeId : 0;
                     this.Visit(decl.B);
                 }
             } else if (s.Kind == SymbolKind.Method && decl.Kind == AstKind.MethodDecl) {
@@ -77,7 +81,7 @@ public class NoAllocChecker {
 
     // --- override / implementation contract ---------------------------------
 
-    private void CheckOverrideContract(int sid, Symbol s, AstNode decl) {
+    private void CheckOverrideContract(int sid, in Symbol s, in AstNode decl) {
         if (s.ParentSymId <= 0) { return; }
         Symbol owner = this.sema.Symbols.GetSymbol(s.ParentSymId);
         if (owner.Kind != SymbolKind.Class && owner.Kind != SymbolKind.Struct) { return; }
@@ -104,7 +108,7 @@ public class NoAllocChecker {
         }
     }
 
-    private int FindNoAllocMember(int ownerSym, Symbol self, bool exactSignature) {
+    private int FindNoAllocMember(int ownerSym, in Symbol self, bool exactSignature) {
         int n = this.sema.Symbols.GetMemberCount(ownerSym);
         for (int i = 0; i < n; i = i + 1) {
             int mid = this.sema.Symbols.GetMember(ownerSym, i);
@@ -159,6 +163,26 @@ public class NoAllocChecker {
                     this.Reject("an escaping lambda closure", n.Span);
                 }
                 break;
+            case AstKind.VarDecl:
+                if (n.B >= 0) {
+                    this.CheckImplicitBoxing(this.sema.GetNodeType(nodeId), n.B, n.Span);
+                }
+                break;
+            case AstKind.Assign:
+                if (n.Op == TokenKind.Eq && n.A >= 0 && n.B >= 0) {
+                    this.CheckImplicitBoxing(this.sema.GetNodeType(n.A), n.B, n.Span);
+                }
+                break;
+            case AstKind.ReturnStmt:
+                if (n.A >= 0 && this.curRetTypeId > 0) {
+                    this.CheckImplicitBoxing(this.curRetTypeId, n.A, n.Span);
+                }
+                break;
+            case AstKind.Cast:
+                if (n.B >= 0) {
+                    this.CheckImplicitBoxing(this.sema.GetNodeType(nodeId), n.B, n.Span);
+                }
+                break;
             default:
                 break;
         }
@@ -177,7 +201,26 @@ public class NoAllocChecker {
         return t > 0 && this.sema.Types.GetType(t).Kind == TypeKind.String;
     }
 
-    private void CheckNewObj(int nodeId, AstNode n) {
+    private void CheckImplicitBoxing(int targetTypeId, int exprNodeId, SourceSpan span) {
+        if (targetTypeId <= 0 || exprNodeId < 0) { return; }
+        int dst = this.sema.Types.UnwrapNullable(this.sema.Types.UnwrapRef(targetTypeId));
+        if (dst <= 0) { return; }
+        SemaType dti = this.sema.Types.GetType(dst);
+        bool isBoxTarget = dti.Kind == TypeKind.Object || dti.Kind == TypeKind.Interface ||
+            (dti.Kind == TypeKind.GenericInst && dti.ElemTypeId > 0 &&
+             this.sema.Types.GetType(dti.ElemTypeId).Kind == TypeKind.Interface);
+        if (!isBoxTarget) { return; }
+        int srcRaw = this.sema.GetNodeType(exprNodeId);
+        if (srcRaw <= 0) { return; }
+        int src = this.sema.Types.UnwrapRef(srcRaw);
+        if (src <= 0 || src == this.sema.Types.TypeNull || this.sema.Types.IsError(src)) { return; }
+        if (!this.sema.Types.IsValueType(src)) { return; }
+        string dstName = this.sema.Types.FormatType(dst, this.sema.Symbols, this.interner);
+        string srcName = this.sema.Types.FormatType(src, this.sema.Symbols, this.interner);
+        this.Reject("implicit boxing of value type '" + srcName + "' to '" + dstName + "'", span);
+    }
+
+    private void CheckNewObj(int nodeId, in AstNode n) {
         int t = this.sema.Types.UnwrapNullable(this.sema.GetNodeType(nodeId));
         if (t <= 0) { return; }
         SemaType st = this.sema.Types.GetType(t);
@@ -193,7 +236,7 @@ public class NoAllocChecker {
         return symId > 0 && this.sema.Symbols.GetSymbol(symId).Kind == SymbolKind.Class;
     }
 
-    private void CheckCallNode(int nodeId, AstNode n) {
+    private void CheckCallNode(int nodeId, in AstNode n) {
         AstNode callee = n.A >= 0 ? this.arena.GetNode(n.A) : new AstNode(AstKind.ErrorNode, n.Span);
         // Console.X(...) -- unless `Console` names a local/parameter.
         if (callee.Kind == AstKind.MemberAccess && callee.A >= 0) {
@@ -215,8 +258,9 @@ public class NoAllocChecker {
             int argId = this.arena.GetChild(nodeId, i);
             AstNode arg = this.arena.GetNode(argId);
             if (arg.Kind == AstKind.NamedArg && arg.A >= 0) { argId = arg.A; arg = this.arena.GetNode(argId); }
-            if (arg.Kind != AstKind.LambdaExpr) { continue; }
             Symbol ps = this.sema.Symbols.GetSymbol(this.sema.Symbols.GetParam(called, i));
+            this.CheckImplicitBoxing(ps.TypeId, argId, arg.Span);
+            if (arg.Kind != AstKind.LambdaExpr) { continue; }
             if ((ps.Flags & AstFlags.NoEscape()) != 0) { this.noEscapeLambdas.Add(argId); }
         }
         if (cs.AstNodeId < 0 || this.arena.GetNode(cs.AstNodeId).Kind != AstKind.MethodDecl) { return; }
@@ -294,7 +338,7 @@ public class NoAllocChecker {
         return false;
     }
 
-    private void CheckDelegateCallNode(AstNode n) {
+    private void CheckDelegateCallNode(in AstNode n) {
         if (n.A < 0) { return; }
         int targetExpr = n.A;
         int calleeTid = this.sema.GetNodeType(targetExpr);
@@ -319,7 +363,7 @@ public class NoAllocChecker {
         );
     }
 
-    private int ResolveCalledMethod(int nodeId, AstNode n) {
+    private int ResolveCalledMethod(int nodeId, in AstNode n) {
         int sym = this.sema.GetNodeSymbol(nodeId);
         if (sym <= 0 && n.A >= 0) { sym = this.sema.GetNodeSymbol(n.A); }
         if (sym <= 0) { return 0; }
@@ -336,7 +380,7 @@ public class NoAllocChecker {
 
     // A library callable lives in a stdlib or package file that was not handed to the
     // compiler as an input (Stage0: from_stdlib / from_package).
-    private bool IsLibSymbol(Symbol s) {
+    private bool IsLibSymbol(in Symbol s) {
         if (s.AstNodeId < 0) { return true; }
         int fileId = this.arena.GetNode(s.AstNodeId).Span.FileId;
         bool cached = false;

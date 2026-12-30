@@ -9,12 +9,6 @@ if(WIN32)
     if(ZAN_BUNDLE_TOOLCHAIN)
         find_program(ZAN_LLD_EXECUTABLE NAMES ld.lld.exe ld.lld lld.exe lld
             HINTS "${LLVM_TOOLS_BINARY_DIR}" "${LLVM_DIR}/../../../bin")
-        find_program(ZAN_LLVM_NM_EXECUTABLE NAMES llvm-nm.exe llvm-nm
-            HINTS "${LLVM_TOOLS_BINARY_DIR}" "${LLVM_DIR}/../../../bin")
-        find_program(ZAN_LLVM_OPT_EXECUTABLE NAMES opt.exe opt
-            HINTS "${LLVM_TOOLS_BINARY_DIR}" "${LLVM_DIR}/../../../bin")
-        find_program(ZAN_LLVM_LLC_EXECUTABLE NAMES llc.exe llc
-            HINTS "${LLVM_TOOLS_BINARY_DIR}" "${LLVM_DIR}/../../../bin")
         find_program(ZAN_LLVM_AR_EXECUTABLE NAMES llvm-ar.exe llvm-ar
             HINTS "${LLVM_TOOLS_BINARY_DIR}" "${LLVM_DIR}/../../../bin")
         function(zan_bundle_llvm_tool name source)
@@ -30,9 +24,6 @@ if(WIN32)
         endfunction()
         set(_bundled_llvm_tools)
         zan_bundle_llvm_tool(ld.lld "${ZAN_LLD_EXECUTABLE}")
-        zan_bundle_llvm_tool(llvm-nm "${ZAN_LLVM_NM_EXECUTABLE}")
-        zan_bundle_llvm_tool(opt "${ZAN_LLVM_OPT_EXECUTABLE}")
-        zan_bundle_llvm_tool(llc "${ZAN_LLVM_LLC_EXECUTABLE}")
         zan_bundle_llvm_tool(llvm-ar "${ZAN_LLVM_AR_EXECUTABLE}")
         if(_bundled_llvm_tools)
             add_custom_target(bundled_llvm_tools DEPENDS ${_bundled_llvm_tools})

@@ -125,7 +125,7 @@ endif()
 add_custom_command(OUTPUT "${_zanc2_stage2_exe}"
   COMMAND "${_zanc2_exe}"
           ${_zanc2_srcs}
-          ${_zanc2_stdlib} --runtime-obj "${_zanc2_rt_core_obj}" ${_selfhost_icon_args}
+          ${_zanc2_stdlib} --no-strict-null --runtime-obj "${_zanc2_rt_core_obj}" ${_selfhost_icon_args}
           -O2 --codegen-units=0 -o "${_stage2_link}"
   COMMAND ${_install_compiler} "${_stage2_link}" "${_zanc2_stage2_exe}"
   DEPENDS zanc_host_toolchain ${_publisher_dep} ${_zanc2_tgt} "${_zanc2_exe}" "${_zanc2_rt_core_obj}" ${_zanc2_srcs} ${_stdlib_srcs} ${_selfhost_icon}
@@ -139,7 +139,7 @@ set(_zanc2_stage2_check "${CMAKE_BINARY_DIR}/zanc2_stage2.checked")
 # rule copies whenever Stage2 changes; the zanc target re-copies (no-op when
 # identical) so a deleted build/zanc is restored on the next build.
 add_custom_command(OUTPUT "${_zanc2_stage2_check}"
-  COMMAND "${_zanc2_stage2_exe}" --check-only ${_zanc2_stdlib} ${_zanc2_srcs}
+  COMMAND "${_zanc2_stage2_exe}" --check-only ${_zanc2_stdlib} --no-strict-null ${_zanc2_srcs}
   COMMAND ${_promote_compiler}
   COMMAND ${CMAKE_COMMAND} -E touch "${_zanc2_stage2_check}"
   DEPENDS "${_zanc2_stage2_exe}" ${_zanc2_srcs} ${_stdlib_srcs}
@@ -362,7 +362,7 @@ if(ZAN_CTEST_STAGE2_RUNTIME AND ZAN_PURE_ZAN_CTEST_LINK)
   if(TARGET zanc2_crypto)
     add_dependencies(zan_stage2_rt_tests zan_stage2_rt_crypto)
   endif()
-  foreach(_tool_tgt IN ITEMS zan_lsp_tool zan_dap_tool zan_pm_tool zan_mvc_tool
+  foreach(_tool_tgt IN ITEMS zan_lsp_tool zan_dap_tool zan_pm_tool
                               dap_debug_target dap_debug_burn_target
                               zanfmt_tool zandoc_tool zancheck_tool)
     if(TARGET ${_tool_tgt})

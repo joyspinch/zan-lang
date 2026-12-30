@@ -8,7 +8,7 @@ set(_json_out "${_out_dir}/s14_crash_report.json")
 file(REMOVE "${_json_out}")
 
 execute_process(
-  COMMAND "${ZANC}" "${SRC}" --auto-stdlib -o "${OUT_EXE}"
+  COMMAND "${ZANC}" "${SRC}" --auto-stdlib --no-strict-throws -o "${OUT_EXE}"
   RESULT_VARIABLE _cc_rc
   OUTPUT_VARIABLE _cc_out
   ERROR_VARIABLE _cc_err

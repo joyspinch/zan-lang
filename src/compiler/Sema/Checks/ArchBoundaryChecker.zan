@@ -1,0 +1,387 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+
+namespace Zan.Compiler.Sema;
+
+/// <summary>
+/// Enforces deterministic safety and architecture boundary rules on user code:
+///   - Empty catch blocks (E3115 under --strict-catch [default], W2221 otherwise)
+///   - Intra-package user namespace circular dependency DAG check (E3118 under --strict-arch/--strict-ai, W2223 otherwise)
+///   - Unprotected global mutable static fields (E3119 under --strict-arch/--strict-ai, W2224 otherwise)
+/// </summary>
+public class ArchBoundaryChecker {
+    private AstArena arena;
+    private SemaResult sema;
+    private StringInterner interner;
+    private DiagEngine diag;
+    private SourceMap sourceMap;
+    private bool strictCatch;
+    private bool strictArch;
+    private bool isLearn;
+
+    private ArchBoundaryChecker(
+        AstArena arena,
+        SemaResult sema,
+        StringInterner interner,
+        DiagEngine diag,
+        SourceMap sourceMap,
+        bool strictCatch,
+        bool strictArch,
+        bool isLearn
+    ) {
+        this.arena = arena;
+        this.sema = sema;
+        this.interner = interner;
+        this.diag = diag;
+        this.sourceMap = sourceMap;
+        this.strictCatch = strictCatch;
+        this.strictArch = strictArch;
+        this.isLearn = isLearn;
+    }
+
+    public static void Check(
+        AstArena arena,
+        SemaResult sema,
+        StringInterner interner,
+        DiagEngine diag,
+        SourceMap sourceMap,
+        bool strictCatch,
+        bool strictArch,
+        bool isLearn
+    ) {
+        if (arena == null || sema == null || sema.Symbols == null || sema.Types == null || diag == null || sourceMap == null) {
+            return;
+        }
+        ArchBoundaryChecker checker = new ArchBoundaryChecker(arena, sema, interner, diag, sourceMap, strictCatch, strictArch, isLearn);
+        checker.Run();
+    }
+
+    private void Run() {
+        this.CheckEmptyCatchBlocks();
+        if (!this.isLearn) {
+            this.CheckNamespaceDagCycles();
+            this.CheckMutableStaticFields();
+        }
+    }
+
+    // ---- 1. Empty catch blocks (E3115 / W2221) --------------------------------
+
+    private void CheckEmptyCatchBlocks() {
+        if (this.sema.UnitRoots == null) { return; }
+        for (int i = 0; i < this.sema.UnitRoots.Count; i = i + 1) {
+            int unitId = this.sema.UnitRoots[i];
+            AstNode un = this.arena.GetNode(unitId);
+            if (!this.IsCheckedUserFile(un.A)) { continue; }
+            this.VisitEmptyCatches(unitId);
+        }
+    }
+
+    private void VisitEmptyCatches(int nodeId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.CatchClause && n.C >= 0) {
+            AstNode body = this.arena.GetNode(n.C);
+            if (body.Kind == AstKind.Block && body.ListLen == 0) {
+                string msg = "empty catch block silently swallows exceptions";
+                string hint = "log, handle, or rethrow the exception instead of leaving catch {} empty";
+                if (this.strictCatch) {
+                    this.diag.Error("E3115", msg, n.Span, hint);
+                } else if (!this.isLearn) {
+                    this.diag.Warning("W2221", msg, n.Span, hint);
+                }
+            }
+        }
+        if (n.A >= 0 && n.Kind != AstKind.Unit) { this.VisitEmptyCatches(n.A); }
+        if (n.B >= 0) { this.VisitEmptyCatches(n.B); }
+        if (n.C >= 0) { this.VisitEmptyCatches(n.C); }
+        if (n.D >= 0) { this.VisitEmptyCatches(n.D); }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            this.VisitEmptyCatches(this.arena.GetChild(nodeId, i));
+        }
+    }
+
+    // ---- 2. User namespace DAG cycle check (E3118 / W2223) --------------------
+
+    private void CheckNamespaceDagCycles() {
+        if (this.sema.UnitRoots == null || this.interner == null) { return; }
+        List<string> nsList = new List<string>();
+        Dictionary<string, int> nsToIdx = new Dictionary<string, int>();
+        List<SourceSpan> nsSpans = new List<SourceSpan>();
+
+        // Pass 1: collect all user namespaces.
+        for (int i = 0; i < this.sema.UnitRoots.Count; i = i + 1) {
+            int unitId = this.sema.UnitRoots[i];
+            AstNode un = this.arena.GetNode(unitId);
+            if (!this.IsCheckedUserFile(un.A)) { continue; }
+            for (int c = 0; c < un.ListLen; c = c + 1) {
+                int cid = this.arena.GetChild(unitId, c);
+                AstNode cn = this.arena.GetNode(cid);
+                if (cn.Kind == AstKind.Namespace && cn.NameId > 0) {
+                    string ns = this.interner.Get(cn.NameId);
+                    if (ns.Length > 0 && !nsToIdx.ContainsKey(ns)) {
+                        nsToIdx[ns] = nsList.Count;
+                        nsList.Add(ns);
+                        nsSpans.Add(cn.Span);
+                    }
+                }
+            }
+        }
+        if (nsList.Count < 2) { return; }
+
+        int n = nsList.Count;
+        List<List<int>> adj = new List<List<int>>();
+        List<HashSet<int>> edgeSeen = new List<HashSet<int>>();
+        Dictionary<long, SourceSpan> edgeSpans = new Dictionary<long, SourceSpan>();
+        for (int i = 0; i < n; i = i + 1) {
+            adj.Add(new List<int>());
+            edgeSeen.Add(new HashSet<int>());
+        }
+
+        // Pass 2: collect directed dependencies between user namespaces.
+        for (int i = 0; i < this.sema.UnitRoots.Count; i = i + 1) {
+            int unitId = this.sema.UnitRoots[i];
+            AstNode un = this.arena.GetNode(unitId);
+            if (!this.IsCheckedUserFile(un.A)) { continue; }
+            string unitNs = "";
+            for (int c = 0; c < un.ListLen; c = c + 1) {
+                AstNode cn = this.arena.GetNode(this.arena.GetChild(unitId, c));
+                if (cn.Kind == AstKind.Namespace && cn.NameId > 0) {
+                    unitNs = this.interner.Get(cn.NameId);
+                    break;
+                }
+            }
+            int srcIdx = -1;
+            if (unitNs.Length == 0 || !nsToIdx.TryGetValue(unitNs, out srcIdx)) { continue; }
+            this.CollectNamespaceDeps(unitId, srcIdx, nsToIdx, adj, edgeSeen, edgeSpans);
+        }
+
+        // Pass 3: Tarjan SCC on user namespace graph.
+        int[] disc = new int[n];
+        int[] low = new int[n];
+        bool[] onStack = new bool[n];
+        for (int i = 0; i < n; i = i + 1) {
+            disc[i] = -1;
+            low[i] = -1;
+        }
+        List<int> stack = new List<int>();
+        List<List<int>> sccs = new List<List<int>>();
+        int timer = 0;
+        for (int i = 0; i < n; i = i + 1) {
+            if (disc[i] == -1) {
+                ArchBoundaryChecker.TarjanVisit(i, adj, disc, low, onStack, stack, sccs, ref timer);
+            }
+        }
+
+        for (int s = 0; s < sccs.Count; s = s + 1) {
+            List<int> comp = sccs[s];
+            if (comp.Count < 2) { continue; }
+            StringBuilder chain = new StringBuilder();
+            for (int k = comp.Count - 1; k >= 0; k = k - 1) {
+                if (chain.Length > 0) { chain.Append(" -> "); }
+                chain.Append(nsList[comp[k]]);
+            }
+            chain.Append(" -> ");
+            chain.Append(nsList[comp[comp.Count - 1]]);
+
+            int primaryIdx = comp[comp.Count - 1];
+            SourceSpan span = nsSpans[primaryIdx];
+            if (comp.Count >= 2) {
+                long key = ((long)comp[comp.Count - 1] << 32) | (long)comp[comp.Count - 2];
+                SourceSpan edgeSp = SourceSpan.Invalid();
+                if (edgeSpans.TryGetValue(key, out edgeSp) && edgeSp.IsValid()) {
+                    span = edgeSp;
+                }
+            }
+            string msg = "circular namespace dependency detected: " + chain.ToString();
+            string hint = "extract shared contracts/interfaces into a lower-layer namespace so dependencies form a DAG";
+            if (this.strictArch) {
+                this.diag.Error("E3118", msg, span, hint);
+            } else {
+                this.diag.Warning("W2223", msg, span, hint);
+            }
+        }
+    }
+
+    private void CollectNamespaceDeps(
+        int nodeId,
+        int srcIdx,
+        Dictionary<string, int> nsToIdx,
+        List<List<int>> adj,
+        List<HashSet<int>> edgeSeen,
+        Dictionary<long, SourceSpan> edgeSpans
+    ) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind != AstKind.Using && n.Kind != AstKind.Namespace) {
+            int symId = this.sema.GetNodeSymbol(nodeId);
+            if (symId > 0) {
+                this.RecordSymNamespaceEdge(symId, srcIdx, n.Span, nsToIdx, adj, edgeSeen, edgeSpans);
+            }
+            int typeId = this.sema.GetNodeType(nodeId);
+            if (typeId > 0) {
+                this.RecordTypeNamespaceEdge(typeId, srcIdx, n.Span, nsToIdx, adj, edgeSeen, edgeSpans, 0);
+            }
+        }
+        if (n.A >= 0 && n.Kind != AstKind.Unit) { this.CollectNamespaceDeps(n.A, srcIdx, nsToIdx, adj, edgeSeen, edgeSpans); }
+        if (n.B >= 0) { this.CollectNamespaceDeps(n.B, srcIdx, nsToIdx, adj, edgeSeen, edgeSpans); }
+        if (n.C >= 0) { this.CollectNamespaceDeps(n.C, srcIdx, nsToIdx, adj, edgeSeen, edgeSpans); }
+        if (n.D >= 0) { this.CollectNamespaceDeps(n.D, srcIdx, nsToIdx, adj, edgeSeen, edgeSpans); }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            this.CollectNamespaceDeps(this.arena.GetChild(nodeId, i), srcIdx, nsToIdx, adj, edgeSeen, edgeSpans);
+        }
+    }
+
+    private void RecordSymNamespaceEdge(
+        int symId,
+        int srcIdx,
+        SourceSpan span,
+        Dictionary<string, int> nsToIdx,
+        List<List<int>> adj,
+        List<HashSet<int>> edgeSeen,
+        Dictionary<long, SourceSpan> edgeSpans
+    ) {
+        int cur = symId;
+        int guard = 0;
+        while (cur > 0 && guard < 32) {
+            guard = guard + 1;
+            Symbol s = this.sema.Symbols.GetSymbol(cur);
+            if (s.Kind == SymbolKind.Namespace && s.FullNameId > 0) {
+                string ns = this.interner.Get(s.FullNameId);
+                int dstIdx = -1;
+                if (nsToIdx.TryGetValue(ns, out dstIdx) && dstIdx != srcIdx) {
+                    if (edgeSeen[srcIdx].Add(dstIdx)) {
+                        adj[srcIdx].Add(dstIdx);
+                        long key = ((long)srcIdx << 32) | (long)dstIdx;
+                        edgeSpans[key] = span;
+                    }
+                }
+                return;
+            }
+            cur = s.ParentSymId;
+        }
+    }
+
+    private void RecordTypeNamespaceEdge(
+        int typeId,
+        int srcIdx,
+        SourceSpan span,
+        Dictionary<string, int> nsToIdx,
+        List<List<int>> adj,
+        List<HashSet<int>> edgeSeen,
+        Dictionary<long, SourceSpan> edgeSpans,
+        int depth
+    ) {
+        if (typeId <= 0 || depth > 6) { return; }
+        SemaType ti = this.sema.Types.GetType(typeId);
+        if (ti.SymId > 0) {
+            this.RecordSymNamespaceEdge(ti.SymId, srcIdx, span, nsToIdx, adj, edgeSeen, edgeSpans);
+        }
+        if (ti.ElemTypeId > 0) {
+            this.RecordTypeNamespaceEdge(ti.ElemTypeId, srcIdx, span, nsToIdx, adj, edgeSeen, edgeSpans, depth + 1);
+        }
+        for (int i = 0; i < ti.ArgLen; i = i + 1) {
+            this.RecordTypeNamespaceEdge(this.sema.Types.GetTypeArg(typeId, i), srcIdx, span, nsToIdx, adj, edgeSeen, edgeSpans, depth + 1);
+        }
+    }
+
+    private static void TarjanVisit(
+        int v,
+        List<List<int>> adj,
+        int[] disc,
+        int[] low,
+        bool[] onStack,
+        List<int> stack,
+        List<List<int>> sccs,
+        ref int timer
+    ) {
+        disc[v] = timer;
+        low[v] = timer;
+        timer = timer + 1;
+        stack.Add(v);
+        onStack[v] = true;
+
+        List<int> edges = adj[v];
+        for (int i = 0; i < edges.Count; i = i + 1) {
+            int w = edges[i];
+            if (disc[w] == -1) {
+                ArchBoundaryChecker.TarjanVisit(w, adj, disc, low, onStack, stack, sccs, ref timer);
+                if (low[w] < low[v]) { low[v] = low[w]; }
+            } else if (onStack[w]) {
+                if (disc[w] < low[v]) { low[v] = disc[w]; }
+            }
+        }
+
+        if (low[v] == disc[v]) {
+            List<int> comp = new List<int>();
+            while (stack.Count > 0) {
+                int w = stack[stack.Count - 1];
+                stack.RemoveAt(stack.Count - 1);
+                onStack[w] = false;
+                comp.Add(w);
+                if (w == v) { break; }
+            }
+            sccs.Add(comp);
+        }
+    }
+
+    // ---- 3. Unprotected global mutable static fields (E3119 / W2224) ----------
+
+    private void CheckMutableStaticFields() {
+        int symCount = this.sema.Symbols.SymbolCount();
+        for (int sid = 1; sid < symCount; sid = sid + 1) {
+            Symbol s = this.sema.Symbols.GetSymbol(sid);
+            if (!s.IsValid() || s.Kind != SymbolKind.Field || !s.IsStatic()) { continue; }
+            if ((s.Flags & AstFlags.Const()) != 0 || (s.Flags & AstFlags.Readonly()) != 0) { continue; }
+            if (s.AstNodeId < 0 || s.AstNodeId >= this.arena.NodeCount()) { continue; }
+            AstNode fn = this.arena.GetNode(s.AstNodeId);
+            if (!fn.Span.IsValid() || !this.IsCheckedUserFile(fn.Span.FileId)) { continue; }
+            string fName = s.NameId > 0 && this.interner != null ? this.interner.Get(s.NameId) : "";
+            if (fName.StartsWith("__") || fName.StartsWith("$")) { continue; }
+            if (this.IsThreadSafeType(s.TypeId)) { continue; }
+
+            string ownerName = "";
+            if (s.ParentSymId > 0) {
+                Symbol ps = this.sema.Symbols.GetSymbol(s.ParentSymId);
+                if (ps.NameId > 0 && this.interner != null) { ownerName = this.interner.Get(ps.NameId); }
+            }
+            string qualified = ownerName.Length > 0 ? (ownerName + "." + fName) : fName;
+            string msg = "unprotected mutable static field '" + qualified + "' introduces hidden global state and data-race risk";
+            string hint = "make it 'const' or 'readonly', wrap in 'Locked<T>' or 'Atomic*', or pass state explicitly";
+            if (this.strictArch) {
+                this.diag.Error("E3119", msg, fn.Span, hint);
+            } else {
+                this.diag.Warning("W2224", msg, fn.Span, hint);
+            }
+        }
+    }
+
+    private bool IsThreadSafeType(int typeId) {
+        if (typeId <= 0) { return false; }
+        SemaType ti = this.sema.Types.GetType(typeId);
+        if (ti.Kind == TypeKind.Nullable || ti.Kind == TypeKind.Ref) {
+            return this.IsThreadSafeType(ti.ElemTypeId);
+        }
+        if (ti.SymId <= 0) { return false; }
+        Symbol ts = this.sema.Symbols.GetSymbol(ti.SymId);
+        if ((ts.ExtraFlags & SymExtraFlags.ThreadSafe()) != 0) { return true; }
+        string nm = ts.NameId > 0 && this.interner != null ? this.interner.Get(ts.NameId) : "";
+        if (nm == "Locked" || nm == "Mutex" || nm == "RwLock" || nm == "Semaphore" ||
+            nm == "Channel" || nm == "BlockingQueue" || nm == "ManualResetEvent" || nm == "AutoResetEvent" ||
+            nm.StartsWith("Atomic") || nm.StartsWith("Concurrent")) {
+            return true;
+        }
+        return false;
+    }
+
+    private bool IsCheckedUserFile(int fileId) {
+        if (!NullFlowChecker.IsUserFile(this.sourceMap, fileId)) { return false; }
+        SourceFile? sf = this.sourceMap.GetFile(fileId);
+        if (sf == null || sf.IsRuntimeSource) { return false; }
+        string p = sf.Path.Replace("\\", "/");
+        if (p.Contains("/src/runtime/") || p.StartsWith("src/runtime/")) { return false; }
+        return true;
+    }
+}

@@ -1,0 +1,999 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+
+namespace Zan.Compiler.Sema;
+
+/// <summary>
+/// Deterministic security hardening rules for user code (Batch 3):
+///   - Blocking IO / Thread.Sleep inside lock scope (E3128 / W2232)
+///   - Command injection sink on Process.Start / Run / Capture (E3129 / W2233)
+///   - Path traversal sink on File.* without normalization/root guard (E3130 / W2234)
+///   - Weak crypto/random, TLS verification bypass, and cleartext http:// (E3131 / W2235)
+///   - Unpaired NativeMemory.Alloc / Marshal.AllocHGlobal and fixed-across-await (E3132 / W2236)
+///   - Unbounded external/parameter-driven array allocation new T[len] (E3133 / W2237)
+///   - Sensitive credential variables written to logs, console, or exceptions (E3134 / W2238)
+///   - Loop stackalloc & oversized (> 64 KB) constant stackalloc (E3135 / W2245)
+/// </summary>
+public class SecurityHardeningChecker {
+    private AstArena arena;
+    private SemaResult sema;
+    private StringInterner interner;
+    private DiagEngine diag;
+    private SourceMap sourceMap;
+    private bool strictSendable;
+    private bool strictSecrets;
+    private bool strictDisposable;
+    private bool publishMode;
+    private bool strictAi;
+    private bool isLearn;
+
+    // Per-method analysis state
+    private string curMethodLower;
+    private bool curMethodHasPathGuard;
+    private HashSet<int> curParamSyms;
+    private HashSet<int> curDynamicStringSyms;
+    private HashSet<int> curExternalIntSyms;
+    private HashSet<int> curBoundedIntSyms;
+    private Dictionary<int, SourceSpan> curNativeAllocs;
+    private HashSet<int> curNativeFreedOrEscaped;
+
+    private SecurityHardeningChecker(
+        AstArena arena,
+        SemaResult sema,
+        StringInterner interner,
+        DiagEngine diag,
+        SourceMap sourceMap,
+        bool strictSendable,
+        bool strictSecrets,
+        bool strictDisposable,
+        bool publishMode,
+        bool strictAi,
+        bool isLearn
+    ) {
+        this.arena = arena;
+        this.sema = sema;
+        this.interner = interner;
+        this.diag = diag;
+        this.sourceMap = sourceMap;
+        this.strictSendable = strictSendable;
+        this.strictSecrets = strictSecrets;
+        this.strictDisposable = strictDisposable;
+        this.publishMode = publishMode;
+        this.strictAi = strictAi;
+        this.isLearn = isLearn;
+        this.curMethodLower = "";
+        this.curMethodHasPathGuard = false;
+        this.curParamSyms = new HashSet<int>();
+        this.curDynamicStringSyms = new HashSet<int>();
+        this.curExternalIntSyms = new HashSet<int>();
+        this.curBoundedIntSyms = new HashSet<int>();
+        this.curNativeAllocs = new Dictionary<int, SourceSpan>();
+        this.curNativeFreedOrEscaped = new HashSet<int>();
+    }
+
+    public static void Check(
+        AstArena arena,
+        SemaResult sema,
+        StringInterner interner,
+        DiagEngine diag,
+        SourceMap sourceMap,
+        bool strictSendable,
+        bool strictSecrets,
+        bool strictDisposable,
+        bool publishMode,
+        bool strictAi,
+        bool isLearn
+    ) {
+        if (arena == null || sema == null || sema.Symbols == null || sema.Types == null || diag == null || sourceMap == null) {
+            return;
+        }
+        SecurityHardeningChecker checker = new SecurityHardeningChecker(
+            arena, sema, interner, diag, sourceMap,
+            strictSendable, strictSecrets, strictDisposable,
+            publishMode, strictAi, isLearn
+        );
+        checker.Run();
+    }
+
+    private void Run() {
+        if (this.sema.UnitRoots == null) { return; }
+        for (int i = 0; i < this.sema.UnitRoots.Count; i = i + 1) {
+            int unitId = this.sema.UnitRoots[i];
+            AstNode un = this.arena.GetNode(unitId);
+            if (!this.IsCheckedUserFile(un.A)) { continue; }
+            this.VisitTopLevel(unitId);
+        }
+    }
+
+    private void VisitTopLevel(int nodeId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.AttrNode) { return; }
+
+        if (n.Kind == AstKind.MethodDecl || n.Kind == AstKind.CtorDecl || n.Kind == AstKind.OperatorDecl) {
+            this.CheckMethod(nodeId, n);
+            return;
+        }
+        if (n.Kind == AstKind.FieldDecl && n.B >= 0) {
+            this.CheckFieldOrVarSecurityInit(n.NameId, n.B, n.Span);
+            this.ScanLiteralsAndCallsOutsideMethod(n.B);
+            return;
+        }
+
+        if (n.A >= 0 && n.Kind != AstKind.Unit) { this.VisitTopLevel(n.A); }
+        if (n.B >= 0) { this.VisitTopLevel(n.B); }
+        if (n.C >= 0) { this.VisitTopLevel(n.C); }
+        if (n.D >= 0) { this.VisitTopLevel(n.D); }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            this.VisitTopLevel(this.arena.GetChild(nodeId, i));
+        }
+    }
+
+    private void ScanLiteralsAndCallsOutsideMethod(int nodeId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.LitString && n.NameId > 0) {
+            this.CheckCleartextHttpLiteral(this.interner.Get(n.NameId), n.Span);
+        }
+        if (n.A >= 0) { this.ScanLiteralsAndCallsOutsideMethod(n.A); }
+        if (n.B >= 0) { this.ScanLiteralsAndCallsOutsideMethod(n.B); }
+        if (n.C >= 0) { this.ScanLiteralsAndCallsOutsideMethod(n.C); }
+        if (n.D >= 0) { this.ScanLiteralsAndCallsOutsideMethod(n.D); }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            this.ScanLiteralsAndCallsOutsideMethod(this.arena.GetChild(nodeId, i));
+        }
+    }
+
+    private void CheckMethod(int nodeId, in AstNode n) {
+        if (n.B < 0) { return; }
+        string prevMethod = this.curMethodLower;
+        bool prevPathGuard = this.curMethodHasPathGuard;
+        HashSet<int> prevParams = this.curParamSyms;
+        HashSet<int> prevDynStr = this.curDynamicStringSyms;
+        HashSet<int> prevExtInt = this.curExternalIntSyms;
+        HashSet<int> prevBndInt = this.curBoundedIntSyms;
+        Dictionary<int, SourceSpan> prevAllocs = this.curNativeAllocs;
+        HashSet<int> prevFreed = this.curNativeFreedOrEscaped;
+
+        this.curMethodLower = n.NameId > 0 ? this.interner.Get(n.NameId).ToLower() : "";
+        this.curMethodHasPathGuard = false;
+        this.curParamSyms = new HashSet<int>();
+        this.curDynamicStringSyms = new HashSet<int>();
+        this.curExternalIntSyms = new HashSet<int>();
+        this.curBoundedIntSyms = new HashSet<int>();
+        this.curNativeAllocs = new Dictionary<int, SourceSpan>();
+        this.curNativeFreedOrEscaped = new HashSet<int>();
+
+        int ms = this.sema.GetNodeSymbol(nodeId);
+        if (ms > 0) {
+            int pc = this.sema.Symbols.GetParamCount(ms);
+            for (int pi = 0; pi < pc; pi = pi + 1) {
+                int psym = this.sema.Symbols.GetParam(ms, pi);
+                if (psym > 0) {
+                    this.curParamSyms.Add(psym);
+                    Symbol ps = this.sema.Symbols.GetSymbol(psym);
+                    if (ps.TypeId > 0 && this.sema.Types.IsInteger(this.sema.Types.UnwrapNullable(ps.TypeId))) {
+                        this.curExternalIntSyms.Add(psym);
+                    }
+                }
+            }
+        }
+
+        // Pre-scan method body for path guards, bounds checks, external integer sources, and NativeMemory frees/escapes.
+        this.PreScanMethod(n.B);
+        // Main security walk.
+        this.WalkBody(n.B, 0, 0, 0);
+
+        // Report any unpaired local NativeMemory.Alloc / Marshal.AllocHGlobal.
+        foreach (int k in this.curNativeAllocs) {
+            if (!this.curNativeFreedOrEscaped.Contains(k)) {
+                string msg = "locally allocated unmanaged memory is not freed on exit and does not escape";
+                string hint = "pair NativeMemory.Alloc / Marshal.AllocHGlobal with Free in a try/finally block";
+                if (this.strictDisposable) {
+                    this.diag.Error("E3132", msg, this.curNativeAllocs[k], hint);
+                } else if (!this.isLearn) {
+                    this.diag.Warning("W2236", msg, this.curNativeAllocs[k], hint);
+                }
+            }
+        }
+
+        this.curMethodLower = prevMethod;
+        this.curMethodHasPathGuard = prevPathGuard;
+        this.curParamSyms = prevParams;
+        this.curDynamicStringSyms = prevDynStr;
+        this.curExternalIntSyms = prevExtInt;
+        this.curBoundedIntSyms = prevBndInt;
+        this.curNativeAllocs = prevAllocs;
+        this.curNativeFreedOrEscaped = prevFreed;
+    }
+
+    private void PreScanMethod(int nodeId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.MethodDecl || n.Kind == AstKind.CtorDecl || n.Kind == AstKind.OperatorDecl) {
+            return;
+        }
+
+        if (n.Kind == AstKind.LitString && n.NameId > 0) {
+            string s = this.interner.Get(n.NameId);
+            if (s == ".." || s == "../" || s == "..\\") {
+                this.curMethodHasPathGuard = true;
+            }
+        } else if (n.Kind == AstKind.Binary) {
+            bool isRel = n.Op == TokenKind.Less || n.Op == TokenKind.LessEq ||
+                n.Op == TokenKind.Greater || n.Op == TokenKind.GreaterEq;
+            if (isRel) {
+                this.RecordBoundedSym(n.A);
+                this.RecordBoundedSym(n.B);
+            }
+        } else if (n.Kind == AstKind.VarDecl && n.B >= 0) {
+            int vsym = this.sema.GetNodeSymbol(nodeId);
+            if (vsym > 0) {
+                if (this.IsDynamicStringExpr(n.B)) {
+                    this.curDynamicStringSyms.Add(vsym);
+                }
+                if (this.IsExternalIntSource(n.B)) {
+                    this.curExternalIntSyms.Add(vsym);
+                }
+                if (this.IsClampOrMinCall(n.B)) {
+                    this.curBoundedIntSyms.Add(vsym);
+                }
+                if (this.IsNativeAllocCall(n.B)) {
+                    this.curNativeAllocs[vsym] = n.Span;
+                }
+            }
+        } else if (n.Kind == AstKind.Assign && n.Op == TokenKind.Eq && n.A >= 0 && n.B >= 0) {
+            AstNode lhs = this.arena.GetNode(n.A);
+            if (lhs.Kind == AstKind.Ident) {
+                int lsym = this.sema.GetNodeSymbol(n.A);
+                if (lsym > 0) {
+                    if (this.IsDynamicStringExpr(n.B)) { this.curDynamicStringSyms.Add(lsym); }
+                    if (this.IsExternalIntSource(n.B)) { this.curExternalIntSyms.Add(lsym); }
+                    if (this.IsClampOrMinCall(n.B)) { this.curBoundedIntSyms.Add(lsym); }
+                    if (this.IsNativeAllocCall(n.B)) { this.curNativeAllocs[lsym] = n.Span; }
+                }
+            } else if (lhs.Kind == AstKind.MemberAccess || lhs.Kind == AstKind.IndexAccess) {
+                this.MarkNativeEscapedExpr(n.B);
+            }
+        } else if (n.Kind == AstKind.ReturnStmt && n.A >= 0) {
+            this.MarkNativeEscapedExpr(n.A);
+        } else if (n.Kind == AstKind.Call) {
+            string recv = "";
+            string meth = "";
+            if (this.TryGetCallTarget(n, out recv, out meth)) {
+                if ((recv == "Path" && (meth == "GetFullPath" || meth == "GetFileName")) || meth == "StartsWith") {
+                    this.curMethodHasPathGuard = true;
+                }
+                if (recv == "Math" && (meth == "Clamp" || meth == "Min")) {
+                    for (int ai = 0; ai < n.ListLen; ai = ai + 1) {
+                        this.RecordBoundedSym(this.arena.GetChild(nodeId, ai));
+                    }
+                }
+                if (this.IsNativeFreeOrReallocCall(recv, meth)) {
+                    for (int ai = 0; ai < n.ListLen; ai = ai + 1) {
+                        this.MarkNativeEscapedExpr(this.arena.GetChild(nodeId, ai));
+                    }
+                }
+            }
+        }
+
+        if (n.A >= 0) { this.PreScanMethod(n.A); }
+        if (n.B >= 0) { this.PreScanMethod(n.B); }
+        if (n.C >= 0) { this.PreScanMethod(n.C); }
+        if (n.D >= 0) { this.PreScanMethod(n.D); }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            this.PreScanMethod(this.arena.GetChild(nodeId, i));
+        }
+    }
+
+    private void WalkBody(int nodeId, int lockDepth, int fixedDepth, int loopDepth) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.AttrNode) { return; }
+        if (n.Kind == AstKind.MethodDecl || n.Kind == AstKind.CtorDecl || n.Kind == AstKind.OperatorDecl) {
+            this.CheckMethod(nodeId, n);
+            return;
+        }
+        if (n.Kind == AstKind.LambdaExpr) {
+            if (n.A >= 0) { this.WalkBody(n.A, 0, 0, 0); }
+            if (n.B >= 0) { this.WalkBody(n.B, 0, 0, 0); }
+            return;
+        }
+        if (n.Kind == AstKind.LockStmt) {
+            if (n.A >= 0) { this.WalkBody(n.A, lockDepth, fixedDepth, loopDepth); }
+            if (n.B >= 0) { this.WalkBody(n.B, lockDepth + 1, fixedDepth, loopDepth); }
+            return;
+        }
+        if (n.Kind == AstKind.FixedStmt) {
+            if (n.A >= 0) { this.WalkBody(n.A, lockDepth, fixedDepth, loopDepth); }
+            if (n.B >= 0) { this.WalkBody(n.B, lockDepth, fixedDepth + 1, loopDepth); }
+            return;
+        }
+        if (n.Kind == AstKind.WhileStmt) {
+            if (n.A >= 0) { this.WalkBody(n.A, lockDepth, fixedDepth, loopDepth); }
+            if (n.B >= 0) { this.WalkBody(n.B, lockDepth, fixedDepth, loopDepth + 1); }
+            return;
+        }
+        if (n.Kind == AstKind.DoWhileStmt) {
+            if (n.A >= 0) { this.WalkBody(n.A, lockDepth, fixedDepth, loopDepth + 1); }
+            if (n.B >= 0) { this.WalkBody(n.B, lockDepth, fixedDepth, loopDepth); }
+            return;
+        }
+        if (n.Kind == AstKind.ForStmt) {
+            if (n.A >= 0) { this.WalkBody(n.A, lockDepth, fixedDepth, loopDepth); }
+            if (n.B >= 0) { this.WalkBody(n.B, lockDepth, fixedDepth, loopDepth + 1); }
+            if (n.C >= 0) { this.WalkBody(n.C, lockDepth, fixedDepth, loopDepth + 1); }
+            if (n.D >= 0) { this.WalkBody(n.D, lockDepth, fixedDepth, loopDepth + 1); }
+            return;
+        }
+        if (n.Kind == AstKind.ForeachStmt) {
+            if (n.B >= 0) { this.WalkBody(n.B, lockDepth, fixedDepth, loopDepth); }
+            if (n.C >= 0) { this.WalkBody(n.C, lockDepth, fixedDepth, loopDepth + 1); }
+            return;
+        }
+
+        switch (n.Kind) {
+            case AstKind.AwaitExpr:
+                if (fixedDepth > 0) {
+                    string msg = "'await' inside a 'fixed' pinning block can invalidate or hold a pinned pointer across suspension";
+                    string hint = "copy unmanaged data out of the fixed block before awaiting";
+                    if (this.strictDisposable) {
+                        this.diag.Error("E3132", msg, n.Span, hint);
+                    } else if (!this.isLearn) {
+                        this.diag.Warning("W2236", msg, n.Span, hint);
+                    }
+                }
+                break;
+            case AstKind.StackAllocExpr:
+                this.CheckStackAlloc(nodeId, n, loopDepth);
+                break;
+            case AstKind.VarDecl:
+                if (n.B >= 0) {
+                    this.CheckFieldOrVarSecurityInit(n.NameId, n.B, n.Span);
+                }
+                break;
+            case AstKind.Assign:
+                if (n.Op == TokenKind.Eq && n.A >= 0 && n.B >= 0) {
+                    this.CheckSecurityAssign(n.A, n.B, n.Span);
+                }
+                break;
+            case AstKind.LitString:
+                if (n.NameId > 0) {
+                    this.CheckCleartextHttpLiteral(this.interner.Get(n.NameId), n.Span);
+                }
+                break;
+            case AstKind.NewArray:
+                this.CheckUnboundedArrayAlloc(n);
+                break;
+            case AstKind.ThrowStmt:
+                if (n.A >= 0) {
+                    this.CheckSensitiveLeakExpr(n.A, "exception message", n.Span);
+                }
+                break;
+            case AstKind.Call:
+                this.CheckCallSecurity(nodeId, n, lockDepth);
+                break;
+            default:
+                break;
+        }
+
+        if (n.A >= 0) { this.WalkBody(n.A, lockDepth, fixedDepth, loopDepth); }
+        if (n.B >= 0) { this.WalkBody(n.B, lockDepth, fixedDepth, loopDepth); }
+        if (n.C >= 0) { this.WalkBody(n.C, lockDepth, fixedDepth, loopDepth); }
+        if (n.D >= 0) { this.WalkBody(n.D, lockDepth, fixedDepth, loopDepth); }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            this.WalkBody(this.arena.GetChild(nodeId, i), lockDepth, fixedDepth, loopDepth);
+        }
+    }
+
+    // ---- 7. stackalloc in loop / oversized constant stackalloc (E3135 / W2245) ----
+
+    private void CheckStackAlloc(int nodeId, in AstNode n, int loopDepth) {
+        if (loopDepth > 0) {
+            string msg = "'stackalloc' inside a loop is not reclaimed until the function returns and risks stack overflow";
+            string hint = "hoist 'stackalloc' outside the loop and reuse the buffer across iterations, or use a pooled heap buffer";
+            if (this.strictDisposable) {
+                this.diag.Error("E3135", msg, n.Span, hint);
+            } else if (!this.isLearn) {
+                this.diag.Warning("W2245", msg, n.Span, hint);
+            }
+            return;
+        }
+        if (this.isLearn || n.B < 0) { return; }
+        long count = 0L;
+        if (!this.TryEvalConstInt(n.B, out count) || count <= 0L) { return; }
+        long elemSize = 1L;
+        int ptrTid = this.sema.GetNodeType(nodeId);
+        if (ptrTid > 0) {
+            SemaType pt = this.sema.Types.GetType(this.sema.Types.UnwrapNullable(ptrTid));
+            if (pt.Kind == TypeKind.Ptr && pt.ElemTypeId > 0) {
+                int es = this.sema.Types.GetType(pt.ElemTypeId).SizeBytes;
+                if (es > 0) { elemSize = (long)es; }
+            }
+        }
+        long totalBytes = count > 65536L ? (65537L * elemSize) : (count * elemSize);
+        if (totalBytes > 65536L) {
+            string msg = "'stackalloc' allocates " + (count * elemSize).ToString() + " bytes on the stack (exceeds 64 KB threshold)";
+            string hint = "allocate large buffers on the heap or via NativeMemory/pooling to avoid stack overflow";
+            this.diag.Warning("W2245", msg, n.Span, hint);
+        }
+    }
+
+    private bool TryEvalConstInt(int nodeId, out long val) {
+        val = 0L;
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return false; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.LitInt) {
+            val = n.IntVal;
+            return true;
+        }
+        if (n.Kind == AstKind.Unary && n.A >= 0) {
+            long inner = 0L;
+            if (!this.TryEvalConstInt(n.A, out inner)) { return false; }
+            if (n.Op == TokenKind.Minus) { val = -inner; return true; }
+            if (n.Op == TokenKind.Plus) { val = inner; return true; }
+            return false;
+        }
+        if (n.Kind == AstKind.Binary && n.A >= 0 && n.B >= 0) {
+            long l = 0L;
+            long r = 0L;
+            if (!this.TryEvalConstInt(n.A, out l) || !this.TryEvalConstInt(n.B, out r)) { return false; }
+            if (n.Op == TokenKind.Star) { val = l * r; return true; }
+            if (n.Op == TokenKind.Plus) { val = l + r; return true; }
+            if (n.Op == TokenKind.Minus) { val = l - r; return true; }
+            if (n.Op == TokenKind.LessLess && r >= 0L && r < 40L) { val = l << (int)r; return true; }
+            return false;
+        }
+        return false;
+    }
+
+    // ---- 1. Blocking IO / Thread.Sleep inside lock (E3128 / W2232) -----------
+
+    private void CheckLockBlockingCall(string recv, string meth, SourceSpan span) {
+        bool blocking = false;
+        if (recv == "Thread" && (meth == "Sleep" || meth == "Join")) {
+            blocking = true;
+        } else if (recv == "File" && (meth.StartsWith("ReadAll") || meth.StartsWith("WriteAll") ||
+            meth.StartsWith("AppendAll") || meth == "Copy" || meth == "Move" || meth == "Delete")) {
+            blocking = true;
+        } else if ((recv == "Socket" || recv == "TcpClient" || recv == "HttpClient") &&
+            (meth == "Connect" || meth == "Accept" || meth == "Recv" || meth == "Send" ||
+             meth == "GetString" || meth == "GetBytes" || meth == "Post" || meth == "SendSync")) {
+            blocking = true;
+        } else if (recv == "Process" && (meth == "Run" || meth == "Capture" || meth == "RunCapture" || meth == "WaitForExit")) {
+            blocking = true;
+        } else if (recv == "Console" && (meth == "ReadLine" || meth == "Read")) {
+            blocking = true;
+        }
+        if (!blocking) { return; }
+
+        string msg = "blocking call '" + recv + "." + meth + "(...)' inside 'lock' risks deadlock or thread-pool starvation";
+        string hint = "move blocking IO or sleep outside the lock scope";
+        if (this.strictSendable) {
+            this.diag.Error("E3128", msg, span, hint);
+        } else if (!this.isLearn) {
+            this.diag.Warning("W2232", msg, span, hint);
+        }
+    }
+
+    // ---- 2. Command injection & Path traversal sinks (E3129/W2233, E3130/W2234) ----
+
+    private void CheckCallSecurity(int nodeId, in AstNode n, int lockDepth) {
+        string recv = "";
+        string meth = "";
+        bool hasTarget = this.TryGetCallTarget(n, out recv, out meth);
+
+        if (lockDepth > 0 && hasTarget) {
+            this.CheckLockBlockingCall(recv, meth, n.Span);
+        }
+
+        // Bare print / println sensitive leak check
+        if (!hasTarget && n.A >= 0) {
+            AstNode c = this.arena.GetNode(n.A);
+            if (c.Kind == AstKind.Ident && c.NameId > 0) {
+                string fn = this.interner.Get(c.NameId);
+                if (fn == "print" || fn == "println") {
+                    for (int ai = 0; ai < n.ListLen; ai = ai + 1) {
+                        this.CheckSensitiveLeakExpr(this.arena.GetChild(nodeId, ai), "console output", n.Span);
+                    }
+                }
+            }
+            return;
+        }
+        if (!hasTarget) { return; }
+
+        // 2a. Command injection sink (E3129 / W2233)
+        if (recv == "Process" && (meth == "Start" || meth == "Run" || meth == "Capture" || meth == "RunCapture" || meth == "Shell" || meth == "Exec")) {
+            if (n.ListLen >= 1) {
+                int arg0 = this.UnwrapNamedArg(this.arena.GetChild(nodeId, 0));
+                bool bad = this.IsDynamicStringExprOrLocal(arg0);
+                if (!bad && n.ListLen >= 2) {
+                    string a0Lit = this.GetStringLiteralOrEmpty(arg0).ToLower();
+                    int arg1 = this.UnwrapNamedArg(this.arena.GetChild(nodeId, 1));
+                    if (a0Lit == "sh" || a0Lit == "/bin/sh" || a0Lit == "bash" || a0Lit == "/bin/bash" || a0Lit == "cmd" || a0Lit == "cmd.exe") {
+                        if (this.IsDynamicStringExprOrLocal(arg1)) {
+                            bad = true;
+                        } else if (n.ListLen >= 3) {
+                            string a1Lit = this.GetStringLiteralOrEmpty(arg1).ToLower();
+                            if ((a1Lit == "-c" || a1Lit == "/c") && this.IsDynamicStringExprOrLocal(this.UnwrapNamedArg(this.arena.GetChild(nodeId, 2)))) {
+                                bad = true;
+                            }
+                        }
+                    }
+                }
+                if (bad) {
+                    string msg = "dynamic command string passed to 'Process." + meth + "(...)' risks command injection";
+                    string hint = "pass the executable and arguments as separate array elements instead of concatenating a shell command";
+                    if (this.strictSecrets) {
+                        this.diag.Error("E3129", msg, n.Span, hint);
+                    } else if (!this.isLearn) {
+                        this.diag.Warning("W2233", msg, n.Span, hint);
+                    }
+                }
+            }
+        }
+
+        // 2b. Path traversal sink (E3130 / W2234)
+        if (recv == "File" && !this.curMethodHasPathGuard &&
+            (meth == "ReadAllText" || meth == "ReadAllBytes" || meth == "ReadAllLines" ||
+             meth == "WriteAllText" || meth == "WriteAllBytes" || meth == "WriteAllLines" ||
+             meth == "AppendAllText" || meth == "Delete" || meth == "OpenRead" ||
+             meth == "OpenWrite" || meth == "Open" || meth == "Copy" || meth == "Move")) {
+            if (n.ListLen >= 1) {
+                int pathArg = this.UnwrapNamedArg(this.arena.GetChild(nodeId, 0));
+                if (this.IsDynamicStringWithParam(pathArg)) {
+                    string msg = "unvalidated dynamic path passed to 'File." + meth + "(...)' risks path traversal";
+                    string hint = "canonicalize with Path.GetFullPath(...) and verify StartsWith(baseDir) or reject '..'";
+                    if (this.publishMode || this.strictAi) {
+                        this.diag.Error("E3130", msg, n.Span, hint);
+                    } else if (!this.isLearn) {
+                        this.diag.Warning("W2234", msg, n.Span, hint);
+                    }
+                }
+            }
+        }
+
+        // 3a. Weak crypto (MD5 / SHA1) in security-named method (E3131 / W2235)
+        if (this.IsWeakCryptoCall(recv, meth) && SecurityHardeningChecker.IsSecurityContextName(this.curMethodLower)) {
+            this.EmitCryptoOrTlsRisk(
+                "weak hash algorithm '" + recv + "." + meth + "' used in security-sensitive method '" + this.curMethodLower + "'",
+                "use SHA256/SHA512, HMAC-SHA256, or a dedicated password KDF (Argon2/PBKDF2) instead",
+                n.Span,
+                this.strictSecrets
+            );
+        }
+
+        // 6. Sensitive variable leaked into Logger / Console / Debug (E3134 / W2238)
+        bool isLogSink =
+            ((recv == "Logger" || recv == "Log" || recv.EndsWith("Logger")) &&
+             (meth == "Info" || meth == "Warn" || meth == "Warning" || meth == "Error" || meth == "Debug" || meth == "Trace" || meth == "Fatal" || meth == "Log")) ||
+            (recv == "Console" && (meth == "WriteLine" || meth == "Write" || meth == "ErrorWriteLine" || meth == "ErrorWrite")) ||
+            (recv == "Debug" && (meth == "WriteLine" || meth == "Write" || meth == "Print"));
+        if (isLogSink) {
+            for (int ai = 0; ai < n.ListLen; ai = ai + 1) {
+                this.CheckSensitiveLeakExpr(this.arena.GetChild(nodeId, ai), recv + "." + meth, n.Span);
+            }
+        }
+    }
+
+    // ---- 3. Weak crypto/random, TLS bypass, cleartext http:// (E3131 / W2235) ----
+
+    private void CheckFieldOrVarSecurityInit(int nameId, int rhsId, SourceSpan span) {
+        if (nameId <= 0 || rhsId < 0) { return; }
+        string nm = this.interner.Get(nameId).ToLower();
+        this.CheckTlsBypassAssign(nm, rhsId, span);
+        if (SecurityHardeningChecker.IsSecurityContextName(nm)) {
+            if (this.ContainsWeakRandomExpr(rhsId)) {
+                this.EmitCryptoOrTlsRisk(
+                    "non-cryptographic 'Random' used to initialize security-sensitive value '" + this.interner.Get(nameId) + "'",
+                    "use a cryptographic RNG (CryptoRandom / RandomNumberGenerator) for tokens, keys, or nonces",
+                    span,
+                    this.strictSecrets
+                );
+            } else if (this.ContainsWeakCryptoExpr(rhsId)) {
+                this.EmitCryptoOrTlsRisk(
+                    "weak hash algorithm (MD5/SHA1) assigned to security-sensitive value '" + this.interner.Get(nameId) + "'",
+                    "use SHA256/SHA512 or a password KDF instead of MD5/SHA1",
+                    span,
+                    this.strictSecrets
+                );
+            }
+        }
+    }
+
+    private void CheckSecurityAssign(int lhsId, int rhsId, SourceSpan span) {
+        AstNode lhs = this.arena.GetNode(lhsId);
+        if ((lhs.Kind == AstKind.Ident || lhs.Kind == AstKind.MemberAccess) && lhs.NameId > 0) {
+            this.CheckFieldOrVarSecurityInit(lhs.NameId, rhsId, span);
+        }
+    }
+
+    private void CheckTlsBypassAssign(string lowerName, int rhsId, SourceSpan span) {
+        AstNode rhs = this.arena.GetNode(rhsId);
+        bool isSkipFlag = lowerName == "insecureskipverify" || lowerName == "skipcertverify" ||
+            lowerName == "ignoresslerrors" || lowerName == "allowinvalidcertificates" ||
+            lowerName == "disabletlsverify" || lowerName == "insecure_skip_verify";
+        if (isSkipFlag && rhs.Kind == AstKind.LitBool && rhs.IntVal != 0L) {
+            this.EmitCryptoOrTlsRisk(
+                "TLS certificate verification disabled via '" + lowerName + " = true'",
+                "keep TLS certificate verification enabled and configure trusted CA roots instead",
+                span,
+                this.strictSecrets
+            );
+            return;
+        }
+        bool isCertCallback = lowerName == "servercertificatevalidationcallback" ||
+            lowerName == "certificatevalidationcallback" || lowerName == "verifycertificate";
+        if (isCertCallback && rhs.Kind == AstKind.LambdaExpr && rhs.A >= 0 && this.IsAlwaysTrueBody(rhs.A)) {
+            this.EmitCryptoOrTlsRisk(
+                "TLS certificate validation callback unconditionally returns true",
+                "validate the peer certificate chain instead of accepting all certificates",
+                span,
+                this.strictSecrets
+            );
+        }
+    }
+
+    private void CheckCleartextHttpLiteral(string val, SourceSpan span) {
+        if (val == null || val.Length < 10) { return; }
+        string low = val.ToLower();
+        string pHttp = "ht" + "tp://";
+        if (!low.StartsWith(pHttp)) { return; }
+        string rest = low.Substring(7, low.Length - 7);
+        if (rest.StartsWith("localhost") || rest.StartsWith("127.0.0.1") ||
+            rest.StartsWith("[::1]") || rest.StartsWith("::1") || rest.StartsWith("0.0.0.0") ||
+            rest.StartsWith("example.com") || rest.StartsWith("example.org") ||
+            rest.StartsWith("www.w3.org") || rest.StartsWith("schemas.") ||
+            rest.StartsWith("purl.org") || rest.StartsWith("ns.adobe.com") ||
+            rest.StartsWith("xml.org") || rest.StartsWith("apache.org")) {
+            return;
+        }
+        this.EmitCryptoOrTlsRisk(
+            "hardcoded cleartext '" + pHttp + "' URL in source literal",
+            "use HTTPS or inject local development URLs via configuration",
+            span,
+            this.publishMode
+        );
+    }
+
+    private void EmitCryptoOrTlsRisk(string msg, string hint, SourceSpan span, bool asError) {
+        if (asError) {
+            this.diag.Error("E3131", msg, span, hint);
+        } else if (!this.isLearn) {
+            this.diag.Warning("W2235", msg, span, hint);
+        }
+    }
+
+    // ---- 5. Unbounded external-length allocation (E3133 / W2237) -------------
+
+    private void CheckUnboundedArrayAlloc(in AstNode n) {
+        if (n.B < 0) { return; }
+        int lenNodeId = n.B;
+        AstNode lenNode = this.arena.GetNode(lenNodeId);
+        if (lenNode.Kind != AstKind.Ident) { return; }
+        int sym = this.sema.GetNodeSymbol(lenNodeId);
+        if (sym <= 0) { return; }
+        if (!this.curExternalIntSyms.Contains(sym)) { return; }
+        if (this.curBoundedIntSyms.Contains(sym)) { return; }
+
+        string vName = lenNode.NameId > 0 ? this.interner.Get(lenNode.NameId) : "len";
+        string msg = "unbounded array allocation using unvalidated length '" + vName + "' risks OOM/DoS";
+        string hint = "validate an explicit upper bound (e.g. 'if (" + vName + " > MAX) ...' or 'Math.Clamp(" + vName + ", 0, MAX)') before allocating";
+        if (this.publishMode || this.strictAi) {
+            this.diag.Error("E3133", msg, n.Span, hint);
+        } else if (!this.isLearn) {
+            this.diag.Warning("W2237", msg, n.Span, hint);
+        }
+    }
+
+    // ---- 6. Sensitive variable leak into logs / exceptions (E3134 / W2238) ---
+
+    private void CheckSensitiveLeakExpr(int exprId, string sinkName, SourceSpan span) {
+        if (exprId < 0 || exprId >= this.arena.NodeCount()) { return; }
+        AstNode e = this.arena.GetNode(exprId);
+        if (e.Kind == AstKind.NamedArg && e.A >= 0) {
+            this.CheckSensitiveLeakExpr(e.A, sinkName, span);
+            return;
+        }
+        if (e.Kind == AstKind.MemberAccess && e.NameId > 0) {
+            string m = this.interner.Get(e.NameId);
+            if (m == "Length" || m == "Count" || m == "HasValue") { return; }
+            if (SecurityHardeningChecker.IsSensitiveLeakVarName(m.ToLower())) {
+                this.EmitSensitiveLeak(m, sinkName, span);
+                return;
+            }
+        }
+        if (e.Kind == AstKind.Binary && (e.Op == TokenKind.EqEq || e.Op == TokenKind.BangEq)) {
+            return;
+        }
+        if (e.Kind == AstKind.Ident && e.NameId > 0) {
+            string raw = this.interner.Get(e.NameId);
+            if (SecurityHardeningChecker.IsSensitiveLeakVarName(raw.ToLower())) {
+                this.EmitSensitiveLeak(raw, sinkName, span);
+            }
+            return;
+        }
+        if (e.A >= 0) { this.CheckSensitiveLeakExpr(e.A, sinkName, span); }
+        if (e.B >= 0) { this.CheckSensitiveLeakExpr(e.B, sinkName, span); }
+        if (e.C >= 0) { this.CheckSensitiveLeakExpr(e.C, sinkName, span); }
+        for (int i = 0; i < e.ListLen; i = i + 1) {
+            this.CheckSensitiveLeakExpr(this.arena.GetChild(exprId, i), sinkName, span);
+        }
+    }
+
+    private void EmitSensitiveLeak(string varName, string sinkName, SourceSpan span) {
+        string msg = "sensitive value '" + varName + "' written directly to " + sinkName;
+        string hint = "redact or omit credentials before logging or formatting exception messages";
+        if (this.strictSecrets) {
+            this.diag.Error("E3134", msg, span, hint);
+        } else if (!this.isLearn) {
+            this.diag.Warning("W2238", msg, span, hint);
+        }
+    }
+
+    // ---- Helpers -------------------------------------------------------------
+
+    private void RecordBoundedSym(int nodeId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.Ident) {
+            int s = this.sema.GetNodeSymbol(nodeId);
+            if (s > 0) { this.curBoundedIntSyms.Add(s); }
+        }
+    }
+
+    private void MarkNativeEscapedExpr(int nodeId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.Ident) {
+            int s = this.sema.GetNodeSymbol(nodeId);
+            if (s > 0) { this.curNativeFreedOrEscaped.Add(s); }
+            return;
+        }
+        if (n.Kind == AstKind.Cast && n.B >= 0) {
+            this.MarkNativeEscapedExpr(n.B);
+        } else if (n.Kind == AstKind.NamedArg && n.A >= 0) {
+            this.MarkNativeEscapedExpr(n.A);
+        }
+    }
+
+    private bool IsNativeAllocCall(int nodeId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return false; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.Cast && n.B >= 0) { return this.IsNativeAllocCall(n.B); }
+        if (n.Kind != AstKind.Call) { return false; }
+        string recv = "";
+        string meth = "";
+        if (!this.TryGetCallTarget(n, out recv, out meth)) { return false; }
+        return (recv == "NativeMemory" && (meth == "Alloc" || meth == "AllocZeroed" || meth == "AlignedAlloc")) ||
+            (recv == "Marshal" && meth == "AllocHGlobal");
+    }
+
+    private bool IsNativeFreeOrReallocCall(string recv, string meth) {
+        return (recv == "NativeMemory" && (meth == "Free" || meth == "AlignedFree" || meth == "Realloc" || meth == "AlignedRealloc")) ||
+            (recv == "Marshal" && meth == "FreeHGlobal");
+    }
+
+    private bool IsClampOrMinCall(int nodeId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return false; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind != AstKind.Call) { return false; }
+        string recv = "";
+        string meth = "";
+        return this.TryGetCallTarget(n, out recv, out meth) && recv == "Math" && (meth == "Clamp" || meth == "Min");
+    }
+
+    private bool IsExternalIntSource(int nodeId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return false; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.Cast && n.B >= 0) { return this.IsExternalIntSource(n.B); }
+        if (n.Kind != AstKind.Call) { return false; }
+        string recv = "";
+        string meth = "";
+        if (!this.TryGetCallTarget(n, out recv, out meth)) { return false; }
+        return meth.StartsWith("ReadInt") || meth.StartsWith("ReadUInt") || meth == "ReadVarInt" ||
+            meth == "Parse" || meth == "ToInt32" || meth == "ToInt64" || meth == "GetInt32" || meth == "GetInt64";
+    }
+
+    private bool IsDynamicStringExpr(int nodeId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return false; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.InterpString) { return true; }
+        if (n.Kind == AstKind.Binary && n.Op == TokenKind.Plus) {
+            return !this.IsAllStringLiterals(n.A) || !this.IsAllStringLiterals(n.B);
+        }
+        if (n.Kind == AstKind.Call) {
+            string recv = "";
+            string meth = "";
+            if (this.TryGetCallTarget(n, out recv, out meth) && (recv == "String" || recv == "string") && meth == "Format") {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private bool IsDynamicStringExprOrLocal(int nodeId) {
+        if (this.IsDynamicStringExpr(nodeId)) { return true; }
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return false; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.Ident) {
+            int s = this.sema.GetNodeSymbol(nodeId);
+            if (s > 0 && this.curDynamicStringSyms.Contains(s)) { return true; }
+        }
+        return false;
+    }
+
+    private bool IsDynamicStringWithParam(int nodeId) {
+        if (!this.IsDynamicStringExpr(nodeId)) { return false; }
+        return this.ExprReferencesParam(nodeId);
+    }
+
+    private bool ExprReferencesParam(int nodeId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return false; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.Ident) {
+            int s = this.sema.GetNodeSymbol(nodeId);
+            return s > 0 && this.curParamSyms.Contains(s);
+        }
+        if (n.A >= 0 && this.ExprReferencesParam(n.A)) { return true; }
+        if (n.B >= 0 && this.ExprReferencesParam(n.B)) { return true; }
+        if (n.C >= 0 && this.ExprReferencesParam(n.C)) { return true; }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            if (this.ExprReferencesParam(this.arena.GetChild(nodeId, i))) { return true; }
+        }
+        return false;
+    }
+
+    private bool IsAllStringLiterals(int nodeId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return true; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.LitString) { return true; }
+        if (n.Kind == AstKind.Binary && n.Op == TokenKind.Plus) {
+            return this.IsAllStringLiterals(n.A) && this.IsAllStringLiterals(n.B);
+        }
+        return false;
+    }
+
+    private string GetStringLiteralOrEmpty(int nodeId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return ""; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.LitString && n.NameId > 0) {
+            return this.interner.Get(n.NameId);
+        }
+        return "";
+    }
+
+    private int UnwrapNamedArg(int nodeId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return nodeId; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.NamedArg && n.A >= 0) { return n.A; }
+        return nodeId;
+    }
+
+    private bool IsAlwaysTrueBody(int bodyId) {
+        if (bodyId < 0 || bodyId >= this.arena.NodeCount()) { return false; }
+        AstNode b = this.arena.GetNode(bodyId);
+        if (b.Kind == AstKind.LitBool) { return b.IntVal != 0L; }
+        if (b.Kind == AstKind.Block && b.ListLen == 1) {
+            AstNode st = this.arena.GetNode(this.arena.GetChild(bodyId, 0));
+            if (st.Kind == AstKind.ReturnStmt && st.A >= 0) {
+                AstNode rv = this.arena.GetNode(st.A);
+                return rv.Kind == AstKind.LitBool && rv.IntVal != 0L;
+            }
+        }
+        return false;
+    }
+
+    private bool IsWeakCryptoCall(string recv, string meth) {
+        string r = recv.ToLower();
+        string m = meth.ToLower();
+        return r == "md5" || r == "sha1" ||
+            (r == "crypto" && (m == "md5" || m == "sha1" || m == "md5hex" || m == "sha1hex"));
+    }
+
+    private bool ContainsWeakCryptoExpr(int nodeId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return false; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.Call) {
+            string r = "";
+            string m = "";
+            if (this.TryGetCallTarget(n, out r, out m) && this.IsWeakCryptoCall(r, m)) {
+                return true;
+            }
+        }
+        if (n.A >= 0 && this.ContainsWeakCryptoExpr(n.A)) { return true; }
+        if (n.B >= 0 && this.ContainsWeakCryptoExpr(n.B)) { return true; }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            if (this.ContainsWeakCryptoExpr(this.arena.GetChild(nodeId, i))) { return true; }
+        }
+        return false;
+    }
+
+    private bool ContainsWeakRandomExpr(int nodeId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return false; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.Call) {
+            string r = "";
+            string m = "";
+            if (this.TryGetCallTarget(n, out r, out m)) {
+                if ((r == "Random" || r == "Shared") && (m == "Next" || m == "NextInt64" || m == "NextBytes" || m == "NextDouble")) {
+                    return true;
+                }
+            }
+            if (n.A >= 0) {
+                AstNode callee = this.arena.GetNode(n.A);
+                if (callee.Kind == AstKind.MemberAccess && callee.A >= 0) {
+                    int rtid = this.sema.GetNodeType(callee.A);
+                    if (rtid > 0) {
+                        int rsym = this.sema.Types.GetType(this.sema.Types.UnwrapNullable(rtid)).SymId;
+                        if (rsym > 0 && this.interner.Get(this.sema.Symbols.GetSymbol(rsym).NameId) == "Random") {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        if (n.A >= 0 && this.ContainsWeakRandomExpr(n.A)) { return true; }
+        if (n.B >= 0 && this.ContainsWeakRandomExpr(n.B)) { return true; }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            if (this.ContainsWeakRandomExpr(this.arena.GetChild(nodeId, i))) { return true; }
+        }
+        return false;
+    }
+
+    private static bool IsSecurityContextName(string low) {
+        return low.Contains("password") || low.Contains("passwd") || low.Contains("secret") ||
+            low.Contains("token") || low.Contains("apikey") || low.Contains("api_key") ||
+            low.Contains("nonce") || low.Contains("otp") || low.Contains("csrf") ||
+            low.Contains("auth") || low.Contains("sign") || low.Contains("session") ||
+            low.Contains("credential") || low.Contains("salt") || low.EndsWith("key");
+    }
+
+    private static bool IsSensitiveLeakVarName(string low) {
+        return low == "password" || low == "passwd" || low.EndsWith("_password") || low.EndsWith("password") ||
+            low == "secret" || low.Contains("secret_key") || low.Contains("secretkey") || low.Contains("client_secret") ||
+            low.Contains("api_key") || low.Contains("apikey") ||
+            low.Contains("access_token") || low.Contains("accesstoken") ||
+            low.Contains("auth_token") || low.Contains("authtoken") ||
+            low.Contains("bearer_token") || low.Contains("private_key") || low.Contains("privatekey") ||
+            low == "authorization";
+    }
+
+    private bool TryGetCallTarget(in AstNode callNode, out string recvName, out string methName) {
+        recvName = "";
+        methName = "";
+        if (callNode.A < 0 || callNode.A >= this.arena.NodeCount()) { return false; }
+        AstNode callee = this.arena.GetNode(callNode.A);
+        if (callee.Kind != AstKind.MemberAccess || callee.A < 0 || callee.NameId <= 0) { return false; }
+        methName = this.interner.Get(callee.NameId);
+        AstNode recv = this.arena.GetNode(callee.A);
+        if (recv.Kind == AstKind.Ident && recv.NameId > 0) {
+            recvName = this.interner.Get(recv.NameId);
+            return true;
+        }
+        if (recv.Kind == AstKind.MemberAccess && recv.NameId > 0) {
+            recvName = this.interner.Get(recv.NameId);
+            return true;
+        }
+        int rtid = this.sema.GetNodeType(callee.A);
+        if (rtid > 0) {
+            int rsym = this.sema.Types.GetType(this.sema.Types.UnwrapNullable(rtid)).SymId;
+            if (rsym > 0) {
+                recvName = this.interner.Get(this.sema.Symbols.GetSymbol(rsym).NameId);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private bool IsCheckedUserFile(int fileId) {
+        if (!NullFlowChecker.IsUserFile(this.sourceMap, fileId)) { return false; }
+        SourceFile? sf = this.sourceMap.GetFile(fileId);
+        if (sf == null || sf.IsRuntimeSource) { return false; }
+        string p = sf.Path.Replace("\\", "/");
+        if (p.Contains("/src/runtime/") || p.StartsWith("src/runtime/")) { return false; }
+        return true;
+    }
+}

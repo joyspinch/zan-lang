@@ -307,6 +307,20 @@ static public class RtTimerCo {
         return total > 0x7FFFFFFFUL ? 0x7FFFFFFF : (int)total;
     }
 
+    static ulong CoLiveFindSlotLocked(nint sh, ulong h, nint frame) {
+        ulong cap = NativeMemory.Read<ulong>(sh + (nint)16);
+        if (cap == 0UL) return RtAbi.SIZE_MAX_U64;
+        nint slots = NativeMemory.Read<nint>(sh + (nint)8);
+        ulong mask = cap - 1UL;
+        ulong i = h & mask;
+        while (true) {
+            nint cur = NativeMemory.At<nint>(slots, (long)i);
+            if (cur == (nint)0) return RtAbi.SIZE_MAX_U64;
+            if (cur == frame) return i;
+            i = (i + 1UL) & mask;
+        }
+    }
+
     [Export("zan_co_live_has")]
     public static int CoLiveHas(nint frame) {
         if (frame == (nint)0) return 0;
@@ -315,21 +329,9 @@ static public class RtTimerCo {
         ulong h = LiveHash(frame);
         nint sh = ShardPtr((h >> 16) & COLIVE_MASK);
         RtPlat.SpinLockWord(sh);
-        int found = 0;
-        ulong cap = NativeMemory.Read<ulong>(sh + (nint)16);
-        if (cap != 0UL) {
-            nint slots = NativeMemory.Read<nint>(sh + (nint)8);
-            ulong mask = cap - 1UL;
-            ulong i = h & mask;
-            while (true) {
-                nint cur = NativeMemory.At<nint>(slots, (long)i);
-                if (cur == (nint)0) break;
-                if (cur == frame) { found = 1; break; }
-                i = (i + 1UL) & mask;
-            }
-        }
+        ulong idx = CoLiveFindSlotLocked(sh, h, frame);
         RtPlat.SpinUnlockWord(sh);
-        return found;
+        return idx != RtAbi.SIZE_MAX_U64 ? 1 : 0;
     }
 
     [Export("zan_co_live_reset")]
@@ -430,69 +432,60 @@ static public class RtTimerCo {
         s_joinmapLive++;
     }
 
-    static nint JoinmapTake(nint frame) {
-        if (s_joinmapCap == 0UL) return (nint)0;
+    static ulong JoinmapFindSlot(nint frame) {
+        if (s_joinmapCap == 0UL) return RtAbi.SIZE_MAX_U64;
         ulong mask = s_joinmapCap - 1UL;
         ulong i = LiveHash(frame) & mask;
         while (true) {
             nint cur = NativeMemory.At<nint>(s_joinmapSlots, (long)i);
-            if (cur == (nint)0) return (nint)0;
-            if (cur != (nint)1 && NativeMemory.Read<nint>(cur + (nint)JoinOff.PAIR_FRAME) == frame) {
-                NativeMemory.At<nint>(s_joinmapSlots, (long)i) = (nint)1;
-                s_joinmapLive--;
-                s_joinmapDead++;
-                return cur;
-            }
+            if (cur == (nint)0) return RtAbi.SIZE_MAX_U64;
+            if (cur != (nint)1 && NativeMemory.Read<nint>(cur + (nint)JoinOff.PAIR_FRAME) == frame) return i;
             i = (i + 1UL) & mask;
         }
     }
 
+    static nint JoinmapTake(nint frame) {
+        ulong i = JoinmapFindSlot(frame);
+        if (i == RtAbi.SIZE_MAX_U64) return (nint)0;
+        nint cur = NativeMemory.At<nint>(s_joinmapSlots, (long)i);
+        NativeMemory.At<nint>(s_joinmapSlots, (long)i) = (nint)1;
+        s_joinmapLive--;
+        s_joinmapDead++;
+        return cur;
+    }
+
     static bool JoinmapRemove(nint frame, nint pr) {
-        if (s_joinmapCap == 0UL || pr == (nint)0) return false;
-        ulong mask = s_joinmapCap - 1UL;
-        ulong i = LiveHash(frame) & mask;
+        if (pr == (nint)0) return false;
+        ulong i = JoinmapFindSlot(frame);
+        if (i == RtAbi.SIZE_MAX_U64) return false;
+        nint pp = s_joinmapSlots + (nint)((long)i * (long)sizeof(nint));
         while (true) {
-            nint cur = NativeMemory.At<nint>(s_joinmapSlots, (long)i);
-            if (cur == (nint)0) return false;
-            if (cur != (nint)1 && NativeMemory.Read<nint>(cur + (nint)JoinOff.PAIR_FRAME) == frame) {
-                nint pp = s_joinmapSlots + (nint)((long)i * (long)sizeof(nint));
-                while (true) {
-                    nint node = NativeMemory.Read<nint>(pp);
-                    if (node == (nint)0) return false;
-                    if (node == pr) {
-                        NativeMemory.Write<nint>(pp, NativeMemory.Read<nint>(pr + (nint)JoinOff.PAIR_NEXT));
-                        NativeMemory.Write<nint>(pr + (nint)JoinOff.PAIR_NEXT, (nint)0);
-                        if (NativeMemory.At<nint>(s_joinmapSlots, (long)i) == (nint)0) {
-                            NativeMemory.At<nint>(s_joinmapSlots, (long)i) = (nint)1;
-                            s_joinmapLive--;
-                            s_joinmapDead++;
-                        }
-                        return true;
-                    }
-                    pp = node + (nint)JoinOff.PAIR_NEXT;
+            nint node = NativeMemory.Read<nint>(pp);
+            if (node == (nint)0) return false;
+            if (node == pr) {
+                NativeMemory.Write<nint>(pp, NativeMemory.Read<nint>(pr + (nint)JoinOff.PAIR_NEXT));
+                NativeMemory.Write<nint>(pr + (nint)JoinOff.PAIR_NEXT, (nint)0);
+                if (NativeMemory.At<nint>(s_joinmapSlots, (long)i) == (nint)0) {
+                    NativeMemory.At<nint>(s_joinmapSlots, (long)i) = (nint)1;
+                    s_joinmapLive--;
+                    s_joinmapDead++;
                 }
+                return true;
             }
-            i = (i + 1UL) & mask;
+            pp = node + (nint)JoinOff.PAIR_NEXT;
         }
     }
 
     static ulong JoinmapCountChain(nint frame) {
-        if (s_joinmapCap == 0UL) return 0UL;
-        ulong mask = s_joinmapCap - 1UL;
-        ulong i = LiveHash(frame) & mask;
-        while (true) {
-            nint cur = NativeMemory.At<nint>(s_joinmapSlots, (long)i);
-            if (cur == (nint)0) return 0UL;
-            if (cur != (nint)1 && NativeMemory.Read<nint>(cur + (nint)JoinOff.PAIR_FRAME) == frame) {
-                ulong count = 0UL;
-                while (cur != (nint)0) {
-                    count++;
-                    cur = NativeMemory.Read<nint>(cur + (nint)JoinOff.PAIR_NEXT);
-                }
-                return count;
-            }
-            i = (i + 1UL) & mask;
+        ulong i = JoinmapFindSlot(frame);
+        if (i == RtAbi.SIZE_MAX_U64) return 0UL;
+        nint cur = NativeMemory.At<nint>(s_joinmapSlots, (long)i);
+        ulong count = 0UL;
+        while (cur != (nint)0) {
+            count++;
+            cur = NativeMemory.Read<nint>(cur + (nint)JoinOff.PAIR_NEXT);
         }
+        return count;
     }
 
     static void JoinWakesAdd(nint wakesPtr, nint j) {
@@ -621,11 +614,7 @@ static public class RtTimerCo {
         }
     }
 
-    [Export("zan_join_complete")]
-    public static void JoinComplete(nint frame) {
-        if (frame == (nint)0) return;
-        RtTimerTask.CompleteScope(frame);
-        Atomic.Fence(MemoryOrder.SeqCst);
+    static void JoinNotifyTaskEnd(nint frame) {
         if (Atomic.Load(ref s_joinmapActive, MemoryOrder.SeqCst) == 0UL) return;
         JoinWakeList wakes = new JoinWakeList();
         nint wp = NativeMemory.AddressOf(ref wakes);
@@ -636,20 +625,21 @@ static public class RtTimerCo {
         JoinWakesDispatch(wp);
     }
 
+    [Export("zan_join_complete")]
+    public static void JoinComplete(nint frame) {
+        if (frame == (nint)0) return;
+        RtTimerTask.CompleteScope(frame);
+        Atomic.Fence(MemoryOrder.SeqCst);
+        JoinNotifyTaskEnd(frame);
+    }
+
     // Invoked immediately after an atomicrmw xchg(..., SeqCst) on OffWaiterHead that already
     // drained the store buffer after publishing OffStatus: skips redundant MFENCE on x86_64.
     [Export("zan_join_complete_post_fence")]
     public static void JoinCompletePostFence(nint frame) {
         if (frame == (nint)0) return;
         RtTimerTask.CompleteScope(frame);
-        if (Atomic.Load(ref s_joinmapActive, MemoryOrder.SeqCst) == 0UL) return;
-        JoinWakeList wakes = new JoinWakeList();
-        nint wp = NativeMemory.AddressOf(ref wakes);
-        RtPlat.CMemset(wp, 0, 24UL);
-        JoinLock();
-        JoinOnTaskEndLocked(frame, wp);
-        JoinUnlock();
-        JoinWakesDispatch(wp);
+        JoinNotifyTaskEnd(frame);
     }
 
     [Export("zan_co_live_del")]
@@ -661,36 +651,18 @@ static public class RtTimerCo {
             ulong h = LiveHash(frame);
             nint sh = ShardPtr((h >> 16) & COLIVE_MASK);
             RtPlat.SpinLockWord(sh);
-            ulong cap = NativeMemory.Read<ulong>(sh + (nint)16);
-            if (cap != 0UL) {
+            ulong idx = CoLiveFindSlotLocked(sh, h, frame);
+            if (idx != RtAbi.SIZE_MAX_U64) {
                 nint slots = NativeMemory.Read<nint>(sh + (nint)8);
-                ulong mask = cap - 1UL;
-                ulong i = h & mask;
-                while (true) {
-                    nint cur = NativeMemory.At<nint>(slots, (long)i);
-                    if (cur == (nint)0) break;
-                    if (cur == frame) {
-                        NativeMemory.At<nint>(slots, (long)i) = (nint)1;
-                        NativeMemory.Write<ulong>(sh + (nint)24, NativeMemory.Read<ulong>(sh + (nint)24) - 1UL);
-                        NativeMemory.Write<ulong>(sh + (nint)32, NativeMemory.Read<ulong>(sh + (nint)32) + 1UL);
-                        break;
-                    }
-                    i = (i + 1UL) & mask;
-                }
+                NativeMemory.At<nint>(slots, (long)idx) = (nint)1;
+                NativeMemory.Write<ulong>(sh + (nint)24, NativeMemory.Read<ulong>(sh + (nint)24) - 1UL);
+                NativeMemory.Write<ulong>(sh + (nint)32, NativeMemory.Read<ulong>(sh + (nint)32) + 1UL);
             }
             RtPlat.SpinUnlockWord(sh);
         }
 
         Atomic.Fence(MemoryOrder.SeqCst);
-        if (Atomic.Load(ref s_joinmapActive, MemoryOrder.SeqCst) > 0UL) {
-            JoinWakeList wakes = new JoinWakeList();
-            nint wp = NativeMemory.AddressOf(ref wakes);
-            RtPlat.CMemset(wp, 0, 24UL);
-            JoinLock();
-            JoinOnTaskEndLocked(frame, wp);
-            JoinUnlock();
-            JoinWakesDispatch(wp);
-        }
+        JoinNotifyTaskEnd(frame);
     }
 
     [Export("zan_join_new")]

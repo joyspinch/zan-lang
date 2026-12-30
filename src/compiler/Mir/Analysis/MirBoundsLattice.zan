@@ -608,28 +608,24 @@ internal class BoundsWorkState {
         this.PredEdgeCount = e + 1;
     }
 
-    public OobState PrepareInState(int b, int nTrack, int nSym) {
-        OobState st = this.InStatePool[b];
+    private static OobState PreparePoolState(OobState[] pool, OobState[] active, int b, int nTrack, int nSym) {
+        OobState st = pool[b];
         if (st == null) {
             st = new OobState(nTrack, nTrack > 0 ? (nSym / nTrack) : 0);
-            this.InStatePool[b] = st;
+            pool[b] = st;
         } else {
             st.Prepare(nTrack, nSym);
         }
-        this.InStates[b] = st;
+        active[b] = st;
         return st;
     }
 
+    public OobState PrepareInState(int b, int nTrack, int nSym) {
+        return BoundsWorkState.PreparePoolState(this.InStatePool, this.InStates, b, nTrack, nSym);
+    }
+
     public OobState PrepareOutState(int b, int nTrack, int nSym) {
-        OobState st = this.OutStatePool[b];
-        if (st == null) {
-            st = new OobState(nTrack, nTrack > 0 ? (nSym / nTrack) : 0);
-            this.OutStatePool[b] = st;
-        } else {
-            st.Prepare(nTrack, nSym);
-        }
-        this.OutStates[b] = st;
-        return st;
+        return BoundsWorkState.PreparePoolState(this.OutStatePool, this.OutStates, b, nTrack, nSym);
     }
 
     // Single iterative DFS computing Reachable, flat CSR PredHead/PredCount/PredFrom/PredNext,
@@ -1157,24 +1153,20 @@ internal class MirBoundsLattice {
     //   -4 : ConstBool(true) after Bang flips
     //   -1 : valid short-circuit &&/|| merge block
     // >= 0 : cached cmpIdx (BranchFlags[b] = flip ? 1 : 0)
-    private int ClassifyBranch(int blkIdx) {
-        MirBlock blk = this.Fn.Blocks[blkIdx];
-        if (blk.Term.Kind != MirTermKind.Branch) { return -2; }
+    // Resolves `condLocal` backward within `blk`:
+    // returns 0 = not defined in block, 1 = Cmp at `cmpIdx`, 2 = ConstBool (`constVal`), -1 = opaque.
+    private int TraceCondInBlock(
+        MirBlock blk, ref int curCond, ref bool flip, out int cmpIdx, out bool constVal
+    ) {
         int nLocals = this.Fn.Locals.Count;
-        int curCond = blk.Term.CondLocal;
-        if (curCond < 0 || curCond >= nLocals) { return -2; }
-        bool flip = false;
-        bool definedInBlock = false;
-        int cmpIdx = -1;
-
+        cmpIdx = -1;
+        constVal = false;
+        bool defined = false;
         for (int i = blk.Insts.Count - 1; i >= 0; i = i - 1) {
             MirInst inst = blk.Insts[i];
             if (inst.DstLocal != curCond) { continue; }
-            definedInBlock = true;
-            if (inst.Op == MirOp.Cmp) {
-                cmpIdx = i;
-                break;
-            }
+            defined = true;
+            if (inst.Op == MirOp.Cmp) { cmpIdx = i; return 1; }
             if (inst.Op == MirOp.Unary && inst.TokenOp == TokenKind.Bang && inst.SrcA >= 0 && inst.SrcA < nLocals) {
                 flip = !flip;
                 curCond = inst.SrcA;
@@ -1185,32 +1177,59 @@ internal class MirBoundsLattice {
                 continue;
             }
             if (inst.Op == MirOp.ConstBool) {
-                bool bv = (inst.IntVal != 0L) != flip;
-                return bv ? -4 : -3;
+                constVal = (inst.IntVal != 0L) != flip;
+                return 2;
             }
-            return -2;
+            return -1;
         }
+        return defined ? -1 : 0;
+    }
 
-        if (cmpIdx >= 0) {
-            MirInst cmp = blk.Insts[cmpIdx];
-            if (MirBoundsLattice.InvertCmpFull(cmp.TokenOp) == TokenKind.Eof) { return -2; }
-            if ((cmp.Flags & MirInstFlags.UnsignedOp()) != 0 &&
-                (StaticBoundsPass.IsSignedIntLocal(this.Mod, this.Fn, cmp.SrcA) ||
-                 StaticBoundsPass.IsSignedIntLocal(this.Mod, this.Fn, cmp.SrcB))) {
-                return -2;
-            }
-            if (!this.LocalTouchesTrack(cmp.SrcA) && !this.LocalTouchesTrack(cmp.SrcB)) {
-                return -2;
-            }
-            for (int j = cmpIdx + 1; j < blk.Insts.Count; j = j + 1) {
-                int d = blk.Insts[j].DstLocal;
-                if (d == cmp.SrcA || d == cmp.SrcB) { return -2; }
-            }
+    private bool IsValidRefineCmp(MirBlock blk, int cmpIdx) {
+        MirInst cmp = blk.Insts[cmpIdx];
+        if ((cmp.Flags & MirInstFlags.UnsignedOp()) != 0 &&
+            (StaticBoundsPass.IsSignedIntLocal(this.Mod, this.Fn, cmp.SrcA) ||
+             StaticBoundsPass.IsSignedIntLocal(this.Mod, this.Fn, cmp.SrcB))) {
+            return false;
+        }
+        if (!this.LocalTouchesTrack(cmp.SrcA) && !this.LocalTouchesTrack(cmp.SrcB)) { return false; }
+        for (int j = cmpIdx + 1; j < blk.Insts.Count; j = j + 1) {
+            int d = blk.Insts[j].DstLocal;
+            if (d == cmp.SrcA || d == cmp.SrcB) { return false; }
+        }
+        return true;
+    }
+
+    private OobState JoinPredCondEdges(int blkIdx, int curCond, bool wantTrue, int depth) {
+        OobState joined = this.AllocScratch();
+        int[] predFrom = this.Ws.PredFrom;
+        int[] predNext = this.Ws.PredNext;
+        for (int e = this.Ws.PredHead[blkIdx]; e >= 0; e = predNext[e]) {
+            int mark = this.ScratchTop;
+            OobState edge = this.ComputePredCondEdge(predFrom[e], blkIdx, curCond, wantTrue, depth + 1);
+            this.JoinInto(joined, edge);
+            this.ScratchTop = mark;
+        }
+        return joined;
+    }
+
+    private int ClassifyBranch(int blkIdx) {
+        MirBlock blk = this.Fn.Blocks[blkIdx];
+        if (blk.Term.Kind != MirTermKind.Branch) { return -2; }
+        int curCond = blk.Term.CondLocal;
+        if (curCond < 0 || curCond >= this.Fn.Locals.Count) { return -2; }
+        bool flip = false;
+        int cmpIdx = -1;
+        bool constVal = false;
+        int kind = this.TraceCondInBlock(blk, ref curCond, ref flip, out cmpIdx, out constVal);
+        if (kind == 2) { return constVal ? -4 : -3; }
+        if (kind == 1) {
+            if (MirBoundsLattice.InvertCmpFull(blk.Insts[cmpIdx].TokenOp) == TokenKind.Eof ||
+                !this.IsValidRefineCmp(blk, cmpIdx)) { return -2; }
             this.BranchFlags[blkIdx] = flip ? (byte)1 : (byte)0;
             return cmpIdx;
         }
-
-        if (!definedInBlock && this.Ws.PredCount[blkIdx] > 0 && this.Ws.PredCount[blkIdx] <= 8 &&
+        if (kind == 0 && this.Ws.PredCount[blkIdx] > 0 && this.Ws.PredCount[blkIdx] <= 8 &&
             this.BlockAllowsJoinFilter(blkIdx, curCond)) {
             return -1;
         }
@@ -1285,7 +1304,7 @@ internal class MirBoundsLattice {
         }
     }
 
-    public void StepInst(OobState st, MirInst inst) {
+    public void StepInst(OobState st, in MirInst inst) {
         if (!st.Reachable) { return; }
         int nLocals = this.Fn.Locals.Count;
         int d = inst.DstLocal;
@@ -1525,7 +1544,7 @@ internal class MirBoundsLattice {
         return false;
     }
 
-    private void ApplyCmpRefinement(int blkIdx, MirInst cmp, TokenKind op, OobState st) {
+    private void ApplyCmpRefinement(int blkIdx, in MirInst cmp, TokenKind op, OobState st) {
         if (!st.Reachable) { return; }
 
         OobInterval2 lhsIv = this.EvalLocalRange(st, cmp.SrcA);
@@ -1642,64 +1661,21 @@ internal class MirBoundsLattice {
                 return resFast;
             }
             if (depth >= 4) { return baseOut; }
-            OobState joinedFast = this.AllocScratch();
-            int[] predFromFast = this.Ws.PredFrom;
-            int[] predNextFast = this.Ws.PredNext;
-            for (int e = this.Ws.PredHead[blkIdx]; e >= 0; e = predNextFast[e]) {
-                int p = predFromFast[e];
-                int mark = this.ScratchTop;
-                OobState edge = this.ComputePredCondEdge(p, blkIdx, condLocal, wantTrue, depth + 1);
-                this.JoinInto(joinedFast, edge);
-                this.ScratchTop = mark;
-            }
-            return joinedFast;
+            return this.JoinPredCondEdges(blkIdx, condLocal, wantTrue, depth);
         }
 
         int curCond = condLocal;
-        bool want = wantTrue;
-        int nLocals = this.Fn.Locals.Count;
-        bool definedInBlock = false;
+        bool flip = false;
         int cmpIdx = -1;
-
-        for (int i = blk.Insts.Count - 1; i >= 0; i = i - 1) {
-            MirInst inst = blk.Insts[i];
-            if (inst.DstLocal != curCond) { continue; }
-            definedInBlock = true;
-            if (inst.Op == MirOp.Cmp) {
-                cmpIdx = i;
-                break;
-            }
-            if (inst.Op == MirOp.Unary && inst.TokenOp == TokenKind.Bang && inst.SrcA >= 0 && inst.SrcA < nLocals) {
-                want = !want;
-                curCond = inst.SrcA;
-                continue;
-            }
-            if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) && inst.SrcA >= 0 && inst.SrcA < nLocals) {
-                curCond = inst.SrcA;
-                continue;
-            }
-            if (inst.Op == MirOp.ConstBool) {
-                bool bv = inst.IntVal != 0L;
-                return bv == want ? baseOut : this.AllocScratch();
-            }
-            return baseOut;
-        }
-
-        if (cmpIdx >= 0) {
+        bool constVal = false;
+        int kind = this.TraceCondInBlock(blk, ref curCond, ref flip, out cmpIdx, out constVal);
+        bool want = flip ? !wantTrue : wantTrue;
+        if (kind == 2) { return constVal == wantTrue ? baseOut : this.AllocScratch(); }
+        if (kind == 1) {
             MirInst cmp = blk.Insts[cmpIdx];
             TokenKind op = want ? cmp.TokenOp : MirBoundsLattice.InvertCmpFull(cmp.TokenOp);
-            if (op == TokenKind.Eof || op == TokenKind.BangEq) { return baseOut; }
-            if ((cmp.Flags & MirInstFlags.UnsignedOp()) != 0 &&
-                (StaticBoundsPass.IsSignedIntLocal(this.Mod, this.Fn, cmp.SrcA) ||
-                 StaticBoundsPass.IsSignedIntLocal(this.Mod, this.Fn, cmp.SrcB))) {
+            if (op == TokenKind.Eof || op == TokenKind.BangEq || !this.IsValidRefineCmp(blk, cmpIdx)) {
                 return baseOut;
-            }
-            if (!this.LocalTouchesTrack(cmp.SrcA) && !this.LocalTouchesTrack(cmp.SrcB)) {
-                return baseOut;
-            }
-            for (int j = cmpIdx + 1; j < blk.Insts.Count; j = j + 1) {
-                int d = blk.Insts[j].DstLocal;
-                if (d == cmp.SrcA || d == cmp.SrcB) { return baseOut; }
             }
             OobState res = this.CloneScratch(baseOut);
             this.ApplyCmpRefinement(blkIdx, cmp, op, res);
@@ -1707,19 +1683,9 @@ internal class MirBoundsLattice {
         }
 
         // Short-circuit `&&` / `||` merge block (`bb2: branch %cond ? bb3 : bb4`).
-        if (!definedInBlock && depth < 4 && this.Ws.PredCount[blkIdx] > 0 && this.Ws.PredCount[blkIdx] <= 8 &&
+        if (kind == 0 && depth < 4 && this.Ws.PredCount[blkIdx] > 0 && this.Ws.PredCount[blkIdx] <= 8 &&
             this.BlockAllowsJoinFilter(blkIdx, curCond)) {
-            OobState joined = this.AllocScratch();
-            int[] predFrom = this.Ws.PredFrom;
-            int[] predNext = this.Ws.PredNext;
-            for (int e = this.Ws.PredHead[blkIdx]; e >= 0; e = predNext[e]) {
-                int p = predFrom[e];
-                int mark = this.ScratchTop;
-                OobState edge = this.ComputePredCondEdge(p, blkIdx, curCond, want, depth + 1);
-                this.JoinInto(joined, edge);
-                this.ScratchTop = mark;
-            }
-            return joined;
+            return this.JoinPredCondEdges(blkIdx, curCond, want, depth);
         }
 
         return baseOut;

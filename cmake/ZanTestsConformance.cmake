@@ -20,32 +20,6 @@ add_custom_command(OUTPUT ${_stdlib_stamp}
 add_custom_target(stdlib_stamp ALL DEPENDS ${_stdlib_stamp})
 
 if(ZAN_BUILD_SDK)
-set(_mvc_tool ${CMAKE_BINARY_DIR}/zan-mvc${_exe_ext})
-file(GLOB _mvc_tools CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/github:joyspinch/zan-mvc/tools/*.zan)
-add_custom_command(OUTPUT ${_mvc_tool}
-  COMMAND "${_zanc2_tool_compiler}" ${_mvc_tools} --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib"
-    ${_zanc2_tool_rt_flags} --no-pkg-gen -O0 -o ${_mvc_tool}
-  DEPENDS ${_zanc2_tool_rt_deps} ${_mvc_tools} ${_stdlib_stamp}
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-  VERBATIM)
-add_custom_target(zan_mvc_tool ALL DEPENDS ${_mvc_tool})
-if(_zanc2_tool_target_deps)
-  add_dependencies(zan_mvc_tool ${_zanc2_tool_target_deps})
-endif()
-
-set(_gui_aot_tool ${CMAKE_BINARY_DIR}/zan-gui-aot${_exe_ext})
-file(GLOB _gui_aot_tools CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/github:joyspinch/zan-gui-markup/tools/*.zan)
-add_custom_command(OUTPUT ${_gui_aot_tool}
-  COMMAND "${_zanc2_tool_compiler}" ${_gui_aot_tools} --auto-stdlib --package-project "${CMAKE_SOURCE_DIR}"
-    ${_zanc2_tool_rt_flags} --no-pkg-gen -D ZAN_GUI_CPU_ONLY -D ZAN_GUI_LEAN -O2 -o ${_gui_aot_tool}
-  DEPENDS ${_zanc2_tool_rt_deps} ${_gui_aot_tools} ${_stdlib_stamp}
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-  VERBATIM)
-add_custom_target(zan_gui_aot_tool ALL DEPENDS ${_gui_aot_tool})
-if(_zanc2_tool_target_deps)
-  add_dependencies(zan_gui_aot_tool ${_zanc2_tool_target_deps})
-endif()
-
 # Exercise the complete release diagnostics, including shared ORM sources.
 foreach(_server IN ITEMS iot collab)
   add_test(NAME server_${_server}_publish_check
@@ -1493,6 +1467,15 @@ add_test(NAME case_s14_crash_json
     -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/s14_crash_json.zan
     -DOUT_EXE=${CMAKE_CURRENT_BINARY_DIR}/cases/s14_crash_json${_exe_ext}
     -P ${CMAKE_SOURCE_DIR}/tests/s14_crash_json.cmake)
+
+add_test(NAME case_publish_hardening
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=${_zanc2_tool_compiler}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/codegen/publish_hardening.zan
+    -DOUT_EXE=${CMAKE_CURRENT_BINARY_DIR}/cases/publish_hardening${_exe_ext}
+    -P ${CMAKE_SOURCE_DIR}/tests/run_publish_hardening.cmake)
+set_tests_properties(case_publish_hardening PROPERTIES TIMEOUT 300
+  LABELS "full;standard")
 
 # --fp-contract fuses a*b+c within one expression into llvm.fmuladd; the
 # rounded results must match the default build.

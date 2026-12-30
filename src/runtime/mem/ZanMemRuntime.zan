@@ -126,11 +126,18 @@ public partial class ZanMemRuntime {
         return ent;
     }
 
+    static uint SlabProbeEmpty(nint slots, uint mask, ulong val) {
+        uint start = SlabHash(val, mask);
+        for (uint n = 0U; n < 64U; n++) {
+            uint idx = (start + n) & mask;
+            if (NativeMemory.At<ulong>(slots, (long)idx) == 0UL) return idx;
+        }
+        return 0xFFFFFFFFU;
+    }
+
     static bool PublishSlab(nint cPtr, ulong baseAddr) {
         ulong ent = 0UL;
-        if (Atomic.Load(ref s_memSecret, MemoryOrder.Relaxed) == 0UL) {
-            ent = OsEntropy();
-        }
+        if (Atomic.Load(ref s_memSecret, MemoryOrder.Relaxed) == 0UL) ent = OsEntropy();
         MemLock();
         if (s_memSecret == 0UL) {
             ulong x = ent ^ (ulong)NativeMemory.AddressOf(ref s_memSecret) ^
@@ -158,13 +165,8 @@ public partial class ZanMemRuntime {
             } else if ((s_slabCount + 1UL) * 2UL > (ulong)tbl.Cap) {
                 wantCap = tbl.Cap * 2U;
             } else {
-                uint i = SlabHash(baseAddr, tbl.Mask);
-                uint n = 0U;
-                while (n < 64U && NativeMemory.At<ulong>(tbl.Slots, (long)((i + n) & tbl.Mask)) != 0UL) {
-                    n++;
-                }
-                if (n < 64U) {
-                    uint slotIdx = (i + n) & tbl.Mask;
+                uint slotIdx = SlabProbeEmpty(tbl.Slots, tbl.Mask, baseAddr);
+                if (slotIdx != 0xFFFFFFFFU) {
                     Atomic.StoreAt<ulong>(NativeMemory.Add<ulong>(tbl.Slots, (long)slotIdx), baseAddr, MemoryOrder.Release);
                     Atomic.Store(ref s_slabCount, s_slabCount + 1UL, MemoryOrder.Release);
                     break;
@@ -193,22 +195,14 @@ public partial class ZanMemRuntime {
             for (uint k = 0U; k < old.Cap; k++) {
                 ulong v = NativeMemory.At<ulong>(old.Slots, (long)k);
                 if (v == 0UL) continue;
-                uint j = SlabHash(v, nt.Mask);
-                uint m = 0U;
-                while (m < 64U && NativeMemory.At<ulong>(nt.Slots, (long)((j + m) & nt.Mask)) != 0UL) {
-                    m++;
-                }
-                if (m == 64U) { ok = false; break; }
-                NativeMemory.At<ulong>(nt.Slots, (long)((j + m) & nt.Mask)) = v;
+                uint slotIdx = SlabProbeEmpty(nt.Slots, nt.Mask, v);
+                if (slotIdx == 0xFFFFFFFFU) { ok = false; break; }
+                NativeMemory.At<ulong>(nt.Slots, (long)slotIdx) = v;
             }
             if (ok) {
-                uint i = SlabHash(baseAddr, nt.Mask);
-                uint n = 0U;
-                while (n < 64U && NativeMemory.At<ulong>(nt.Slots, (long)((i + n) & nt.Mask)) != 0UL) {
-                    n++;
-                }
-                if (n < 64U) {
-                    NativeMemory.At<ulong>(nt.Slots, (long)((i + n) & nt.Mask)) = baseAddr;
+                uint slotIdx = SlabProbeEmpty(nt.Slots, nt.Mask, baseAddr);
+                if (slotIdx != 0xFFFFFFFFU) {
+                    NativeMemory.At<ulong>(nt.Slots, (long)slotIdx) = baseAddr;
                     nt.Prev = oldPtr;
                     Atomic.Store(ref s_slabTbl, ntPtr, MemoryOrder.Release);
                     Atomic.Store(ref s_slabCount, s_slabCount + 1UL, MemoryOrder.Release);
@@ -314,21 +308,24 @@ public partial class ZanMemRuntime {
 
     // ---- Allocation fast & slow paths ----
 
+    static nint PopFreeListBlock(nint cPtr, nint flAddr, int cls) {
+        nint p = NativeMemory.AsRef<nint>(flAddr);
+        if (p == (nint)0) return (nint)0;
+        NativeMemory.AsRef<nint>(flAddr) = NativeMemory.AsRef<nint>(LinkAddr(p, cls));
+        NativeMemory.AsRef<ulong>(CookieAddr(p, cls)) = 0UL;
+        CountAlloc(cPtr);
+        return p;
+    }
+
     [NoInline]
     [Cold]
     static nint SmallSlow(nint cPtr, int cls) {
         nint flAddr = CacheFreeListAddr(cPtr, cls);
-        nint p = NativeMemory.AsRef<nint>(flAddr);
-        if (p == (nint)0) {
-            DrainRemote(cPtr);
-            p = NativeMemory.AsRef<nint>(flAddr);
-        }
-        if (p != (nint)0) {
-            NativeMemory.AsRef<nint>(flAddr) = NativeMemory.AsRef<nint>(LinkAddr(p, cls));
-            NativeMemory.AsRef<ulong>(CookieAddr(p, cls)) = 0UL;
-            CountAlloc(cPtr);
-            return p;
-        }
+        nint p = PopFreeListBlock(cPtr, flAddr, cls);
+        if (p != (nint)0) return p;
+        DrainRemote(cPtr);
+        p = PopFreeListBlock(cPtr, flAddr, cls);
+        if (p != (nint)0) return p;
         p = HarvestFreeBlock(cPtr, cls);
         if (p != (nint)0) {
             NativeMemory.AsRef<ulong>(CookieAddr(p, cls)) = 0UL;
@@ -392,23 +389,13 @@ public partial class ZanMemRuntime {
 
     static nint SmallClsWithCache(nint cPtr, int cls) {
         nint flAddr = CacheFreeListAddr(cPtr, cls);
-        nint p = NativeMemory.AsRef<nint>(flAddr);
-        if (p != (nint)0) {
-            NativeMemory.AsRef<nint>(flAddr) = NativeMemory.AsRef<nint>(LinkAddr(p, cls));
-            NativeMemory.AsRef<ulong>(CookieAddr(p, cls)) = 0UL;
-            CountAlloc(cPtr);
-            return p;
-        }
+        nint p = PopFreeListBlock(cPtr, flAddr, cls);
+        if (p != (nint)0) return p;
         ref MemCache c = ref NativeMemory.AsRef<MemCache>(cPtr);
         if (Atomic.Load(ref c.RemoteMask, MemoryOrder.Relaxed) != 0U) {
             DrainRemote(cPtr);
-            p = NativeMemory.AsRef<nint>(flAddr);
-            if (p != (nint)0) {
-                NativeMemory.AsRef<nint>(flAddr) = NativeMemory.AsRef<nint>(LinkAddr(p, cls));
-                NativeMemory.AsRef<ulong>(CookieAddr(p, cls)) = 0UL;
-                CountAlloc(cPtr);
-                return p;
-            }
+            p = PopFreeListBlock(cPtr, flAddr, cls);
+            if (p != (nint)0) return p;
         }
         nint pbAddr = CachePageBumpAddr(cPtr, cls);
         nint peAddr = CachePageEndAddr(cPtr, cls);
@@ -502,18 +489,20 @@ public partial class ZanMemRuntime {
                         NativeMemory.AsRef<nint>(peAddr) = (nint)0;
                     }
                 }
-                nint mPtr = touched;
-                while (mPtr != (nint)0) {
-                    ref SlabMeta m = ref NativeMemory.AsRef<SlabMeta>(mPtr);
-                    nint next = m.TrimNext;
-                    ulong mask = m.TrimTouched;
-                    ulong reclaimed = 0UL;
-                    while (mask != 0UL) {
-                        uint pi = (uint)BitOperations.TrailingZeroCount(mask);
-                        mask &= mask - 1UL;
+            }
+            nint mPtr = touched;
+            while (mPtr != (nint)0) {
+                ref SlabMeta m = ref NativeMemory.AsRef<SlabMeta>(mPtr);
+                nint next = m.TrimNext;
+                ulong mask = m.TrimTouched;
+                ulong reclaimed = 0UL;
+                while (mask != 0UL) {
+                    uint pi = (uint)BitOperations.TrailingZeroCount(mask);
+                    mask &= mask - 1UL;
+                    nint cntAddr = MetaTrimCntAddr(mPtr, pi);
+                    if (foundEmpty && NativeMemory.AsRef<ushort>(cntAddr) == cap) {
                         ulong paddr = (ulong)mPtr + (ulong)pi * ZAN_MEM_PAGE;
-                        nint cntAddr = MetaTrimCntAddr(mPtr, pi);
-                        if (NativeMemory.AsRef<ushort>(cntAddr) == cap && paddr != partialPage) {
+                        if (paddr != partialPage) {
                             Atomic.StoreAt<byte>(MetaCls1Addr(mPtr, pi), (byte)0, MemoryOrder.Release);
                             Atomic.StoreAt<nint>(MetaOwnerAddr(mPtr, pi), (nint)0, MemoryOrder.Release);
 #if WINDOWS
@@ -524,37 +513,22 @@ public partial class ZanMemRuntime {
                             reclaimed |= (1UL << (int)pi);
                             trimmed += ZAN_MEM_PAGE;
                         }
-                        NativeMemory.AsRef<ushort>(cntAddr) = (ushort)0;
                     }
-                    m.TrimTouched = 0UL;
-                    m.TrimNext = (nint)0;
-                    if (reclaimed != 0UL) {
-                        MemLock();
-                        m.ReclaimedMask |= reclaimed;
-                        if (m.InReclaimedList == (byte)0) {
-                            m.ReclaimedNext = s_reclaimedHead;
-                            m.InReclaimedList = (byte)1;
-                            Atomic.Store(ref s_reclaimedHead, mPtr, MemoryOrder.Release);
-                        }
-                        MemUnlock();
-                    }
-                    mPtr = next;
+                    NativeMemory.AsRef<ushort>(cntAddr) = (ushort)0;
                 }
-            } else {
-                nint mPtr = touched;
-                while (mPtr != (nint)0) {
-                    ref SlabMeta m = ref NativeMemory.AsRef<SlabMeta>(mPtr);
-                    nint next = m.TrimNext;
-                    ulong mask = m.TrimTouched;
-                    while (mask != 0UL) {
-                        uint pi = (uint)BitOperations.TrailingZeroCount(mask);
-                        mask &= mask - 1UL;
-                        NativeMemory.AsRef<ushort>(MetaTrimCntAddr(mPtr, pi)) = (ushort)0;
+                m.TrimTouched = 0UL;
+                m.TrimNext = (nint)0;
+                if (reclaimed != 0UL) {
+                    MemLock();
+                    m.ReclaimedMask |= reclaimed;
+                    if (m.InReclaimedList == (byte)0) {
+                        m.ReclaimedNext = s_reclaimedHead;
+                        m.InReclaimedList = (byte)1;
+                        Atomic.Store(ref s_reclaimedHead, mPtr, MemoryOrder.Release);
                     }
-                    m.TrimTouched = 0UL;
-                    m.TrimNext = (nint)0;
-                    mPtr = next;
+                    MemUnlock();
                 }
+                mPtr = next;
             }
         }
         return trimmed;
@@ -698,6 +672,26 @@ public partial class ZanMemRuntime {
         st.TrimmedBytes = Atomic.Load(ref s_trimmedBytes, MemoryOrder.Relaxed);
     }
 
+    static ulong DecommitCacheBump(ref MemCache c, ulong minBytes) {
+        if (c.Bump == (nint)0 || c.BumpEnd == (nint)0 || c.BumpDecommitted != 0) return 0UL;
+        ulong start = ((ulong)c.Bump + 4095UL) & ~4095UL;
+#if WINDOWS
+        ulong end = (ulong)c.BumpCommitted & ~4095UL;
+#else
+        ulong end = (ulong)c.BumpEnd & ~4095UL;
+#endif
+        if (end <= start || (end - start) < minBytes) return 0UL;
+        ulong bytes = end - start;
+#if WINDOWS
+        WinVirtualFree((nint)start, bytes, MEM_DECOMMIT);
+        c.BumpCommitted = c.Bump;
+#else
+        PosixDecommitPages((nint)start, bytes);
+#endif
+        c.BumpDecommitted = 1;
+        return bytes;
+    }
+
     [Export("zan_mem_trim")]
     [Visibility("hidden")]
     public static ulong ExportTrim() {
@@ -717,25 +711,7 @@ public partial class ZanMemRuntime {
         while (rcPtr != (nint)0) {
             totalTrimmed += TrimCachePages(rcPtr);
             ref MemCache rc = ref NativeMemory.AsRef<MemCache>(rcPtr);
-            if (rc.Bump != (nint)0 && rc.BumpEnd != (nint)0 && rc.BumpDecommitted == 0) {
-                ulong start = ((ulong)rc.Bump + 4095UL) & ~4095UL;
-#if WINDOWS
-                ulong end = (ulong)rc.BumpCommitted & ~4095UL;
-#else
-                ulong end = (ulong)rc.BumpEnd & ~4095UL;
-#endif
-                if (end > start) {
-                    ulong bytes = end - start;
-#if WINDOWS
-                    WinVirtualFree((nint)start, bytes, MEM_DECOMMIT);
-                    rc.BumpCommitted = rc.Bump;
-#else
-                    PosixDecommitPages((nint)start, bytes);
-#endif
-                    rc.BumpDecommitted = 1;
-                    totalTrimmed += bytes;
-                }
-            }
+            totalTrimmed += DecommitCacheBump(ref rc, 1UL);
             tail = rcPtr;
             rcPtr = rc.NextFree;
         }
@@ -749,26 +725,7 @@ public partial class ZanMemRuntime {
         nint self = CacheTlsGet();
         if (self != (nint)0) {
             totalTrimmed += TrimCachePages(self);
-            ref MemCache sc = ref NativeMemory.AsRef<MemCache>(self);
-            if (sc.Bump != (nint)0 && sc.BumpEnd != (nint)0 && sc.BumpDecommitted == 0) {
-                ulong start = ((ulong)sc.Bump + 4095UL) & ~4095UL;
-#if WINDOWS
-                ulong end = (ulong)sc.BumpCommitted & ~4095UL;
-#else
-                ulong end = (ulong)sc.BumpEnd & ~4095UL;
-#endif
-                if (end > start && (end - start) >= 65536UL) {
-                    ulong bytes = end - start;
-#if WINDOWS
-                    WinVirtualFree((nint)start, bytes, MEM_DECOMMIT);
-                    sc.BumpCommitted = sc.Bump;
-#else
-                    PosixDecommitPages((nint)start, bytes);
-#endif
-                    sc.BumpDecommitted = 1;
-                    totalTrimmed += bytes;
-                }
-            }
+            totalTrimmed += DecommitCacheBump(ref NativeMemory.AsRef<MemCache>(self), 65536UL);
         }
         TrimUnlock();
 
@@ -934,20 +891,13 @@ public partial class ZanMemRuntime {
             return (nint)0;
         }
         ulong old = ClassSize(cls);
-        if (IsStrCls(cls)) {
-            old += ZAN_MEM_STR_SKEW;
-            nint np = WrapMallocImpl(n);
-            if (np == (nint)0) return (nint)0;
-            CMemcpy(np, p, (n < old) ? n : old);
-            WrapFreeImpl(p);
-            return np;
-        }
-        if (n <= old) return p;
-        nint np2 = WrapMallocImpl(n);
-        if (np2 == (nint)0) return (nint)0;
-        CMemcpy(np2, p, old);
+        if (IsStrCls(cls)) old += ZAN_MEM_STR_SKEW;
+        else if (n <= old) return p;
+        nint np = WrapMallocImpl(n);
+        if (np == (nint)0) return (nint)0;
+        CMemcpy(np, p, (n < old) ? n : old);
         WrapFreeImpl(p);
-        return np2;
+        return np;
     }
 
 #if APPLE

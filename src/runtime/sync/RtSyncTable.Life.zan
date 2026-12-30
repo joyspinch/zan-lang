@@ -118,6 +118,11 @@ public static partial class RtSyncTable {
         return HeaderGeometryOk(snap);
     }
 
+    static nint GetHdr(long handle) {
+        nint table = (nint)handle;
+        return table != (nint)0 ? NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER) : (nint)0;
+    }
+
     static void TableInitHeader(nint table, nint layoutHdr) {
         nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
         ulong totalSz = NativeMemory.Read<ulong>(layoutHdr + (nint)ShmTblOff.H_TOTAL_SIZE);
@@ -125,6 +130,74 @@ public static partial class RtSyncTable {
         SyncPlat.CMemcpy(hdr, layoutHdr, ShmTblOff.HDR_SIZE);
         Atomic.StoreAt<uint>(hdr + (nint)ShmTblOff.H_READY, 1U, MemoryOrder.Release);
         SyncPlat.CMemcpy(table + (nint)ShmTblOff.T_SNAP, hdr, ShmTblOff.HDR_SIZE);
+    }
+
+    static long FinishCreateMap(nint table, nint layout, ulong totalSz, nint unlinkOnFail) {
+#if WINDOWS
+        nint mapping = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_MAPPING);
+        nint hdr = SyncPlat.WinMapViewOfFile(mapping, SyncPlat.FILE_MAP_ALL_ACCESS, 0U, 0U, totalSz);
+        if (hdr == (nint)0) {
+            SyncPlat.CFree(layout);
+            TableFree(table);
+            return 0L;
+        }
+#else
+        int fd = NativeMemory.Read<int>(table + (nint)ShmTblOff.T_FD);
+        if (SyncPlat.PosixFtruncate(fd, (long)totalSz) != 0) {
+            if (unlinkOnFail != (nint)0) SyncPlat.PosixUnlink(unlinkOnFail);
+            SyncPlat.CFree(layout);
+            TableFree(table);
+            return 0L;
+        }
+        nint hdr = SyncPlat.PosixMmap((nint)0, totalSz, SyncPlat.PROT_RW, SyncPlat.MAP_SHARED, fd, 0L);
+        if (hdr == (nint)(-1)) {
+            if (unlinkOnFail != (nint)0) SyncPlat.PosixUnlink(unlinkOnFail);
+            SyncPlat.CFree(layout);
+            TableFree(table);
+            return 0L;
+        }
+#endif
+        NativeMemory.Write<nint>(table + (nint)ShmTblOff.T_HEADER, hdr);
+        TableInitHeader(table, layout);
+        SyncPlat.CFree(layout);
+        return (long)table;
+    }
+
+    static long MapAndValidateExisting(nint table, bool requireExactSize) {
+#if WINDOWS
+        nint mapping = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_MAPPING);
+        nint hdr = SyncPlat.WinMapViewOfFile(mapping, SyncPlat.FILE_MAP_ALL_ACCESS, 0U, 0U, 0UL);
+        if (hdr == (nint)0) { TableFree(table); return 0L; }
+        NativeMemory.Write<nint>(table + (nint)ShmTblOff.T_HEADER, hdr);
+        SyncBuf48 mbi = new SyncBuf48();
+        nint mp = NativeMemory.AddressOf(ref mbi);
+        if (SyncPlat.WinVirtualQuery(hdr, mp, 48UL) == 0UL) { TableFree(table); return 0L; }
+        ulong regSz = NativeMemory.Read<ulong>(mp + (nint)24);
+        if (regSz < ShmTblOff.HDR_SIZE) { TableFree(table); return 0L; }
+        NativeMemory.Write<ulong>(table + (nint)ShmTblOff.T_MAPPED_SIZE, regSz);
+#else
+        int fd = NativeMemory.Read<int>(table + (nint)ShmTblOff.T_FD);
+        SyncBuf160 stBuf = new SyncBuf160();
+        nint st = NativeMemory.AddressOf(ref stBuf);
+        if (SyncPlat.PosixFstat(fd, st) != 0) { TableFree(table); return 0L; }
+        long fsz = NativeMemory.Read<long>(st + (nint)SyncPlat.STAT_SIZE_OFF);
+        if (fsz <= 0L) { TableFree(table); return 0L; }
+        NativeMemory.Write<ulong>(table + (nint)ShmTblOff.T_MAPPED_SIZE, (ulong)fsz);
+        nint hdr = SyncPlat.PosixMmap((nint)0, (ulong)fsz, SyncPlat.PROT_RW, SyncPlat.MAP_SHARED, fd, 0L);
+        if (hdr == (nint)(-1)) { TableFree(table); return 0L; }
+        NativeMemory.Write<nint>(table + (nint)ShmTblOff.T_HEADER, hdr);
+#endif
+        Atomic.LoadAt<uint>(hdr + (nint)ShmTblOff.H_READY, MemoryOrder.Acquire);
+        if (!TableSnapshotValidate(table)) { TableFree(table); return 0L; }
+#if !WINDOWS
+        if (requireExactSize &&
+            NativeMemory.Read<ulong>(table + (nint)ShmTblOff.T_SNAP + (nint)ShmTblOff.H_TOTAL_SIZE) !=
+            NativeMemory.Read<ulong>(table + (nint)ShmTblOff.T_MAPPED_SIZE)) {
+            TableFree(table);
+            return 0L;
+        }
+#endif
+        return (long)table;
     }
 
     [Export("zan_shared_table_create_anon")]
@@ -158,13 +231,6 @@ public static partial class RtSyncTable {
             return 0L;
         }
         NativeMemory.Write<nint>(table + (nint)ShmTblOff.T_MAPPING, mapping);
-        nint hdr = SyncPlat.WinMapViewOfFile(mapping, SyncPlat.FILE_MAP_ALL_ACCESS, 0U, 0U, totalSz);
-        if (hdr == (nint)0) {
-            SyncPlat.CFree(layout);
-            TableFree(table);
-            return 0L;
-        }
-        NativeMemory.Write<nint>(table + (nint)ShmTblOff.T_HEADER, hdr);
 #else
         uint seq = Atomic.FetchAdd(ref s_anonSeq, 1U, MemoryOrder.Relaxed);
         SyncBuf64 nameBuf = new SyncBuf64();
@@ -224,22 +290,8 @@ public static partial class RtSyncTable {
             return 0L;
         }
         NativeMemory.Write<int>(table + (nint)ShmTblOff.T_FD, fd);
-        if (SyncPlat.PosixFtruncate(fd, (long)totalSz) != 0) {
-            SyncPlat.CFree(layout);
-            TableFree(table);
-            return 0L;
-        }
-        nint hdr = SyncPlat.PosixMmap((nint)0, totalSz, SyncPlat.PROT_RW, SyncPlat.MAP_SHARED, fd, 0L);
-        if (hdr == (nint)(-1)) {
-            SyncPlat.CFree(layout);
-            TableFree(table);
-            return 0L;
-        }
-        NativeMemory.Write<nint>(table + (nint)ShmTblOff.T_HEADER, hdr);
 #endif
-        TableInitHeader(table, layout);
-        SyncPlat.CFree(layout);
-        return (long)table;
+        return FinishCreateMap(table, layout, totalSz, (nint)0);
     }
 
     [Export("zan_shared_table_handle")]
@@ -265,54 +317,11 @@ public static partial class RtSyncTable {
         NativeMemory.Write<int>(table + (nint)ShmTblOff.T_ATTACHED, 1);
 
 #if WINDOWS
-        nint mapping = (nint)osHandle;
-        NativeMemory.Write<nint>(table + (nint)ShmTblOff.T_MAPPING, mapping);
-        nint hdr = SyncPlat.WinMapViewOfFile(mapping, SyncPlat.FILE_MAP_ALL_ACCESS, 0U, 0U, 0UL);
-        if (hdr == (nint)0) {
-            TableFree(table);
-            return 0L;
-        }
-        NativeMemory.Write<nint>(table + (nint)ShmTblOff.T_HEADER, hdr);
-        SyncBuf48 mbi = new SyncBuf48();
-        nint mp = NativeMemory.AddressOf(ref mbi);
-        if (SyncPlat.WinVirtualQuery(hdr, mp, 48UL) == 0UL) {
-            TableFree(table);
-            return 0L;
-        }
-        ulong regSz = NativeMemory.Read<ulong>(mp + (nint)24); // RegionSize @ 24
-        if (regSz < ShmTblOff.HDR_SIZE) {
-            TableFree(table);
-            return 0L;
-        }
-        NativeMemory.Write<ulong>(table + (nint)ShmTblOff.T_MAPPED_SIZE, regSz);
+        NativeMemory.Write<nint>(table + (nint)ShmTblOff.T_MAPPING, (nint)osHandle);
 #else
-        int fd = (int)osHandle;
-        NativeMemory.Write<int>(table + (nint)ShmTblOff.T_FD, fd);
-        SyncBuf160 stBuf = new SyncBuf160();
-        nint st = NativeMemory.AddressOf(ref stBuf);
-        if (SyncPlat.PosixFstat(fd, st) != 0) {
-            TableFree(table);
-            return 0L;
-        }
-        long fsz = NativeMemory.Read<long>(st + (nint)SyncPlat.STAT_SIZE_OFF);
-        if (fsz <= 0L) {
-            TableFree(table);
-            return 0L;
-        }
-        NativeMemory.Write<ulong>(table + (nint)ShmTblOff.T_MAPPED_SIZE, (ulong)fsz);
-        nint hdr = SyncPlat.PosixMmap((nint)0, (ulong)fsz, SyncPlat.PROT_RW, SyncPlat.MAP_SHARED, fd, 0L);
-        if (hdr == (nint)(-1)) {
-            TableFree(table);
-            return 0L;
-        }
-        NativeMemory.Write<nint>(table + (nint)ShmTblOff.T_HEADER, hdr);
+        NativeMemory.Write<int>(table + (nint)ShmTblOff.T_FD, (int)osHandle);
 #endif
-        Atomic.LoadAt<uint>(hdr + (nint)ShmTblOff.H_READY, MemoryOrder.Acquire);
-        if (!TableSnapshotValidate(table)) {
-            TableFree(table);
-            return 0L;
-        }
-        return (long)table;
+        return MapAndValidateExisting(table, false);
     }
 
     [Export("zan_shared_table_create")]
@@ -344,13 +353,6 @@ public static partial class RtSyncTable {
             return 0L;
         }
         NativeMemory.Write<nint>(table + (nint)ShmTblOff.T_MAPPING, mapping);
-        nint hdr = SyncPlat.WinMapViewOfFile(mapping, SyncPlat.FILE_MAP_ALL_ACCESS, 0U, 0U, totalSz);
-        if (hdr == (nint)0) {
-            SyncPlat.CFree(layout);
-            TableFree(table);
-            return 0L;
-        }
-        NativeMemory.Write<nint>(table + (nint)ShmTblOff.T_HEADER, hdr);
 #else
         int fd = SyncPlat.PosixOpen3(mapName, SyncPlat.O_RDWR | SyncPlat.O_CREAT | SyncPlat.O_EXCL | SyncPlat.O_NOFOLLOW, 0x180U);
         if (fd < 0) {
@@ -359,24 +361,8 @@ public static partial class RtSyncTable {
             return 0L;
         }
         NativeMemory.Write<int>(table + (nint)ShmTblOff.T_FD, fd);
-        if (SyncPlat.PosixFtruncate(fd, (long)totalSz) != 0) {
-            SyncPlat.PosixUnlink(mapName);
-            SyncPlat.CFree(layout);
-            TableFree(table);
-            return 0L;
-        }
-        nint hdr = SyncPlat.PosixMmap((nint)0, totalSz, SyncPlat.PROT_RW, SyncPlat.MAP_SHARED, fd, 0L);
-        if (hdr == (nint)(-1)) {
-            SyncPlat.PosixUnlink(mapName);
-            SyncPlat.CFree(layout);
-            TableFree(table);
-            return 0L;
-        }
-        NativeMemory.Write<nint>(table + (nint)ShmTblOff.T_HEADER, hdr);
 #endif
-        TableInitHeader(table, layout);
-        SyncPlat.CFree(layout);
-        return (long)table;
+        return FinishCreateMap(table, layout, totalSz, mapName);
     }
 
     [Export("zan_shared_table_open")]
@@ -389,68 +375,14 @@ public static partial class RtSyncTable {
 
 #if WINDOWS
         nint mapping = SyncPlat.WinOpenFileMappingA(SyncPlat.FILE_MAP_ALL_ACCESS, 0, mapName);
-        if (mapping == (nint)0) {
-            TableFree(table);
-            return 0L;
-        }
+        if (mapping == (nint)0) { TableFree(table); return 0L; }
         NativeMemory.Write<nint>(table + (nint)ShmTblOff.T_MAPPING, mapping);
-        nint hdr = SyncPlat.WinMapViewOfFile(mapping, SyncPlat.FILE_MAP_ALL_ACCESS, 0U, 0U, 0UL);
-        if (hdr == (nint)0) {
-            TableFree(table);
-            return 0L;
-        }
-        NativeMemory.Write<nint>(table + (nint)ShmTblOff.T_HEADER, hdr);
-        SyncBuf48 mbi = new SyncBuf48();
-        nint mp = NativeMemory.AddressOf(ref mbi);
-        if (SyncPlat.WinVirtualQuery(hdr, mp, 48UL) == 0UL) {
-            TableFree(table);
-            return 0L;
-        }
-        ulong regSz = NativeMemory.Read<ulong>(mp + (nint)24);
-        if (regSz < ShmTblOff.HDR_SIZE) {
-            TableFree(table);
-            return 0L;
-        }
-        NativeMemory.Write<ulong>(table + (nint)ShmTblOff.T_MAPPED_SIZE, regSz);
 #else
         int fd = SyncPlat.PosixOpen3(mapName, SyncPlat.O_RDWR | SyncPlat.O_NOFOLLOW, 0U);
-        if (fd < 0) {
-            TableFree(table);
-            return 0L;
-        }
+        if (fd < 0) { TableFree(table); return 0L; }
         NativeMemory.Write<int>(table + (nint)ShmTblOff.T_FD, fd);
-        SyncBuf160 stBuf = new SyncBuf160();
-        nint st = NativeMemory.AddressOf(ref stBuf);
-        if (SyncPlat.PosixFstat(fd, st) != 0) {
-            TableFree(table);
-            return 0L;
-        }
-        long fsz = NativeMemory.Read<long>(st + (nint)SyncPlat.STAT_SIZE_OFF);
-        if (fsz <= 0L) {
-            TableFree(table);
-            return 0L;
-        }
-        NativeMemory.Write<ulong>(table + (nint)ShmTblOff.T_MAPPED_SIZE, (ulong)fsz);
-        nint hdr = SyncPlat.PosixMmap((nint)0, (ulong)fsz, SyncPlat.PROT_RW, SyncPlat.MAP_SHARED, fd, 0L);
-        if (hdr == (nint)(-1)) {
-            TableFree(table);
-            return 0L;
-        }
-        NativeMemory.Write<nint>(table + (nint)ShmTblOff.T_HEADER, hdr);
 #endif
-        Atomic.LoadAt<uint>(hdr + (nint)ShmTblOff.H_READY, MemoryOrder.Acquire);
-        if (!TableSnapshotValidate(table)) {
-            TableFree(table);
-            return 0L;
-        }
-#if !WINDOWS
-        if (NativeMemory.Read<ulong>(table + (nint)ShmTblOff.T_SNAP + (nint)ShmTblOff.H_TOTAL_SIZE) !=
-            NativeMemory.Read<ulong>(table + (nint)ShmTblOff.T_MAPPED_SIZE)) {
-            TableFree(table);
-            return 0L;
-        }
-#endif
-        return (long)table;
+        return MapAndValidateExisting(table, true);
     }
 
     [Export("zan_shared_table_close")]
@@ -554,10 +486,9 @@ public static partial class RtSyncTable {
 
     [Export("zan_shared_table_stat")]
     public static long TableStat(long handle, int what) {
-        nint table = (nint)handle;
-        if (table == (nint)0) return 0L;
-        nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
+        nint hdr = GetHdr(handle);
         if (hdr == (nint)0) return 0L;
+        nint table = (nint)handle;
         if (what == ShmTblOff.STAT_RESERVED) return (long)NativeMemory.Read<ulong>(table + (nint)ShmTblOff.T_MAPPED_SIZE);
         if (what == ShmTblOff.STAT_RESIDENT) return TableResidentBytes(table);
         if (what == ShmTblOff.STAT_CAPACITY) return (long)NativeMemory.Read<ulong>(hdr + (nint)ShmTblOff.H_CAPACITY);
@@ -578,10 +509,8 @@ public static partial class RtSyncTable {
 
     [Export("zan_shared_table_expire_at")]
     public static int TableExpireAt(long handle, nint key, long expiresAtMs) {
-        nint table = (nint)handle;
-        if (table == (nint)0 || key == (nint)0 || expiresAtMs < 0L) return 0;
-        nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
-        if (hdr == (nint)0) return 0;
+        nint hdr = GetHdr(handle);
+        if (hdr == (nint)0 || key == (nint)0 || expiresAtMs < 0L) return 0;
         StructLock(hdr);
         PurgeExpiredLocked(hdr, SyncPlat.TimeEpochMs(), ShmTblOff.PURGE_MAX_BATCH);
         nint row = FindRow(hdr, key, false);
@@ -596,10 +525,8 @@ public static partial class RtSyncTable {
 
     [Export("zan_shared_table_expires_at")]
     public static long TableExpiresAt(long handle, nint key) {
-        nint table = (nint)handle;
-        if (table == (nint)0 || key == (nint)0) return -1L;
-        nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
-        if (hdr == (nint)0) return -1L;
+        nint hdr = GetHdr(handle);
+        if (hdr == (nint)0 || key == (nint)0) return -1L;
         PurgeExpired(hdr);
         nint row = FindRow(hdr, key, false);
         if (row == (nint)0) return -1L;
@@ -614,11 +541,9 @@ public static partial class RtSyncTable {
 
     [Export("zan_shared_table_purge_expired")]
     public static long TablePurgeExpired(long handle, long nowMs) {
-        nint table = (nint)handle;
-        if (table == (nint)0) return 0L;
-        if (nowMs < 0L) nowMs = SyncPlat.TimeEpochMs();
-        nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
+        nint hdr = GetHdr(handle);
         if (hdr == (nint)0) return 0L;
+        if (nowMs < 0L) nowMs = SyncPlat.TimeEpochMs();
         StructLock(hdr);
         ulong before = NativeMemory.Read<ulong>(hdr + (nint)ShmTblOff.H_COUNT);
         PurgeExpiredLocked(hdr, nowMs, 0xFFFFFFFFFFFFFFFFUL);
@@ -712,9 +637,7 @@ public static partial class RtSyncTable {
 
     [Export("zan_shared_table_delete")]
     public static int TableDelete(long handle, nint key) {
-        nint table = (nint)handle;
-        if (table == (nint)0) return 0;
-        nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
+        nint hdr = GetHdr(handle);
         if (hdr == (nint)0) return 0;
         StructLock(hdr);
         PurgeExpiredLocked(hdr, SyncPlat.TimeEpochMs(), ShmTblOff.PURGE_MAX_BATCH);
@@ -730,9 +653,7 @@ public static partial class RtSyncTable {
 
     [Export("zan_shared_table_exists")]
     public static int TableExists(long handle, nint key) {
-        nint table = (nint)handle;
-        if (table == (nint)0) return 0;
-        nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
+        nint hdr = GetHdr(handle);
         if (hdr == (nint)0) return 0;
         PurgeExpired(hdr);
         return FindRow(hdr, key, false) != (nint)0 ? 1 : 0;
@@ -740,9 +661,7 @@ public static partial class RtSyncTable {
 
     [Export("zan_shared_table_count")]
     public static long TableCount(long handle) {
-        nint table = (nint)handle;
-        if (table == (nint)0) return 0L;
-        nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
+        nint hdr = GetHdr(handle);
         if (hdr == (nint)0) return 0L;
         PurgeExpired(hdr);
         return (long)NativeMemory.Read<ulong>(hdr + (nint)ShmTblOff.H_COUNT);
@@ -750,9 +669,7 @@ public static partial class RtSyncTable {
 
     [Export("zan_shared_table_clear")]
     public static void TableClear(long handle) {
-        nint table = (nint)handle;
-        if (table == (nint)0) return;
-        nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
+        nint hdr = GetHdr(handle);
         if (hdr == (nint)0) return;
         StructLock(hdr);
         ulong cap = NativeMemory.Read<ulong>(hdr + (nint)ShmTblOff.H_CAPACITY);
@@ -862,37 +779,39 @@ public static partial class RtSyncTable {
         return committed;
     }
 
-    [Export("zan_shared_table_lock_acquire")]
-    public static int TableLockAcquire(long handle, nint key, long owner, long nowMs, long leaseMs) {
+    static bool LockOwnerPolicyBegin(long handle, nint key, long nowMs, ulong purgeLimit,
+                                     out nint hdr, out uint offOwner, out uint keySize, out ulong keyLen, out ulong hash) {
+        hdr = GetHdr(handle); offOwner = 0U; keySize = 0U; keyLen = 0UL; hash = 0UL;
+        if (hdr == (nint)0 || key == (nint)0) return false;
         nint table = (nint)handle;
-        if (table == (nint)0 || key == (nint)0 || owner == 0L || leaseMs <= 0L) return 0;
-        if (nowMs < 0L) nowMs = SyncPlat.TimeEpochMs();
-        if (nowMs < 0L || leaseMs > 0x7FFFFFFFFFFFFFFFL - nowMs) return 0;
-
-        nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
-        if (hdr == (nint)0) return 0;
         nint colOwner = FindColumn(table, (nint)"owner", ShmTblOff.COL_INT);
-        if (colOwner == (nint)0) return 0;
-
-        uint keySize = NativeMemory.Read<uint>(table + (nint)ShmTblOff.T_SNAP + (nint)ShmTblOff.H_KEY_SIZE);
-        ulong keyLen = 0UL;
-        ulong hash = HashKeyBounded(key, keySize, out keyLen);
-
+        if (colOwner == (nint)0) return false;
+        offOwner = NativeMemory.Read<uint>(colOwner + (nint)ShmTblOff.COL_OFFSET);
+        keySize = NativeMemory.Read<uint>(table + (nint)ShmTblOff.T_SNAP + (nint)ShmTblOff.H_KEY_SIZE);
+        hash = HashKeyBounded(key, keySize, out keyLen);
         StructLock(hdr);
-        PurgeExpiredLocked(hdr, nowMs, 0xFFFFFFFFFFFFFFFFUL);
+        PurgeExpiredLocked(hdr, nowMs, purgeLimit);
         if (hash == 0UL) {
             StructUnlock(hdr);
-            return 0;
+            return false;
         }
+        return true;
+    }
+
+    [Export("zan_shared_table_lock_acquire")]
+    public static int TableLockAcquire(long handle, nint key, long owner, long nowMs, long leaseMs) {
+        if (owner == 0L || leaseMs <= 0L) return 0;
+        if (nowMs < 0L) nowMs = SyncPlat.TimeEpochMs();
+        if (nowMs < 0L || leaseMs > 0x7FFFFFFFFFFFFFFFL - nowMs) return 0;
+        nint hdr = (nint)0; uint offOwner = 0U; uint keySize = 0U; ulong keyLen = 0UL; ulong hash = 0UL;
+        if (!LockOwnerPolicyBegin(handle, key, nowMs, 0xFFFFFFFFFFFFFFFFUL, out hdr, out offOwner, out keySize, out keyLen, out hash)) return 0;
 
         int committed = 0;
-        nint existing = FindKeySlotLen(hdr, key, keyLen, keySize, hash, false);
-        if (existing == (nint)0) {
+        if (FindKeySlotLen(hdr, key, keyLen, keySize, hash, false) == (nint)0) {
             nint row = FindKeySlotLen(hdr, key, keyLen, keySize, hash, true);
             if (row != (nint)0) {
                 RowLock(row);
                 PublishKeyRow(hdr, row, key, keyLen, hash);
-                uint offOwner = NativeMemory.Read<uint>(colOwner + (nint)ShmTblOff.COL_OFFSET);
                 NativeMemory.Write<long>(row + (nint)offOwner, owner);
                 ExpirySet(hdr, RowSlot(hdr, row), row, nowMs + leaseMs);
                 committed = 1;
@@ -906,29 +825,13 @@ public static partial class RtSyncTable {
     [Export("zan_shared_table_lock_release")]
     public static int TableLockRelease(long handle, nint key, long owner) {
         if (owner == 0L) return 0;
-        nint table = (nint)handle;
-        if (table == (nint)0 || key == (nint)0) return 0;
-        nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
-        if (hdr == (nint)0) return 0;
-        nint colOwner = FindColumn(table, (nint)"owner", ShmTblOff.COL_INT);
-        if (colOwner == (nint)0) return 0;
-
-        uint keySize = NativeMemory.Read<uint>(table + (nint)ShmTblOff.T_SNAP + (nint)ShmTblOff.H_KEY_SIZE);
-        ulong keyLen = 0UL;
-        ulong hash = HashKeyBounded(key, keySize, out keyLen);
-
-        StructLock(hdr);
-        PurgeExpiredLocked(hdr, SyncPlat.TimeEpochMs(), ShmTblOff.PURGE_MAX_BATCH);
-        if (hash == 0UL) {
-            StructUnlock(hdr);
-            return 0;
-        }
+        nint hdr = (nint)0; uint offOwner = 0U; uint keySize = 0U; ulong keyLen = 0UL; ulong hash = 0UL;
+        if (!LockOwnerPolicyBegin(handle, key, SyncPlat.TimeEpochMs(), ShmTblOff.PURGE_MAX_BATCH, out hdr, out offOwner, out keySize, out keyLen, out hash)) return 0;
 
         int committed = 0;
         nint row = FindKeySlotLen(hdr, key, keyLen, keySize, hash, false);
         if (row != (nint)0) {
             RowLock(row);
-            uint offOwner = NativeMemory.Read<uint>(colOwner + (nint)ShmTblOff.COL_OFFSET);
             if (NativeMemory.Read<long>(row + (nint)offOwner) == owner) {
                 DeleteRowLocked(hdr, row);
                 committed = 1;

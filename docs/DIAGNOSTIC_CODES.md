@@ -414,6 +414,12 @@ N 节点互引，报文为 "mutual strong-reference cycle detected"）；纯 Zan
 | A9004 | E | multiple public types in one file (one file = one public type) |
 | A9005 | E | public type or public method must use PascalCase |
 | A9006 | E | unused using directive |
+| A9007 | E | control-flow nesting depth exceeds 4 levels (use guard clauses / early return) |
+| A9008 | E | top-level public type name does not match filename (--strict-ai) |
+| A9009 | E | unused local variable (--strict-ai) |
+| A9010 | E | unreachable statement after return/throw/break/continue (--strict-ai) |
+| A9011 | E | unused private method (--strict-ai) |
+| A9012 | E | string-concatenated SQL query or hand-built JSON HTTP response (--strict-ai) |
 | C0001 | E | MIR module is null |
 | C0002 | E | no codegen output path specified |
 | C0003 | E | failed to load LLVM-C library |
@@ -535,14 +541,71 @@ N 节点互引，报文为 "mutual strong-reference cycle detected"）；纯 Zan
 | W2214 | W | 用户代码直接丢弃任务或 `Task.Spawn` 句柄、将临时任务直接传给 `List<long>.Add`、局部任务或句柄在被覆盖前或作用域内未使用、仅查询完成状态、取消或释放，异常可能无人观察。使用 `await` 并处理失败，或明确交由任务管理者跟踪。 |
 | W2215 | W | 抛出的字符串可能逃逸。`catch (Exception)` 无法捕获字符串，改抛异常对象或用 `catch (string)` / 无类型 `catch` 处理。 |
 | W2216 | W | 用户代码显式抛出的类对象可能逃出 `Main` 或延后执行的回调。应在请求处理、事件回调或等待任务处捕获相应类型或其基类。 |
-| E3107 | E | W2210 在 `--strict-sendable` 下的错误形态：非 Sendable 值跨线程共享 / 被捕获变量交接后仍被写 |
-| E3108 | E | `--strict-null` 在用户代码中拒绝可能为空的引用流入非空目标或被解引用。局部变量和可空参数在 `if` 合流后须在每条可达路径上均非空。支持 `if (x == null) { x = new T(); }`，分支内重新置空或传给可写 `ref` / `out` 后需再次判空。默认档分别报 S0203、S0202，字面 `null` 仅严格档检查。`stdlib` 与 `packages` 中未标注的参数、字段、属性按 oblivious 处理。 |
-| E3109 | E | W2211 under `--strict-sendable`: UI thread ownership violation from a background thread |
-| E3110 | E | `--strict-parse` 下，W2212 中存在异常可传到 `Main` 的静态调用路径。`--publish` / `--release` 默认启用。 |
-| E3111 | E | `--strict-arithmetic` 下，当前函数内不能确认有处理器接住已知的 `DivideByZeroException` 或 `OverflowException`。仅有清理、类型不匹配、过滤条件可能拒绝或重抛后未再捕获时均报错。`--publish` / `--release` 默认启用。 |
-| E3112 | E | `--strict-string-throws` 下，字符串异常可沿静态调用路径（含可追踪的返回任务、任务参数、`WhenAll` 等待的集合成员及 `WhenAny` 等待的任务句柄）传到 `Main`。普通构建为 W2215。`--publish` / `--release` 默认启用。 |
-| E3113 | E | `--strict-throws` 下，显式抛出的类对象存在通往 `Main` 的未处理调用路径。`--publish` / `--release` 默认启用。仅能追踪到回调等未知入口时仍为 W2216。 |
-| E3114 | E | `--strict-tasks` 下，W2214 所列的丢弃任务、未观察任务和临时句柄风险阻止编译。`--publish` / `--release` 默认启用，`--no-strict-tasks` 保留告警。 |
+| W2217 | W | 循环体内对循环外字符串执行 `+=` 或 `s = s + ...` 会产生 `O(N²)` 临时字符串分配；改用 `StringBuilder` 并在循环外调用 `ToString()`。 |
+| W2218 | W | `foreach` 遍历 `Dictionary.Keys` 会额外分配临时键列表；直接遍历字典（`foreach (var kv in dict)`）或配合 `TryGetValue` 避免副本分配。 |
+| W2219 | W | 循环体内对同一字符串反复 `s = s.Substring(...)` 会产生 `O(N²)` 切片分配；改用下标游标并在循环结束后切片一次。 |
+| W2220 | W | 方法、构造函数或运算符超过 500 行；应拆分为职责单一的小函数以降低维护复杂度。 |
+| W2221 | W | 空 `catch` 块静默吞掉异常；请记录、恢复或重新抛出，避免隐藏故障（`--strict-catch` 升级为 E3115）。 |
+| W2222 | W | 闭包捕获 `this` 并赋值回自身字段或属性，在 ARC 下形成强引用环（`--strict-cycles` 升级为 E3117）。 |
+| W2223 | W | 用户命名空间之间存在循环依赖，破坏包内单向分层 DAG 与可裁剪性（`--strict-arch`/`--strict-ai` 升级为 E3118）。 |
+| W2224 | W | 无保护的可变 `static` 字段引入隐藏全局状态与并发竞态；请改为 `const`/`readonly` 或用 `Locked<T>`/`Atomic*`/`[ThreadSafe]` 保护（`--strict-arch`/`--strict-ai` 升级为 E3119）。 |
+| W2225 | W | 在 `async` 方法或 `[UiThreadOnly]` 上下文中直接调用同步阻塞 IO/休眠原语，会阻塞事件循环或 UI 线程（`--strict-sendable` 升级为 E3120）。 |
+| W2226 | W | 隐式数值窄化转换可能截断高位或丢失小数精度；请使用显式强转或范围校验（`--strict-numeric` 升级为 E3121）。 |
+| W2227 | W | 有符号与无符号整数直接混算或比较可能产生隐式回绕；请先显式统一符号类型（`--strict-numeric` 升级为 E3122）。 |
+| W2228 | W | 对 `float`/`double` 直接使用 `==` 或 `!=` 比较可能因舍入误差失效；请使用 `Math.Abs(a - b) <= eps` 容差判定（`--strict-float-eq` 升级为 E3124）。 |
+| W2229 | W | 源码中包含硬编码 `/tmp/`、本机绝对路径或疑似明文密钥/令牌字面量；请改用环境变量、配置注入或平台临时目录 API（`--strict-secrets` 升级为 E3125）。 |
+| W2230 | W | 反射调用的目标类型未标注 `[Reflectable]`，在 `--publish` 闭世界裁剪后可能丢失元数据或方法表（`--strict-reflect` / `--strict-ai` 升级为 E3126）。 |
+| W2231 | W | `--publish` 发布构建中检测到裸调试输出（`Console.WriteLine`/`Debug.Print`/`print`）或硬编码调试开关；请改用结构化日志或移除调试残留（`--strict-publish-debug` / `--strict-ai` 升级为 E3127）。 |
+| W2232 | W | 在 `lock` 持锁作用域内直接调用同步阻塞 IO 或 `Thread.Sleep`，易引发死锁或线程饥饿；请将阻塞调用移出锁体（默认严格模式升级为 E3128）。 |
+| W2233 | W | 向 `Process.Start`/`Run`/`Capture` 传入动态拼接的命令或 shell 串，存在命令注入风险；请改用参数数组重载（默认严格模式升级为 E3129）。 |
+| W2234 | W | 向 `File.*` 传入动态拼接的路径且方法内缺少 `Path.GetFullPath`/根目录前缀或 `..` 校验，存在路径穿越风险（`--publish` / `--strict-ai` 升级为 E3130）。 |
+| W2235 | W | 检测到不安全的加密/哈希（`MD5`/`SHA1` 用于密码/签名）、弱随机源（`Random` 用于 token/密钥）、禁用 TLS 校验或硬编码非本机明文 `http://` URL（默认或 `--publish` 下升级为 E3131）。 |
+| W2236 | W | 局部 `NativeMemory.Alloc` 未配对 `Free` 且未逃逸返回，或局部栈/缓冲指针跨 `await` 传入 FFI（默认严格模式升级为 E3132）。 |
+| W2237 | W | 使用未经上限校验的外部/流/参数长度直接分配数组 `new T[len]`，存在 OOM/DoS 风险；请先用 `Math.Clamp`/`Math.Min` 或上限判断约束长度（`--publish` / `--strict-ai` 升级为 E3133）。 |
+| W2238 | W | 命名含 `password`/`secret`/`token`/`apikey`/`authorization` 的敏感变量直接输出到日志、控制台或异常消息（默认严格模式升级为 E3134）。 |
+| W2239 | W | 循环体内存在隐性 `O(N²)` 或重复开销（`List.Contains`/`IndexOf`/`RemoveAt(0)`、`new Regex(...)` 重复编译、同一 `Dictionary` 连续 `ContainsKey` + 索引查找）；建议改用 `HashSet`/`Queue`、外提正则或使用 `TryGetValue`。 |
+| W2240 | W | 体积超过 64 字节的大 `struct` 按值传参、返回或在 `foreach` 中拷贝；建议改用 `in`/`ref`/`ref readonly` 避免大块按值复制。 |
+| W2241 | W | `async` 方法体内无 `await`（或仅单句尾调用 `return await ...` 可直接透传 `Task`），白白分配异步状态机。 |
+| W2242 | W | 自定义 `struct` 用作 `Dictionary<K,V>` 或 `HashSet<T>` 键类型但未实现 `IEquatable<T>` 且未重写 `GetHashCode`，查找时可能触发装箱或默认反射比较。 |
+| W2243 | W | 循环体内重复分配未逃逸的临时缓冲区/集合（`new byte[...]`/`new List<T>()`）或链式字符串转换（`.Trim().ToLower().Split(...)`）；建议在循环外复用缓冲区。 |
+| W2244 | W | `static` 集合字段（`Dictionary`/`List`/`HashSet`）在全编译单元中只增不删（有写入但无 `Remove`/`Clear`），长生命周期进程中可能导致内存持续增长。 |
+| W2245 | W | 在循环内使用 `stackalloc`（降级模式）或在循环外执行超过 64 KB 的大块常量 `stackalloc`，存在栈溢出风险；请将 `stackalloc` 提到循环外或改用堆/池化缓冲。 |
+| W2246 | W | 循环体内存在值类型向 `object`/接口的隐式装箱，每次迭代都会产生堆分配（无需标注 `[NoAlloc]` 全局默认检查）；建议改用泛型约束或具体值类型避免装箱。 |
+| W2247 | W | 实例方法或构造函数向外部对象或 `static` 事件订阅了捕获 `this` 的委托（`+=`），但所属类内未找到对应的取消订阅（`-=`），在 ARC 下可能导致对象长期滞留泄漏。 |
+| E3107 | E | W2210 在严格模式（默认与 `--publish`/`--release` 启用，`--strictness learn` 或 `--no-strict-sendable` 关闭）下的错误形态：非 Sendable 值跨线程共享 / 被捕获变量交接后仍被写 |
+| E3108 | E | 严格空值检查（默认与 `--publish`/`--release` 启用，`--strictness learn` 或 `--no-strict-null` 关闭）在用户代码中拒绝可能为空的引用流入非空目标或被解引用。局部变量和可空参数在 `if` 合流后须在每条可达路径上均非空。支持 `if (x == null) { x = new T(); }`，分支内重新置空或传给可写 `ref` / `out` 后需再次判空。关闭时分别报 S0203、S0202。`stdlib` 与 `packages` 中未标注的参数、字段、属性按 oblivious 处理。 |
+| E3109 | E | W2211 under strict sendable checking (default on; disable via `--strictness learn` or `--no-strict-sendable`): UI thread ownership violation from a background thread |
+| E3110 | E | 严格解析检查（默认与 `--publish`/`--release` 启用，`--strictness learn` 或 `--no-strict-parse` 关闭）下，W2212 中存在异常可传到 `Main` 的静态调用路径。 |
+| E3111 | E | 严格算术检查（默认与 `--publish`/`--release` 启用，`--strictness learn` 或 `--no-strict-arithmetic` 关闭）下，当前函数内不能确认有处理器接住已知的 `DivideByZeroException` 或 `OverflowException`。仅有清理、类型不匹配、过滤条件可能拒绝或重抛后未再捕获时均报错。 |
+| E3112 | E | 严格字符串抛出检查（默认与 `--publish`/`--release` 启用，`--strictness learn` 或 `--no-strict-string-throws` 关闭）下，字符串异常可沿静态调用路径（含可追踪的返回任务、任务参数、`WhenAll` 等待的集合成员及 `WhenAny` 等待的任务句柄）传到 `Main`。关闭时为 W2215。 |
+| E3113 | E | 严格异常逃逸检查（默认与 `--publish`/`--release` 启用，`--strictness learn` 或 `--no-strict-throws` 关闭）下，显式抛出的类对象存在通往 `Main` 的未处理调用路径。仅能追踪到回调等未知入口时仍为 W2216。 |
+| E3114 | E | 严格任务观察检查（默认与 `--publish`/`--release` 启用，`--strictness learn` 或 `--no-strict-tasks` 关闭）下，W2214 所列的丢弃任务、未观察任务和临时句柄风险阻止编译。关闭时保留告警 W2214。 |
+| E3115 | E | 严格异常捕获检查（默认与 `--publish`/`--release` 启用，`--strictness learn` 或 `--no-strict-catch` 关闭）下，空 `catch` 块阻止编译。关闭时保留告警 W2221。 |
+| E3116 | E | 严格资源释放检查（默认与 `--publish`/`--release` 启用，`--strictness learn` 或 `--no-strict-disposable` 关闭）下，局部创建的 `IDisposable` 未在全部退出路径释放且未转移所有权时阻止编译。关闭时保留告警 W2203。 |
+| E3117 | E | 严格 ARC 引用环检查（默认与 `--publish`/`--release` 启用，`--strictness learn` 或 `--no-strict-cycles` 关闭）下，闭包捕获 `this` 并写回自身字段/属性阻止编译。关闭时保留告警 W2222。 |
+| E3118 | E | 严格架构边界检查（`--strict-arch` 或 `--strict-ai` 启用）下，用户命名空间循环依赖阻止编译。关闭时保留告警 W2223。 |
+| E3119 | E | 严格架构边界检查（`--strict-arch` 或 `--strict-ai` 启用）下，无保护的可变 `static` 字段阻止编译。关闭时保留告警 W2224。 |
+| E3120 | E | 严格并发安全检查（默认与 `--publish`/`--release` 启用，`--strictness learn` 或 `--no-strict-sendable` 关闭）下，在 `async` 或 `[UiThreadOnly]` 上下文中直接调用同步阻塞 IO/休眠原语阻止编译。关闭时保留告警 W2225。 |
+| E3121 | E | 严格数值安全检查（默认与 `--publish`/`--release` 启用，`--strictness learn` 或 `--no-strict-numeric` 关闭）下，隐式数值窄化转换阻止编译。关闭时保留告警 W2226。 |
+| E3122 | E | 严格数值安全检查（默认与 `--publish`/`--release` 启用，`--strictness learn` 或 `--no-strict-numeric` 关闭）下，有符号与无符号整数直接混算或比较阻止编译。关闭时保留告警 W2227。 |
+| E3123 | E | 严格枚举穷举检查（默认与 `--publish`/`--release` 启用，`--strictness learn` 或 `--no-strict-switch` 关闭）下，非穷举 `enum`/`ADT`/`bool` `switch` 阻止编译。关闭时保留告警 W2205。 |
+| E3124 | E | 严格浮点比较检查（默认与 `--publish`/`--release` 启用，`--strictness learn` 或 `--no-strict-float-eq` 关闭）下，对 `float`/`double` 直接执行 `==`/`!=` 阻止编译。关闭时保留告警 W2228。 |
+| E3125 | E | 严格路径与密钥检查（默认与 `--publish`/`--release` 启用，`--strictness learn` 或 `--no-strict-secrets` 关闭）下，硬编码 `/tmp/`、本机绝对路径或疑似明文密钥阻止编译。关闭时保留告警 W2229。 |
+| E3126 | E | 严格闭世界反射裁剪检查（`--strict-reflect` 或 `--strict-ai` 启用）下，反射调用的目标类型未标注 `[Reflectable]` 阻止编译。关闭时保留告警 W2230。 |
+| E3127 | E | 严格发布调试残留检查（`--publish` 下对 `Debug.Print`/调试开关默认启用，对 `Console.Write*` 在 `--strict-publish-debug` 或 `--strict-ai` 下启用）下，阻止发布构建携带调试残留。关闭时保留告警 W2231。 |
+| E3128 | E | 严格锁安全检查（默认与 `--publish`/`--release` 启用，`--strictness learn` 或 `--no-strict-sendable` 关闭）下，在 `lock` 持锁作用域内直接调用同步阻塞 IO 或 `Thread.Sleep` 阻止编译。关闭时保留告警 W2232。 |
+| E3129 | E | 严格命令注入检查（默认与 `--publish`/`--release` 启用，`--strictness learn` 或 `--no-strict-secrets` 关闭）下，向 `Process.Start`/`Run`/`Capture` 传入动态拼接命令串阻止编译。关闭时保留告警 W2233。 |
+| E3130 | E | 严格路径穿越检查（`--publish` 或 `--strict-ai` 启用）下，向 `File.*` 传入未经规范化/根目录边界校验的动态拼接路径阻止编译。普通开发模式下为告警 W2234。 |
+| E3131 | E | 严格加密与传输安全检查（默认对弱加密/弱随机/禁用 TLS 校验启用，对非本机明文 `http://` 在 `--publish` 下启用）下阻止编译。降级时保留告警 W2235。 |
+| E3132 | E | 严格非托管内存与 FFI 生命周期检查（默认与 `--publish`/`--release` 启用，`--strictness learn` 或 `--no-strict-disposable` 关闭）下，未配对释放的局部 `NativeMemory.Alloc` 或跨 `await` 传入 FFI 的局部缓冲指针阻止编译。关闭时保留告警 W2236。 |
+| E3133 | E | 严格防 OOM 分配检查（`--publish` 或 `--strict-ai` 启用）下，使用未经上限约束的外部/流/参数长度直接分配数组阻止编译。普通开发模式下为告警 W2237。 |
+| E3134 | E | 严格敏感信息防泄漏检查（默认与 `--publish`/`--release` 启用，`--strictness learn` 或 `--no-strict-secrets` 关闭）下，将敏感变量直接输出至日志、控制台或异常消息阻止编译。关闭时保留告警 W2238。 |
+| E3135 | E | 严格栈分配安全检查（默认与 `--publish`/`--release` 启用，`--strictness learn` 或 `--no-strict-disposable` 关闭）下，禁止在循环体内使用 `stackalloc`（栈帧直到函数返回才回收，极易栈溢出）。关闭时保留告警 W2245。 |
+| G0001 | E | `[HtmlView]` 视图引用的外部样式表文件不存在。 |
+| G0002 | E | `[HtmlView]` 视图中出现重复的元素 `id` 属性。 |
+| G0003 | W | `[HtmlView]` 视图中出现不受支持的 HTML 标签或类名（编译期已忽略）。 |
+| G0004 | E | `[HtmlView]` 视图事件属性绑定的处理方法在目标类中未找到。 |
+| G0005 | E | `[HtmlView]` 视图数据绑定属性指向的字段或属性在目标类中未找到。 |
 
 ### 编译期静态越界诊断为什么是两个号（S0204 / S0205）
 

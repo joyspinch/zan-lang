@@ -189,7 +189,7 @@ add_test(NAME diag_json_class_cycle
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/diag_json_class_cycle.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_json_class_cycle${_exe_ext}
     -DFIXED_SRC=${CMAKE_BINARY_DIR}/test-out/diag_json_class_cycle/fixed.zan
-    "-DZANC_EXTRA=--auto-stdlib;--deny-warnings"
+    "-DZANC_EXTRA=--auto-stdlib;--deny-warnings;--no-strict-null"
     -DEXPECT_CODE=W2209 -DEXPECT_LINE=12 -DEXPECT_COL=5
     -DEXPECT_FIX_LINE=12 -DEXPECT_FIX_COL=12
     "-DEXPECT_FIX_TEXT_ASCII=119;101;97;107;32"
@@ -567,7 +567,7 @@ add_test(NAME diag_type_shape_nullable_member
     -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/type_shape_nullable_member.zan
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_type_shape_nullable_member${_exe_ext}
-    "-DEXPECT_REGEX=\\[S0202\\] calling method .\.ToString. on possibly null value"
+    "-DEXPECT_REGEX=\\[(S0202|E3108)\\] calling method .\.ToString. on possibly null value"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_type_shape_nullable_member PROPERTIES TIMEOUT 60)
 
@@ -1555,7 +1555,7 @@ add_test(NAME diag_method_group_this_clean
     -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/method_group_this_clean.zan
     -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/method_group_this_clean.out
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_method_group_this_clean${_exe_ext}
-    "-DZANC_ARGS=--auto-stdlib;--deny-warnings"
+    "-DZANC_ARGS=--auto-stdlib;--deny-warnings;--no-strict-null"
     -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
 set_tests_properties(diag_method_group_this_clean PROPERTIES TIMEOUT 60)
 

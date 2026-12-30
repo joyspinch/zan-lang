@@ -49,7 +49,7 @@ public partial class MirCodegen {
             this.ctx.Int8Type(), basePtr, this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)byteOff, false), "fld.ptr");
     }
 
-    private void EmitFieldAddr(MirInst inst) {
+    private void EmitFieldAddr(in MirInst inst) {
         SemaType ptrTi = this.mir.Types.GetType(inst.TypeId);
         int innerTid = ptrTi.ElemTypeId > 0 ? ptrTi.ElemTypeId : inst.TypeId;
         nint soft = this.BeginFieldRecvGuard(inst, innerTid);
@@ -59,7 +59,7 @@ public partial class MirCodegen {
         this.EmitNullGuardEnd(soft, inst.DstLocal, inst.TypeId);
     }
 
-    private void SetFieldAccessMetadata(MirInst inst, nint op) {
+    private void SetFieldAccessMetadata(in MirInst inst, nint op) {
         if (inst.SymId > 0 && this.mir.Types.HasLayoutAttributes() && (inst.Flags & MirInstFlags.StaticField()) == 0) {
             int owner = this.mir.Symbols.GetSymbol(inst.SymId).ParentSymId;
             FieldLayout layout = this.mir.Types.BeginLayout(owner);
@@ -86,7 +86,7 @@ public partial class MirCodegen {
         }
     }
 
-    private void EmitGetField(MirInst inst) {
+    private void EmitGetField(in MirInst inst) {
         if ((inst.Flags & MirInstFlags.ArrayLength()) != 0) {
             nint arrPtr = this.LoadLocal(inst.SrcA);
             nint len64 = this.EmitArrLenCall(arrPtr, "arr.len");
@@ -213,7 +213,7 @@ public partial class MirCodegen {
         this.EmitNullGuardEnd(soft, inst.DstLocal, inst.TypeId);
     }
 
-    private void EmitSetField(MirInst inst) {
+    private void EmitSetField(in MirInst inst) {
         nint soft = this.BeginFieldRecvGuard(inst, inst.TypeId);
         nint fPtr = this.ComputeFieldPtr(inst.SrcA, inst.SymId, inst.FieldIdx, inst.Flags, inst.TypeId);
         this.EndFieldRecvGuard();
@@ -239,7 +239,7 @@ public partial class MirCodegen {
         return this.builder.BuildInBoundsGep2(elemTy, arrPtr, idx64, "elem.ptr");
     }
 
-    private void EmitIndexAddr(MirInst inst) {
+    private void EmitIndexAddr(in MirInst inst) {
         SemaType ptrTi = this.mir.Types.GetType(inst.TypeId);
         int elemTid = ptrTi.ElemTypeId > 0 ? ptrTi.ElemTypeId : this.mir.Types.TypeI32;
         if ((inst.Flags & MirInstFlags.MultiDimArray()) != 0 && inst.ArgLen > 0) {
@@ -260,7 +260,7 @@ public partial class MirCodegen {
         this.StoreLocalRaw(inst.DstLocal, ePtr, inst.TypeId);
     }
 
-    private void EmitGetElem(MirInst inst) {
+    private void EmitGetElem(in MirInst inst) {
         if ((inst.Flags & (MirInstFlags.SoftBoundsCheck() | MirInstFlags.MultiDimArray())) != 0) {
             this.EmitSafeGetElem(inst);
             return;
@@ -295,7 +295,7 @@ public partial class MirCodegen {
         this.StoreLocalRaw(inst.DstLocal, val, inst.TypeId);
     }
 
-    private void EmitSetElem(MirInst inst) {
+    private void EmitSetElem(in MirInst inst) {
         int baseTid = (inst.SrcA >= 0 && inst.SrcA < this.curFunc.Locals.Count)
             ? this.mir.Types.UnwrapNullable(this.curFunc.Locals[inst.SrcA].TypeId)
             : 0;
@@ -324,7 +324,7 @@ public partial class MirCodegen {
 
     // ---- Allocation & ARC ----
 
-    private void EmitNewObj(MirInst inst) {
+    private void EmitNewObj(in MirInst inst) {
         if (inst.DstLocal < 0) { return; }
         MirLocal dstLoc = this.curFunc.Locals[inst.DstLocal];
 
@@ -474,7 +474,7 @@ public partial class MirCodegen {
         this.StoreLocalRaw(inst.DstLocal, ptr, inst.TypeId);
     }
 
-    private nint EmitArrayDimension(MirInst inst, nint length) {
+    private nint EmitArrayDimension(in MirInst inst, nint length) {
         nint zero = this.ctx.ConstInt(this.ctx.Int64Type(), 0UL, false);
         nint negative = this.builder.BuildICmp(LlvmIntPredicate.Slt, length, zero, "dim.neg");
         if ((inst.Flags & MirInstFlags.SoftBoundsCheck()) != 0) {
@@ -562,18 +562,51 @@ public partial class MirCodegen {
         return false;
     }
 
-    private void EmitNewArray(MirInst inst) {
+    private nint EmitStackArrayInit(nint rawPtr, nint countVal, long payloadBytes) {
+        // Canonical 16B unified array header at arr - 16: [-16] i64 count, [-8] u64 (tw << 32 | rc).
+        // tw = ObjTwStack (0x80000000) | ArrTwTag (0x2A410000) | rank(1) = 0xAA410001; rc = 0xFFFFFFFF (immortal).
+        nint i64Ty = this.ctx.Int64Type();
+        nint i8Ty = this.ctx.Int8Type();
+        nint stCnt = this.builder.BuildStore(countVal, rawPtr);
+        this.builder.SetAlignment(stCnt, 8U);
+        if (this.tbaa != null) { this.tbaa.AttachArrLen(this.builder, stCnt); }
+        nint stHdr = this.builder.BuildStore(
+            this.ctx.ConstInt(i64Ty, 0xAA410001FFFFFFFFUL, false),
+            this.builder.BuildInBoundsGep2(i8Ty, rawPtr, this.ctx.ConstInt(i64Ty, 8UL, false), "sarr.hp")
+        );
+        this.builder.SetAlignment(stHdr, 8U);
+        nint arrPtr = this.builder.BuildInBoundsGep2(i8Ty, rawPtr, this.ctx.ConstInt(i64Ty, 16UL, false), "sarr.ptr");
+        if (payloadBytes > 0L) {
+            this.builder.BuildMemSet(arrPtr, this.ctx.ConstInt(i8Ty, 0UL, false), this.ctx.ConstInt(i64Ty, (ulong)payloadBytes, false), 16U);
+        }
+        return arrPtr;
+    }
+
+    private void EmitAssumeArrayLen(nint arrPtr, nint expectedLen) {
+        if (this.opts == null || this.opts.OptLevel < 2 || this.tbaa == null || !this.tbaa.IsEnabled) { return; }
+        nint i64Ty = this.ctx.Int64Type();
+        nint lenPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), arrPtr, this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFF0UL, true), "arr.lp");
+        nint hdrLen = this.builder.BuildLoad2(i64Ty, lenPtr, "arr.hlen");
+        this.tbaa.AttachArrLen(this.builder, hdrLen);
+        nint eqLen = this.builder.BuildICmp(LlvmIntPredicate.Eq, hdrLen, expectedLen, "arr.leq");
+        nint assumeTy = 0;
+        nint assumeFn = this.mod.GetIntrinsic("llvm.assume", out assumeTy);
+        if (assumeFn != 0 && assumeTy != 0) {
+            this.builder.BuildCall2(assumeTy, assumeFn, eqLen, "");
+        }
+    }
+
+    private void EmitNewArray(in MirInst inst) {
         if ((inst.Flags & MirInstFlags.MultiDimArray()) != 0) {
             this.EmitNewMultiDimArray(inst);
             return;
         }
         int elemTid = inst.FieldIdx > 0 ? inst.FieldIdx : this.mir.Types.TypeI32;
         int elemSize = this.mapper.GetTypeSizeBytes(elemTid);
+        nint i64Ty = this.ctx.Int64Type();
         if (inst.DstLocal >= 0 && inst.DstLocal < this.curStackArrBufs.Length && this.curStackArrBufs[inst.DstLocal] != 0) {
             nint rawPtr = this.curStackArrBufs[inst.DstLocal];
             long arrCount = this.curStackArrLens[inst.DstLocal];
-            nint i64Ty = this.ctx.Int64Type();
-            nint i8Ty = this.ctx.Int8Type();
             if (arrCount < 0L) {
                 long maxCap = -arrCount;
                 int dynLenTid = this.curFunc.Locals[inst.SrcA].TypeId;
@@ -591,25 +624,7 @@ public partial class MirCodegen {
                 this.MarkUnlikelyFalse(this.builder.BuildCondBr(fits, stackBb, heapBb));
 
                 this.builder.PositionAtEnd(stackBb);
-                nint stDynCnt = this.builder.BuildStore(dynSafeLen, rawPtr);
-                this.builder.SetAlignment(stDynCnt, 8U);
-                if (this.tbaa != null) { this.tbaa.AttachArrLen(this.builder, stDynCnt); }
-                nint dOff8 = this.ctx.ConstInt(i64Ty, 8UL, false);
-                nint stDynHdr = this.builder.BuildStore(
-                    this.ctx.ConstInt(i64Ty, 0xAA410001FFFFFFFFUL, false),
-                    this.builder.BuildInBoundsGep2(i8Ty, rawPtr, dOff8, "sarr.dhp")
-                );
-                this.builder.SetAlignment(stDynHdr, 8U);
-                nint sPtr = this.builder.BuildInBoundsGep2(i8Ty, rawPtr, this.ctx.ConstInt(i64Ty, 16UL, false), "sarr.dptr");
-                long maxPayloadBytes = maxCap * (long)elemSize;
-                if (maxPayloadBytes > 0L) {
-                    this.builder.BuildMemSet(
-                        sPtr,
-                        this.ctx.ConstInt(i8Ty, 0UL, false),
-                        this.ctx.ConstInt(i64Ty, (ulong)maxPayloadBytes, false),
-                        16U
-                    );
-                }
+                nint sPtr = this.EmitStackArrayInit(rawPtr, dynSafeLen, maxCap * (long)elemSize);
                 nint stkEndBb = this.builder.GetInsertBlock();
                 this.builder.BuildBr(doneBb);
 
@@ -624,65 +639,22 @@ public partial class MirCodegen {
                 this.builder.PositionAtEnd(doneBb);
                 nint resPtr = this.builder.BuildPhi(this.ctx.PtrType(), "sarr.res");
                 this.builder.AddIncoming(resPtr, sPtr, stkEndBb, hPtr, heapEndBb);
-                if (this.opts != null && this.opts.OptLevel >= 2 && this.tbaa != null && this.tbaa.IsEnabled) {
-                    nint lenPtr = this.builder.BuildInBoundsGep2(i8Ty, resPtr, this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFF0UL, true), "sarr.lp");
-                    nint hdrLen = this.builder.BuildLoad2(i64Ty, lenPtr, "sarr.len");
-                    this.tbaa.AttachArrLen(this.builder, hdrLen);
-                    nint eqLen = this.builder.BuildICmp(LlvmIntPredicate.Eq, hdrLen, dynSafeLen, "sarr.leq");
-                    nint assumeTy = 0;
-                    nint assumeFn = this.mod.GetIntrinsic("llvm.assume", out assumeTy);
-                    if (assumeFn != 0 && assumeTy != 0) {
-                        this.builder.BuildCall2(assumeTy, assumeFn, eqLen, "");
-                    }
-                }
+                this.EmitAssumeArrayLen(resPtr, dynSafeLen);
                 this.StoreLocalRaw(inst.DstLocal, resPtr, inst.TypeId);
                 return;
             }
-            // Canonical 16B unified array header at arr - 16: [-16] i64 count, [-8] u64 (tw << 32 | rc).
-            // tw = ObjTwStack (0x80000000) | ArrTwTag (0x2A410000) | rank(1) = 0xAA410001; rc = 0xFFFFFFFF (immortal).
-            nint stCnt = this.builder.BuildStore(this.ctx.ConstInt(i64Ty, (ulong)arrCount, false), rawPtr);
-            this.builder.SetAlignment(stCnt, 8U);
-            if (this.tbaa != null) { this.tbaa.AttachArrLen(this.builder, stCnt); }
-            nint off8 = this.ctx.ConstInt(i64Ty, 8UL, false);
-            nint stHdr = this.builder.BuildStore(
-                this.ctx.ConstInt(i64Ty, 0xAA410001FFFFFFFFUL, false),
-                this.builder.BuildInBoundsGep2(i8Ty, rawPtr, off8, "sarr.hp")
-            );
-            this.builder.SetAlignment(stHdr, 8U);
-
-            nint arrPtr = this.builder.BuildInBoundsGep2(i8Ty, rawPtr, this.ctx.ConstInt(i64Ty, 16UL, false), "sarr.ptr");
-            long payloadBytes = arrCount * (long)elemSize;
-            if (payloadBytes > 0L) {
-                this.builder.BuildMemSet(
-                    arrPtr,
-                    this.ctx.ConstInt(i8Ty, 0UL, false),
-                    this.ctx.ConstInt(i64Ty, (ulong)payloadBytes, false),
-                    16U
-                );
-            }
-            this.StoreLocalRaw(inst.DstLocal, arrPtr, inst.TypeId);
+            nint stkArrPtr = this.EmitStackArrayInit(rawPtr, this.ctx.ConstInt(i64Ty, (ulong)arrCount, false), arrCount * (long)elemSize);
+            this.StoreLocalRaw(inst.DstLocal, stkArrPtr, inst.TypeId);
             return;
         }
         int lenTid = this.curFunc.Locals[inst.SrcA].TypeId;
         nint lenVal = this.CoerceValue(this.LoadLocal(inst.SrcA), lenTid, this.mir.Types.TypeI64);
-
         nint fnTy = 0;
         nint fnVal = this.rt.GetArrNew(out fnTy);
         nint safeLen = this.EmitArrayDimension(inst, lenVal);
-        nint arrPtr = this.builder.BuildCall2(fnTy, fnVal, safeLen, this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)elemSize, false), this.ctx.ConstInt(this.ctx.Int64Type(), 0UL, false), "newarr");
+        nint arrPtr = this.builder.BuildCall2(fnTy, fnVal, safeLen, this.ctx.ConstInt(i64Ty, (ulong)elemSize, false), this.ctx.ConstInt(i64Ty, 0UL, false), "newarr");
         this.mod.AddValueAttr(arrPtr, 0U, "nonnull", 0UL, true);
-        if (this.opts != null && this.opts.OptLevel >= 2 && this.tbaa != null && this.tbaa.IsEnabled) {
-            nint i64Ty = this.ctx.Int64Type();
-            nint lenPtr = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), arrPtr, this.ctx.ConstInt(i64Ty, 0xFFFFFFFFFFFFFFF0UL, true), "newarr.lp");
-            nint hdrLen = this.builder.BuildLoad2(i64Ty, lenPtr, "newarr.len");
-            this.tbaa.AttachArrLen(this.builder, hdrLen);
-            nint eqLen = this.builder.BuildICmp(LlvmIntPredicate.Eq, hdrLen, safeLen, "newarr.leq");
-            nint assumeTy = 0;
-            nint assumeFn = this.mod.GetIntrinsic("llvm.assume", out assumeTy);
-            if (assumeFn != 0 && assumeTy != 0) {
-                this.builder.BuildCall2(assumeTy, assumeFn, eqLen, "");
-            }
-        }
+        this.EmitAssumeArrayLen(arrPtr, safeLen);
         this.StoreLocalRaw(inst.DstLocal, arrPtr, inst.TypeId);
     }
 
@@ -731,23 +703,14 @@ public partial class MirCodegen {
         }
     }
 
-    private bool CanElideStackClosureDtor(MirFunc fn, int clsLocalId, MirInst mcInst, MirClosureInfo ci) {
+    private bool CanElideStackClosureDtor(MirFunc fn, int clsLocalId, in MirInst mcInst, MirClosureInfo ci) {
         if (ci == null || ci.HasWeakCapture() || ci.DirectFuncId >= 0) { return false; }
         int capCount = mcInst.ArgLen < ci.CaptureOffsets.Count ? mcInst.ArgLen : ci.CaptureOffsets.Count;
         if (capCount != ci.CaptureTypes.Count) { return false; }
         MirFunc wfn = (ci.WrapperFuncId >= 0 && ci.WrapperFuncId < this.mir.Funcs.Count) ? this.mir.Funcs[ci.WrapperFuncId] : null;
         if (wfn == null) { return false; }
 
-        int clsDefs = 0;
-        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
-            List<MirInst> insts = fn.Blocks[b].Insts;
-            for (int i = 0; i < insts.Count; i = i + 1) {
-                MirInst mi = insts[i];
-                if (mi.DstLocal == clsLocalId && mi.Op != MirOp.ConstNull) { clsDefs = clsDefs + 1; }
-                if ((mi.Op == MirOp.AddrOfLocal || mi.Op == MirOp.FieldAddr) && mi.SrcA == clsLocalId) { return false; }
-            }
-        }
-        if (clsDefs != 1) { return false; }
+        if (!MirCodegen.HasSingleNonNullDefNoAddr(fn, clsLocalId)) { return false; }
 
         for (int k = 0; k < capCount; k = k + 1) {
             int capTid = ci.CaptureTypes[k];
@@ -760,17 +723,9 @@ public partial class MirCodegen {
                 (this.curStackArrLens[argLocal] > 0L && this.mir.Types.NeedsArc(this.curStackArrElemTids[argLocal]))) {
                 return false;
             }
-            if (fn.Locals[argLocal].IsParam || fn.Locals[argLocal].IsRef) { return false; }
-            int argDefs = 0;
-            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
-                List<MirInst> insts = fn.Blocks[b].Insts;
-                for (int i = 0; i < insts.Count; i = i + 1) {
-                    MirInst mi = insts[i];
-                    if (mi.DstLocal == argLocal && mi.Op != MirOp.ConstNull) { argDefs = argDefs + 1; }
-                    if ((mi.Op == MirOp.AddrOfLocal || mi.Op == MirOp.FieldAddr) && mi.SrcA == argLocal) { return false; }
-                }
+            if (fn.Locals[argLocal].IsParam || fn.Locals[argLocal].IsRef || !MirCodegen.HasSingleNonNullDefNoAddr(fn, argLocal)) {
+                return false;
             }
-            if (argDefs != 1) { return false; }
             int capOff = ci.CaptureOffsets[k];
             for (int wb = 0; wb < wfn.Blocks.Count; wb = wb + 1) {
                 List<MirInst> wInsts = wfn.Blocks[wb].Insts;
@@ -786,13 +741,30 @@ public partial class MirCodegen {
         return true;
     }
 
+    private static bool HasSingleNonNullDefNoAddr(MirFunc fn, int localId) {
+        int defs = 0;
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            List<MirInst> insts = fn.Blocks[b].Insts;
+            for (int i = 0; i < insts.Count; i = i + 1) {
+                MirInst mi = insts[i];
+                if (mi.DstLocal == localId && mi.Op != MirOp.ConstNull) { defs = defs + 1; }
+                if ((mi.Op == MirOp.AddrOfLocal || mi.Op == MirOp.FieldAddr) && mi.SrcA == localId) { return false; }
+            }
+        }
+        return defs == 1;
+    }
+
+    private bool IsManagedRefLikeType(int typeId) {
+        if (typeId <= 0 || !this.mapper.IsPointerLikeType(typeId)) { return false; }
+        TypeKind k = this.mir.Types.GetType(typeId).Kind;
+        return k != TypeKind.Ref && k != TypeKind.Ptr;
+    }
+
     private bool IsPlainManagedPtrLocal(MirLocal loc) {
         if (loc.TypeId <= 0 || loc.IsParam || loc.IsRef || loc.IsWeak || loc.DropFlag >= 0 || loc.AsyncFrameOffset >= 0) {
             return false;
         }
-        TypeKind k = this.mir.Types.GetType(loc.TypeId).Kind;
-        if (k == TypeKind.Ref || k == TypeKind.Ptr) { return false; }
-        return this.mapper.IsPointerLikeType(loc.TypeId) && !this.mapper.StructNeedsArc(loc.TypeId);
+        return this.IsManagedRefLikeType(loc.TypeId) && !this.mapper.StructNeedsArc(loc.TypeId);
     }
 
     private bool IsPlainLocalSpanStruct(MirLocal loc) {
@@ -889,20 +861,14 @@ public partial class MirCodegen {
                     continue;
                 }
                 if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) &&
-                    inst.SrcA >= 0 && inst.SrcA < n &&
-                    this.mapper.IsPointerLikeType(fn.Locals[inst.SrcA].TypeId) &&
-                    this.mir.Types.GetType(fn.Locals[inst.SrcA].TypeId).Kind != TypeKind.Ref &&
-                    this.mir.Types.GetType(fn.Locals[inst.SrcA].TypeId).Kind != TypeKind.Ptr) {
+                    inst.SrcA >= 0 && inst.SrcA < n && this.IsManagedRefLikeType(fn.Locals[inst.SrcA].TypeId)) {
                     continue;
                 }
                 if (inst.Op == MirOp.Phi) {
                     bool okPhi = true;
                     for (int a = 1; a < inst.ArgLen; a = a + 2) {
                         int inLoc = fn.ArgPool[inst.ArgStart + a];
-                        if (inLoc < 0 || inLoc >= n ||
-                            !this.mapper.IsPointerLikeType(fn.Locals[inLoc].TypeId) ||
-                            this.mir.Types.GetType(fn.Locals[inLoc].TypeId).Kind == TypeKind.Ref ||
-                            this.mir.Types.GetType(fn.Locals[inLoc].TypeId).Kind == TypeKind.Ptr) {
+                        if (inLoc < 0 || inLoc >= n || !this.IsManagedRefLikeType(fn.Locals[inLoc].TypeId)) {
                             okPhi = false;
                             break;
                         }
@@ -977,7 +943,7 @@ public partial class MirCodegen {
         this.curLocalIsNoDtorStackOnly = stackOnly;
     }
 
-    private static bool InstReadsLocal(MirFunc fn, MirInst inst, int loc) {
+    private static bool InstReadsLocal(MirFunc fn, in MirInst inst, int loc) {
         if (loc < 0) { return false; }
         if (inst.SrcA == loc || inst.SrcB == loc || inst.SrcC == loc) { return true; }
         if (inst.Op == MirOp.Phi) {
@@ -1075,6 +1041,8 @@ public partial class MirCodegen {
         }
 
         if (hasStackObj && stackOnly != null) {
+            List<int> armRoots = new List<int>();
+            List<int> armPreds = new List<int>();
             for (int phiBlk = 0; phiBlk < fn.Blocks.Count; phiBlk = phiBlk + 1) {
                 List<MirInst> pInsts = fn.Blocks[phiBlk].Insts;
                 for (int pi = 0; pi < pInsts.Count; pi = pi + 1) {
@@ -1110,8 +1078,8 @@ public partial class MirCodegen {
                     }
                     if (!dstSafe) { continue; }
 
-                    List<int> armRoots = new List<int>();
-                    List<int> armPreds = new List<int>();
+                    armRoots.Clear();
+                    armPreds.Clear();
                     int maxBytes = 0;
                     for (int a = 0; a + 1 < phiInst.ArgLen; a = a + 2) {
                         int predBlk = fn.ArgPool[phiInst.ArgStart + a];
@@ -1246,7 +1214,7 @@ public partial class MirCodegen {
         return false;
     }
 
-    private bool CanInlineReleaseStackObj(MirInst allocInst) {
+    private bool CanInlineReleaseStackObj(in MirInst allocInst) {
         if (allocInst.Op != MirOp.NewObj || (allocInst.Flags & (MirInstFlags.AdtObj() | MirInstFlags.RawByteOffset() | MirInstFlags.GctxSlot())) != 0) {
             return false;
         }
@@ -1423,11 +1391,7 @@ public partial class MirCodegen {
                 if (!isWeak && !this.FieldTypeNeedsArcOrDtor(fTid)) { continue; }
                 int off = spec.GetFieldOffset(fSid);
                 if (off < 0) { off = this.mapper.GetFieldByteOffset(fSid, ms.SlotIndex); }
-                nint fPtr = this.OffsetBytePtr(objPtr, off, "sobj.gfptr");
-                this.EmitFieldSlotArc(fPtr, fTid, false, isWeak);
-                if (isWeak || this.mapper.IsPointerLikeType(fTid)) {
-                    this.builder.BuildStore(this.ctx.ConstPointerNull(ptrTy), fPtr);
-                }
+                this.EmitReleaseAndNullStackField(objPtr, off, fTid, isWeak, ptrTy);
             }
             return;
         }
@@ -1442,21 +1406,29 @@ public partial class MirCodegen {
                 if (!ms.HasInstanceStorage() || this.IsBindingTargetField(ms)) { continue; }
                 bool isWeak = (ms.Flags & AstFlags.Weak()) != 0;
                 if (!isWeak && !this.FieldTypeNeedsArcOrDtor(ms.TypeId)) { continue; }
-                int off = this.mapper.GetFieldByteOffset(fSid, ms.SlotIndex);
-                nint fPtr = this.OffsetBytePtr(objPtr, off, "sobj.fptr");
-                this.EmitFieldSlotArc(fPtr, ms.TypeId, false, isWeak);
-                if (isWeak || this.mapper.IsPointerLikeType(ms.TypeId)) {
-                    this.builder.BuildStore(this.ctx.ConstPointerNull(ptrTy), fPtr);
-                }
+                this.EmitReleaseAndNullStackField(objPtr, this.mapper.GetFieldByteOffset(fSid, ms.SlotIndex), ms.TypeId, isWeak, ptrTy);
             }
             cur = this.mir.Symbols.GetSymbol(cur).BaseSymId;
         }
     }
 
-    private void EmitArcRetain(int localId) {
+    private void EmitReleaseAndNullStackField(nint objPtr, int off, int fieldTid, bool isWeak, nint ptrTy) {
+        nint fPtr = this.OffsetBytePtr(objPtr, off, "sobj.fptr");
+        this.EmitFieldSlotArc(fPtr, fieldTid, false, isWeak);
+        if (isWeak || this.mapper.IsPointerLikeType(fieldTid)) {
+            this.builder.BuildStore(this.ctx.ConstPointerNull(ptrTy), fPtr);
+        }
+    }
+
+    private void EmitArcLocalOp(int localId, bool isRetain) {
         if (localId < 0 || localId >= this.curFunc.Locals.Count) { return; }
         if (this.curLocalIsNoDtorStackOnly != null && localId < this.curLocalIsNoDtorStackOnly.Length &&
             this.curLocalIsNoDtorStackOnly[localId]) {
+            return;
+        }
+        if (!isRetain && this.curLocalInlineStackDtorRoot != null &&
+            localId < this.curLocalInlineStackDtorRoot.Length && this.curLocalInlineStackDtorRoot[localId] >= 0) {
+            this.EmitInlineStackRootRelease(this.curLocalInlineStackDtorRoot[localId]);
             return;
         }
         MirLocal loc = this.curFunc.Locals[localId];
@@ -1465,33 +1437,29 @@ public partial class MirCodegen {
         // destructor at zero without freeing), so their ARC fields get released.
         if (this.mapper.StructNeedsArc(loc.TypeId)) {
             if (localId < this.curLocalPtrs.Length && this.curLocalPtrs[localId] != 0) {
-                this.EmitStructArc(this.curLocalPtrs[localId], loc.TypeId, true);
+                this.EmitStructArc(this.curLocalPtrs[localId], loc.TypeId, isRetain);
             }
             return;
         }
         if (!this.mapper.IsPointerLikeType(loc.TypeId)) { return; }
-
         nint ptr = this.LoadLocal(localId);
         if (ptr == 0) { return; }
 
         int effTid = this.UnwrapRefNullable(loc.TypeId);
         SemaType ti = this.mir.Types.GetType(effTid);
         if (ti.Kind == TypeKind.Array) {
-            this.EmitArrRetainFast(ptr);
-            return;
+            if (isRetain) { this.EmitArrRetainFast(ptr); } else { this.EmitArrayValueRelease(ptr, effTid); }
+        } else if (ti.Kind == TypeKind.String) {
+            if (isRetain) { this.EmitStrRetainFast(ptr); } else { this.EmitStrReleaseFast(ptr); }
+        } else if (this.IsDelegateType(effTid)) {
+            if (isRetain) { this.EmitDelegateRetainValue(ptr); } else { this.EmitDelegateReleaseValue(ptr); }
+        } else {
+            if (isRetain) { this.EmitArcRetainFast(ptr); } else { this.EmitArcReleaseFast(ptr); }
         }
+    }
 
-        if (ti.Kind == TypeKind.String) {
-            this.EmitStrRetainFast(ptr);
-            return;
-        }
-
-        if (this.IsDelegateType(effTid)) {
-            this.EmitDelegateRetainValue(ptr);
-            return;
-        }
-
-        this.EmitArcRetainFast(ptr);
+    private void EmitArcRetain(int localId) {
+        this.EmitArcLocalOp(localId, true);
     }
 
     private void EmitArcRelease(int localId) {
@@ -1515,47 +1483,7 @@ public partial class MirCodegen {
             this.builder.PositionAtEnd(contBb);
             return;
         }
-        if (this.curLocalIsNoDtorStackOnly != null && localId < this.curLocalIsNoDtorStackOnly.Length &&
-            this.curLocalIsNoDtorStackOnly[localId]) {
-            return;
-        }
-        if (this.curLocalInlineStackDtorRoot != null && localId < this.curLocalInlineStackDtorRoot.Length &&
-            this.curLocalInlineStackDtorRoot[localId] >= 0) {
-            this.EmitInlineStackRootRelease(this.curLocalInlineStackDtorRoot[localId]);
-            return;
-        }
-        if (!loc.NeedsArc) { return; }
-        // Stack-promoted objects take part in RC too (the runtime runs their
-        // destructor at zero without freeing), so their ARC fields get released.
-        if (this.mapper.StructNeedsArc(loc.TypeId)) {
-            if (localId < this.curLocalPtrs.Length && this.curLocalPtrs[localId] != 0) {
-                this.EmitStructArc(this.curLocalPtrs[localId], loc.TypeId, false);
-            }
-            return;
-        }
-        if (!this.mapper.IsPointerLikeType(loc.TypeId)) { return; }
-
-        nint ptr = this.LoadLocal(localId);
-        if (ptr == 0) { return; }
-
-        int effTid = this.UnwrapRefNullable(loc.TypeId);
-        SemaType ti = this.mir.Types.GetType(effTid);
-        if (ti.Kind == TypeKind.Array) {
-            this.EmitArrayValueRelease(ptr, effTid);
-            return;
-        }
-
-        if (ti.Kind == TypeKind.String) {
-            this.EmitStrReleaseFast(ptr);
-            return;
-        }
-
-        if (this.IsDelegateType(effTid)) {
-            this.EmitDelegateReleaseValue(ptr);
-            return;
-        }
-
-        this.EmitArcReleaseFast(ptr);
+        this.EmitArcLocalOp(localId, false);
     }
 
     // ---- Terminator Lowering ----
@@ -1942,20 +1870,14 @@ public partial class MirCodegen {
         }
 
         bool isVoid = entry.RetTypeId == this.mir.Types.TypeVoid || this.mapper.MapType(entry.RetTypeId) == this.ctx.VoidType();
-        if (isVoid) {
-            this.builder.BuildCall2(entry.FnTy, entry.FnVal, args, "");
-            this.eh.EmitCheckPendingAndPanic(this.builder, mainFn);
-            this.EmitStaticCleanup();
-            this.EmitReportLeaks();
-            this.builder.BuildRet(this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false));
-        } else {
-            nint rc = this.builder.BuildCall2(entry.FnTy, entry.FnVal, args, "main.rc");
-            this.eh.EmitCheckPendingAndPanic(this.builder, mainFn);
-            nint rc32 = this.CoerceValue(rc, entry.RetTypeId, this.mir.Types.TypeI32);
-            this.EmitStaticCleanup();
-            this.EmitReportLeaks();
-            this.builder.BuildRet(rc32);
-        }
+        nint rc = this.builder.BuildCall2(entry.FnTy, entry.FnVal, args, isVoid ? "" : "main.rc");
+        this.eh.EmitCheckPendingAndPanic(this.builder, mainFn);
+        nint rc32 = isVoid
+            ? this.ctx.ConstInt(this.ctx.Int32Type(), 0UL, false)
+            : this.CoerceValue(rc, entry.RetTypeId, this.mir.Types.TypeI32);
+        this.EmitStaticCleanup();
+        this.EmitReportLeaks();
+        this.builder.BuildRet(rc32);
     }
 
     // 宿主接管入口：模块里有平台层导出的 zan_ios_host_main（Gui.Platform.Ios）且目标为 iOS 时，
@@ -2167,7 +2089,7 @@ public partial class MirCodegen {
         }
     }
 
-    private void EmitLocalNull(MirInst inst) {
+    private void EmitLocalNull(in MirInst inst) {
         int dst = inst.DstLocal;
         if (dst < 0 || dst >= this.curLocalPtrs.Length) { return; }
         if (this.curLocalDirectSsa[dst]) {
@@ -2181,7 +2103,7 @@ public partial class MirCodegen {
         this.StoreLocalRaw(dst, this.ctx.ConstNull(this.mapper.MapType(inst.TypeId)), inst.TypeId);
     }
 
-    private void EmitLocalCopy(MirInst inst) {
+    private void EmitLocalCopy(in MirInst inst) {
         int dst = inst.DstLocal;
         int src = inst.SrcA;
         if (dst < 0 || src < 0 || dst >= this.curLocalPtrs.Length || src >= this.curLocalPtrs.Length) { return; }

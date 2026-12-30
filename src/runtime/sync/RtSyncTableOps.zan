@@ -5,199 +5,169 @@
 namespace Zan.Runtime.Sync;
 
 public static class RtSyncTableOps {
-    [Export("zan_shared_table_set_int")]
-    public static int SetInt(long handle, nint key, nint colName, long value) {
+    private static nint CellPtr(nint row, nint col) {
+        return row + (nint)NativeMemory.Read<uint>(col + (nint)ShmTblOff.COL_OFFSET);
+    }
+
+    private static nint LockCellByKey(
+        long handle, nint key, nint colName, int colType, bool create,
+        nint writeStrVal, out nint outCol, out ulong outStrLen
+    ) {
+        outCol = (nint)0;
+        outStrLen = 0UL;
         nint table = (nint)handle;
-        if (table == (nint)0) return 0;
-        nint col = RtSyncTable.FindColumn(table, colName, ShmTblOff.COL_INT);
-        if (col == (nint)0) return 0;
+        if (table == (nint)0) return (nint)0;
+        nint col = RtSyncTable.FindColumn(table, colName, colType);
+        if (col == (nint)0) return (nint)0;
+        if (writeStrVal != (nint)0) {
+            outStrLen = SyncPlat.CStrLen(writeStrVal);
+            uint colSize = NativeMemory.Read<uint>(col + (nint)ShmTblOff.COL_LEN);
+            if (outStrLen >= (ulong)colSize) return (nint)0;
+        }
         nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
         uint keySize = NativeMemory.Read<uint>(table + (nint)ShmTblOff.T_SNAP + (nint)ShmTblOff.H_KEY_SIZE);
         ulong hash = 0UL;
         ulong keyLen = 0UL;
-        nint row = RtSyncTable.RowForPrehashed(hdr, key, keySize, true, out hash, out keyLen);
-        if (row == (nint)0) return 0;
+        nint row = RtSyncTable.RowForPrehashed(hdr, key, keySize, create, out hash, out keyLen);
+        if (row == (nint)0) return (nint)0;
         RtSyncTable.RowLock(row);
         if (!RtSyncTable.RowRevalidateFast(row, hash, key, keyLen, keySize)) {
             RtSyncTable.RowUnlock(row);
-            return 0;
+            return (nint)0;
         }
-        uint off = NativeMemory.Read<uint>(col + (nint)ShmTblOff.COL_OFFSET);
-        NativeMemory.Write<long>(row + (nint)off, value);
+        outCol = col;
+        return row;
+    }
+
+    private static nint LockCellByHash(
+        long handle, long keyHash, nint colName, int colType, bool create, bool useFindRow,
+        nint writeStrVal, out nint outCol, out ulong outStrLen
+    ) {
+        outCol = (nint)0;
+        outStrLen = 0UL;
+        nint table = (nint)handle;
+        if (table == (nint)0) return (nint)0;
+        nint col = RtSyncTable.FindColumn(table, colName, colType);
+        if (col == (nint)0) return (nint)0;
+        if (writeStrVal != (nint)0) {
+            outStrLen = SyncPlat.CStrLen(writeStrVal);
+            uint colSize = NativeMemory.Read<uint>(col + (nint)ShmTblOff.COL_LEN);
+            if (outStrLen >= (ulong)colSize) return (nint)0;
+        }
+        nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
+        nint row = useFindRow
+            ? RtSyncTable.FindRowHash(hdr, (ulong)keyHash, create)
+            : RtSyncTable.RowForHash(hdr, (ulong)keyHash, create);
+        if (row == (nint)0) return (nint)0;
+        RtSyncTable.RowLock(row);
+        if (!RtSyncTable.RowRevalidate(row, (ulong)keyHash, (nint)0, 0U)) {
+            RtSyncTable.RowUnlock(row);
+            return (nint)0;
+        }
+        outCol = col;
+        return row;
+    }
+
+    private static void WriteStringLocked(nint row, nint col, nint value, ulong valLen) {
+        nint dst = CellPtr(row, col);
+        SyncPlat.CMemcpy(dst, value, valLen);
+        NativeMemory.At<byte>(dst, (long)valLen) = (byte)0;
+    }
+
+    private static void ReadStringLocked(nint row, nint col, nint result) {
+        uint colSize = NativeMemory.Read<uint>(col + (nint)ShmTblOff.COL_LEN);
+        if (colSize > 1U) {
+            nint src = CellPtr(row, col);
+            ulong maxLen = (ulong)(colSize - 1U);
+            if (maxLen > (ulong)ShmTblOff.MAX_STRING) maxLen = (ulong)ShmTblOff.MAX_STRING;
+            ulong len = SyncPlat.StrNLen(src, maxLen);
+            SyncPlat.CMemcpy(result, src, len);
+            NativeMemory.At<byte>(result, (long)len) = (byte)0;
+        }
+    }
+
+    [Export("zan_shared_table_set_int")]
+    public static int SetInt(long handle, nint key, nint colName, long value) {
+        nint col; ulong slen;
+        nint row = LockCellByKey(handle, key, colName, ShmTblOff.COL_INT, true, (nint)0, out col, out slen);
+        if (row == (nint)0) return 0;
+        NativeMemory.Write<long>(CellPtr(row, col), value);
         RtSyncTable.RowUnlock(row);
         return 1;
     }
 
     [Export("zan_shared_table_get_int")]
     public static long GetInt(long handle, nint key, nint colName) {
-        nint table = (nint)handle;
-        if (table == (nint)0) return 0L;
-        nint col = RtSyncTable.FindColumn(table, colName, ShmTblOff.COL_INT);
-        if (col == (nint)0) return 0L;
-        nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
-        uint keySize = NativeMemory.Read<uint>(table + (nint)ShmTblOff.T_SNAP + (nint)ShmTblOff.H_KEY_SIZE);
-        ulong hash = 0UL;
-        ulong keyLen = 0UL;
-        nint row = RtSyncTable.RowForPrehashed(hdr, key, keySize, false, out hash, out keyLen);
+        nint col; ulong slen;
+        nint row = LockCellByKey(handle, key, colName, ShmTblOff.COL_INT, false, (nint)0, out col, out slen);
         if (row == (nint)0) return 0L;
-        RtSyncTable.RowLock(row);
-        if (!RtSyncTable.RowRevalidateFast(row, hash, key, keyLen, keySize)) {
-            RtSyncTable.RowUnlock(row);
-            return 0L;
-        }
-        uint off = NativeMemory.Read<uint>(col + (nint)ShmTblOff.COL_OFFSET);
-        long val = NativeMemory.Read<long>(row + (nint)off);
+        long val = NativeMemory.Read<long>(CellPtr(row, col));
         RtSyncTable.RowUnlock(row);
         return val;
     }
 
     [Export("zan_shared_table_try_get_int")]
     public static int TryGetInt(long handle, nint key, nint colName, nint outValue) {
-        nint table = (nint)handle;
-        if (table == (nint)0 || outValue == (nint)0) return 0;
-        nint col = RtSyncTable.FindColumn(table, colName, ShmTblOff.COL_INT);
-        if (col == (nint)0) return 0;
-        nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
-        uint keySize = NativeMemory.Read<uint>(table + (nint)ShmTblOff.T_SNAP + (nint)ShmTblOff.H_KEY_SIZE);
-        ulong hash = 0UL;
-        ulong keyLen = 0UL;
-        nint row = RtSyncTable.RowForPrehashed(hdr, key, keySize, false, out hash, out keyLen);
+        if (outValue == (nint)0) return 0;
+        nint col; ulong slen;
+        nint row = LockCellByKey(handle, key, colName, ShmTblOff.COL_INT, false, (nint)0, out col, out slen);
         if (row == (nint)0) return 0;
-        RtSyncTable.RowLock(row);
-        if (!RtSyncTable.RowRevalidateFast(row, hash, key, keyLen, keySize)) {
-            RtSyncTable.RowUnlock(row);
-            return 0;
-        }
-        uint off = NativeMemory.Read<uint>(col + (nint)ShmTblOff.COL_OFFSET);
-        NativeMemory.Write<long>(outValue, NativeMemory.Read<long>(row + (nint)off));
+        NativeMemory.Write<long>(outValue, NativeMemory.Read<long>(CellPtr(row, col)));
         RtSyncTable.RowUnlock(row);
         return 1;
     }
 
     [Export("zan_shared_table_set_float")]
     public static int SetFloat(long handle, nint key, nint colName, double value) {
-        nint table = (nint)handle;
-        if (table == (nint)0) return 0;
-        nint col = RtSyncTable.FindColumn(table, colName, ShmTblOff.COL_FLOAT);
-        if (col == (nint)0) return 0;
-        nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
-        uint keySize = NativeMemory.Read<uint>(table + (nint)ShmTblOff.T_SNAP + (nint)ShmTblOff.H_KEY_SIZE);
-        ulong hash = 0UL;
-        ulong keyLen = 0UL;
-        nint row = RtSyncTable.RowForPrehashed(hdr, key, keySize, true, out hash, out keyLen);
+        nint col; ulong slen;
+        nint row = LockCellByKey(handle, key, colName, ShmTblOff.COL_FLOAT, true, (nint)0, out col, out slen);
         if (row == (nint)0) return 0;
-        RtSyncTable.RowLock(row);
-        if (!RtSyncTable.RowRevalidateFast(row, hash, key, keyLen, keySize)) {
-            RtSyncTable.RowUnlock(row);
-            return 0;
-        }
-        uint off = NativeMemory.Read<uint>(col + (nint)ShmTblOff.COL_OFFSET);
-        NativeMemory.Write<double>(row + (nint)off, value);
+        NativeMemory.Write<double>(CellPtr(row, col), value);
         RtSyncTable.RowUnlock(row);
         return 1;
     }
 
     [Export("zan_shared_table_get_float")]
     public static double GetFloat(long handle, nint key, nint colName) {
-        nint table = (nint)handle;
-        if (table == (nint)0) return 0.0;
-        nint col = RtSyncTable.FindColumn(table, colName, ShmTblOff.COL_FLOAT);
-        if (col == (nint)0) return 0.0;
-        nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
-        uint keySize = NativeMemory.Read<uint>(table + (nint)ShmTblOff.T_SNAP + (nint)ShmTblOff.H_KEY_SIZE);
-        ulong hash = 0UL;
-        ulong keyLen = 0UL;
-        nint row = RtSyncTable.RowForPrehashed(hdr, key, keySize, false, out hash, out keyLen);
+        nint col; ulong slen;
+        nint row = LockCellByKey(handle, key, colName, ShmTblOff.COL_FLOAT, false, (nint)0, out col, out slen);
         if (row == (nint)0) return 0.0;
-        RtSyncTable.RowLock(row);
-        if (!RtSyncTable.RowRevalidateFast(row, hash, key, keyLen, keySize)) {
-            RtSyncTable.RowUnlock(row);
-            return 0.0;
-        }
-        uint off = NativeMemory.Read<uint>(col + (nint)ShmTblOff.COL_OFFSET);
-        double val = NativeMemory.Read<double>(row + (nint)off);
+        double val = NativeMemory.Read<double>(CellPtr(row, col));
         RtSyncTable.RowUnlock(row);
         return val;
     }
 
     [Export("zan_shared_table_set_string")]
     public static int SetString(long handle, nint key, nint colName, nint value) {
-        nint table = (nint)handle;
-        if (table == (nint)0 || value == (nint)0) return 0;
-        nint col = RtSyncTable.FindColumn(table, colName, ShmTblOff.COL_STRING);
-        if (col == (nint)0) return 0;
-        ulong valLen = SyncPlat.CStrLen(value);
-        uint colSize = NativeMemory.Read<uint>(col + (nint)ShmTblOff.COL_LEN);
-        if (valLen >= (ulong)colSize) return 0;
-        nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
-        uint keySize = NativeMemory.Read<uint>(table + (nint)ShmTblOff.T_SNAP + (nint)ShmTblOff.H_KEY_SIZE);
-        ulong hash = 0UL;
-        ulong keyLen = 0UL;
-        nint row = RtSyncTable.RowForPrehashed(hdr, key, keySize, true, out hash, out keyLen);
+        if (value == (nint)0) return 0;
+        nint col; ulong valLen;
+        nint row = LockCellByKey(handle, key, colName, ShmTblOff.COL_STRING, true, value, out col, out valLen);
         if (row == (nint)0) return 0;
-        RtSyncTable.RowLock(row);
-        if (!RtSyncTable.RowRevalidateFast(row, hash, key, keyLen, keySize)) {
-            RtSyncTable.RowUnlock(row);
-            return 0;
-        }
-        uint off = NativeMemory.Read<uint>(col + (nint)ShmTblOff.COL_OFFSET);
-        nint dst = row + (nint)off;
-        SyncPlat.CMemcpy(dst, value, valLen);
-        NativeMemory.At<byte>(dst, (long)valLen) = (byte)0;
+        WriteStringLocked(row, col, value, valLen);
         RtSyncTable.RowUnlock(row);
         return 1;
     }
 
     [Export("zan_shared_table_get_string")]
     public static nint GetString(long handle, nint key, nint colName) {
-        nint table = (nint)handle;
         nint result = RtSyncTable.GetSharedStringBuf();
         NativeMemory.Write<byte>(result, (byte)0);
-        if (table == (nint)0) return result;
-        nint col = RtSyncTable.FindColumn(table, colName, ShmTblOff.COL_STRING);
-        if (col == (nint)0) return result;
-        nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
-        uint keySize = NativeMemory.Read<uint>(table + (nint)ShmTblOff.T_SNAP + (nint)ShmTblOff.H_KEY_SIZE);
-        ulong hash = 0UL;
-        ulong keyLen = 0UL;
-        nint row = RtSyncTable.RowForPrehashed(hdr, key, keySize, false, out hash, out keyLen);
+        nint col; ulong slen;
+        nint row = LockCellByKey(handle, key, colName, ShmTblOff.COL_STRING, false, (nint)0, out col, out slen);
         if (row == (nint)0) return result;
-        RtSyncTable.RowLock(row);
-        if (RtSyncTable.RowRevalidateFast(row, hash, key, keyLen, keySize)) {
-            uint colSize = NativeMemory.Read<uint>(col + (nint)ShmTblOff.COL_LEN);
-            uint off = NativeMemory.Read<uint>(col + (nint)ShmTblOff.COL_OFFSET);
-            if (colSize > 1U) {
-                ulong maxLen = (ulong)(colSize - 1U);
-                if (maxLen > (ulong)ShmTblOff.MAX_STRING) maxLen = (ulong)ShmTblOff.MAX_STRING;
-                ulong len = SyncPlat.StrNLen(row + (nint)off, maxLen);
-                SyncPlat.CMemcpy(result, row + (nint)off, len);
-                NativeMemory.At<byte>(result, (long)len) = (byte)0;
-            }
-        }
+        ReadStringLocked(row, col, result);
         RtSyncTable.RowUnlock(row);
         return result;
     }
 
     [Export("zan_shared_table_increment")]
     public static long Increment(long handle, nint key, nint colName, long delta) {
-        nint table = (nint)handle;
-        if (table == (nint)0) return 0L;
-        nint col = RtSyncTable.FindColumn(table, colName, ShmTblOff.COL_INT);
-        if (col == (nint)0) return 0L;
-        nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
-        uint keySize = NativeMemory.Read<uint>(table + (nint)ShmTblOff.T_SNAP + (nint)ShmTblOff.H_KEY_SIZE);
-        ulong hash = 0UL;
-        ulong keyLen = 0UL;
-        nint row = RtSyncTable.RowForPrehashed(hdr, key, keySize, true, out hash, out keyLen);
+        nint col; ulong slen;
+        nint row = LockCellByKey(handle, key, colName, ShmTblOff.COL_INT, true, (nint)0, out col, out slen);
         if (row == (nint)0) return 0L;
-        RtSyncTable.RowLock(row);
-        if (!RtSyncTable.RowRevalidateFast(row, hash, key, keyLen, keySize)) {
-            RtSyncTable.RowUnlock(row);
-            return 0L;
-        }
-        uint off = NativeMemory.Read<uint>(col + (nint)ShmTblOff.COL_OFFSET);
-        long val = NativeMemory.Read<long>(row + (nint)off) + delta;
-        NativeMemory.Write<long>(row + (nint)off, val);
+        nint cell = CellPtr(row, col);
+        long val = NativeMemory.Read<long>(cell) + delta;
+        NativeMemory.Write<long>(cell, val);
         RtSyncTable.RowUnlock(row);
         return val;
     }
@@ -209,99 +179,57 @@ public static class RtSyncTableOps {
 
     [Export("zan_shared_table_set_int_at")]
     public static int SetIntAt(long handle, long keyHash, nint colName, long value) {
-        nint table = (nint)handle;
-        if (table == (nint)0) return 0;
-        nint col = RtSyncTable.FindColumn(table, colName, ShmTblOff.COL_INT);
-        nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
-        nint row = col != (nint)0 ? RtSyncTable.RowForHash(hdr, (ulong)keyHash, true) : (nint)0;
+        nint col; ulong slen;
+        nint row = LockCellByHash(handle, keyHash, colName, ShmTblOff.COL_INT, true, false, (nint)0, out col, out slen);
         if (row == (nint)0) return 0;
-        RtSyncTable.RowLock(row);
-        if (!RtSyncTable.RowRevalidate(row, (ulong)keyHash, (nint)0, 0U)) {
-            RtSyncTable.RowUnlock(row);
-            return 0;
-        }
-        uint off = NativeMemory.Read<uint>(col + (nint)ShmTblOff.COL_OFFSET);
-        NativeMemory.Write<long>(row + (nint)off, value);
+        NativeMemory.Write<long>(CellPtr(row, col), value);
         RtSyncTable.RowUnlock(row);
         return 1;
     }
 
     [Export("zan_shared_table_get_int_at")]
     public static long GetIntAt(long handle, long keyHash, nint colName) {
-        nint table = (nint)handle;
-        if (table == (nint)0) return 0L;
-        nint col = RtSyncTable.FindColumn(table, colName, ShmTblOff.COL_INT);
-        nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
-        nint row = col != (nint)0 ? RtSyncTable.RowForHash(hdr, (ulong)keyHash, false) : (nint)0;
+        nint col; ulong slen;
+        nint row = LockCellByHash(handle, keyHash, colName, ShmTblOff.COL_INT, false, false, (nint)0, out col, out slen);
         if (row == (nint)0) return 0L;
-        RtSyncTable.RowLock(row);
-        if (!RtSyncTable.RowRevalidate(row, (ulong)keyHash, (nint)0, 0U)) {
-            RtSyncTable.RowUnlock(row);
-            return 0L;
-        }
-        uint off = NativeMemory.Read<uint>(col + (nint)ShmTblOff.COL_OFFSET);
-        long val = NativeMemory.Read<long>(row + (nint)off);
+        long val = NativeMemory.Read<long>(CellPtr(row, col));
         RtSyncTable.RowUnlock(row);
         return val;
     }
 
     [Export("zan_shared_table_try_get_int_at")]
     public static int TryGetIntAt(long handle, long keyHash, nint colName, nint outValue) {
-        nint table = (nint)handle;
-        if (table == (nint)0 || outValue == (nint)0) return 0;
-        nint col = RtSyncTable.FindColumn(table, colName, ShmTblOff.COL_INT);
-        nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
-        nint row = col != (nint)0 ? RtSyncTable.RowForHash(hdr, (ulong)keyHash, false) : (nint)0;
+        if (outValue == (nint)0) return 0;
+        nint col; ulong slen;
+        nint row = LockCellByHash(handle, keyHash, colName, ShmTblOff.COL_INT, false, false, (nint)0, out col, out slen);
         if (row == (nint)0) return 0;
-        RtSyncTable.RowLock(row);
-        if (!RtSyncTable.RowRevalidate(row, (ulong)keyHash, (nint)0, 0U)) {
-            RtSyncTable.RowUnlock(row);
-            return 0;
-        }
-        uint off = NativeMemory.Read<uint>(col + (nint)ShmTblOff.COL_OFFSET);
-        NativeMemory.Write<long>(outValue, NativeMemory.Read<long>(row + (nint)off));
+        NativeMemory.Write<long>(outValue, NativeMemory.Read<long>(CellPtr(row, col)));
         RtSyncTable.RowUnlock(row);
         return 1;
     }
 
     [Export("zan_shared_table_increment_at")]
     public static long IncrementAt(long handle, long keyHash, nint colName, long delta) {
-        nint table = (nint)handle;
-        if (table == (nint)0) return 0L;
-        nint col = RtSyncTable.FindColumn(table, colName, ShmTblOff.COL_INT);
-        nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
-        nint row = col != (nint)0 ? RtSyncTable.RowForHash(hdr, (ulong)keyHash, true) : (nint)0;
+        nint col; ulong slen;
+        nint row = LockCellByHash(handle, keyHash, colName, ShmTblOff.COL_INT, true, false, (nint)0, out col, out slen);
         if (row == (nint)0) return 0L;
-        RtSyncTable.RowLock(row);
-        if (!RtSyncTable.RowRevalidate(row, (ulong)keyHash, (nint)0, 0U)) {
-            RtSyncTable.RowUnlock(row);
-            return 0L;
-        }
-        uint off = NativeMemory.Read<uint>(col + (nint)ShmTblOff.COL_OFFSET);
-        long val = NativeMemory.Read<long>(row + (nint)off) + delta;
-        NativeMemory.Write<long>(row + (nint)off, val);
+        nint cell = CellPtr(row, col);
+        long val = NativeMemory.Read<long>(cell) + delta;
+        NativeMemory.Write<long>(cell, val);
         RtSyncTable.RowUnlock(row);
         return val;
     }
 
     [Export("zan_shared_table_extreme_at")]
     public static long ExtremeAt(long handle, long keyHash, nint colName, long value, long keepLarger) {
-        nint table = (nint)handle;
-        if (table == (nint)0) return 0L;
-        nint col = RtSyncTable.FindColumn(table, colName, ShmTblOff.COL_INT);
-        nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
-        nint row = col != (nint)0 ? RtSyncTable.RowForHash(hdr, (ulong)keyHash, true) : (nint)0;
+        nint col; ulong slen;
+        nint row = LockCellByHash(handle, keyHash, colName, ShmTblOff.COL_INT, true, false, (nint)0, out col, out slen);
         if (row == (nint)0) return 0L;
-        RtSyncTable.RowLock(row);
-        if (!RtSyncTable.RowRevalidate(row, (ulong)keyHash, (nint)0, 0U)) {
-            RtSyncTable.RowUnlock(row);
-            return 0L;
-        }
-        uint off = NativeMemory.Read<uint>(col + (nint)ShmTblOff.COL_OFFSET);
-        long stored = NativeMemory.Read<long>(row + (nint)off);
+        nint cell = CellPtr(row, col);
+        long stored = NativeMemory.Read<long>(cell);
         bool replace = keepLarger != 0L ? (value > stored) : (stored == 0L || value < stored);
         if (replace) {
-            NativeMemory.Write<long>(row + (nint)off, value);
+            NativeMemory.Write<long>(cell, value);
             stored = value;
         }
         RtSyncTable.RowUnlock(row);
@@ -310,68 +238,35 @@ public static class RtSyncTableOps {
 
     [Export("zan_shared_table_set_string_at")]
     public static int SetStringAt(long handle, long keyHash, nint colName, nint value) {
-        nint table = (nint)handle;
-        if (table == (nint)0 || value == (nint)0) return 0;
-        nint col = RtSyncTable.FindColumn(table, colName, ShmTblOff.COL_STRING);
-        ulong valLen = col != (nint)0 ? SyncPlat.CStrLen(value) : 0UL;
-        uint colSize = col != (nint)0 ? NativeMemory.Read<uint>(col + (nint)ShmTblOff.COL_LEN) : 0U;
-        nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
-        nint row = (col != (nint)0 && valLen < (ulong)colSize) ? RtSyncTable.RowForHash(hdr, (ulong)keyHash, true) : (nint)0;
+        if (value == (nint)0) return 0;
+        nint col; ulong valLen;
+        nint row = LockCellByHash(handle, keyHash, colName, ShmTblOff.COL_STRING, true, false, value, out col, out valLen);
         if (row == (nint)0) return 0;
-        RtSyncTable.RowLock(row);
-        if (!RtSyncTable.RowRevalidate(row, (ulong)keyHash, (nint)0, 0U)) {
-            RtSyncTable.RowUnlock(row);
-            return 0;
-        }
-        uint off = NativeMemory.Read<uint>(col + (nint)ShmTblOff.COL_OFFSET);
-        nint dst = row + (nint)off;
-        SyncPlat.CMemcpy(dst, value, valLen);
-        NativeMemory.At<byte>(dst, (long)valLen) = (byte)0;
+        WriteStringLocked(row, col, value, valLen);
         RtSyncTable.RowUnlock(row);
         return 1;
     }
 
     [Export("zan_shared_table_get_string_at")]
     public static nint GetStringAt(long handle, long keyHash, nint colName) {
-        nint table = (nint)handle;
         nint result = RtSyncTable.GetSharedStringBuf();
         NativeMemory.Write<byte>(result, (byte)0);
-        if (table == (nint)0) return result;
-        nint col = RtSyncTable.FindColumn(table, colName, ShmTblOff.COL_STRING);
-        nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
-        nint row = col != (nint)0 ? RtSyncTable.RowForHash(hdr, (ulong)keyHash, false) : (nint)0;
+        nint col; ulong slen;
+        nint row = LockCellByHash(handle, keyHash, colName, ShmTblOff.COL_STRING, false, false, (nint)0, out col, out slen);
         if (row == (nint)0) return result;
-        RtSyncTable.RowLock(row);
-        if (RtSyncTable.RowRevalidate(row, (ulong)keyHash, (nint)0, 0U)) {
-            uint colSize = NativeMemory.Read<uint>(col + (nint)ShmTblOff.COL_LEN);
-            uint off = NativeMemory.Read<uint>(col + (nint)ShmTblOff.COL_OFFSET);
-            if (colSize > 1U) {
-                ulong maxLen = (ulong)(colSize - 1U);
-                if (maxLen > (ulong)ShmTblOff.MAX_STRING) maxLen = (ulong)ShmTblOff.MAX_STRING;
-                ulong len = SyncPlat.StrNLen(row + (nint)off, maxLen);
-                SyncPlat.CMemcpy(result, row + (nint)off, len);
-                NativeMemory.At<byte>(result, (long)len) = (byte)0;
-            }
-        }
+        ReadStringLocked(row, col, result);
         RtSyncTable.RowUnlock(row);
         return result;
     }
 
     [Export("zan_shared_table_match_at")]
     public static int MatchAt(long handle, long keyHash, nint colName, nint text) {
-        nint table = (nint)handle;
-        if (table == (nint)0 || text == (nint)0) return 0;
-        nint col = RtSyncTable.FindColumn(table, colName, ShmTblOff.COL_STRING);
-        nint hdr = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_HEADER);
-        nint row = col != (nint)0 ? RtSyncTable.FindRowHash(hdr, (ulong)keyHash, false) : (nint)0;
+        if (text == (nint)0) return 0;
+        nint col; ulong slen;
+        nint row = LockCellByHash(handle, keyHash, colName, ShmTblOff.COL_STRING, false, true, (nint)0, out col, out slen);
         if (row == (nint)0) return 0;
-        RtSyncTable.RowLock(row);
-        int eq = 0;
-        if (RtSyncTable.RowRevalidate(row, (ulong)keyHash, (nint)0, 0U)) {
-            uint colSize = NativeMemory.Read<uint>(col + (nint)ShmTblOff.COL_LEN);
-            uint off = NativeMemory.Read<uint>(col + (nint)ShmTblOff.COL_OFFSET);
-            eq = SyncPlat.CStrNCmp(row + (nint)off, text, (ulong)colSize) == 0 ? 1 : 0;
-        }
+        uint colSize = NativeMemory.Read<uint>(col + (nint)ShmTblOff.COL_LEN);
+        int eq = SyncPlat.CStrNCmp(CellPtr(row, col), text, (ulong)colSize) == 0 ? 1 : 0;
         RtSyncTable.RowUnlock(row);
         return eq;
     }

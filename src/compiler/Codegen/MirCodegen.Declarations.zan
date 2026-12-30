@@ -456,8 +456,8 @@ public partial class MirCodegen {
                     int defLinkage = this.DefinitionLinkage(fn, isStubbedExtern, rtFlags, mangled);
                     isInternalDef = defLinkage == LlvmLinkage.Internal;
                     this.mod.SetLinkage(fnVal, defLinkage);
-                    if (this.opts != null && this.opts.EmitLib && rtFlags != 0 && !isInternalDef && !this.IsLibExport(fn) && LlvmLib.FnSetVisibility != 0) {
-                        NativeMemory.InvokeVoid(LlvmLib.FnSetVisibility, fnVal, 1);
+                    if (this.opts != null && this.opts.EmitLib && rtFlags != 0 && !isInternalDef && !this.IsLibExport(fn) && LlvmLib.Sym.FnSetVisibility != 0) {
+                        NativeMemory.InvokeVoid(LlvmLib.Sym.FnSetVisibility, fnVal, 1);
                     }
                 }
                 if (fnVal == 0) {
@@ -465,8 +465,8 @@ public partial class MirCodegen {
                     int defLinkage = this.DefinitionLinkage(fn, isStubbedExtern, rtFlags, mangled);
                     isInternalDef = defLinkage == LlvmLinkage.Internal;
                     this.mod.SetLinkage(fnVal, defLinkage);
-                    if (isDefinition && this.opts != null && this.opts.EmitLib && rtFlags != 0 && !isInternalDef && !this.IsLibExport(fn) && LlvmLib.FnSetVisibility != 0) {
-                        NativeMemory.InvokeVoid(LlvmLib.FnSetVisibility, fnVal, 1);
+                    if (isDefinition && this.opts != null && this.opts.EmitLib && rtFlags != 0 && !isInternalDef && !this.IsLibExport(fn) && LlvmLib.Sym.FnSetVisibility != 0) {
+                        NativeMemory.InvokeVoid(LlvmLib.Sym.FnSetVisibility, fnVal, 1);
                     }
                     if (this.isWindowsTarget && this.opts.EmitLib && this.IsLibExport(fn)) { this.mod.SetDllExport(fnVal); }
                     if (isStubbedExtern) {
@@ -514,13 +514,25 @@ public partial class MirCodegen {
                 }
                 bool appliedCustomTargetCpu = false;
                 if (fn.SymId > 0 && this.mir.Symbols != null) {
+                    if (this.mir.Symbols.IsInterruptHandler(fn.SymId)) {
+                        this.mod.AddFunctionAttr(fnVal, "nounwind");
+                        this.mod.AddFunctionAttr(fnVal, "noinline");
+                        if (this.mir.Target != null && this.mir.Target.Arch == TargetArch.Riscv32) {
+                            this.AddFnStringAttr(fnVal, "interrupt", "machine");
+                            this.mod.SetAlignment(fnVal, 4U);
+                        }
+                    }
+                    if (this.mir.Symbols.IsContextSwitchHandler(fn.SymId)) {
+                        this.mod.AddFunctionAttr(fnVal, "nounwind");
+                        this.mod.AddFunctionAttr(fnVal, "noinline");
+                    }
                     string rawFnFeat = this.mir.Symbols.GetTargetFeature(fn.SymId);
                     if (rawFnFeat != null && rawFnFeat.Length > 0) {
                         if (this.cachedBaseTargetFeatures.Length == 0) {
                             this.cachedBaseTargetFeatures = this.ResolveTargetFeatures();
                         }
                         string fullFnFeat = this.BuildFuncTargetFeatures(this.cachedBaseTargetFeatures, rawFnFeat);
-                        if (fullFnFeat.Length > 0 && LlvmLib.FnCreateStringAttribute != 0 && LlvmLib.FnAddAttributeAtIndex != 0) {
+                        if (fullFnFeat.Length > 0 && LlvmLib.Sym.FnCreateStringAttribute != 0 && LlvmLib.Sym.FnAddAttributeAtIndex != 0) {
                             this.mod.AddFunctionAttr(fnVal, "noinline");
                             this.AddFnStringAttr(fnVal, "target-cpu", this.ResolveTargetCpu());
                             this.AddFnStringAttr(fnVal, "target-features", fullFnFeat);
@@ -529,7 +541,7 @@ public partial class MirCodegen {
                         }
                     }
                 }
-                if (!appliedCustomTargetCpu && LlvmLib.FnCreateStringAttribute != 0 && LlvmLib.FnAddAttributeAtIndex != 0) {
+                if (!appliedCustomTargetCpu && LlvmLib.Sym.FnCreateStringAttribute != 0 && LlvmLib.Sym.FnAddAttributeAtIndex != 0) {
                     string fnCpu = this.ResolveTargetCpu();
                     if (fnCpu != null && fnCpu.Length > 0 && fnCpu != "generic") {
                         this.AddFnStringAttr(fnVal, "target-cpu", fnCpu);
@@ -674,12 +686,16 @@ public partial class MirCodegen {
         }
         bool isExportAttr = false;
         bool isWeakExport = false;
+        bool isCtxSwitch = false;
+        bool isIrqHandler = false;
         if (fn.SymId > 0 && this.mir.Symbols != null) {
             Symbol fs = this.mir.Symbols.GetSymbol(fn.SymId);
             isExportAttr = (fs.ExtraFlags & SymExtraFlags.Export()) != 0;
             isWeakExport = (fs.ExtraFlags & SymExtraFlags.WeakExport()) != 0;
+            isCtxSwitch = this.mir.Symbols.IsContextSwitchHandler(fn.SymId);
+            isIrqHandler = this.mir.Symbols.IsInterruptHandler(fn.SymId);
         }
-        bool isExported = !isStubbedExtern && (fn.IsExtern || fn.ExternSymbolId > 0 || fn.IsEntry || isExportAttr);
+        bool isExported = !isStubbedExtern && (fn.IsExtern || fn.ExternSymbolId > 0 || fn.IsEntry || isExportAttr || isCtxSwitch || isIrqHandler);
         if (isExported && !fn.IsExtern && !fn.IsEntry && rtFlags != 0) {
             // Self-contained native archives each use their own ARC site IDs,
             // exception state and destructor tables, including the EH helpers.
@@ -804,8 +820,24 @@ public partial class MirCodegen {
             this.TagStrLenAttrs(fnVal);
             return;
         }
+        if (mangled == "zan_str_alloc" || mangled == "zan_arr_new" ||
+            mangled == "zan_arc_alloc" || mangled == "zan_arc_alloc_named") {
+            if (this.ctx.FunctionReturnType(fnVal) == this.ctx.PtrType()) {
+                this.mod.AddEnumAttr(fnVal, 0U, "noalias", false);
+                this.mod.AddEnumAttr(fnVal, 0U, "nonnull", false);
+                this.mod.AddValueAttr(fnVal, 0U, "align", 8UL, false);
+            }
+            this.mod.AddFunctionAttr(fnVal, "nounwind");
+            this.mod.AddFunctionAttr(fnVal, "willreturn");
+            return;
+        }
         if (mangled == "zan_str_slice" || mangled == "zan_str_fmt_i64" ||
-            mangled == "zan_str_fmt_f64" || mangled == "zan_str_join_ptrs") {
+            mangled == "zan_str_fmt_f64" || mangled == "zan_str_join_ptrs" ||
+            mangled == "zan_str_concat" ||
+            mangled == "zan_str_new" || mangled == "zan_str_from_i64" ||
+            mangled == "zan_str_from_u64" || mangled == "zan_str_from_f64" ||
+            mangled == "zan_str_from_f32" || mangled == "zan_str_from_bool" ||
+            mangled == "zan_str_from_char") {
             if (this.ctx.FunctionReturnType(fnVal) == this.ctx.PtrType()) {
                 this.mod.AddEnumAttr(fnVal, 0U, "nonnull", false);
                 this.mod.AddValueAttr(fnVal, 0U, "align", 8UL, false);
@@ -818,7 +850,11 @@ public partial class MirCodegen {
             mangled == "zan_eh_pending_get" || mangled == "zan_eh_current_set" ||
             mangled == "zan_eh_pending_set" || mangled == "zan_eh_pending_clear" ||
             mangled == "zan_arc_retain" || mangled == "zan_str_retain" ||
-            mangled == "zan_str_release" || mangled == "zan_str_replace" ||
+            mangled == "zan_str_release" || mangled == "zan_str_replace" || mangled == "zan_arr_grow_unique" ||
+            mangled == "zan_str_fmt_i64_buf" || mangled == "zan_str_fmt_u64_buf" ||
+            mangled == "zan_str_fmt_f64_buf" || mangled == "zan_str_fmt_f32_buf" ||
+            mangled == "zan_str_fmt_i64_spec_buf" || mangled == "zan_str_fmt_f64_spec_buf" ||
+            mangled == "zan_str_sort_ptrs" ||
             mangled == "zan_arr_retain" || mangled == "zan_weak_create" ||
             mangled == "zan_weak_upgrade" || mangled == "zan_weak_release" ||
             mangled == "memcpy" || mangled == "memmove" ||

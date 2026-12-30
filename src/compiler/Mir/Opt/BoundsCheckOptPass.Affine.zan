@@ -12,7 +12,7 @@ namespace Zan.Compiler.Mir;
 //   2. `Span<T>` constant upper-bound vs dominating `MinLenGuards` / `NewArrLen` (`if (s.Length < N) return` + `s[0..N-1]`).
 //   3. Read-only `List<T>` inlined indexer `(uint)idx >= (uint)list.count` branch elimination (direct, shifted, and `list[^i]`).
 public partial class BoundsCheckOptPass {
-    private static bool IsListCountGetFieldFast(MirModule mod, MirFunc fn, MirInst inst, bool[] typeIsListClass, out int outListLocal) {
+    private static bool IsListCountGetFieldFast(MirModule mod, MirFunc fn, in MirInst inst, bool[] typeIsListClass, out int outListLocal) {
         outListLocal = -1;
         if (inst.Op != MirOp.GetField || inst.SrcA < 0 || inst.SrcA >= fn.Locals.Count || inst.SymId <= 0) {
             return false;
@@ -32,7 +32,7 @@ public partial class BoundsCheckOptPass {
         return true;
     }
 
-    private static bool IsListCountFieldRead(MirModule mod, MirFunc fn, BceWorkState work, MirInst inst, out int outListLocal) {
+    private static bool IsListCountFieldRead(MirModule mod, MirFunc fn, BceWorkState work, in MirInst inst, out int outListLocal) {
         outListLocal = -1;
         if (inst.Op == MirOp.GetField) {
             return BoundsCheckOptPass.IsListCountGetFieldFast(mod, fn, inst, work.TypeIsListClass, out outListLocal);
@@ -161,6 +161,50 @@ public partial class BoundsCheckOptPass {
         return false;
     }
 
+    private static bool TryGetDomBranchCmp(
+        MirFunc fn, int[] defs, BceWorkState work, int dom, int b, int nBlocks, int nLocals,
+        out MirInst cmpInst, out bool onTrue, out bool onFalse
+    ) {
+        cmpInst = MirInst.MakeNop(SourceSpan.Invalid());
+        onTrue = false;
+        onFalse = false;
+        MirBlock dBlk = fn.Blocks[dom];
+        if (dBlk.Term.Kind != MirTermKind.Branch || dBlk.Term.CondLocal < 0 || dBlk.Term.TargetA == dBlk.Term.TargetB) {
+            return false;
+        }
+        onTrue = work.Dominates(dBlk.Term.TargetA, b, nBlocks) && !work.Dominates(dBlk.Term.TargetB, b, nBlocks);
+        onFalse = !onTrue && work.Dominates(dBlk.Term.TargetB, b, nBlocks) && !work.Dominates(dBlk.Term.TargetA, b, nBlocks);
+        if (!onTrue && !onFalse) { return false; }
+        return BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, dBlk.Term.CondLocal, out cmpInst) &&
+               cmpInst.Op == MirOp.Cmp && cmpInst.SrcA >= 0 && cmpInst.SrcA < nLocals &&
+               cmpInst.SrcB >= 0 && cmpInst.SrcB < nLocals;
+    }
+
+    private static bool TryGetDomSignedBranchCmp(
+        MirFunc fn, int[] defs, BceWorkState work, int dom, int b, int nBlocks, int nLocals,
+        out MirInst cmpInst, out bool onTrue, out bool onFalse
+    ) {
+        return BoundsCheckOptPass.TryGetDomBranchCmp(fn, defs, work, dom, b, nBlocks, nLocals, out cmpInst, out onTrue, out onFalse) &&
+               BoundsCheckOptPass.IsSignedWordKind(work.LocalKinds[cmpInst.SrcA]) &&
+               work.LocalKinds[cmpInst.SrcA] == work.LocalKinds[cmpInst.SrcB];
+    }
+
+    private static int ExtractDomLeqBoundVar(in MirInst cmpInst, bool onTrue, bool onFalse, int iv) {
+        TokenKind op = cmpInst.TokenOp;
+        if (cmpInst.SrcA == iv) {
+            if ((onTrue && (op == TokenKind.LessEq || op == TokenKind.Less)) ||
+                (onFalse && (op == TokenKind.Greater || op == TokenKind.GreaterEq))) {
+                return cmpInst.SrcB;
+            }
+        } else if (cmpInst.SrcB == iv) {
+            if ((onTrue && (op == TokenKind.GreaterEq || op == TokenKind.Greater)) ||
+                (onFalse && (op == TokenKind.Less || op == TokenKind.LessEq))) {
+                return cmpInst.SrcA;
+            }
+        }
+        return -1;
+    }
+
     // Checks if a dominating branch proves `iv <= maxConst` (when `outMaxConst >= 0`) or `iv <= outBoundVar`
     // (including both `<` and `<=` signed comparisons on word-sized integers).
     private static bool HasDominatingLeqArrLen(
@@ -199,47 +243,22 @@ public partial class BoundsCheckOptPass {
         }
         // 3. Walk dominator chain for `iv <= bv` (`LessEq` true edge or `Greater` false edge, or `bv >= iv` / `bv < iv`).
         int cur = b;
-        int prev = -1;
         int steps = 0;
         while (cur >= 0 && steps < nBlocks) {
             steps = steps + 1;
             int dom = work.Idom[cur];
             if (dom < 0 || dom == cur) { break; }
-            MirBlock dBlk = fn.Blocks[dom];
-            if (dBlk.Term.Kind == MirTermKind.Branch && dBlk.Term.CondLocal >= 0 && dBlk.Term.TargetA != dBlk.Term.TargetB) {
-                bool onTrue = work.Dominates(dBlk.Term.TargetA, b, nBlocks) && !work.Dominates(dBlk.Term.TargetB, b, nBlocks);
-                bool onFalse = !onTrue && work.Dominates(dBlk.Term.TargetB, b, nBlocks) && !work.Dominates(dBlk.Term.TargetA, b, nBlocks);
-                if (onTrue || onFalse) {
-                    MirInst cmpInst;
-                    if (BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, dBlk.Term.CondLocal, out cmpInst) &&
-                        cmpInst.Op == MirOp.Cmp && cmpInst.SrcA >= 0 && cmpInst.SrcA < nLocals &&
-                        cmpInst.SrcB >= 0 && cmpInst.SrcB < nLocals &&
-                        BoundsCheckOptPass.IsSignedWordKind(work.LocalKinds[cmpInst.SrcA]) &&
-                        work.LocalKinds[cmpInst.SrcA] == work.LocalKinds[cmpInst.SrcB]) {
-                        int lhs = cmpInst.SrcA;
-                        int rhs = cmpInst.SrcB;
-                        TokenKind op = cmpInst.TokenOp;
-                        int candBv = -1;
-                        if (lhs == iv) {
-                            if ((onTrue && (op == TokenKind.LessEq || op == TokenKind.Less)) ||
-                                (onFalse && (op == TokenKind.Greater || op == TokenKind.GreaterEq))) {
-                                candBv = rhs;
-                            }
-                        } else if (rhs == iv) {
-                            if ((onTrue && (op == TokenKind.GreaterEq || op == TokenKind.Greater)) ||
-                                (onFalse && (op == TokenKind.Less || op == TokenKind.LessEq))) {
-                                candBv = lhs;
-                            }
-                        }
-                        if (candBv >= 0 &&
-                            !BoundsCheckOptPass.IsLocalRedefinedBetween(fn, defs, work, dom, b, iv) &&
-                            BoundsCheckOptPass.BoundVarLeqTargetLen(fn, defs, work, candBv, arr, b, nBlocks)) {
-                            return true;
-                        }
-                    }
+            MirInst cmpInst;
+            bool onTrue = false;
+            bool onFalse = false;
+            if (BoundsCheckOptPass.TryGetDomSignedBranchCmp(fn, defs, work, dom, b, nBlocks, nLocals, out cmpInst, out onTrue, out onFalse)) {
+                int candBv = BoundsCheckOptPass.ExtractDomLeqBoundVar(cmpInst, onTrue, onFalse, iv);
+                if (candBv >= 0 &&
+                    !BoundsCheckOptPass.IsLocalRedefinedBetween(fn, defs, work, dom, b, iv) &&
+                    BoundsCheckOptPass.BoundVarLeqTargetLen(fn, defs, work, candBv, arr, b, nBlocks)) {
+                    return true;
                 }
             }
-            prev = cur;
             cur = dom;
         }
         return false;
@@ -389,33 +408,13 @@ public partial class BoundsCheckOptPass {
             steps = steps + 1;
             int dom = work.Idom[cur];
             if (dom < 0 || dom == cur) { break; }
-            MirBlock dBlk = fn.Blocks[dom];
-            if (dBlk.Term.Kind == MirTermKind.Branch && dBlk.Term.CondLocal >= 0 && dBlk.Term.TargetA != dBlk.Term.TargetB) {
-                bool onTrue = work.Dominates(dBlk.Term.TargetA, b, nBlocks) && !work.Dominates(dBlk.Term.TargetB, b, nBlocks);
-                bool onFalse = !onTrue && work.Dominates(dBlk.Term.TargetB, b, nBlocks) && !work.Dominates(dBlk.Term.TargetA, b, nBlocks);
-                if (onTrue || onFalse) {
-                    MirInst cmpInst;
-                    if (BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, dBlk.Term.CondLocal, out cmpInst) &&
-                        cmpInst.Op == MirOp.Cmp && cmpInst.SrcA >= 0 && cmpInst.SrcA < nLocals &&
-                        cmpInst.SrcB >= 0 && cmpInst.SrcB < nLocals &&
-                        BoundsCheckOptPass.IsSignedWordKind(work.LocalKinds[cmpInst.SrcA]) &&
-                        work.LocalKinds[cmpInst.SrcA] == work.LocalKinds[cmpInst.SrcB]) {
-                        int lhs = cmpInst.SrcA;
-                        int rhs = cmpInst.SrcB;
-                        TokenKind op = cmpInst.TokenOp;
-                        bool matches = false;
-                        if (lhs == iv && rhs == boundVar) {
-                            matches = (onTrue && (op == TokenKind.LessEq || op == TokenKind.Less)) ||
-                                      (onFalse && (op == TokenKind.Greater || op == TokenKind.GreaterEq));
-                        } else if (rhs == iv && lhs == boundVar) {
-                            matches = (onTrue && (op == TokenKind.GreaterEq || op == TokenKind.Greater)) ||
-                                      (onFalse && (op == TokenKind.Less || op == TokenKind.LessEq));
-                        }
-                        if (matches && !BoundsCheckOptPass.IsLocalRedefinedBetween(fn, defs, work, dom, b, iv)) {
-                            return true;
-                        }
-                    }
-                }
+            MirInst cmpInst;
+            bool onTrue = false;
+            bool onFalse = false;
+            if (BoundsCheckOptPass.TryGetDomSignedBranchCmp(fn, defs, work, dom, b, nBlocks, nLocals, out cmpInst, out onTrue, out onFalse) &&
+                BoundsCheckOptPass.ExtractDomLeqBoundVar(cmpInst, onTrue, onFalse, iv) == boundVar &&
+                !BoundsCheckOptPass.IsLocalRedefinedBetween(fn, defs, work, dom, b, iv)) {
+                return true;
             }
             cur = dom;
         }
@@ -446,38 +445,16 @@ public partial class BoundsCheckOptPass {
             steps = steps + 1;
             int dom = work.Idom[cur];
             if (dom < 0 || dom == cur) { break; }
-            MirBlock dBlk = fn.Blocks[dom];
-            if (dBlk.Term.Kind == MirTermKind.Branch && dBlk.Term.CondLocal >= 0 && dBlk.Term.TargetA != dBlk.Term.TargetB) {
-                bool onTrue = work.Dominates(dBlk.Term.TargetA, b, nBlocks) && !work.Dominates(dBlk.Term.TargetB, b, nBlocks);
-                bool onFalse = !onTrue && work.Dominates(dBlk.Term.TargetB, b, nBlocks) && !work.Dominates(dBlk.Term.TargetA, b, nBlocks);
-                if (onTrue || onFalse) {
-                    MirInst cmpInst;
-                    if (BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, dBlk.Term.CondLocal, out cmpInst) &&
-                        cmpInst.Op == MirOp.Cmp && cmpInst.SrcA >= 0 && cmpInst.SrcA < nLocals &&
-                        cmpInst.SrcB >= 0 && cmpInst.SrcB < nLocals &&
-                        BoundsCheckOptPass.IsSignedWordKind(work.LocalKinds[cmpInst.SrcA]) &&
-                        work.LocalKinds[cmpInst.SrcA] == work.LocalKinds[cmpInst.SrcB]) {
-                        int lhs = cmpInst.SrcA;
-                        int rhs = cmpInst.SrcB;
-                        TokenKind op = cmpInst.TokenOp;
-                        // Check `list.Count >= boundVar` (`list.Count < boundVar` false-edge, or `list.Count >= boundVar` true-edge).
-                        MirInst lhsDef;
-                        MirInst rhsDef;
-                        int lhsList = -1;
-                        int rhsList = -1;
-                        if (rhs == boundVar && BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, lhs, out lhsDef) &&
-                            BoundsCheckOptPass.IsListCountFieldRead(mod, fn, work, lhsDef, out lhsList) && lhsList == listLoc) {
-                            if ((onFalse && op == TokenKind.Less) || (onTrue && (op == TokenKind.GreaterEq || op == TokenKind.Greater))) {
-                                return true;
-                            }
-                        }
-                        if (lhs == boundVar && BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, rhs, out rhsDef) &&
-                            BoundsCheckOptPass.IsListCountFieldRead(mod, fn, work, rhsDef, out rhsList) && rhsList == listLoc) {
-                            if ((onFalse && op == TokenKind.Greater) || (onTrue && (op == TokenKind.LessEq || op == TokenKind.Less))) {
-                                return true;
-                            }
-                        }
-                    }
+            MirInst cmpInst;
+            bool onTrue = false;
+            bool onFalse = false;
+            if (BoundsCheckOptPass.TryGetDomSignedBranchCmp(fn, defs, work, dom, b, nBlocks, nLocals, out cmpInst, out onTrue, out onFalse)) {
+                int candCnt = BoundsCheckOptPass.ExtractDomLeqBoundVar(cmpInst, onTrue, onFalse, boundVar);
+                MirInst cntDef;
+                int cntList = -1;
+                if (candCnt >= 0 && BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, candCnt, out cntDef) &&
+                    BoundsCheckOptPass.IsListCountFieldRead(mod, fn, work, cntDef, out cntList) && cntList == listLoc) {
+                    return true;
                 }
             }
             cur = dom;
@@ -575,33 +552,15 @@ public partial class BoundsCheckOptPass {
                         steps = steps + 1;
                         int dom = work.Idom[cur];
                         if (dom < 0 || dom == cur) { break; }
-                        MirBlock dBlk = fn.Blocks[dom];
-                        if (dBlk.Term.Kind == MirTermKind.Branch && dBlk.Term.CondLocal >= 0 && dBlk.Term.TargetA != dBlk.Term.TargetB) {
-                            bool onTrue = work.Dominates(dBlk.Term.TargetA, b, nBlocks) && !work.Dominates(dBlk.Term.TargetB, b, nBlocks);
-                            bool onFalse = !onTrue && work.Dominates(dBlk.Term.TargetB, b, nBlocks) && !work.Dominates(dBlk.Term.TargetA, b, nBlocks);
-                            MirInst dCmp;
-                            if ((onTrue || onFalse) &&
-                                BoundsCheckOptPass.TryGetSingleDefInst(fn, defs, work, dBlk.Term.CondLocal, out dCmp) &&
-                                dCmp.Op == MirOp.Cmp && dCmp.SrcA >= 0 && dCmp.SrcA < nLocals &&
-                                dCmp.SrcB >= 0 && dCmp.SrcB < nLocals) {
-                                int bv = -1;
-                                TokenKind op = dCmp.TokenOp;
-                                if (dCmp.SrcA == subR) {
-                                    if ((onTrue && (op == TokenKind.LessEq || op == TokenKind.Less)) ||
-                                        (onFalse && (op == TokenKind.Greater || op == TokenKind.GreaterEq))) {
-                                        bv = dCmp.SrcB;
-                                    }
-                                } else if (dCmp.SrcB == subR) {
-                                    if ((onTrue && (op == TokenKind.GreaterEq || op == TokenKind.Greater)) ||
-                                        (onFalse && (op == TokenKind.Less || op == TokenKind.LessEq))) {
-                                        bv = dCmp.SrcA;
-                                    }
-                                }
-                                if (bv >= 0 && defs[bv] <= 1 && !work.AddrTaken[bv] &&
-                                    !BoundsCheckOptPass.IsLocalRedefinedBetween(fn, defs, work, dom, b, subR) &&
-                                    BoundsCheckOptPass.DominatingVarLeqListCount(mod, fn, defs, work, bv, listLoc, b)) {
-                                    proven = true;
-                                }
+                        MirInst dCmp;
+                        bool onTrue = false;
+                        bool onFalse = false;
+                        if (BoundsCheckOptPass.TryGetDomBranchCmp(fn, defs, work, dom, b, nBlocks, nLocals, out dCmp, out onTrue, out onFalse)) {
+                            int bv = BoundsCheckOptPass.ExtractDomLeqBoundVar(dCmp, onTrue, onFalse, subR);
+                            if (bv >= 0 && defs[bv] <= 1 && !work.AddrTaken[bv] &&
+                                !BoundsCheckOptPass.IsLocalRedefinedBetween(fn, defs, work, dom, b, subR) &&
+                                BoundsCheckOptPass.DominatingVarLeqListCount(mod, fn, defs, work, bv, listLoc, b)) {
+                                proven = true;
                             }
                         }
                         cur = dom;
@@ -617,7 +576,7 @@ public partial class BoundsCheckOptPass {
         }
     }
 
-    private static int ExtractListCountFieldSym(MirModule mod, MirFunc fn, BceWorkState work, MirInst cntDef) {
+    private static int ExtractListCountFieldSym(MirModule mod, MirFunc fn, BceWorkState work, in MirInst cntDef) {
         if (cntDef.Op == MirOp.GetField) { return cntDef.SymId; }
         if (cntDef.Op == MirOp.Phi && cntDef.ArgLen == 4) {
             int nLocals = fn.Locals.Count;
@@ -639,11 +598,11 @@ public partial class BoundsCheckOptPass {
         return 0;
     }
 
-    private static bool CallCannotMutateListCount(BceWorkState work, MirInst inst) {
+    private static bool CallCannotMutateListCount(BceWorkState work, in MirInst inst) {
         return BoundsCheckOptPass.CallCannotMutateListOrField(work, inst, false);
     }
 
-    private static bool CallCannotMutateListOrField(BceWorkState work, MirInst inst, bool checkListField) {
+    private static bool CallCannotMutateListOrField(BceWorkState work, in MirInst inst, bool checkListField) {
         if (work == null) { return false; }
         BceListMutInfo lm = work.ListMut;
         if (lm.FuncMayMutateListCount == null) { return false; }
@@ -669,7 +628,7 @@ public partial class BoundsCheckOptPass {
         return false;
     }
 
-    private static bool InstMayMutateListCount(MirFunc fn, BceWorkState work, MirInst inst, int countFieldSym, int listFieldSym, bool allowNonListMutCall) {
+    private static bool InstMayMutateListCount(MirFunc fn, BceWorkState work, in MirInst inst, int countFieldSym, int listFieldSym, bool allowNonListMutCall) {
         MirOp op = inst.Op;
         bool checkListField = listFieldSym > 0;
         if (op == MirOp.Call) {
@@ -833,7 +792,7 @@ public partial class BoundsCheckOptPass {
         return true;
     }
 
-    private static bool IsListGetCountCall(MirModule mod, MirFunc fn, MirInst inst, bool[] typeIsListClass, out int outListLocal) {
+    private static bool IsListGetCountCall(MirModule mod, MirFunc fn, in MirInst inst, bool[] typeIsListClass, out int outListLocal) {
         outListLocal = -1;
         bool isDirect = (inst.Flags & MirInstFlags.DirectFuncId()) != 0;
         if (inst.Op != MirOp.Call || inst.ArgLen != 1 || (!isDirect && inst.SymId <= 0) ||

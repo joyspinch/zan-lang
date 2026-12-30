@@ -1,0 +1,962 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+
+namespace Zan.Compiler.Sema;
+
+/// <summary>
+/// Default-on compile-time performance and code-bloat lint checker over user code (Warnings only):
+/// - W2217: O(N^2) string concatenation inside a loop (`s += ...` / `s = s + ...`)
+/// - W2218: `foreach` over `Dictionary.Keys` allocating a temporary snapshot list
+/// - W2219: O(N^2) repeated `s = s.Substring(...)` reassignment inside a loop
+/// - W2220: Oversized method/constructor/operator (> 500 lines)
+/// - W2239: Loop O(N^2) List.Contains/IndexOf/RemoveAt(0), new Regex(...) in loop, or dict.ContainsKey + dict[k] double lookup
+/// - W2240: Large struct (> 64 bytes) passed/returned/iterated by value
+/// - W2241: Unnecessary async state machine (async method with no await, or trivial single-statement return await)
+/// - W2242: User struct used as Dictionary/HashSet key without IEquatable<T> or GetHashCode
+/// - W2243: Non-escaping temporary allocation (new byte[] / new List<T>() / chained string ops) inside a loop
+/// - W2244: Append-only unbounded static collection (Dictionary/List/HashSet with writes but no Remove/Clear/reset)
+/// - W2246: Implicit value-type boxing to object/interface inside a loop (global, no [NoAlloc] needed)
+/// - W2247: External/static event '+=' subscription capturing 'this' without matching '-=' in the class
+/// Suppressed automatically under `--strictness learn`.
+/// </summary>
+public class PerfLintChecker {
+    private const int MaxMethodLines = 500;
+    private const int LargeStructBytes = 64;
+
+    private AstArena arena;
+    private SemaResult sema;
+    private StringInterner interner;
+    private DiagEngine diag;
+    private SourceMap sourceMap;
+    private Dictionary<int, bool> userFileCache;
+    private Dictionary<int, int> localDeclDepth;
+
+    // Cross-unit tracking for W2242 and W2244
+    private HashSet<int> warnedHashKeyStructs;
+    private Dictionary<int, SourceSpan> staticCollectionFields;
+    private Dictionary<int, string> staticCollectionNames;
+    private HashSet<int> staticCollectionWritten;
+    private HashSet<int> staticCollectionEvicted;
+
+    // Per-method tracking for W2243 (loop-local temp allocs) and W2247 (event leaks)
+    private Dictionary<int, SourceSpan> loopTempAllocLocals;
+    private HashSet<int> escapedLocals;
+    private int curOwnerClassSym;
+    private Dictionary<long, SourceSpan> eventSubSpans;
+    private Dictionary<long, string> eventSubNames;
+    private HashSet<long> eventUnsubKeys;
+
+    private PerfLintChecker(AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag, SourceMap sourceMap) {
+        this.arena = arena;
+        this.sema = sema;
+        this.interner = interner;
+        this.diag = diag;
+        this.sourceMap = sourceMap;
+        this.userFileCache = new Dictionary<int, bool>();
+        this.localDeclDepth = new Dictionary<int, int>();
+        this.warnedHashKeyStructs = new HashSet<int>();
+        this.staticCollectionFields = new Dictionary<int, SourceSpan>();
+        this.staticCollectionNames = new Dictionary<int, string>();
+        this.staticCollectionWritten = new HashSet<int>();
+        this.staticCollectionEvicted = new HashSet<int>();
+        this.loopTempAllocLocals = new Dictionary<int, SourceSpan>();
+        this.escapedLocals = new HashSet<int>();
+        this.curOwnerClassSym = 0;
+        this.eventSubSpans = new Dictionary<long, SourceSpan>();
+        this.eventSubNames = new Dictionary<long, string>();
+        this.eventUnsubKeys = new HashSet<long>();
+    }
+
+    public static void Check(AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag, SourceMap sourceMap) {
+        if (arena == null || sema == null || sema.Symbols == null || sema.Types == null || diag == null || sourceMap == null) {
+            return;
+        }
+        PerfLintChecker c = new PerfLintChecker(arena, sema, interner, diag, sourceMap);
+        c.Run();
+    }
+
+    private bool IsUserNode(int nodeId) {
+        int fileId = this.arena.GetNode(nodeId).Span.FileId;
+        bool cached = false;
+        if (this.userFileCache.TryGetValue(fileId, out cached)) { return cached; }
+        bool user = NullFlowChecker.IsUserFile(this.sourceMap, fileId);
+        this.userFileCache[fileId] = user;
+        return user;
+    }
+
+    private void Run() {
+        int count = this.sema.Symbols.SymbolCount();
+
+        // Pass 1: Collect static collection fields (W2244) and check struct hash keys on field types (W2242).
+        for (int sid = 1; sid < count; sid = sid + 1) {
+            Symbol s = this.sema.Symbols.GetSymbol(sid);
+            if (s.AstNodeId < 0 || s.AstNodeId >= this.arena.NodeCount()) { continue; }
+            if (!this.IsUserNode(s.AstNodeId)) { continue; }
+            if (s.Kind == SymbolKind.Field) {
+                AstNode fn = this.arena.GetNode(s.AstNodeId);
+                this.CheckHashKeyType(s.TypeId, fn.Span);
+                if (s.IsStatic() && (s.Flags & AstFlags.Const()) == 0 && this.IsCollectionType(s.TypeId)) {
+                    this.staticCollectionFields[sid] = fn.Span;
+                    this.staticCollectionNames[sid] = s.NameId > 0 ? this.interner.Get(s.NameId) : "<static>";
+                }
+            }
+        }
+
+        // Pass 2: Per-callable checks.
+        for (int sid = 1; sid < count; sid = sid + 1) {
+            Symbol s = this.sema.Symbols.GetSymbol(sid);
+            if (s.AstNodeId < 0 || s.AstNodeId >= this.arena.NodeCount()) { continue; }
+            if (!this.IsUserNode(s.AstNodeId)) { continue; }
+            AstNode decl = this.arena.GetNode(s.AstNodeId);
+            bool isCallable = (s.Kind == SymbolKind.Method || s.Kind == SymbolKind.Ctor) &&
+                (decl.Kind == AstKind.MethodDecl || decl.Kind == AstKind.CtorDecl || decl.Kind == AstKind.OperatorDecl);
+            if (!isCallable || decl.B < 0) { continue; }
+
+            this.CheckMethodLength(s, decl);
+            this.CheckLargeStructSignature(sid, s, decl);
+            this.CheckAsyncStateMachine(s, decl);
+
+            this.curOwnerClassSym = 0;
+            if (!s.IsStatic() && s.ParentSymId > 0) {
+                Symbol owner = this.sema.Symbols.GetSymbol(s.ParentSymId);
+                if (owner.Kind == SymbolKind.Class && (owner.Flags & AstFlags.Static()) == 0) {
+                    this.curOwnerClassSym = s.ParentSymId;
+                }
+            }
+
+            this.localDeclDepth.Clear();
+            this.loopTempAllocLocals.Clear();
+            this.escapedLocals.Clear();
+            this.Walk(decl.B, 0);
+
+            foreach (int k in this.loopTempAllocLocals) {
+                if (!this.escapedLocals.Contains(k)) {
+                    this.diag.Warning(
+                        "W2243",
+                        "temporary buffer or collection allocated inside a loop does not escape",
+                        this.loopTempAllocLocals[k],
+                        "allocate once before the loop and call .Clear() or reuse the buffer per iteration"
+                    );
+                }
+            }
+        }
+
+        // Pass 3: Report append-only unbounded static collections (W2244).
+        foreach (int k in this.staticCollectionFields) {
+            if (this.staticCollectionWritten.Contains(k) && !this.staticCollectionEvicted.Contains(k)) {
+                string name = this.staticCollectionNames[k];
+                this.diag.Warning(
+                    "W2244",
+                    "static collection '" + name + "' is only appended to and never cleared or evicted",
+                    this.staticCollectionFields[k],
+                    "add a bounded eviction policy (LRU/TTL/max size) or clear entries to prevent unbounded memory growth"
+                );
+            }
+        }
+
+        // Pass 4: Report external/static event subscriptions capturing 'this' without matching '-=' (W2247).
+        foreach (long ek in this.eventSubSpans) {
+            if (!this.eventUnsubKeys.Contains(ek)) {
+                string eName = this.eventSubNames[ek];
+                this.diag.Warning(
+                    "W2247",
+                    "event subscription '" + eName + " += ...' captures 'this' without a matching '-=' in this class (potential ARC retain leak)",
+                    this.eventSubSpans[ek],
+                    "store the handler delegate and unsubscribe ('" + eName + " -= handler') in Dispose() or Close()"
+                );
+            }
+        }
+    }
+
+    // ---- W2220: Oversized method --------------------------------------------
+
+    private void CheckMethodLength(in Symbol s, in AstNode decl) {
+        SourceFile sf = this.sourceMap.GetFile(decl.Span.FileId);
+        if (sf == null) { return; }
+        int sLine = sf.ResolveLineCol(decl.Span.Start).Line;
+        int eLine = sf.ResolveLineCol(decl.Span.End()).Line;
+        int lineSpan = eLine - sLine + 1;
+        if (lineSpan > MaxMethodLines) {
+            string mName = s.NameId >= 0 ? this.interner.Get(s.NameId) : "<anonymous>";
+            this.diag.Warning(
+                "W2220",
+                "method '" + mName + "' is " + lineSpan.ToString() + " lines long (exceeds " +
+                    MaxMethodLines.ToString() + "-line limit)",
+                decl.Span,
+                "split '" + mName + "' into smaller focused helper methods"
+            );
+        }
+    }
+
+    // ---- W2240: Large struct by-value parameter / return --------------------
+
+    private void CheckLargeStructSignature(int methodSymId, in Symbol s, in AstNode decl) {
+        if ((s.Flags & AstFlags.Extern()) != 0) { return; }
+        int pc = this.sema.Symbols.GetParamCount(methodSymId);
+        int refMask = AstFlags.Ref() | AstFlags.Out() | AstFlags.In() | AstFlags.RefReadonly();
+        for (int i = 0; i < pc; i = i + 1) {
+            int psym = this.sema.Symbols.GetParam(methodSymId, i);
+            Symbol ps = this.sema.Symbols.GetSymbol(psym);
+            if ((ps.Flags & refMask) != 0) { continue; }
+            int tid = this.sema.Types.UnwrapNullable(ps.TypeId);
+            if (tid <= 0) { continue; }
+            SemaType st = this.sema.Types.GetType(tid);
+            if (st.Kind == TypeKind.Struct && st.SizeBytes > LargeStructBytes) {
+                string tName = this.sema.Types.FormatType(tid, this.sema.Symbols, this.interner);
+                string pName = ps.NameId > 0 ? this.interner.Get(ps.NameId) : "param";
+                SourceSpan sp = (ps.AstNodeId >= 0 && ps.AstNodeId < this.arena.NodeCount()) ? this.arena.GetNode(ps.AstNodeId).Span : decl.Span;
+                this.diag.Warning(
+                    "W2240",
+                    "large struct '" + tName + "' (" + st.SizeBytes.ToString() + " bytes) passed by value in parameter '" + pName + "'",
+                    sp,
+                    "pass by 'in " + tName + "' or 'ref " + tName + "' to avoid copying > " + LargeStructBytes.ToString() + " bytes per call"
+                );
+            }
+        }
+    }
+
+    // ---- W2241: Unnecessary async state machine -----------------------------
+
+    private void CheckAsyncStateMachine(in Symbol s, in AstNode decl) {
+        if ((s.Flags & AstFlags.Async()) == 0) { return; }
+        if ((s.Flags & (AstFlags.Override() | AstFlags.Virtual() | AstFlags.Abstract())) != 0) { return; }
+        int awaitCount = this.CountAwaits(decl.B);
+        string mName = s.NameId > 0 ? this.interner.Get(s.NameId) : "<anonymous>";
+        if (awaitCount == 0) {
+            this.diag.Warning(
+                "W2241",
+                "async method '" + mName + "' contains no 'await' expressions and allocates an unnecessary state machine",
+                decl.Span,
+                "remove 'async' and return Task.CompletedTask / Task.FromResult(...) directly"
+            );
+            return;
+        }
+        if (awaitCount == 1 && this.IsTrivialTailAwaitBody(decl.B)) {
+            this.diag.Warning(
+                "W2241",
+                "async method '" + mName + "' only performs a single tail 'return await ...' and allocates an unnecessary state machine",
+                decl.Span,
+                "remove 'async'/'await' and return the inner Task directly"
+            );
+        }
+    }
+
+    private int CountAwaits(int nodeId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return 0; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.LambdaExpr || n.Kind == AstKind.MethodDecl) { return 0; }
+        int total = n.Kind == AstKind.AwaitExpr ? 1 : 0;
+        if (n.A >= 0) { total = total + this.CountAwaits(n.A); }
+        if (n.B >= 0) { total = total + this.CountAwaits(n.B); }
+        if (n.C >= 0) { total = total + this.CountAwaits(n.C); }
+        if (n.D >= 0) { total = total + this.CountAwaits(n.D); }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            total = total + this.CountAwaits(this.arena.GetChild(nodeId, i));
+        }
+        return total;
+    }
+
+    private bool IsTrivialTailAwaitBody(int bodyId) {
+        if (bodyId < 0 || bodyId >= this.arena.NodeCount()) { return false; }
+        AstNode b = this.arena.GetNode(bodyId);
+        if (b.Kind == AstKind.AwaitExpr) { return true; }
+        if (b.Kind == AstKind.Block && b.ListLen == 1) {
+            AstNode st = this.arena.GetNode(this.arena.GetChild(bodyId, 0));
+            if (st.Kind == AstKind.ReturnStmt && st.A >= 0) {
+                return this.arena.GetNode(st.A).Kind == AstKind.AwaitExpr;
+            }
+        }
+        return false;
+    }
+
+    // ---- W2242: Struct key in Dictionary/HashSet without IEquatable/GetHashCode ----
+
+    private void CheckHashKeyType(int typeId, SourceSpan span) {
+        if (typeId <= 0) { return; }
+        int u = this.sema.Types.UnwrapNullable(this.sema.Types.UnwrapRef(typeId));
+        if (u <= 0) { return; }
+        SemaType st = this.sema.Types.GetType(u);
+        if (st.Kind != TypeKind.GenericInst || st.SymId <= 0 || st.ArgLen < 1) { return; }
+        string gName = this.interner.Get(this.sema.Symbols.GetSymbol(st.SymId).NameId);
+        if (gName != "Dictionary" && gName != "HashSet") { return; }
+
+        int keyTid = this.sema.Types.UnwrapNullable(this.sema.Types.GetTypeArg(u, 0));
+        if (keyTid <= 0) { return; }
+        SemaType kt = this.sema.Types.GetType(keyTid);
+        if (kt.Kind != TypeKind.Struct || kt.SymId <= 0) { return; }
+        Symbol ks = this.sema.Symbols.GetSymbol(kt.SymId);
+        if (ks.Kind != SymbolKind.Struct || ks.AstNodeId < 0 || !this.IsUserNode(ks.AstNodeId)) { return; }
+        if (this.warnedHashKeyStructs.Contains(kt.SymId)) { return; }
+        if (this.StructHasCustomHashOrEquatable(kt.SymId)) { return; }
+
+        this.warnedHashKeyStructs.Add(kt.SymId);
+        string kName = this.interner.Get(ks.NameId);
+        this.diag.Warning(
+            "W2242",
+            "struct '" + kName + "' used as " + gName + " key does not implement IEquatable<" + kName + "> or override GetHashCode()",
+            span,
+            "implement IEquatable<" + kName + "> and override GetHashCode()/Equals() on '" + kName + "' to avoid boxing or reflection hashing"
+        );
+    }
+
+    private bool StructHasCustomHashOrEquatable(int structSymId) {
+        int mc = this.sema.Symbols.GetMemberCount(structSymId);
+        for (int i = 0; i < mc; i = i + 1) {
+            Symbol m = this.sema.Symbols.GetSymbol(this.sema.Symbols.GetMember(structSymId, i));
+            if (m.Kind == SymbolKind.Method && m.NameId > 0) {
+                string mn = this.interner.Get(m.NameId);
+                if (mn == "GetHashCode") { return true; }
+            }
+        }
+        Symbol ss = this.sema.Symbols.GetSymbol(structSymId);
+        for (int i = 0; i < ss.IfaceLen; i = i + 1) {
+            int itid = this.sema.Symbols.IfacePool[ss.IfaceStart + i];
+            if (itid > 0) {
+                int isym = this.sema.Types.GetType(itid).SymId;
+                if (isym > 0 && this.interner.Get(this.sema.Symbols.GetSymbol(isym).NameId) == "IEquatable") {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // ---- Main AST Walk ------------------------------------------------------
+
+    private void Walk(int nodeId, int loopDepth) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return; }
+        AstNode n = this.arena.GetNode(nodeId);
+        switch (n.Kind) {
+            case AstKind.MethodDecl:
+            case AstKind.CtorDecl:
+            case AstKind.OperatorDecl:
+            case AstKind.ClassDecl:
+            case AstKind.StructDecl:
+                return;
+            case AstKind.LambdaExpr:
+                this.WalkChildren(nodeId, n, 0);
+                return;
+            case AstKind.VarDecl: {
+                int vSym = this.sema.GetNodeSymbol(nodeId);
+                if (vSym > 0) {
+                    this.localDeclDepth[vSym] = loopDepth;
+                }
+                this.CheckHashKeyType(this.sema.GetNodeType(nodeId), n.Span);
+                if (loopDepth > 0 && n.B >= 0) {
+                    this.CheckLoopImplicitBoxing(this.sema.GetNodeType(nodeId), n.B, n.Span);
+                    if (vSym > 0 && this.IsLoopTempAllocInit(n.B)) {
+                        this.loopTempAllocLocals[vSym] = n.Span;
+                    }
+                }
+                this.WalkChildren(nodeId, n, loopDepth);
+                return;
+            }
+            case AstKind.Cast:
+                if (loopDepth > 0 && n.B >= 0) {
+                    this.CheckLoopImplicitBoxing(this.sema.GetNodeType(nodeId), n.B, n.Span);
+                }
+                this.WalkChildren(nodeId, n, loopDepth);
+                return;
+            case AstKind.WhileStmt:
+                this.Walk(n.A, loopDepth);
+                this.Walk(n.B, loopDepth + 1);
+                return;
+            case AstKind.DoWhileStmt:
+                this.Walk(n.A, loopDepth + 1);
+                this.Walk(n.B, loopDepth);
+                return;
+            case AstKind.ForStmt:
+                this.Walk(n.A, loopDepth);
+                this.Walk(n.B, loopDepth + 1);
+                this.Walk(n.C, loopDepth + 1);
+                this.Walk(n.D, loopDepth + 1);
+                return;
+            case AstKind.ForeachStmt:
+                this.CheckForeachDictKeys(n);
+                this.CheckForeachLargeStruct(nodeId, n);
+                this.Walk(n.B, loopDepth);
+                this.Walk(n.C, loopDepth + 1);
+                return;
+            case AstKind.IfStmt:
+                this.CheckContainsKeyDoubleLookup(n);
+                this.WalkChildren(nodeId, n, loopDepth);
+                return;
+            case AstKind.ReturnStmt:
+                if (n.A >= 0) { this.MarkEscapedLocal(n.A); }
+                this.WalkChildren(nodeId, n, loopDepth);
+                return;
+            case AstKind.Assign:
+                if (loopDepth > 0 && n.A >= 0 && n.B >= 0) {
+                    this.CheckLoopAssign(n, loopDepth);
+                    if (n.Op == TokenKind.Eq) {
+                        this.CheckLoopImplicitBoxing(this.sema.GetNodeType(n.A), n.B, n.Span);
+                    }
+                }
+                if (n.A >= 0 && n.B >= 0) {
+                    this.TrackStaticCollectionAssign(n.A, n.B);
+                    if (this.curOwnerClassSym > 0) {
+                        this.TrackEventAssign(n);
+                    }
+                    AstNode lhs = this.arena.GetNode(n.A);
+                    if (lhs.Kind == AstKind.MemberAccess || lhs.Kind == AstKind.IndexAccess) {
+                        this.MarkEscapedLocal(n.B);
+                    }
+                }
+                this.WalkChildren(nodeId, n, loopDepth);
+                return;
+            case AstKind.NewObj:
+                this.CheckHashKeyType(this.sema.GetNodeType(nodeId), n.Span);
+                this.TrackEscapedCallArgs(nodeId, n);
+                if (loopDepth > 0) {
+                    this.CheckLoopNewRegex(nodeId, n);
+                }
+                this.WalkChildren(nodeId, n, loopDepth);
+                return;
+            case AstKind.Call:
+                this.TrackStaticCollectionCall(nodeId, n);
+                if (this.curOwnerClassSym > 0) {
+                    this.TrackEventUnsubCall(n);
+                }
+                this.TrackEscapedCallArgs(nodeId, n);
+                if (loopDepth > 0) {
+                    this.CheckLoopCallPerf(nodeId, n);
+                    this.CheckLoopCallBoxing(nodeId, n);
+                }
+                this.WalkChildren(nodeId, n, loopDepth);
+                return;
+            default:
+                this.WalkChildren(nodeId, n, loopDepth);
+                return;
+        }
+    }
+
+    private void WalkChildren(int nodeId, in AstNode n, int loopDepth) {
+        this.Walk(n.A, loopDepth);
+        this.Walk(n.B, loopDepth);
+        this.Walk(n.C, loopDepth);
+        this.Walk(n.D, loopDepth);
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            this.Walk(this.arena.GetChild(nodeId, i), loopDepth);
+        }
+    }
+
+    // ---- W2239: Loop O(N^2), new Regex in loop, ContainsKey + dict[k] -------
+
+    private void CheckLoopCallPerf(int nodeId, in AstNode n) {
+        if (n.A < 0) { return; }
+        AstNode callee = this.arena.GetNode(n.A);
+        if (callee.Kind != AstKind.MemberAccess || callee.A < 0 || callee.NameId <= 0) { return; }
+        string meth = this.interner.Get(callee.NameId);
+
+        // Chained string transforms in loop (W2243): e.g. s.Trim().ToLower().Split(...)
+        if (this.IsStringTransformMethod(meth) && this.IsChainedStringTransform(callee.A)) {
+            this.diag.Warning(
+                "W2243",
+                "chained string allocation '." + meth + "(...)' inside a loop creates multiple intermediate strings per iteration",
+                n.Span,
+                "hoist invariant normalization out of the loop or use span/index-based parsing"
+            );
+        }
+
+        int recvTid = this.sema.Types.UnwrapNullable(this.sema.Types.UnwrapRef(this.sema.GetNodeType(callee.A)));
+        if (recvTid <= 0) { return; }
+        SemaType rt = this.sema.Types.GetType(recvTid);
+        if (rt.Kind != TypeKind.GenericInst || rt.SymId <= 0) { return; }
+        string rName = this.interner.Get(this.sema.Symbols.GetSymbol(rt.SymId).NameId);
+        if (rName != "List") { return; }
+
+        if (meth == "Contains" || meth == "IndexOf") {
+            this.diag.Warning(
+                "W2239",
+                "'List." + meth + "(...)' inside a loop performs O(N^2) linear scans",
+                n.Span,
+                "build a HashSet<T> or Dictionary<K, V> before the loop for O(1) lookups"
+            );
+        } else if (meth == "RemoveAt" && n.ListLen == 1) {
+            AstNode arg0 = this.arena.GetNode(this.arena.GetChild(nodeId, 0));
+            if (arg0.Kind == AstKind.LitInt && arg0.IntVal == 0L) {
+                this.diag.Warning(
+                    "W2239",
+                    "'List.RemoveAt(0)' inside a loop shifts all remaining elements in O(N^2) time",
+                    n.Span,
+                    "use Queue<T> or advance a read-index cursor instead of removing from index 0"
+                );
+            }
+        }
+    }
+
+    private void CheckLoopNewRegex(int nodeId, in AstNode n) {
+        int tid = this.sema.GetNodeType(nodeId);
+        if (tid <= 0) { return; }
+        int sym = this.sema.Types.GetType(this.sema.Types.UnwrapNullable(tid)).SymId;
+        if (sym <= 0) { return; }
+        if (this.interner.Get(this.sema.Symbols.GetSymbol(sym).NameId) == "Regex") {
+            this.diag.Warning(
+                "W2239",
+                "'new Regex(...)' inside a loop recompiles the regular expression on every iteration",
+                n.Span,
+                "hoist the Regex instance to a 'static readonly' field or outside the loop"
+            );
+        }
+    }
+
+    private void CheckContainsKeyDoubleLookup(in AstNode ifNode) {
+        if (ifNode.A < 0 || ifNode.B < 0) { return; }
+        int dictSym = 0;
+        int keySym = 0;
+        if (!this.TryExtractContainsKey(ifNode.A, out dictSym, out keySym)) { return; }
+        if (this.SubtreeHasDictIndexRead(ifNode.B, dictSym, keySym)) {
+            this.diag.Warning(
+                "W2239",
+                "calling 'ContainsKey(k)' followed by 'dict[k]' hashes the key twice",
+                ifNode.Span,
+                "use 'if (dict.TryGetValue(k, out var v))' for a single hash lookup"
+            );
+        }
+    }
+
+    private bool TryExtractContainsKey(int condId, out int dictSym, out int keySym) {
+        dictSym = 0;
+        keySym = 0;
+        if (condId < 0 || condId >= this.arena.NodeCount()) { return false; }
+        AstNode c = this.arena.GetNode(condId);
+        if (c.Kind != AstKind.Call || c.A < 0 || c.ListLen != 1) { return false; }
+        AstNode callee = this.arena.GetNode(c.A);
+        if (callee.Kind != AstKind.MemberAccess || callee.A < 0 || callee.NameId <= 0) { return false; }
+        if (this.interner.Get(callee.NameId) != "ContainsKey") { return false; }
+        if (!this.IsDictionaryNode(callee.A)) { return false; }
+        int ds = this.sema.GetNodeSymbol(callee.A);
+        int ks = this.sema.GetNodeSymbol(this.arena.GetChild(condId, 0));
+        if (ds <= 0 || ks <= 0) { return false; }
+        dictSym = ds;
+        keySym = ks;
+        return true;
+    }
+
+    private bool SubtreeHasDictIndexRead(int nodeId, int dictSym, int keySym) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return false; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.Assign && n.A >= 0) {
+            // Skip LHS of assignment (`dict[k] = ...`), only inspect RHS.
+            return n.B >= 0 && this.SubtreeHasDictIndexRead(n.B, dictSym, keySym);
+        }
+        if (n.Kind == AstKind.IndexAccess && n.A >= 0 && n.ListLen == 1) {
+            if (this.sema.GetNodeSymbol(n.A) == dictSym && this.sema.GetNodeSymbol(this.arena.GetChild(nodeId, 0)) == keySym) {
+                return true;
+            }
+        }
+        if (n.A >= 0 && this.SubtreeHasDictIndexRead(n.A, dictSym, keySym)) { return true; }
+        if (n.B >= 0 && this.SubtreeHasDictIndexRead(n.B, dictSym, keySym)) { return true; }
+        if (n.C >= 0 && this.SubtreeHasDictIndexRead(n.C, dictSym, keySym)) { return true; }
+        if (n.D >= 0 && this.SubtreeHasDictIndexRead(n.D, dictSym, keySym)) { return true; }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            if (this.SubtreeHasDictIndexRead(this.arena.GetChild(nodeId, i), dictSym, keySym)) { return true; }
+        }
+        return false;
+    }
+
+    // ---- W2240: Large struct copied in foreach ------------------------------
+
+    private void CheckForeachLargeStruct(int nodeId, in AstNode n) {
+        int elemSym = this.sema.GetNodeSymbol(nodeId);
+        if (elemSym <= 0) { return; }
+        Symbol es = this.sema.Symbols.GetSymbol(elemSym);
+        if ((es.Flags & (AstFlags.Ref() | AstFlags.RefReadonly())) != 0) { return; }
+        int tid = this.sema.Types.UnwrapNullable(es.TypeId);
+        if (tid <= 0) { return; }
+        SemaType st = this.sema.Types.GetType(tid);
+        if (st.Kind == TypeKind.Struct && st.SizeBytes > LargeStructBytes) {
+            string tName = this.sema.Types.FormatType(tid, this.sema.Symbols, this.interner);
+            this.diag.Warning(
+                "W2240",
+                "foreach copies large struct '" + tName + "' (" + st.SizeBytes.ToString() + " bytes) by value on each iteration",
+                n.Span,
+                "iterate by index or 'ref readonly' to avoid copying large structs per iteration"
+            );
+        }
+    }
+
+    // ---- W2243: Loop temporary alloc helpers --------------------------------
+
+    private bool IsLoopTempAllocInit(int initNodeId) {
+        if (initNodeId < 0 || initNodeId >= this.arena.NodeCount()) { return false; }
+        AstNode init = this.arena.GetNode(initNodeId);
+        if (init.Kind == AstKind.NewArray) {
+            return true;
+        }
+        if (init.Kind == AstKind.NewObj) {
+            int tid = this.sema.GetNodeType(initNodeId);
+            return this.IsCollectionType(tid);
+        }
+        return false;
+    }
+
+    private void MarkEscapedLocal(int exprId) {
+        if (exprId < 0 || exprId >= this.arena.NodeCount()) { return; }
+        AstNode n = this.arena.GetNode(exprId);
+        if (n.Kind == AstKind.Ident) {
+            int sym = this.sema.GetNodeSymbol(exprId);
+            if (sym > 0) { this.escapedLocals.Add(sym); }
+            return;
+        }
+        if (n.Kind == AstKind.NamedArg && n.A >= 0) {
+            this.MarkEscapedLocal(n.A);
+        } else if (n.Kind == AstKind.Cast && n.B >= 0) {
+            this.MarkEscapedLocal(n.B);
+        }
+    }
+
+    private void TrackEscapedCallArgs(int nodeId, in AstNode n) {
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            this.MarkEscapedLocal(this.arena.GetChild(nodeId, i));
+        }
+    }
+
+    private bool IsStringTransformMethod(string meth) {
+        return meth == "Trim" || meth == "TrimStart" || meth == "TrimEnd" ||
+            meth == "ToLower" || meth == "ToUpper" || meth == "Replace" || meth == "Split";
+    }
+
+    private bool IsChainedStringTransform(int recvId) {
+        if (recvId < 0 || recvId >= this.arena.NodeCount()) { return false; }
+        AstNode r = this.arena.GetNode(recvId);
+        if (r.Kind != AstKind.Call || r.A < 0) { return false; }
+        AstNode callee = this.arena.GetNode(r.A);
+        if (callee.Kind != AstKind.MemberAccess || callee.NameId <= 0) { return false; }
+        return this.IsStringTransformMethod(this.interner.Get(callee.NameId));
+    }
+
+    // ---- W2244: Static collection write/evict tracking ----------------------
+
+    private void TrackStaticCollectionAssign(int lhsId, int rhsId) {
+        AstNode lhs = this.arena.GetNode(lhsId);
+        if (lhs.Kind == AstKind.IndexAccess && lhs.A >= 0) {
+            int s = this.sema.GetNodeSymbol(lhs.A);
+            if (s > 0 && this.staticCollectionFields.ContainsKey(s)) {
+                this.staticCollectionWritten.Add(s);
+            }
+        } else if (lhs.Kind == AstKind.Ident || lhs.Kind == AstKind.MemberAccess) {
+            int s = this.sema.GetNodeSymbol(lhsId);
+            if (s > 0 && this.staticCollectionFields.ContainsKey(s)) {
+                // Reassigning the static field (e.g. reset to new collection) counts as eviction/reset.
+                this.staticCollectionEvicted.Add(s);
+            }
+        }
+    }
+
+    private void TrackStaticCollectionCall(int nodeId, in AstNode n) {
+        if (n.A < 0) { return; }
+        AstNode callee = this.arena.GetNode(n.A);
+        if (callee.Kind != AstKind.MemberAccess || callee.A < 0 || callee.NameId <= 0) { return; }
+        int recvSym = this.sema.GetNodeSymbol(callee.A);
+        if (recvSym <= 0 || !this.staticCollectionFields.ContainsKey(recvSym)) { return; }
+        string meth = this.interner.Get(callee.NameId);
+        if (meth == "Add" || meth == "AddRange" || meth == "Insert" || meth == "Push" || meth == "Enqueue" || meth == "TryAdd") {
+            this.staticCollectionWritten.Add(recvSym);
+        } else if (meth == "Remove" || meth == "RemoveAt" || meth == "Clear" || meth == "Pop" || meth == "Dequeue" || meth == "TrimExcess") {
+            this.staticCollectionEvicted.Add(recvSym);
+        }
+    }
+
+    private bool IsCollectionType(int typeId) {
+        if (typeId <= 0) { return false; }
+        int u = this.sema.Types.UnwrapNullable(this.sema.Types.UnwrapRef(typeId));
+        if (u <= 0) { return false; }
+        SemaType st = this.sema.Types.GetType(u);
+        if (st.Kind != TypeKind.GenericInst || st.SymId <= 0) { return false; }
+        string name = this.interner.Get(this.sema.Symbols.GetSymbol(st.SymId).NameId);
+        return name == "List" || name == "Dictionary" || name == "HashSet";
+    }
+
+    private bool IsDictionaryNode(int nodeId) {
+        if (nodeId < 0) { return false; }
+        int tId = this.sema.GetNodeType(nodeId);
+        if (tId <= 0) { return false; }
+        SemaType st = this.sema.Types.GetType(this.sema.Types.UnwrapNullable(tId));
+        if (st.Kind != TypeKind.GenericInst || st.SymId <= 0) { return false; }
+        return this.interner.Get(this.sema.Symbols.GetSymbol(st.SymId).NameId) == "Dictionary";
+    }
+
+    // ---- Existing W2217 / W2218 / W2219 -------------------------------------
+
+    private bool IsStringNode(int nodeId) {
+        if (nodeId < 0) { return false; }
+        int tId = this.sema.GetNodeType(nodeId);
+        if (tId <= 0) { return false; }
+        return this.sema.Types.GetType(tId).Kind == TypeKind.String;
+    }
+
+    private bool IsLoopCarriedTarget(int lhsNodeId, int loopDepth, out int lhsSym) {
+        lhsSym = this.sema.GetNodeSymbol(lhsNodeId);
+        if (lhsSym <= 0) { return true; }
+        int declDepth = 0;
+        if (this.localDeclDepth.TryGetValue(lhsSym, out declDepth) && declDepth >= loopDepth) {
+            return false;
+        }
+        return true;
+    }
+
+    private void CheckLoopAssign(in AstNode n, int loopDepth) {
+        if (!this.IsStringNode(n.A)) { return; }
+        int lhsSym = 0;
+        if (!this.IsLoopCarriedTarget(n.A, loopDepth, out lhsSym)) { return; }
+
+        if (n.Op == TokenKind.PlusEq) {
+            this.diag.Warning(
+                "W2217",
+                "string concatenation '+=' inside a loop allocates O(N^2) intermediate strings",
+                n.Span,
+                "accumulate text into a StringBuilder and call .ToString() once after the loop"
+            );
+            return;
+        }
+
+        if (n.Op != TokenKind.Eq || lhsSym <= 0) { return; }
+        AstNode lhs = this.arena.GetNode(n.A);
+        if (lhs.Kind != AstKind.Ident && lhs.Kind != AstKind.MemberAccess) { return; }
+        AstNode rhs = this.arena.GetNode(n.B);
+        if (rhs.Kind == AstKind.Binary && rhs.Op == TokenKind.Plus) {
+            bool refsSelf = (rhs.A >= 0 && this.sema.GetNodeSymbol(rhs.A) == lhsSym) ||
+                (rhs.B >= 0 && this.sema.GetNodeSymbol(rhs.B) == lhsSym);
+            if (refsSelf) {
+                this.diag.Warning(
+                    "W2217",
+                    "string concatenation inside a loop allocates O(N^2) intermediate strings",
+                    n.Span,
+                    "accumulate text into a StringBuilder and call .ToString() once after the loop"
+                );
+                return;
+            }
+        }
+
+        if (rhs.Kind == AstKind.Call && rhs.A >= 0) {
+            AstNode callee = this.arena.GetNode(rhs.A);
+            if (callee.Kind == AstKind.MemberAccess && callee.A >= 0 &&
+                callee.NameId >= 0 && this.interner.Get(callee.NameId) == "Substring" &&
+                this.sema.GetNodeSymbol(callee.A) == lhsSym) {
+                this.diag.Warning(
+                    "W2219",
+                    "repeatedly slicing a string with Substring() inside a loop allocates O(N^2) copies",
+                    n.Span,
+                    "advance an integer index cursor in the loop and call Substring() once after the loop"
+                );
+            }
+        }
+    }
+
+    private void CheckForeachDictKeys(in AstNode n) {
+        if (n.B < 0 || n.B >= this.arena.NodeCount()) { return; }
+        AstNode iter = this.arena.GetNode(n.B);
+        if (iter.Kind != AstKind.MemberAccess || iter.A < 0 || iter.NameId < 0) { return; }
+        if (this.interner.Get(iter.NameId) != "Keys") { return; }
+        int recvTypeId = this.sema.GetNodeType(iter.A);
+        if (recvTypeId <= 0) { return; }
+        SemaType st = this.sema.Types.GetType(recvTypeId);
+        if (st.Kind != TypeKind.GenericInst || st.SymId <= 0) { return; }
+        Symbol sym = this.sema.Symbols.GetSymbol(st.SymId);
+        if (sym.NameId >= 0 && this.interner.Get(sym.NameId) == "Dictionary") {
+            this.diag.Warning(
+                "W2218",
+                "foreach over Dictionary.Keys allocates a temporary snapshot list",
+                iter.Span,
+                "iterate the dictionary directly ('foreach (var kv in dict)') or use TryGetValue to avoid allocating a Keys copy"
+            );
+        }
+    }
+
+    // ---- W2246: Implicit boxing inside loops (no [NoAlloc] needed) ----------
+
+    private void CheckLoopCallBoxing(int nodeId, in AstNode n) {
+        int called = this.sema.GetNodeSymbol(nodeId);
+        if (called <= 0 && n.A >= 0) { called = this.sema.GetNodeSymbol(n.A); }
+        if (called <= 0) { return; }
+        Symbol cs = this.sema.Symbols.GetSymbol(called);
+        if (cs.Kind != SymbolKind.Method) { return; }
+        int pc = this.sema.Symbols.GetParamCount(called);
+        for (int i = 0; i < n.ListLen && i < pc; i = i + 1) {
+            int argId = this.arena.GetChild(nodeId, i);
+            AstNode arg = this.arena.GetNode(argId);
+            if (arg.Kind == AstKind.NamedArg && arg.A >= 0) {
+                argId = arg.A;
+                arg = this.arena.GetNode(argId);
+            }
+            Symbol ps = this.sema.Symbols.GetSymbol(this.sema.Symbols.GetParam(called, i));
+            this.CheckLoopImplicitBoxing(ps.TypeId, argId, arg.Span);
+        }
+    }
+
+    private void CheckLoopImplicitBoxing(int targetTypeId, int exprNodeId, SourceSpan span) {
+        if (targetTypeId <= 0 || exprNodeId < 0) { return; }
+        int dst = this.sema.Types.UnwrapNullable(this.sema.Types.UnwrapRef(targetTypeId));
+        if (dst <= 0) { return; }
+        SemaType dti = this.sema.Types.GetType(dst);
+        bool isBoxTarget = dti.Kind == TypeKind.Object || dti.Kind == TypeKind.Interface ||
+            (dti.Kind == TypeKind.GenericInst && dti.ElemTypeId > 0 &&
+             this.sema.Types.GetType(dti.ElemTypeId).Kind == TypeKind.Interface);
+        if (!isBoxTarget) { return; }
+        int srcRaw = this.sema.GetNodeType(exprNodeId);
+        if (srcRaw <= 0) { return; }
+        int src = this.sema.Types.UnwrapRef(srcRaw);
+        if (src <= 0 || src == this.sema.Types.TypeNull || this.sema.Types.IsError(src)) { return; }
+        if (!this.sema.Types.IsValueType(src)) { return; }
+        string dstName = this.sema.Types.FormatType(dst, this.sema.Symbols, this.interner);
+        string srcName = this.sema.Types.FormatType(src, this.sema.Symbols, this.interner);
+        this.diag.Warning(
+            "W2246",
+            "implicit boxing of value type '" + srcName + "' to '" + dstName + "' inside a loop allocates on every iteration",
+            span,
+            "use a generic type parameter constraint or concrete value type to avoid per-iteration heap boxing"
+        );
+    }
+
+    // ---- W2247: External/static event '+=' capturing 'this' without '-=' ----
+
+    private void TrackEventAssign(in AstNode n) {
+        int evtSym = 0;
+        string evtName = "";
+        if (!this.TryGetEventTarget(n.A, out evtSym, out evtName)) { return; }
+        long key = ((long)this.curOwnerClassSym << 32) | ((long)evtSym & 0xFFFFFFFFL);
+
+        if (n.Op == TokenKind.MinusEq) {
+            this.eventUnsubKeys.Add(key);
+            return;
+        }
+        if (n.Op == TokenKind.Eq) {
+            AstNode rhs = this.arena.GetNode(n.B);
+            if (rhs.Kind == AstKind.LitNull) {
+                this.eventUnsubKeys.Add(key);
+            }
+            return;
+        }
+        if (n.Op != TokenKind.PlusEq) { return; }
+
+        // Only flag static or external-object events (self-owned events are checked by ArcCycleChecker).
+        Symbol es = this.sema.Symbols.GetSymbol(evtSym);
+        bool isExternalOrStatic = es.IsStatic();
+        if (!isExternalOrStatic) {
+            AstNode lhs = this.arena.GetNode(n.A);
+            if (lhs.Kind == AstKind.MemberAccess && lhs.A >= 0) {
+                AstNode recv = this.arena.GetNode(lhs.A);
+                if (recv.Kind != AstKind.ThisExpr) {
+                    isExternalOrStatic = true;
+                }
+            }
+        }
+        if (!isExternalOrStatic) { return; }
+        if (!this.HandlerCapturesThis(n.B, this.curOwnerClassSym)) { return; }
+        if (!this.eventSubSpans.ContainsKey(key)) {
+            this.eventSubSpans[key] = n.Span;
+            this.eventSubNames[key] = evtName;
+        }
+    }
+
+    private void TrackEventUnsubCall(in AstNode n) {
+        if (n.A < 0) { return; }
+        AstNode callee = this.arena.GetNode(n.A);
+        if (callee.Kind != AstKind.MemberAccess || callee.A < 0 || callee.NameId <= 0) { return; }
+        string meth = this.interner.Get(callee.NameId);
+        if (meth != "Clear" && meth != "Remove" && meth != "Unsubscribe") { return; }
+        int evtSym = 0;
+        string evtName = "";
+        if (!this.TryGetEventTarget(callee.A, out evtSym, out evtName)) { return; }
+        long key = ((long)this.curOwnerClassSym << 32) | ((long)evtSym & 0xFFFFFFFFL);
+        this.eventUnsubKeys.Add(key);
+    }
+
+    private bool TryGetEventTarget(int nodeId, out int evtSym, out string evtName) {
+        evtSym = 0;
+        evtName = "";
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return false; }
+        int tid = this.sema.GetNodeType(nodeId);
+        if (tid <= 0) { return false; }
+        int u = this.sema.Types.UnwrapNullable(this.sema.Types.UnwrapRef(tid));
+        if (u <= 0) { return false; }
+        SemaType st = this.sema.Types.GetType(u);
+        if (st.SymId <= 0) { return false; }
+        string typeName = this.interner.Get(this.sema.Symbols.GetSymbol(st.SymId).NameId);
+        if (!typeName.StartsWith("ZanEvent_") && typeName != "UiEvent") { return false; }
+        int sym = this.sema.GetNodeSymbol(nodeId);
+        if (sym <= 0) { return false; }
+        Symbol s = this.sema.Symbols.GetSymbol(sym);
+        if (s.Kind != SymbolKind.Field && s.Kind != SymbolKind.Property) { return false; }
+        evtSym = sym;
+        evtName = s.NameId > 0 ? this.interner.Get(s.NameId) : typeName;
+        return true;
+    }
+
+    private bool HandlerCapturesThis(int exprId, int clsSymId) {
+        if (exprId < 0 || exprId >= this.arena.NodeCount()) { return false; }
+        AstNode e = this.arena.GetNode(exprId);
+        if (e.Kind == AstKind.LambdaExpr) {
+            return this.NodeCapturesThis(e.A, clsSymId);
+        }
+        if (e.Kind == AstKind.MemberAccess && e.A >= 0) {
+            AstNode recv = this.arena.GetNode(e.A);
+            if (recv.Kind == AstKind.ThisExpr) {
+                int mSym = this.sema.GetNodeSymbol(exprId);
+                if (mSym > 0) {
+                    Symbol ms = this.sema.Symbols.GetSymbol(mSym);
+                    if (!ms.IsStatic() && ms.Kind == SymbolKind.Method) { return true; }
+                }
+            }
+        } else if (e.Kind == AstKind.Ident) {
+            int mSym = this.sema.GetNodeSymbol(exprId);
+            if (mSym > 0) {
+                Symbol ms = this.sema.Symbols.GetSymbol(mSym);
+                if (!ms.IsStatic() && ms.Kind == SymbolKind.Method && this.IsMemberOfClass(ms, clsSymId)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private bool NodeCapturesThis(int nodeId, int clsSymId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return false; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.ClassDecl || n.Kind == AstKind.StructDecl || n.Kind == AstKind.MethodDecl) {
+            return false;
+        }
+        if (n.Kind == AstKind.ThisExpr || n.Kind == AstKind.BaseExpr) {
+            return true;
+        }
+        if (n.Kind == AstKind.Ident) {
+            int sym = this.sema.GetNodeSymbol(nodeId);
+            if (sym > 0) {
+                Symbol s = this.sema.Symbols.GetSymbol(sym);
+                if (!s.IsStatic() && (s.Kind == SymbolKind.Field || s.Kind == SymbolKind.Property || s.Kind == SymbolKind.Method) &&
+                    this.IsMemberOfClass(s, clsSymId)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (n.Kind == AstKind.MemberAccess) {
+            return this.NodeCapturesThis(n.A, clsSymId);
+        }
+        if (this.NodeCapturesThis(n.A, clsSymId)) { return true; }
+        if (this.NodeCapturesThis(n.B, clsSymId)) { return true; }
+        if (this.NodeCapturesThis(n.C, clsSymId)) { return true; }
+        if (this.NodeCapturesThis(n.D, clsSymId)) { return true; }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            if (this.NodeCapturesThis(this.arena.GetChild(nodeId, i), clsSymId)) { return true; }
+        }
+        return false;
+    }
+
+    private bool IsMemberOfClass(in Symbol s, int clsSymId) {
+        if (clsSymId <= 0 || s.ParentSymId <= 0) { return false; }
+        int cur = clsSymId;
+        int guard = 0;
+        while (cur > 0 && guard < 32) {
+            if (cur == s.ParentSymId) { return true; }
+            Symbol cs = this.sema.Symbols.GetSymbol(cur);
+            if (cs.BaseSymId == cur) { break; }
+            cur = cs.BaseSymId;
+            guard = guard + 1;
+        }
+        return false;
+    }
+}

@@ -155,7 +155,7 @@ public partial class MirLowerer {
         }
     }
 
-    private bool TryLowerArgvInterpHandler(AstNode n, int nodeId, int handlerSym, int hLocal, bool isSingleLit, int strFmtSym) {
+    private bool TryLowerArgvInterpHandler(in AstNode n, int nodeId, int handlerSym, int hLocal, bool isSingleLit, int strFmtSym) {
         if (handlerSym <= 0 || this.Interner == null) { return false; }
         int fnId = this.Sema.Symbols.GetSymbol(handlerSym).FullNameId;
         if (fnId <= 0 || this.Interner.Get(fnId) != "System.ArgvInterpolation") { return false; }
@@ -604,6 +604,39 @@ public partial class MirLowerer {
         s.SharedThrowExLocal = this.curSharedThrowExLocal;
         s.ThrowCleanupFunc = this.curThrowCleanupFunc;
         return s;
+    }
+
+    private void ResetSynthFuncContext(MirFunc fn, int ownerSymId, int ownerGenericTypeId, bool initMutableSet) {
+        this.curFunc = fn;
+        this.curBlockId = fn.AddBlock();
+        this.curThisLocal = -1;
+        if (ownerSymId >= 0) {
+            this.curOwnerTypeSymId = ownerSymId;
+            this.curOwnerGenericTypeId = ownerGenericTypeId;
+        }
+        this.curCatchExLocal = -1;
+        this.curEnvLocal = -1;
+        this.curThisCaptureOffset = -1;
+        this.curGctxLocal = -1;
+        this.curGctxCaptureOffset = -1;
+        this.curGctxOwnerFunc = null;
+        this.symToLocal = new Dictionary<int, int>();
+        this.curCaptureOffsets = new Dictionary<int, int>();
+        this.curCaptureTypes = new Dictionary<int, int>();
+        this.curMutableCaptureSyms = initMutableSet ? new HashSet<int>() : null;
+        this.curCellElemTypes = new Dictionary<int, int>();
+        this.curCellLocalElems = new Dictionary<int, int>();
+        this.curCaptureIsCell = new HashSet<int>();
+        this.curCaptureIsWeak = new HashSet<int>();
+        this.curWeakCellElemTypes = new Dictionary<int, int>();
+        this.curCaptureWeakCellElemTypes = new Dictionary<int, int>();
+        this.curExtraNameLocals = new Dictionary<int, int>();
+        this.scopes = new List<CleanupScope>();
+        this.jumpStack = new List<JumpTarget>();
+        this.unwindStack = new List<UnwindFrame>();
+        this.stmtOwnedTemps = new List<int>();
+        this.pendingExceptionKeeps = new List<PendingExceptionKeep>();
+        this.curBodyHasLabels = false;
     }
 
     private void RestoreFuncContext(SavedFuncState s) {
@@ -1250,32 +1283,7 @@ public partial class MirLowerer {
 
         // Build thin forwarding thunk: (ptr env, p0..pK) -> targetMethod([recv,] p0..pK [, __gctx]).
         SavedFuncState saved = this.SaveFuncContext();
-        this.curFunc = wrapperFn;
-        this.curBlockId = wrapperFn.AddBlock();
-        this.curThisLocal = -1;
-        this.curCatchExLocal = -1;
-        this.curEnvLocal = -1;
-        this.curThisCaptureOffset = -1;
-        this.curGctxLocal = -1;
-        this.curGctxCaptureOffset = -1;
-        this.curGctxOwnerFunc = null;
-        this.symToLocal = new Dictionary<int, int>();
-        this.curCaptureOffsets = new Dictionary<int, int>();
-        this.curCaptureTypes = new Dictionary<int, int>();
-        this.curMutableCaptureSyms = null;
-        this.curCellElemTypes = new Dictionary<int, int>();
-        this.curCellLocalElems = new Dictionary<int, int>();
-        this.curCaptureIsCell = new HashSet<int>();
-        this.curCaptureIsWeak = new HashSet<int>();
-        this.curWeakCellElemTypes = new Dictionary<int, int>();
-        this.curCaptureWeakCellElemTypes = new Dictionary<int, int>();
-        this.curExtraNameLocals = new Dictionary<int, int>();
-        this.scopes = new List<CleanupScope>();
-        this.jumpStack = new List<JumpTarget>();
-        this.unwindStack = new List<UnwindFrame>();
-        this.stmtOwnedTemps = new List<int>();
-        this.pendingExceptionKeeps = new List<PendingExceptionKeep>();
-        this.curBodyHasLabels = false;
+        this.ResetSynthFuncContext(wrapperFn, -1, 0, false);
 
         int envName = this.Interner != null ? this.Interner.Intern("env") : 0;
         int envLid = wrapperFn.AddLocal(envName, this.Sema.Types.TypeObject, true, false, false, false, false, span);
@@ -1517,7 +1525,7 @@ public partial class MirLowerer {
 
     // ---- Switch Expression Lowering (`expr switch { pat [when g] => res, ... }`) ----
 
-    private bool IsGuardlessCatchAllSwitchArm(AstNode arm, out int bindName, out int bindSym, int armId) {
+    private bool IsGuardlessCatchAllSwitchArm(in AstNode arm, out int bindName, out int bindSym, int armId) {
         bindName = 0;
         bindSym = 0;
         if (arm.B >= 0) { return false; }
@@ -1537,9 +1545,67 @@ public partial class MirLowerer {
         return false;
     }
 
+    private void EmitSwitchDefaultArm(
+        in AstNode n,
+        int catchArmId,
+        int catchBindName,
+        int catchBindSym,
+        int scrutLocal,
+        int resType,
+        int resLocal,
+        bool needsArc,
+        int defaultBB,
+        int mergeBB
+    ) {
+        if (catchArmId >= 0) {
+            AstNode cArm = this.Arena.GetNode(catchArmId);
+            this.SwitchToBlock(defaultBB);
+            this.PushScope();
+            List<int> savedTemps = this.SaveStmtTemps();
+            bool hadPrevBind = false;
+            int prevBindLocal = -1;
+            bool hadPrevSymBind = false;
+            int prevSymLocal = -1;
+            if (catchBindName > 0) {
+                hadPrevBind = this.curExtraNameLocals.TryGetValue(catchBindName, out prevBindLocal);
+                this.curExtraNameLocals[catchBindName] = scrutLocal;
+            }
+            if (catchBindSym > 0) {
+                hadPrevSymBind = this.symToLocal.TryGetValue(catchBindSym, out prevSymLocal);
+                this.symToLocal[catchBindSym] = scrutLocal;
+            }
+            int cVal = this.BoxIfNeeded(this.LowerExpr(cArm.C), resType, cArm.Span);
+            this.Emit(MirInst.MakeCopy(resLocal, resType, cVal, cArm.Span));
+            if (needsArc) {
+                this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, resType, cArm.Span));
+            }
+            this.RestoreStmtTemps(savedTemps, cArm.Span);
+            this.PopScopeWithCleanup(cArm.Span);
+            if (catchBindName > 0) {
+                if (hadPrevBind) { this.curExtraNameLocals[catchBindName] = prevBindLocal; }
+                else { this.curExtraNameLocals.Remove(catchBindName); }
+            }
+            if (catchBindSym > 0) {
+                if (hadPrevSymBind) { this.symToLocal[catchBindSym] = prevSymLocal; }
+                else { this.symToLocal.Remove(catchBindSym); }
+            }
+            if (!this.IsCurTerminated()) {
+                this.Terminate(MirTerm.MakeGoto(mergeBB, cArm.Span));
+            }
+        } else if (n.B >= 0) {
+            this.SwitchToBlock(defaultBB);
+            List<int> pending = this.SaveStmtTemps();
+            this.LowerThrowStmt(n.B);
+            this.RestoreStmtTemps(pending, n.Span);
+            if (!this.IsCurTerminated()) {
+                this.Terminate(MirTerm.MakeGoto(mergeBB, n.Span));
+            }
+        }
+    }
+
     private bool TryLowerSwitchExprJumpTable(
         int nodeId,
-        AstNode n,
+        in AstNode n,
         int scrutLocal,
         int scrutType,
         int resType,
@@ -1661,50 +1727,7 @@ public partial class MirLowerer {
             }
         }
 
-        if (catchArmId >= 0) {
-            AstNode cArm = this.Arena.GetNode(catchArmId);
-            this.SwitchToBlock(defaultBB);
-            this.PushScope();
-            List<int> savedTemps = this.SaveStmtTemps();
-            bool hadPrevBind = false;
-            int prevBindLocal = -1;
-            bool hadPrevSymBind = false;
-            int prevSymLocal = -1;
-            if (catchBindName > 0) {
-                hadPrevBind = this.curExtraNameLocals.TryGetValue(catchBindName, out prevBindLocal);
-                this.curExtraNameLocals[catchBindName] = scrutLocal;
-            }
-            if (catchBindSym > 0) {
-                hadPrevSymBind = this.symToLocal.TryGetValue(catchBindSym, out prevSymLocal);
-                this.symToLocal[catchBindSym] = scrutLocal;
-            }
-            int cVal = this.BoxIfNeeded(this.LowerExpr(cArm.C), resType, cArm.Span);
-            this.Emit(MirInst.MakeCopy(resLocal, resType, cVal, cArm.Span));
-            if (needsArc) {
-                this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, resType, cArm.Span));
-            }
-            this.RestoreStmtTemps(savedTemps, cArm.Span);
-            this.PopScopeWithCleanup(cArm.Span);
-            if (catchBindName > 0) {
-                if (hadPrevBind) { this.curExtraNameLocals[catchBindName] = prevBindLocal; }
-                else { this.curExtraNameLocals.Remove(catchBindName); }
-            }
-            if (catchBindSym > 0) {
-                if (hadPrevSymBind) { this.symToLocal[catchBindSym] = prevSymLocal; }
-                else { this.symToLocal.Remove(catchBindSym); }
-            }
-            if (!this.IsCurTerminated()) {
-                this.Terminate(MirTerm.MakeGoto(mergeBB, cArm.Span));
-            }
-        } else if (n.B >= 0) {
-            this.SwitchToBlock(defaultBB);
-            List<int> pending = this.SaveStmtTemps();
-            this.LowerThrowStmt(n.B);
-            this.RestoreStmtTemps(pending, n.Span);
-            if (!this.IsCurTerminated()) {
-                this.Terminate(MirTerm.MakeGoto(mergeBB, n.Span));
-            }
-        }
+        this.EmitSwitchDefaultArm(n, catchArmId, catchBindName, catchBindSym, scrutLocal, resType, resLocal, needsArc, defaultBB, mergeBB);
 
         this.SwitchToBlock(mergeBB);
         if (needsArc) {
@@ -2459,31 +2482,8 @@ public partial class MirLowerer {
         int fid = this.module.AddFunc(fn);
 
         SavedFuncState saved = this.SaveFuncContext();
-        this.curFunc = fn;
-        this.curBlockId = fn.AddBlock();
-        this.curThisLocal = -1;
-        this.curOwnerTypeSymId = ownerSymId;
-        this.curOwnerGenericTypeId = this.Sema.Types.GetType(ownerTypeId).Kind == TypeKind.GenericInst ? ownerTypeId : 0;
-        this.curCatchExLocal = -1;
-        this.curEnvLocal = -1;
-        this.curThisCaptureOffset = -1;
-        this.symToLocal = new Dictionary<int, int>();
-        this.curCaptureOffsets = new Dictionary<int, int>();
-        this.curCaptureTypes = new Dictionary<int, int>();
-        this.curMutableCaptureSyms = new HashSet<int>();
-        this.curCellElemTypes = new Dictionary<int, int>();
-        this.curCellLocalElems = new Dictionary<int, int>();
-        this.curCaptureIsCell = new HashSet<int>();
-        this.curCaptureIsWeak = new HashSet<int>();
-        this.curWeakCellElemTypes = new Dictionary<int, int>();
-        this.curCaptureWeakCellElemTypes = new Dictionary<int, int>();
-        this.curExtraNameLocals = new Dictionary<int, int>();
-        this.scopes = new List<CleanupScope>();
-        this.jumpStack = new List<JumpTarget>();
-        this.unwindStack = new List<UnwindFrame>();
-        this.stmtOwnedTemps = new List<int>();
-        this.pendingExceptionKeeps = new List<PendingExceptionKeep>();
-        this.curBodyHasLabels = false;
+        int ownerGenId = this.Sema.Types.GetType(ownerTypeId).Kind == TypeKind.GenericInst ? ownerTypeId : 0;
+        this.ResetSynthFuncContext(fn, ownerSymId, ownerGenId, true);
 
         int pTarget = fn.AddLocal(this.Interner.Intern("target"), this.Sema.Types.TypeObject, true, false, false, false, false, span);
         int typedObj = this.AllocTemp(ownerTypeId, span);
@@ -2523,31 +2523,8 @@ public partial class MirLowerer {
         int fid = this.module.AddFunc(fn);
 
         SavedFuncState saved = this.SaveFuncContext();
-        this.curFunc = fn;
-        this.curBlockId = fn.AddBlock();
-        this.curThisLocal = -1;
-        this.curOwnerTypeSymId = ownerSymId;
-        this.curOwnerGenericTypeId = this.Sema.Types.GetType(ownerTypeId).Kind == TypeKind.GenericInst ? ownerTypeId : 0;
-        this.curCatchExLocal = -1;
-        this.curEnvLocal = -1;
-        this.curThisCaptureOffset = -1;
-        this.symToLocal = new Dictionary<int, int>();
-        this.curCaptureOffsets = new Dictionary<int, int>();
-        this.curCaptureTypes = new Dictionary<int, int>();
-        this.curMutableCaptureSyms = new HashSet<int>();
-        this.curCellElemTypes = new Dictionary<int, int>();
-        this.curCellLocalElems = new Dictionary<int, int>();
-        this.curCaptureIsCell = new HashSet<int>();
-        this.curCaptureIsWeak = new HashSet<int>();
-        this.curWeakCellElemTypes = new Dictionary<int, int>();
-        this.curCaptureWeakCellElemTypes = new Dictionary<int, int>();
-        this.curExtraNameLocals = new Dictionary<int, int>();
-        this.scopes = new List<CleanupScope>();
-        this.jumpStack = new List<JumpTarget>();
-        this.unwindStack = new List<UnwindFrame>();
-        this.stmtOwnedTemps = new List<int>();
-        this.pendingExceptionKeeps = new List<PendingExceptionKeep>();
-        this.curBodyHasLabels = false;
+        int ownerGenId = this.Sema.Types.GetType(ownerTypeId).Kind == TypeKind.GenericInst ? ownerTypeId : 0;
+        this.ResetSynthFuncContext(fn, ownerSymId, ownerGenId, true);
 
         int pTarget = fn.AddLocal(this.Interner.Intern("target"), this.Sema.Types.TypeObject, true, false, false, false, false, span);
         int pVal = fn.AddLocal(this.Interner.Intern("value"), elemTypeId, true, false, false, false, this.NeedsArcType(elemTypeId), span);
@@ -2673,7 +2650,7 @@ public partial class MirLowerer {
 
     private bool TryLowerStringSwitchExpr(
         int nodeId,
-        AstNode n,
+        in AstNode n,
         int scrutLocal,
         int scrutType,
         int resType,
@@ -2833,50 +2810,7 @@ public partial class MirLowerer {
             }
         }
 
-        if (catchArmId >= 0) {
-            AstNode cArm = this.Arena.GetNode(catchArmId);
-            this.SwitchToBlock(defaultBB);
-            this.PushScope();
-            List<int> savedTemps = this.SaveStmtTemps();
-            bool hadPrevBind = false;
-            int prevBindLocal = -1;
-            bool hadPrevSymBind = false;
-            int prevSymLocal = -1;
-            if (catchBindName > 0) {
-                hadPrevBind = this.curExtraNameLocals.TryGetValue(catchBindName, out prevBindLocal);
-                this.curExtraNameLocals[catchBindName] = scrutLocal;
-            }
-            if (catchBindSym > 0) {
-                hadPrevSymBind = this.symToLocal.TryGetValue(catchBindSym, out prevSymLocal);
-                this.symToLocal[catchBindSym] = scrutLocal;
-            }
-            int cVal = this.BoxIfNeeded(this.LowerExpr(cArm.C), resType, cArm.Span);
-            this.Emit(MirInst.MakeCopy(resLocal, resType, cVal, cArm.Span));
-            if (needsArc) {
-                this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, resType, cArm.Span));
-            }
-            this.RestoreStmtTemps(savedTemps, cArm.Span);
-            this.PopScopeWithCleanup(cArm.Span);
-            if (catchBindName > 0) {
-                if (hadPrevBind) { this.curExtraNameLocals[catchBindName] = prevBindLocal; }
-                else { this.curExtraNameLocals.Remove(catchBindName); }
-            }
-            if (catchBindSym > 0) {
-                if (hadPrevSymBind) { this.symToLocal[catchBindSym] = prevSymLocal; }
-                else { this.symToLocal.Remove(catchBindSym); }
-            }
-            if (!this.IsCurTerminated()) {
-                this.Terminate(MirTerm.MakeGoto(mergeBB, cArm.Span));
-            }
-        } else if (n.B >= 0) {
-            this.SwitchToBlock(defaultBB);
-            List<int> pending = this.SaveStmtTemps();
-            this.LowerThrowStmt(n.B);
-            this.RestoreStmtTemps(pending, n.Span);
-            if (!this.IsCurTerminated()) {
-                this.Terminate(MirTerm.MakeGoto(mergeBB, n.Span));
-            }
-        }
+        this.EmitSwitchDefaultArm(n, catchArmId, catchBindName, catchBindSym, scrutLocal, resType, resLocal, needsArc, defaultBB, mergeBB);
 
         this.SwitchToBlock(mergeBB);
         if (needsArc) {

@@ -1,0 +1,187 @@
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Compiler.Driver.GuiViewGen;
+
+public static class ThemeEmitter {
+    public static string ZanEscape(string s) {
+        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "");
+    }
+
+    public static string EmitThemeAssignments(string targetVar, PropMap tokens, string indent) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < tokens.Keys.Count; i = i + 1) {
+            string prop = tokens.Keys[i];
+            if (prop.StartsWith("_")) { continue; }
+            PropVal? v = tokens.Get(prop);
+            if (v == null) { continue; }
+            if (sb.Length > 0) { sb.Append("\n"); }
+            if (v.Kind == 3) {
+                sb.Append(indent + targetVar + "." + prop + " = \"" + ThemeEmitter.ZanEscape(v.StrVal) + "\";");
+            } else if (v.Kind == 4) {
+                List<int>? av = v.ArrVal;
+                if (av != null) {
+                    StringBuilder arr = new StringBuilder();
+                    for (int j = 0; j < av.Count; j = j + 1) {
+                        if (j > 0) { arr.Append(", "); }
+                        arr.Append("unchecked((int)0x" + CssValues.ToHex8(av[j]) + "U)");
+                    }
+                    sb.Append(indent + targetVar + "." + prop + " = new int[] { " + arr.ToString() + " };");
+                }
+            } else if (v.Kind == 2) {
+                sb.Append(indent + targetVar + "." + prop + " = " + (v.BoolVal ? "true" : "false") + ";");
+            } else if (v.Kind == 0) {
+                sb.Append(indent + targetVar + "." + prop + " = " + Convert.ToString(v.IntVal) + ";");
+            } else {
+                sb.Append(indent + targetVar + "." + prop + " = unchecked((int)0x" + CssValues.ToHex8(v.IntVal) + "U);");
+            }
+        }
+        return sb.ToString();
+    }
+
+    private static void CollectThemeBlocks(CssBundle bundle, List<string> blocks, List<string> keysList, List<string> namesList) {
+        PropVal? rootNamePv = bundle.RootTokens.Get("Name");
+        string rootName = rootNamePv != null ? rootNamePv.StrVal : "浅色";
+        if (bundle.RootTokens.Count() > 0) {
+            keysList.Add("porcelain");
+            namesList.Add(rootName);
+            string assigns = ThemeEmitter.EmitThemeAssignments("t", bundle.RootTokens, "            ");
+            blocks.Add(
+                "        if (k == \"default\" || k == \"porcelain\" || k == \"light\" || k == \"" + ThemeEmitter.ZanEscape(rootName.ToLower()) + "\") {\n" +
+                "            Theme t = new Theme();\n" + assigns + "\n            return t;\n        }"
+            );
+        }
+
+        for (int i = 0; i < bundle.ThemeOrder.Count; i = i + 1) {
+            string key = bundle.ThemeOrder[i];
+            if (!bundle.NamedThemes.ContainsKey(key)) { continue; }
+            PropMap tokens = bundle.NamedThemes[key].Clone();
+            PropVal? namePv = tokens.Get("Name");
+            string displayName = namePv != null ? namePv.StrVal : key;
+            PropVal? listedPv = tokens.Get("_listed");
+            bool listed = listedPv == null || listedPv.BoolVal;
+            tokens.Remove("_listed");
+            if (listed) {
+                keysList.Add(key);
+                namesList.Add(displayName);
+            }
+            string cond = "k == \"" + ThemeEmitter.ZanEscape(key.ToLower()) + "\"";
+            if (key.ToLower() == "obsidian") {
+                cond = cond + " || k == \"dark\"";
+            }
+            if (displayName.ToLower() != key.ToLower()) {
+                cond = cond + " || k == \"" + ThemeEmitter.ZanEscape(displayName.ToLower()) + "\"";
+            }
+            string assigns = ThemeEmitter.EmitThemeAssignments("t", tokens, "            ");
+            blocks.Add("        if (" + cond + ") {\n            Theme t = new Theme();\n" + assigns + "\n            return t;\n        }");
+        }
+    }
+
+    private static string JoinQuoted(List<string> items) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < items.Count; i = i + 1) {
+            if (i > 0) { sb.Append(", "); }
+            sb.Append("\"" + ThemeEmitter.ZanEscape(items[i]) + "\"");
+        }
+        return sb.ToString();
+    }
+
+    private static void BuildChunkedResolver(List<string> blocks, string groupPrefix, bool isStatic, StringBuilder routes, StringBuilder groups) {
+        string mod = isStatic ? "private static" : "private";
+        for (int i = 0; i < blocks.Count; i = i + 1) {
+            if (i % 2 == 0) {
+                string id = Convert.ToString(i / 2);
+                string fn = groupPrefix + id;
+                routes.Append("        Theme? g" + id + " = " + (isStatic ? "" : "this.") + fn + "(k);\n");
+                routes.Append("        if (g" + id + " != null) { return g" + id + "; }\n");
+                groups.Append("\n    " + mod + " Theme? " + fn + "(string k) {\n");
+            }
+            groups.Append(blocks[i] + "\n");
+            if (i % 2 == 1 || i + 1 == blocks.Count) { groups.Append("        return null;\n    }\n"); }
+        }
+    }
+
+    public static string EmitResolveCssThemeForwarder(string sharedClass) {
+        return "\n    public override string[] GetCssThemeKeys() {\n" +
+               "        return " + sharedClass + ".Keys();\n    }\n" +
+               "\n    public override string[] GetCssThemeNames() {\n" +
+               "        return " + sharedClass + ".Names();\n    }\n" +
+               "\n    protected override Theme? ResolveCssTheme(string name) {\n" +
+               "        return " + sharedClass + ".Resolve(name);\n    }\n";
+    }
+
+    public static string EmitSharedCssThemes(string className, CssBundle bundle) {
+        if (bundle.ThemeOrder.Count == 0 && bundle.RootTokens.Count() == 0) { return ""; }
+        List<string> blocks = new List<string>();
+        List<string> keysList = new List<string>();
+        List<string> namesList = new List<string>();
+        ThemeEmitter.CollectThemeBlocks(bundle, blocks, keysList, namesList);
+
+        StringBuilder routes = new StringBuilder();
+        StringBuilder groups = new StringBuilder();
+        ThemeEmitter.BuildChunkedResolver(blocks, "ResolveGroup", true, routes, groups);
+
+        return "internal static class " + className + " {\n" +
+               "    public static string[] Keys() {\n" +
+               "        return new string[] { " + ThemeEmitter.JoinQuoted(keysList) + " };\n    }\n\n" +
+               "    public static string[] Names() {\n" +
+               "        return new string[] { " + ThemeEmitter.JoinQuoted(namesList) + " };\n    }\n\n" +
+               "    public static Theme? Resolve(string name) {\n" +
+               "        if (name == null) { return null; }\n" +
+               "        string k = name.ToLower();\n" +
+               routes.ToString() +
+               "        return null;\n    }\n" +
+               groups.ToString() +
+               "}\n";
+    }
+
+    public static string EmitResolveCssTheme(CssBundle bundle) {
+        if (bundle.ThemeOrder.Count == 0 && bundle.RootTokens.Count() == 0) { return ""; }
+        List<string> blocks = new List<string>();
+        List<string> keysList = new List<string>();
+        List<string> namesList = new List<string>();
+        ThemeEmitter.CollectThemeBlocks(bundle, blocks, keysList, namesList);
+
+        StringBuilder routes = new StringBuilder();
+        StringBuilder groups = new StringBuilder();
+        ThemeEmitter.BuildChunkedResolver(blocks, "ResolveCssThemeGroup", false, routes, groups);
+
+        return "\n    public override string[] GetCssThemeKeys() {\n" +
+               "        return new string[] { " + ThemeEmitter.JoinQuoted(keysList) + " };\n    }\n" +
+               "\n    public override string[] GetCssThemeNames() {\n" +
+               "        return new string[] { " + ThemeEmitter.JoinQuoted(namesList) + " };\n    }\n" +
+               "\n    protected override Theme? ResolveCssTheme(string name) {\n" +
+               "        if (name == null) { return null; }\n        string k = name.ToLower();\n" +
+               routes.ToString() +
+               "        return null;\n    }\n" +
+               groups.ToString();
+    }
+
+    public static string GenerateBuiltinThemes(CssBundle bundle) {
+        List<string> blocks = new List<string>();
+        List<string> keysList = new List<string>();
+        List<string> namesList = new List<string>();
+        ThemeEmitter.CollectThemeBlocks(bundle, blocks, keysList, namesList);
+
+        StringBuilder routes = new StringBuilder();
+        StringBuilder groups = new StringBuilder();
+        ThemeEmitter.BuildChunkedResolver(blocks, "ResolveGroup", true, routes, groups);
+
+        return "// 自动生成文件（由 zan-gui-gen --builtin-themes 从 src/Zan/Gui/Themes/theme.css 编译），请勿手动修改。\n" +
+               "namespace Zan.Gui;\n\n" +
+               "public static class BuiltinThemes {\n" +
+               "    public static string[] Keys() {\n" +
+               "        return new string[] { " + ThemeEmitter.JoinQuoted(keysList) + " };\n" +
+               "    }\n\n" +
+               "    public static string[] Names() {\n" +
+               "        return new string[] { " + ThemeEmitter.JoinQuoted(namesList) + " };\n" +
+               "    }\n\n" +
+               "    public static Theme? Resolve(string name) {\n" +
+               "        if (name == null) { return null; }\n" +
+               "        string k = name.ToLower();\n" +
+               routes.ToString() +
+               "        return null;\n    }\n" +
+               groups.ToString() +
+               "}\n";
+    }
+}

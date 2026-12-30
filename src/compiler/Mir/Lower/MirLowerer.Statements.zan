@@ -34,6 +34,11 @@ public partial class MirLowerer {
                 i = i + 1;
                 continue;
             }
+            int consumedStmts = 0;
+            if (this.TryLowerSeqDictTryGetUpdate(blockNodeId, i, out consumedStmts)) {
+                i = i + consumedStmts - 1;
+                continue;
+            }
             this.LowerStmt(stmtId);
             AstNode stmt = this.Arena.GetNode(stmtId);
             if (stmt.Kind == AstKind.UsingStmt && stmt.B < 0 && i + 1 < blk.ListLen) {
@@ -574,6 +579,7 @@ public partial class MirLowerer {
         if (n.B >= 0 && this.Arena.GetNode(n.B).Kind == AstKind.Call &&
             (this.TryLowerForeachMethodLinqChain(nodeId, n.B) ||
              this.TryLowerForeachStringSplit(nodeId, n.B) ||
+             this.TryLowerForeachFileReadAllLines(nodeId, n.B) ||
              this.TryLowerForeachYieldDirect(nodeId, n.B))) {
             this.PopScopeWithCleanup(n.Span);
             return;
@@ -977,36 +983,16 @@ public partial class MirLowerer {
     }
 
     internal static long PackStringSwitchKey(string s, int byteLen) {
-        if (byteLen == 1) {
-            return (long)(s[0] & 255);
-        }
-        if (byteLen == 2) {
-            return (long)((ulong)(s[0] & 255) | ((ulong)(s[1] & 255) << 8));
-        }
-        if (byteLen == 3) {
-            return (long)((ulong)(s[0] & 255) | ((ulong)(s[1] & 255) << 8) | ((ulong)(s[2] & 255) << 16));
-        }
-        if (byteLen == 4) {
-            return (long)((ulong)(s[0] & 255) |
-                          ((ulong)(s[1] & 255) << 8) |
-                          ((ulong)(s[2] & 255) << 16) |
-                          ((ulong)(s[3] & 255) << 24));
-        }
-        if (byteLen < 8) {
-            int t = byteLen - 4;
-            ulong lo = (ulong)(s[0] & 255) |
-                       ((ulong)(s[1] & 255) << 8) |
-                       ((ulong)(s[2] & 255) << 16) |
-                       ((ulong)(s[3] & 255) << 24);
-            ulong hi = (ulong)(s[t] & 255) |
-                       ((ulong)(s[t + 1] & 255) << 8) |
-                       ((ulong)(s[t + 2] & 255) << 16) |
-                       ((ulong)(s[t + 3] & 255) << 24);
-            return unchecked((long)(lo | (hi << 32)));
-        }
         ulong w = 0UL;
-        for (int i = 0; i < 8; i = i + 1) {
-            w = w | ((ulong)(s[i] & 255) << (i << 3));
+        if (byteLen <= 4 || byteLen >= 8) {
+            int n = byteLen >= 8 ? 8 : byteLen;
+            for (int i = 0; i < n; i = i + 1) { w = w | ((ulong)(s[i] & 255) << (i << 3)); }
+            return unchecked((long)w);
+        }
+        int t = byteLen - 4;
+        for (int i = 0; i < 4; i = i + 1) {
+            int sh = i << 3;
+            w = w | ((ulong)(s[i] & 255) << sh) | ((ulong)(s[t + i] & 255) << (sh + 32));
         }
         return unchecked((long)w);
     }
@@ -1245,6 +1231,8 @@ public partial class MirLowerer {
     // discards the pending return and must release it (C#: the transfer wins).
     private void EmitUnwindExitToDepth(int targetScopeDepth, int retLocal, SourceSpan span) {
         int retKeepMark = -1;
+        List<UnwindFrame> savedTail = new List<UnwindFrame>();
+        List<JumpTarget> innerJumps = new List<JumpTarget>();
         for (int i = this.unwindStack.Count - 1; i >= 0; i = i - 1) {
             UnwindFrame uf = this.unwindStack[i];
             if (uf.ScopeDepth < targetScopeDepth) { break; }
@@ -1253,18 +1241,13 @@ public partial class MirLowerer {
             }
             if (uf.FinallyNodeId >= 0) {
                 int finNode = uf.FinallyNodeId;
-                List<UnwindFrame> savedTail = new List<UnwindFrame>();
+                savedTail.Clear();
                 while (this.unwindStack.Count > i) {
                     savedTail.Add(this.unwindStack[this.unwindStack.Count - 1]);
                     this.unwindStack.RemoveAt(this.unwindStack.Count - 1);
                 }
-                if (retKeepMark < 0 && retLocal >= 0 && this.curFunc.Locals[retLocal].NeedsArc) {
-                    retKeepMark = this.pendingExceptionKeeps.Count;
-                    PendingExceptionKeep rk = new PendingExceptionKeep(this.curFunc, retLocal, this.unwindStack.Count, this.scopes.Count);
-                    rk.IsReturnValue = true;
-                    this.pendingExceptionKeeps.Add(rk);
-                }
-                List<JumpTarget> innerJumps = new List<JumpTarget>();
+                if (retKeepMark < 0) { retKeepMark = this.TryPushReturnKeep(retLocal); }
+                innerJumps.Clear();
                 while (uf.JumpDepth >= 0 && this.jumpStack.Count > uf.JumpDepth) {
                     innerJumps.Add(this.jumpStack[this.jumpStack.Count - 1]);
                     this.jumpStack.RemoveAt(this.jumpStack.Count - 1);
@@ -1390,25 +1373,25 @@ public partial class MirLowerer {
         this.Terminate(MirTerm.MakeReturn(retLocal, span));
     }
 
+    private void EmitJumpExit(int scopeDepth, int targetBB, SourceSpan span) {
+        this.FlushStmtTemps(span);
+        this.DiscardPendingExceptionForJump(scopeDepth, span);
+        this.EmitUnwindExitToDepth(scopeDepth, span);
+        this.EmitCleanupToDepth(scopeDepth, -1, span);
+        this.Terminate(MirTerm.MakeGoto(targetBB, span));
+    }
+
     private void LowerBreakStmt(SourceSpan span) {
         if (this.jumpStack.Count == 0) { return; }
         JumpTarget target = this.jumpStack[this.jumpStack.Count - 1];
-        this.FlushStmtTemps(span);
-        this.DiscardPendingExceptionForJump(target.ScopeDepth, span);
-        this.EmitUnwindExitToDepth(target.ScopeDepth, span);
-        this.EmitCleanupToDepth(target.ScopeDepth, -1, span);
-        this.Terminate(MirTerm.MakeGoto(target.BreakBlock, span));
+        this.EmitJumpExit(target.ScopeDepth, target.BreakBlock, span);
     }
 
     private void LowerContinueStmt(SourceSpan span) {
         for (int i = this.jumpStack.Count - 1; i >= 0; i = i - 1) {
             JumpTarget target = this.jumpStack[i];
             if (target.IsLoop && target.ContinueBlock >= 0) {
-                this.FlushStmtTemps(span);
-                this.DiscardPendingExceptionForJump(target.ScopeDepth, span);
-                this.EmitUnwindExitToDepth(target.ScopeDepth, span);
-                this.EmitCleanupToDepth(target.ScopeDepth, -1, span);
-                this.Terminate(MirTerm.MakeGoto(target.ContinueBlock, span));
+                this.EmitJumpExit(target.ScopeDepth, target.ContinueBlock, span);
                 return;
             }
         }
@@ -1775,7 +1758,7 @@ public partial class MirLowerer {
         this.LowerTryRegion(-1, region, tail);
     }
 
-    private void LowerTryRegion(int nodeId, AstNode n, int tail) {
+    private void LowerTryRegion(int nodeId, in AstNode n, int tail) {
         int frameSlotId = this.curFunc.AllocEhFrameSlot();
         int tryBodyBB = this.curFunc.AddBlock();
         int unwindBB = this.curFunc.AddUnwindBlock();
@@ -1837,10 +1820,7 @@ public partial class MirLowerer {
         // exception into CoreEhTls.PendingExc (the codegen checks that slot right
         // after a throwing call and branches here); the landing pad reads the
         // exception and then clears the slot.
-        this.SwitchToBlock(unwindBB);
-        this.Emit(MirInst.MakeLandingPad(n.Span));
-        int exLocal = this.AllocTemp(this.Sema.Types.TypeObject, n.Span);
-        this.Emit(MirInst.MakeGetException(exLocal, this.Sema.Types.TypeObject, n.Span));
+        int exLocal = this.EnterLandingPad(unwindBB, n.Span);
 
         int prevCatchEx = this.curCatchExLocal;
         this.curCatchExLocal = exLocal;
@@ -1958,75 +1938,14 @@ public partial class MirLowerer {
 
         // Unmatched exception re-throw (pop catch guard if any, run finally, propagate).
         if (!this.IsCurTerminated()) {
-            if (catchFinSlot >= 0) {
-                this.Emit(MirInst.MakeEhPop(catchFinSlot, n.Span));
-            }
-            // The exception we are about to re-throw is only borrowed from the TLS
-            // CurrentExc slot. A finally block may raise a new exception, which
-            // replaces that slot and releases the object it held -- the borrowed
-            // pointer would dangle and the later retain would hit freed memory.
-            // Keep our own reference across the finally and hand it back when the
-            // finally completes normally.
-            int keepMark = this.pendingExceptionKeeps.Count;
-            bool kept = false;
-            if (n.B >= 0) {
-                this.Emit(MirInst.MakeArcOp(MirOp.Retain, exLocal, this.Sema.Types.TypeObject, n.Span));
-                this.pendingExceptionKeeps.Add(new PendingExceptionKeep(this.curFunc, exLocal, this.unwindStack.Count, this.scopes.Count));
-                this.EmitAsyncKeepClaim(n.Span);
-                kept = true;
-                this.LowerFinallyBodyIn(n.B, prevCatchEx);
-            }
-            if (this.IsCurTerminated()) {
-                // The finally left the region (return/throw/break): the terminal path
-                // already released the keep it invalidated, so only drop the entry.
-                this.DropPendingExceptionKeeps(keepMark);
-            } else {
-                // The finally ran to completion: hand the exception back to the runtime
-                // (the TLS slot owns it again) and drop the reference we kept for it.
-                // The hand-back must precede the release, otherwise the object could
-                // die between them.
-                if (kept) {
-                    this.Emit(MirInst.MakeEhSetCurrent(exLocal, n.Span));
-                    this.Emit(MirInst.MakeArcOp(MirOp.Release, exLocal, this.Sema.Types.TypeObject, n.Span));
-                }
-                this.DropPendingExceptionKeeps(keepMark);
-                this.ReleasePendingExceptionKeeps(false, -1, n.Span);
-                // The exception is leaving this region for good: whatever a catch body
-                // we are nested in owns is dead now, so release it here. Doing it at the
-                // throw site instead is not enough -- the innermost unwind frame only
-                // covers the scopes opened inside it, which is exactly what masked the
-                // enclosing catch scopes and leaked them.
-                this.EmitRethrowCleanup(exLocal, n.Span);
-                this.Terminate(MirTerm.MakeThrow(exLocal, n.Span));
-            }
+            if (catchFinSlot >= 0) { this.Emit(MirInst.MakeEhPop(catchFinSlot, n.Span)); }
+            this.EmitFinallyAndPropagateException(exLocal, n.B, prevCatchEx, n.Span);
         }
 
         // Exception thrown inside a catch clause: run finally, then propagate the new exception.
         if (catchUnwindBB >= 0) {
-            this.SwitchToBlock(catchUnwindBB);
-            this.Emit(MirInst.MakeLandingPad(n.Span));
-            int newExLocal = this.AllocTemp(this.Sema.Types.TypeObject, n.Span);
-            this.Emit(MirInst.MakeGetException(newExLocal, this.Sema.Types.TypeObject, n.Span));
-            // Same borrowing hazard as the unmatched re-throw path above: the finally
-            // block may raise and replace the TLS CurrentExc slot.
-            int keepMark = this.pendingExceptionKeeps.Count;
-            this.Emit(MirInst.MakeArcOp(MirOp.Retain, newExLocal, this.Sema.Types.TypeObject, n.Span));
-            this.pendingExceptionKeeps.Add(new PendingExceptionKeep(this.curFunc, newExLocal, this.unwindStack.Count, this.scopes.Count));
-            this.EmitAsyncKeepClaim(n.Span);
-            this.LowerFinallyBodyIn(n.B, prevCatchEx);
-            if (this.IsCurTerminated()) {
-                this.DropPendingExceptionKeeps(keepMark);
-            } else {
-                this.Emit(MirInst.MakeEhSetCurrent(newExLocal, n.Span));
-                this.Emit(MirInst.MakeArcOp(MirOp.Release, newExLocal, this.Sema.Types.TypeObject, n.Span));
-                this.DropPendingExceptionKeeps(keepMark);
-                this.ReleasePendingExceptionKeeps(false, -1, n.Span);
-                // Leaving the catch clause body the new exception was raised in: release
-                // what that body (and the catch scope holding the previous exception)
-                // owns before propagating. See the unmatched re-throw path above.
-                this.EmitRethrowCleanup(newExLocal, n.Span);
-                this.Terminate(MirTerm.MakeThrow(newExLocal, n.Span));
-            }
+            int newExLocal = this.EnterLandingPad(catchUnwindBB, n.Span);
+            this.EmitFinallyAndPropagateException(newExLocal, n.B, prevCatchEx, n.Span);
         }
 
         this.curCatchExLocal = prevCatchEx;
@@ -2034,17 +1953,9 @@ public partial class MirLowerer {
         // Normal finally block (shared by fallthrough and `return` exits when allowSharedFinally).
         if (n.B >= 0) {
             this.SwitchToBlock(finallyBB);
-            int retKeepMark = -1;
-            if (anySharedReturn && finRetVal >= 0 && this.curFunc.Locals[finRetVal].NeedsArc) {
-                retKeepMark = this.pendingExceptionKeeps.Count;
-                PendingExceptionKeep rk = new PendingExceptionKeep(this.curFunc, finRetVal, this.unwindStack.Count, this.scopes.Count);
-                rk.IsReturnValue = true;
-                this.pendingExceptionKeeps.Add(rk);
-            }
+            int retKeepMark = anySharedReturn ? this.TryPushReturnKeep(finRetVal) : -1;
             this.LowerFinallyBody(n.B);
-            if (retKeepMark >= 0) {
-                this.DropPendingExceptionKeeps(retKeepMark);
-            }
+            if (retKeepMark >= 0) { this.DropPendingExceptionKeeps(retKeepMark); }
             if (!this.IsCurTerminated()) {
                 if (anySharedReturn) {
                     int zero = this.AllocTemp(this.Sema.Types.TypeI32, n.Span);
@@ -2064,14 +1975,56 @@ public partial class MirLowerer {
         this.SwitchToBlock(mergeBB);
     }
 
-    private int ResolveCatchType(int ccId, int ccSymId, AstNode cc) {
+    private int EnterLandingPad(int unwindBB, SourceSpan span) {
+        this.SwitchToBlock(unwindBB);
+        this.Emit(MirInst.MakeLandingPad(span));
+        int exLocal = this.AllocTemp(this.Sema.Types.TypeObject, span);
+        this.Emit(MirInst.MakeGetException(exLocal, this.Sema.Types.TypeObject, span));
+        return exLocal;
+    }
+
+    private int TryPushReturnKeep(int retLocal) {
+        if (retLocal < 0 || !this.curFunc.Locals[retLocal].NeedsArc) { return -1; }
+        int mark = this.pendingExceptionKeeps.Count;
+        PendingExceptionKeep rk = new PendingExceptionKeep(this.curFunc, retLocal, this.unwindStack.Count, this.scopes.Count);
+        rk.IsReturnValue = true;
+        this.pendingExceptionKeeps.Add(rk);
+        return mark;
+    }
+
+    private void EmitFinallyAndPropagateException(int exLocal, int finallyNodeId, int prevCatchEx, SourceSpan span) {
+        // Keep our own reference across finally since finally may raise and replace TLS CurrentExc.
+        int keepMark = this.pendingExceptionKeeps.Count;
+        bool kept = false;
+        if (finallyNodeId >= 0) {
+            this.Emit(MirInst.MakeArcOp(MirOp.Retain, exLocal, this.Sema.Types.TypeObject, span));
+            this.pendingExceptionKeeps.Add(new PendingExceptionKeep(this.curFunc, exLocal, this.unwindStack.Count, this.scopes.Count));
+            this.EmitAsyncKeepClaim(span);
+            kept = true;
+            this.LowerFinallyBodyIn(finallyNodeId, prevCatchEx);
+        }
+        if (this.IsCurTerminated()) {
+            this.DropPendingExceptionKeeps(keepMark);
+            return;
+        }
+        if (kept) {
+            this.Emit(MirInst.MakeEhSetCurrent(exLocal, span));
+            this.Emit(MirInst.MakeArcOp(MirOp.Release, exLocal, this.Sema.Types.TypeObject, span));
+        }
+        this.DropPendingExceptionKeeps(keepMark);
+        this.ReleasePendingExceptionKeeps(false, -1, span);
+        this.EmitRethrowCleanup(exLocal, span);
+        this.Terminate(MirTerm.MakeThrow(exLocal, span));
+    }
+
+    private int ResolveCatchType(int ccId, int ccSymId, in AstNode cc) {
         return MirLowerHelper.ResolveCatchType(
             this.Arena, this.Sema, this.Interner, ccId, ccSymId, cc,
             this.curOwnerTypeSymId, this.curTpSyms, this.curTpArgs
         );
     }
 
-    private void LowerCatchFilter(AstNode cc, int ccSymId, int ccType, int exLocal, int bodyBB, int nextBB) {
+    private void LowerCatchFilter(in AstNode cc, int ccSymId, int ccType, int exLocal, int bodyBB, int nextBB) {
         // A named binding transfers to the body on success. Release it only
         // on rejection or exceptional exit, never on a type mismatch.
         bool ownsBinding = false;
@@ -2195,93 +2148,46 @@ public partial class MirLowerer {
         this.Emit(MirInst.MakeCallDirectFunc(-1, this.Sema.Types.TypeVoid, fnId, argStart, 1, span));
     }
 
-    private bool LhsMayTargetSym(int lhsNodeId, int targetSymId) {
+    private Dictionary<int, bool> immutableLockFieldCache;
+    private SemaResult immutableLockFieldSema;
+
+    private bool LhsMayTargetSym(int lhsNodeId, int targetSymId, bool includeMemberAccess) {
         if (lhsNodeId < 0) { return false; }
         AstNode ln = this.Arena.GetNode(lhsNodeId);
-        if (ln.Kind == AstKind.Ident) {
+        if (ln.Kind == AstKind.Ident || (includeMemberAccess && ln.Kind == AstKind.MemberAccess)) {
             return this.Sema.GetNodeSymbol(lhsNodeId) == targetSymId;
         }
         if (ln.Kind == AstKind.NodeList || ln.Kind == AstKind.TupleExpr) {
             for (int i = 0; i < ln.ListLen; i = i + 1) {
-                if (this.LhsMayTargetSym(this.Arena.GetChild(lhsNodeId, i), targetSymId)) {
-                    return true;
-                }
+                if (this.LhsMayTargetSym(this.Arena.GetChild(lhsNodeId, i), targetSymId, includeMemberAccess)) { return true; }
             }
         }
         return false;
     }
 
-    private bool StmtMayReassignSym(int nodeId, int targetSymId) {
+    private bool AstMayMutateSym(int nodeId, int targetSymId, bool forField) {
         if (nodeId < 0) { return false; }
         AstNode n = this.Arena.GetNode(nodeId);
-        if (n.Kind == AstKind.LambdaExpr || n.Kind == AstKind.MethodDecl || n.Kind == AstKind.RefExpr) {
+        if (!forField && (n.Kind == AstKind.LambdaExpr || n.Kind == AstKind.MethodDecl || n.Kind == AstKind.RefExpr)) {
             return true;
         }
-        if (n.Kind == AstKind.Assign && this.LhsMayTargetSym(n.A, targetSymId)) {
+        if ((n.Kind == AstKind.Assign || (forField && n.Kind == AstKind.RefExpr)) &&
+            this.LhsMayTargetSym(n.A, targetSymId, forField)) {
             return true;
         }
         if (n.Kind == AstKind.Unary &&
             (n.Op == TokenKind.PlusPlus || n.Op == TokenKind.MinusMinus || n.Op == TokenKind.Amp) &&
-            this.LhsMayTargetSym(n.A, targetSymId)) {
+            this.LhsMayTargetSym(n.A, targetSymId, forField)) {
             return true;
         }
-        if (this.StmtMayReassignSym(n.A, targetSymId) ||
-            this.StmtMayReassignSym(n.B, targetSymId) ||
-            this.StmtMayReassignSym(n.C, targetSymId) ||
-            this.StmtMayReassignSym(n.D, targetSymId)) {
-            return true;
-        }
-        for (int i = 0; i < n.ListLen; i = i + 1) {
-            if (this.StmtMayReassignSym(this.Arena.GetChild(nodeId, i), targetSymId)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private Dictionary<int, bool> immutableLockFieldCache;
-    private SemaResult immutableLockFieldSema;
-
-    private bool LhsMayTargetFieldSym(int lhsNodeId, int fieldSymId) {
-        if (lhsNodeId < 0) { return false; }
-        AstNode ln = this.Arena.GetNode(lhsNodeId);
-        if (ln.Kind == AstKind.Ident || ln.Kind == AstKind.MemberAccess) {
-            return this.Sema.GetNodeSymbol(lhsNodeId) == fieldSymId;
-        }
-        if (ln.Kind == AstKind.NodeList || ln.Kind == AstKind.TupleExpr) {
-            for (int i = 0; i < ln.ListLen; i = i + 1) {
-                if (this.LhsMayTargetFieldSym(this.Arena.GetChild(lhsNodeId, i), fieldSymId)) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    private bool AstMayMutateFieldSym(int nodeId, int fieldSymId) {
-        if (nodeId < 0) { return false; }
-        AstNode n = this.Arena.GetNode(nodeId);
-        if (n.Kind == AstKind.Assign && this.LhsMayTargetFieldSym(n.A, fieldSymId)) {
-            return true;
-        }
-        if (n.Kind == AstKind.RefExpr && this.LhsMayTargetFieldSym(n.A, fieldSymId)) {
-            return true;
-        }
-        if (n.Kind == AstKind.Unary &&
-            (n.Op == TokenKind.PlusPlus || n.Op == TokenKind.MinusMinus || n.Op == TokenKind.Amp) &&
-            this.LhsMayTargetFieldSym(n.A, fieldSymId)) {
-            return true;
-        }
-        if (this.AstMayMutateFieldSym(n.A, fieldSymId) ||
-            this.AstMayMutateFieldSym(n.B, fieldSymId) ||
-            this.AstMayMutateFieldSym(n.C, fieldSymId) ||
-            this.AstMayMutateFieldSym(n.D, fieldSymId)) {
+        if (this.AstMayMutateSym(n.A, targetSymId, forField) ||
+            this.AstMayMutateSym(n.B, targetSymId, forField) ||
+            this.AstMayMutateSym(n.C, targetSymId, forField) ||
+            this.AstMayMutateSym(n.D, targetSymId, forField)) {
             return true;
         }
         for (int i = 0; i < n.ListLen; i = i + 1) {
-            if (this.AstMayMutateFieldSym(this.Arena.GetChild(nodeId, i), fieldSymId)) {
-                return true;
-            }
+            if (this.AstMayMutateSym(this.Arena.GetChild(nodeId, i), targetSymId, forField)) { return true; }
         }
         return false;
     }
@@ -2290,7 +2196,7 @@ public partial class MirLowerer {
         if (nodeId < 0) { return false; }
         AstNode n = this.Arena.GetNode(nodeId);
         if (n.Kind == AstKind.LambdaExpr) {
-            return this.AstMayMutateFieldSym(nodeId, fieldSymId);
+            return this.AstMayMutateSym(nodeId, fieldSymId, true);
         }
         if (this.CtorNestedLambdaMayMutateField(n.A, fieldSymId) ||
             this.CtorNestedLambdaMayMutateField(n.B, fieldSymId) ||
@@ -2344,7 +2250,7 @@ public partial class MirLowerer {
                 }
                 continue;
             }
-            if (this.AstMayMutateFieldSym(ms.AstNodeId, fieldSymId)) {
+            if (this.AstMayMutateSym(ms.AstNodeId, fieldSymId, true)) {
                 immutable = false;
                 break;
             }
@@ -2384,18 +2290,7 @@ public partial class MirLowerer {
         }
         if (tn.Kind == AstKind.MemberAccess && tn.Op == TokenKind.Dot && tn.A >= 0 &&
             this.Arena.GetNode(tn.A).Kind == AstKind.ThisExpr) {
-            if (!this.IsBorrowableThisLocal()) { return false; }
-            if (this.curFunc.SymId > 0 && this.Sema.Symbols.GetSymbol(this.curFunc.SymId).Kind == SymbolKind.Ctor) {
-                return false;
-            }
-            int fSym = this.Sema.GetNodeSymbol(targetNodeId);
-            int fTid = this.GetNodeTypeSubst(targetNodeId);
-            if (fSym <= 0 || fTid <= 0 || this.IsDropStructType(fTid) || !this.NeedsArcType(fTid)) {
-                return false;
-            }
-            if (!this.IsImmutableInstanceLockField(fSym)) { return false; }
-            borrowedFieldSymId = fSym;
-            return true;
+            return this.TryBorrowInstanceLockField(targetNodeId, this.Sema.GetNodeSymbol(targetNodeId), out borrowedFieldSymId);
         }
         if (tn.Kind != AstKind.Ident) { return false; }
         int symId = this.Sema.GetNodeSymbol(targetNodeId);
@@ -2404,24 +2299,30 @@ public partial class MirLowerer {
         if (this.IsCellCapturedSym(symId) || this.curCellElemTypes.ContainsKey(symId)) { return false; }
         int lid = -1;
         if (!this.symToLocal.TryGetValue(symId, out lid)) {
-            if (this.IsBorrowableThisLocal() &&
-                !(this.curFunc.SymId > 0 && this.Sema.Symbols.GetSymbol(this.curFunc.SymId).Kind == SymbolKind.Ctor)) {
-                int fTid = this.GetNodeTypeSubst(targetNodeId);
-                if (fTid > 0 && !this.IsDropStructType(fTid) && this.NeedsArcType(fTid) &&
-                    this.IsImmutableInstanceLockField(symId)) {
-                    borrowedFieldSymId = symId;
-                    return true;
-                }
-            }
-            return false;
+            return this.TryBorrowInstanceLockField(targetNodeId, symId, out borrowedFieldSymId);
         }
         if (lid < 0 || lid >= this.curFunc.Locals.Count) { return false; }
         MirLocal loc = this.curFunc.Locals[lid];
         if (loc.IsRef || loc.IsWeak || loc.DropFlag >= 0 || !this.NeedsArcType(loc.TypeId)) {
             return false;
         }
-        if (this.StmtMayReassignSym(bodyNodeId, symId)) { return false; }
+        if (this.AstMayMutateSym(bodyNodeId, symId, false)) { return false; }
         borrowedSymId = symId;
+        return true;
+    }
+
+    private bool TryBorrowInstanceLockField(int targetNodeId, int fSym, out int borrowedFieldSymId) {
+        borrowedFieldSymId = 0;
+        if (fSym <= 0 || !this.IsBorrowableThisLocal()) { return false; }
+        if (this.curFunc.SymId > 0 && this.Sema.Symbols.GetSymbol(this.curFunc.SymId).Kind == SymbolKind.Ctor) {
+            return false;
+        }
+        int fTid = this.GetNodeTypeSubst(targetNodeId);
+        if (fTid <= 0 || this.IsDropStructType(fTid) || !this.NeedsArcType(fTid) ||
+            !this.IsImmutableInstanceLockField(fSym)) {
+            return false;
+        }
+        borrowedFieldSymId = fSym;
         return true;
     }
 
@@ -2846,10 +2747,7 @@ public partial class MirLowerer {
         // Exception unwind path: the runtime has already recorded the pending
         // exception into CoreEhTls.PendingExc.
         // Release monitor + lock object ARC ref, clean outer scopes up to enclosing handler, and rethrow.
-        this.SwitchToBlock(lockUnwindBB);
-        this.Emit(MirInst.MakeLandingPad(n.Span));
-        int exLocal = this.AllocTemp(this.Sema.Types.TypeObject, n.Span);
-        this.Emit(MirInst.MakeGetException(exLocal, this.Sema.Types.TypeObject, n.Span));
+        int exLocal = this.EnterLandingPad(lockUnwindBB, n.Span);
         this.EmitScopeCleanup(lockScope, lockHandleLocal, -1, n.Span);
         int outerTargetDepth = this.unwindStack.Count > 0 ? this.unwindStack[this.unwindStack.Count - 1].ScopeDepth : 0;
         this.EmitCleanupToDepth(outerTargetDepth, exLocal, n.Span);

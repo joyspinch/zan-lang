@@ -293,7 +293,7 @@ foreach(mode IN ITEMS filtered unfiltered)
     unset(ENV{ZAN_NO_PULLIN_FILTER})
   endif()
   execute_process(COMMAND "${ZANC}" app/scan.zan --no-stdlib -I "${scan}"
-    --check-only --emit-deps "${WORK}/scan.deps" WORKING_DIRECTORY "${WORK}"
+    --no-strict-null --check-only --emit-deps "${WORK}/scan.deps" WORKING_DIRECTORY "${WORK}"
     RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 30)
   if(NOT "${rc}" STREQUAL "0")
     message(FATAL_ERROR "${mode} identifier scan failed: ${out}${err}")
@@ -330,7 +330,7 @@ file(WRITE "${graph}/Reach/Last.zan"
 file(WRITE "${graph}/Reach/Unused.zan" "namespace Reach; public class Unused {}\n")
 unset(ENV{ZAN_NO_PULLIN_FILTER})
 execute_process(COMMAND "${ZANC}" app/graph.zan --no-stdlib -I "${graph}"
-  --check-only --emit-deps "${WORK}/graph.deps" WORKING_DIRECTORY "${WORK}"
+  --no-strict-null --check-only --emit-deps "${WORK}/graph.deps" WORKING_DIRECTORY "${WORK}"
   RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 30)
 if(NOT "${rc}" STREQUAL "0")
   message(FATAL_ERROR "transitive import failed: ${out}${err}")

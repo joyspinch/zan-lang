@@ -11,7 +11,11 @@ internal class SplitSliceFrame {
     public int TokNameId;
     public int SrcStrLocal;
     public int SegStartLocal;
+    public int SegEndLocal;
     public int SegLenLocal;
+    public int FullLenLocal;
+    public int SliceSymId;
+    public bool AllowLazyMaterialize;
 }
 
 internal class DictForeachSlotFrame {
@@ -275,28 +279,42 @@ public partial class MirLowerer {
         return true;
     }
 
+    private int EmitSlicePtr(int srcStrLoc, int offLoc, SourceSpan sp) {
+        int nintT = this.Sema.Types.TypeNInt;
+        int p0 = this.AllocTemp(nintT, sp);
+        this.Emit(MirInst.MakeCast(p0, nintT, srcStrLoc, sp));
+        int offN = this.AllocTemp(nintT, sp);
+        this.Emit(MirInst.MakeCast(offN, nintT, offLoc, sp));
+        int pSlice = this.AllocTemp(nintT, sp);
+        this.Emit(MirInst.MakeBinary(pSlice, nintT, TokenKind.Plus, p0, offN, MirInstFlags.None(), sp));
+        return pSlice;
+    }
+
+    private int EmitSliceWordEqCall(int wordEqSym, int pSlice, int lenLoc, string text, int byteLen, SourceSpan sp) {
+        int u64 = this.Sema.Types.TypeU64;
+        int boolT = this.Sema.Types.TypeBool;
+        int packLoc = this.AllocTemp(u64, sp);
+        this.Emit(MirInst.MakeConstInt(packLoc, u64, MirLowerer.PackStringSwitchKey(text, byteLen), sp));
+        List<int> wArgs = new List<int>(3);
+        wArgs.Add(pSlice);
+        wArgs.Add(lenLoc);
+        wArgs.Add(packLoc);
+        return this.EmitDirectCallTemp(wordEqSym, boolT, wArgs, false, sp);
+    }
+
     private int EmitSliceByteCompare(int srcStr, int baseOffLoc, int cmpLenLoc, int otherStr, SourceSpan sp) {
         int strSym = this.GetSystemStringSym();
         int bytesEqSym = strSym > 0 ? this.FindMethodByNameAndArity(strSym, "BytesEqual", 3) : 0;
         if (bytesEqSym > 0) {
             int nintT = this.Sema.Types.TypeNInt;
-            int boolT0 = this.Sema.Types.TypeBool;
-            int pA0 = this.AllocTemp(nintT, sp);
-            this.Emit(MirInst.MakeCast(pA0, nintT, srcStr, sp));
-            int offN = this.AllocTemp(nintT, sp);
-            this.Emit(MirInst.MakeCast(offN, nintT, baseOffLoc, sp));
-            int pA = this.AllocTemp(nintT, sp);
-            this.Emit(MirInst.MakeBinary(pA, nintT, TokenKind.Plus, pA0, offN, MirInstFlags.None(), sp));
+            int pA = this.EmitSlicePtr(srcStr, baseOffLoc, sp);
             int pB = this.AllocTemp(nintT, sp);
             this.Emit(MirInst.MakeCast(pB, nintT, otherStr, sp));
             List<int> bArgs = new List<int>(3);
             bArgs.Add(pA);
             bArgs.Add(pB);
             bArgs.Add(cmpLenLoc);
-            int bDst = this.AllocTemp(boolT0, sp);
-            int bStart = this.curFunc.AppendArgs(bArgs);
-            this.Emit(MirInst.MakeCall(bDst, boolT0, bytesEqSym, bStart, 3, sp));
-            return bDst;
+            return this.EmitDirectCallTemp(bytesEqSym, this.Sema.Types.TypeBool, bArgs, false, sp);
         }
         int i32 = this.Sema.Types.TypeI32;
         int boolT = this.Sema.Types.TypeBool;
@@ -526,22 +544,8 @@ public partial class MirLowerer {
                 int wordEqSym = (constOther.Length <= 8 && strSym0 > 0) ? this.FindMethodByNameAndArity(strSym0, "SliceWordEq", 3) : 0;
                 int bytesMatch = -1;
                 if (wordEqSym > 0) {
-                    int nintT = this.Sema.Types.TypeNInt;
-                    int p0 = this.AllocTemp(nintT, n.Span);
-                    this.Emit(MirInst.MakeCast(p0, nintT, f.SrcStrLocal, n.Span));
-                    int offN = this.AllocTemp(nintT, n.Span);
-                    this.Emit(MirInst.MakeCast(offN, nintT, f.SegStartLocal, n.Span));
-                    int pSlice = this.AllocTemp(nintT, n.Span);
-                    this.Emit(MirInst.MakeBinary(pSlice, nintT, TokenKind.Plus, p0, offN, MirInstFlags.None(), n.Span));
-                    int packLoc = this.AllocTemp(this.Sema.Types.TypeU64, n.Span);
-                    this.Emit(MirInst.MakeConstInt(packLoc, this.Sema.Types.TypeU64, MirLowerer.PackStringSwitchKey(constOther, constOther.Length), n.Span));
-                    List<int> wArgs = new List<int>(3);
-                    wArgs.Add(pSlice);
-                    wArgs.Add(litLenLoc);
-                    wArgs.Add(packLoc);
-                    bytesMatch = this.AllocTemp(boolT, n.Span);
-                    int wSt = this.curFunc.AppendArgs(wArgs);
-                    this.Emit(MirInst.MakeCall(bytesMatch, boolT, wordEqSym, wSt, 3, n.Span));
+                    int pSlice = this.EmitSlicePtr(f.SrcStrLocal, f.SegStartLocal, n.Span);
+                    bytesMatch = this.EmitSliceWordEqCall(wordEqSym, pSlice, litLenLoc, constOther, constOther.Length, n.Span);
                 } else {
                     int litLoc = this.LowerExpr(otherNodeId);
                     bytesMatch = this.EmitSliceByteCompare(f.SrcStrLocal, f.SegStartLocal, litLenLoc, litLoc, n.Span);
@@ -550,13 +554,7 @@ public partial class MirLowerer {
                 this.Terminate(MirTerm.MakeGoto(doneLitBB, n.Span));
                 this.SwitchToBlock(doneLitBB);
             }
-            if (!wantEq) {
-                int inv = this.AllocTemp(boolT, n.Span);
-                this.Emit(MirInst.MakeUnary(inv, boolT, TokenKind.Bang, eqRes, n.Span));
-                outLocal = inv;
-            } else {
-                outLocal = eqRes;
-            }
+            outLocal = this.MaybeNegateBool(eqRes, n.Op, n.Span);
             return true;
         }
 
@@ -582,13 +580,7 @@ public partial class MirLowerer {
         this.Terminate(MirTerm.MakeGoto(dynDoneBB, n.Span));
 
         this.SwitchToBlock(dynDoneBB);
-        if (!wantEq) {
-            int invD = this.AllocTemp(boolT, n.Span);
-            this.Emit(MirInst.MakeUnary(invD, boolT, TokenKind.Bang, dynEq, n.Span));
-            outLocal = invD;
-        } else {
-            outLocal = dynEq;
-        }
+        outLocal = this.MaybeNegateBool(dynEq, n.Op, n.Span);
         return true;
     }
 
@@ -707,22 +699,8 @@ public partial class MirLowerer {
                     cOff = this.AllocTemp(i32, n.Span);
                     this.Emit(MirInst.MakeBinary(cOff, i32, TokenKind.Plus, f.SegStartLocal, cDelta, MirInstFlags.None(), n.Span));
                 }
-                int nintT = this.Sema.Types.TypeNInt;
-                int p0 = this.AllocTemp(nintT, n.Span);
-                this.Emit(MirInst.MakeCast(p0, nintT, f.SrcStrLocal, n.Span));
-                int offN = this.AllocTemp(nintT, n.Span);
-                this.Emit(MirInst.MakeCast(offN, nintT, cOff, n.Span));
-                int pSlice = this.AllocTemp(nintT, n.Span);
-                this.Emit(MirInst.MakeBinary(pSlice, nintT, TokenKind.Plus, p0, offN, MirInstFlags.None(), n.Span));
-                int packLoc = this.AllocTemp(this.Sema.Types.TypeU64, n.Span);
-                this.Emit(MirInst.MakeConstInt(packLoc, this.Sema.Types.TypeU64, MirLowerer.PackStringSwitchKey(constFix, constFix.Length), n.Span));
-                List<int> wArgs = new List<int>(3);
-                wArgs.Add(pSlice);
-                wArgs.Add(cLenLoc);
-                wArgs.Add(packLoc);
-                int wMatch = this.AllocTemp(boolT, n.Span);
-                int wSt = this.curFunc.AppendArgs(wArgs);
-                this.Emit(MirInst.MakeCall(wMatch, boolT, wordEqSym, wSt, 3, n.Span));
+                int pSlice = this.EmitSlicePtr(f.SrcStrLocal, cOff, n.Span);
+                int wMatch = this.EmitSliceWordEqCall(wordEqSym, pSlice, cLenLoc, constFix, constFix.Length, n.Span);
                 this.Emit(MirInst.MakeCopy(cRes, boolT, wMatch, n.Span));
                 this.Terminate(MirTerm.MakeGoto(cDoneBB, n.Span));
                 this.SwitchToBlock(cDoneBB);
@@ -1031,6 +1009,218 @@ public partial class MirLowerer {
         return true;
     }
 
+    private int EmitMaterializeSplitSlice(SplitSliceFrame sf, SourceSpan sp) {
+        int strTy = this.Sema.Types.TypeString;
+        List<int> sArgs = new List<int>(4);
+        sArgs.Add(sf.SrcStrLocal);
+        sArgs.Add(sf.SegStartLocal);
+        sArgs.Add(sf.SegEndLocal);
+        sArgs.Add(sf.FullLenLocal);
+        int subTmp = this.AllocTemp(strTy, sp);
+        this.EmitCallOrInvoke(subTmp, strTy, sf.SliceSymId, sArgs, false, false, -1, sp);
+        this.TrackOwnedTemp(subTmp);
+        return subTmp;
+    }
+
+    private bool AstHasLambdaOrQueryUsingVar(int nodeId, int symId, int nameId) {
+        if (nodeId < 0) { return false; }
+        AstNode n = this.Arena.GetNode(nodeId);
+        if (n.Kind == AstKind.LambdaExpr || n.Kind == AstKind.QueryExpr) {
+            return this.AstMentionsGroupVar(nodeId, symId, nameId);
+        }
+        if (this.AstHasLambdaOrQueryUsingVar(n.A, symId, nameId) ||
+            this.AstHasLambdaOrQueryUsingVar(n.B, symId, nameId) ||
+            this.AstHasLambdaOrQueryUsingVar(n.C, symId, nameId) ||
+            this.AstHasLambdaOrQueryUsingVar(n.D, symId, nameId)) {
+            return true;
+        }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            if (this.AstHasLambdaOrQueryUsingVar(this.Arena.GetChild(nodeId, i), symId, nameId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private bool TryLowerForeachFileReadAllLines(int foreachNodeId, int callNodeId) {
+        if (this.InGctxContext() || this.Interner == null) { return false; }
+        AstNode fn = this.Arena.GetNode(foreachNodeId);
+        AstNode cn = this.Arena.GetNode(callNodeId);
+        if (fn.C < 0 || fn.D >= 0 || cn.Kind != AstKind.Call || cn.ListLen != 1 || cn.A < 0) { return false; }
+        int callSym = this.Sema.GetNodeSymbol(callNodeId);
+        if (callSym <= 0) { return false; }
+        Symbol cs = this.Sema.Symbols.GetSymbol(callSym);
+        if (!cs.IsValid() || cs.Kind != SymbolKind.Method || !cs.IsStatic() || cs.ParentSymId <= 0) { return false; }
+        string mName = cs.NameId > 0 ? this.Interner.Get(cs.NameId) : "";
+        if (mName != "ReadAllLines") { return false; }
+        int pFn = this.Sema.Symbols.GetSymbol(cs.ParentSymId).FullNameId;
+        if (pFn <= 0 || this.Interner.Get(pFn) != "System.IO.File") { return false; }
+
+        int strTy = this.Sema.Types.TypeString;
+        int pathArgId = this.Arena.GetChild(callNodeId, 0);
+        int pathTy = this.Sema.Types.UnwrapRef(this.SubstType(this.GetNodeTypeSubst(pathArgId)));
+        if (pathTy != strTy) { return false; }
+        int varSymId = this.Sema.GetNodeSymbol(foreachNodeId);
+        int varType = this.SubstType(this.GetNodeTypeSubst(foreachNodeId));
+        if (varType <= 0 || this.Sema.Types.IsError(varType)) { varType = strTy; }
+        if (varType != strTy) { return false; }
+        if (this.AstHasYieldOrAwait(fn.C) || this.IsCellCapturedSym(varSymId) ||
+            this.AstHasLambdaOrQueryUsingVar(fn.C, varSymId, fn.NameId)) {
+            return false;
+        }
+
+        int readTextSym = this.FindMethodByNameAndArity(cs.ParentSymId, "ReadAllText", 1);
+        int strSym = this.GetSystemStringSym();
+        int sliceSym = strSym > 0 ? this.FindMethodByNameAndArity(strSym, "SliceOrEmpty", 3) : 0;
+        int seqRangeSym = this.GetSequenceRangeSym();
+        int nextLfSym = seqRangeSym > 0 ? this.FindMethodByNameAndArity(seqRangeSym, "NextLineLf", 3) : 0;
+        if (readTextSym <= 0 || sliceSym <= 0 || nextLfSym <= 0) { return false; }
+
+        SourceSpan sp = fn.Span;
+        int i32 = this.Sema.Types.TypeI32;
+        int boolT = this.Sema.Types.TypeBool;
+        int charTy = this.Sema.Types.TypeChar;
+        int nintT = this.Sema.Types.TypeNInt;
+
+        int pathLoc = this.LowerExpr(pathArgId);
+        int srcStr = this.AllocTemp(strTy, sp);
+        List<int> rtArgs = new List<int>(1);
+        rtArgs.Add(pathLoc);
+        this.EmitCallOrInvoke(srcStr, strTy, readTextSym, rtArgs, false, false, -1, sp);
+        this.RegisterArcLocal(srcStr);
+        this.FlushStmtTemps(sp);
+
+        int nonNullBB = this.curFunc.AddBlock();
+        int startBB = this.curFunc.AddBlock();
+        int hdrBB = this.curFunc.AddBlock();
+        int scanBB = this.curFunc.AddBlock();
+        int hitLfBB = this.curFunc.AddBlock();
+        int hitLfCrCheckBB = this.curFunc.AddBlock();
+        int hitLfCrStripBB = this.curFunc.AddBlock();
+        int eofBB = this.curFunc.AddBlock();
+        int eofCrStripBB = this.curFunc.AddBlock();
+        int eofEmitCheckBB = this.curFunc.AddBlock();
+        int emitBodyBB = this.curFunc.AddBlock();
+        int exitBB = this.curFunc.AddBlock();
+
+        int nonNull = this.EmitIsNonNullCheck(srcStr, strTy, sp);
+        this.Terminate(MirTerm.MakeBranch(nonNull, nonNullBB, exitBB, sp));
+
+        this.SwitchToBlock(nonNullBB);
+        int fullLen = this.AllocTemp(i32, sp);
+        this.Emit(MirInst.MakeGetField(fullLen, i32, srcStr, 0, -1, MirInstFlags.StringLength(), sp));
+        int zeroI32 = this.AllocTemp(i32, sp);
+        this.Emit(MirInst.MakeConstInt(zeroI32, i32, 0L, sp));
+        int hasContent = this.AllocTemp(boolT, sp);
+        this.Emit(MirInst.MakeCmp(hasContent, boolT, TokenKind.Greater, fullLen, zeroI32, MirInstFlags.None(), sp));
+        this.Terminate(MirTerm.MakeBranch(hasContent, startBB, exitBB, sp));
+
+        this.SwitchToBlock(startBB);
+        int spPtr = this.AllocTemp(nintT, sp);
+        this.Emit(MirInst.MakeCast(spPtr, nintT, srcStr, sp));
+        int posLoc = this.AllocTemp(i32, sp);
+        this.Emit(MirInst.MakeConstInt(posLoc, i32, 0L, sp));
+        int oneI32 = this.AllocTemp(i32, sp);
+        this.Emit(MirInst.MakeConstInt(oneI32, i32, 1L, sp));
+        int crCh = this.AllocTemp(charTy, sp);
+        this.Emit(MirInst.MakeConstInt(crCh, charTy, 13L, sp));
+        int segStartLoc = this.AllocTemp(i32, sp);
+        int segEndLoc = this.AllocTemp(i32, sp);
+        int segLenLoc = this.AllocTemp(i32, sp);
+        this.Terminate(MirTerm.MakeGoto(hdrBB, sp));
+
+        this.SwitchToBlock(hdrBB);
+        int more = this.AllocTemp(boolT, sp);
+        this.Emit(MirInst.MakeCmp(more, boolT, TokenKind.Less, posLoc, fullLen, MirInstFlags.None(), sp));
+        this.Terminate(MirTerm.MakeBranch(more, scanBB, exitBB, sp));
+
+        this.SwitchToBlock(scanBB);
+        this.Emit(MirInst.MakeCopy(segStartLoc, i32, posLoc, sp));
+        int nlLoc = this.AllocTemp(i32, sp);
+        List<int> nlArgs = new List<int>(3);
+        nlArgs.Add(spPtr);
+        nlArgs.Add(posLoc);
+        nlArgs.Add(fullLen);
+        int nlSt = this.curFunc.AppendArgs(nlArgs);
+        this.Emit(MirInst.MakeCall(nlLoc, i32, nextLfSym, nlSt, 3, sp));
+        int hasLf = this.AllocTemp(boolT, sp);
+        this.Emit(MirInst.MakeCmp(hasLf, boolT, TokenKind.GreaterEq, nlLoc, zeroI32, MirInstFlags.None(), sp));
+        this.Terminate(MirTerm.MakeBranch(hasLf, hitLfBB, eofBB, sp));
+
+        this.SwitchToBlock(hitLfBB);
+        this.Emit(MirInst.MakeCopy(segEndLoc, i32, nlLoc, sp));
+        int nextPos = this.AllocTemp(i32, sp);
+        this.Emit(MirInst.MakeBinary(nextPos, i32, TokenKind.Plus, nlLoc, oneI32, MirInstFlags.None(), sp));
+        this.Emit(MirInst.MakeCopy(posLoc, i32, nextPos, sp));
+        int lfNonEmpty = this.AllocTemp(boolT, sp);
+        this.Emit(MirInst.MakeCmp(lfNonEmpty, boolT, TokenKind.Greater, segEndLoc, segStartLoc, MirInstFlags.None(), sp));
+        this.Terminate(MirTerm.MakeBranch(lfNonEmpty, hitLfCrCheckBB, emitBodyBB, sp));
+
+        this.SwitchToBlock(hitLfCrCheckBB);
+        int lfPrevIdx = this.AllocTemp(i32, sp);
+        this.Emit(MirInst.MakeBinary(lfPrevIdx, i32, TokenKind.Minus, segEndLoc, oneI32, MirInstFlags.None(), sp));
+        int lfPrevCh = this.AllocTemp(charTy, sp);
+        this.Emit(MirInst.MakeGetElem(lfPrevCh, charTy, srcStr, lfPrevIdx, sp));
+        int lfIsCr = this.AllocTemp(boolT, sp);
+        this.Emit(MirInst.MakeCmp(lfIsCr, boolT, TokenKind.EqEq, lfPrevCh, crCh, MirInstFlags.None(), sp));
+        this.Terminate(MirTerm.MakeBranch(lfIsCr, hitLfCrStripBB, emitBodyBB, sp));
+
+        this.SwitchToBlock(hitLfCrStripBB);
+        this.Emit(MirInst.MakeCopy(segEndLoc, i32, lfPrevIdx, sp));
+        this.Terminate(MirTerm.MakeGoto(emitBodyBB, sp));
+
+        this.SwitchToBlock(eofBB);
+        this.Emit(MirInst.MakeCopy(segEndLoc, i32, fullLen, sp));
+        this.Emit(MirInst.MakeCopy(posLoc, i32, fullLen, sp));
+        int eofPrevIdx = this.AllocTemp(i32, sp);
+        this.Emit(MirInst.MakeBinary(eofPrevIdx, i32, TokenKind.Minus, segEndLoc, oneI32, MirInstFlags.None(), sp));
+        int eofPrevCh = this.AllocTemp(charTy, sp);
+        this.Emit(MirInst.MakeGetElem(eofPrevCh, charTy, srcStr, eofPrevIdx, sp));
+        int eofIsCr = this.AllocTemp(boolT, sp);
+        this.Emit(MirInst.MakeCmp(eofIsCr, boolT, TokenKind.EqEq, eofPrevCh, crCh, MirInstFlags.None(), sp));
+        this.Terminate(MirTerm.MakeBranch(eofIsCr, eofCrStripBB, eofEmitCheckBB, sp));
+
+        this.SwitchToBlock(eofCrStripBB);
+        this.Emit(MirInst.MakeCopy(segEndLoc, i32, eofPrevIdx, sp));
+        this.Terminate(MirTerm.MakeGoto(eofEmitCheckBB, sp));
+
+        this.SwitchToBlock(eofEmitCheckBB);
+        int eofNonEmpty = this.AllocTemp(boolT, sp);
+        this.Emit(MirInst.MakeCmp(eofNonEmpty, boolT, TokenKind.Greater, segEndLoc, segStartLoc, MirInstFlags.None(), sp));
+        this.Terminate(MirTerm.MakeBranch(eofNonEmpty, emitBodyBB, exitBB, sp));
+
+        this.SwitchToBlock(emitBodyBB);
+        int diffLen = this.AllocTemp(i32, sp);
+        this.Emit(MirInst.MakeBinary(diffLen, i32, TokenKind.Minus, segEndLoc, segStartLoc, MirInstFlags.None(), sp));
+        this.Emit(MirInst.MakeCopy(segLenLoc, i32, diffLen, sp));
+
+        int loopScopeDepth = this.scopes.Count;
+        this.jumpStack.Add(new JumpTarget(exitBB, hdrBB, loopScopeDepth, true));
+        this.PushScope();
+        if (this.splitSliceStack == null) { this.splitSliceStack = new List<SplitSliceFrame>(); }
+        SplitSliceFrame frame = new SplitSliceFrame();
+        frame.TokSymId = varSymId;
+        frame.TokNameId = fn.NameId;
+        frame.SrcStrLocal = srcStr;
+        frame.SegStartLocal = segStartLoc;
+        frame.SegEndLocal = segEndLoc;
+        frame.SegLenLocal = segLenLoc;
+        frame.FullLenLocal = fullLen;
+        frame.SliceSymId = sliceSym;
+        frame.AllowLazyMaterialize = true;
+        this.splitSliceStack.Add(frame);
+        this.LowerStmt(fn.C);
+        this.splitSliceStack.RemoveAt(this.splitSliceStack.Count - 1);
+        this.PopScopeWithCleanup(sp);
+        this.jumpStack.RemoveAt(this.jumpStack.Count - 1);
+        if (!this.IsCurTerminated()) {
+            this.Terminate(MirTerm.MakeGoto(hdrBB, sp));
+        }
+
+        this.SwitchToBlock(exitBB);
+        return true;
+    }
+
     // ---- Borrowed String Slice Window & Zero-Allocation Slice Switch Jump Table ----
 
     private void UnpackWindow64(int winLoc, SourceSpan sp, out int startLoc, out int lenLoc) {
@@ -1130,7 +1320,7 @@ public partial class MirLowerer {
     }
 
     private bool TryLowerBorrowedSliceStringSwitchExpr(
-        int nodeId, AstNode n, int resType, int resLocal, bool needsArc
+        int nodeId, in AstNode n, int resType, int resLocal, bool needsArc
     ) {
         if (this.Interner == null || n.ListLen < 2 || n.A < 0) { return false; }
         if (!this.CanResolveBorrowedStringSliceWindow(n.A)) { return false; }
@@ -1234,12 +1424,7 @@ public partial class MirLowerer {
             List<int> names = bucketNameIds[b];
             List<int> targets = bucketArmIndices[b];
 
-            int pBase = this.AllocTemp(nintT, n.Span);
-            this.Emit(MirInst.MakeCast(pBase, nintT, baseStrLoc, n.Span));
-            int pOff = this.AllocTemp(nintT, n.Span);
-            this.Emit(MirInst.MakeCast(pOff, nintT, startLoc, n.Span));
-            int pSlice = this.AllocTemp(nintT, n.Span);
-            this.Emit(MirInst.MakeBinary(pSlice, nintT, TokenKind.Plus, pBase, pOff, MirInstFlags.None(), n.Span));
+            int pSlice = this.EmitSlicePtr(baseStrLoc, startLoc, n.Span);
             int bLenLoc = this.AllocTemp(i32, n.Span);
             this.Emit(MirInst.MakeConstInt(bLenLoc, i32, (long)bLen, n.Span));
 
@@ -1260,14 +1445,7 @@ public partial class MirLowerer {
             }
             if (bLen >= 1 && bLen <= 8 && names.Count == 1) {
                 string txt1 = names[0] > 0 ? this.Interner.Get(names[0]) : "";
-                int packedLoc = this.AllocTemp(u64, n.Span);
-                this.Emit(MirInst.MakeConstInt(packedLoc, u64, MirLowerer.PackStringSwitchKey(txt1, bLen), n.Span));
-                int eqLoc = this.AllocTemp(boolT, n.Span);
-                List<int> eqArgs = new List<int>(3);
-                eqArgs.Add(pSlice);
-                eqArgs.Add(bLenLoc);
-                eqArgs.Add(packedLoc);
-                this.EmitCallOrInvoke(eqLoc, boolT, wordEqSym, eqArgs, false, false, -1, n.Span);
+                int eqLoc = this.EmitSliceWordEqCall(wordEqSym, pSlice, bLenLoc, txt1, bLen, n.Span);
                 this.Terminate(MirTerm.MakeBranch(eqLoc, armBBs[targets[0]], defaultBB, n.Span));
                 continue;
             }
@@ -1293,37 +1471,13 @@ public partial class MirLowerer {
         }
 
         for (int i = 0; i < armIds.Count; i = i + 1) {
-            AstNode arm = this.Arena.GetNode(armIds[i]);
             this.SwitchToBlock(armBBs[i]);
-            this.PushScope();
-            List<int> savedTemps = this.SaveStmtTemps();
-            int armVal = this.BoxIfNeeded(this.LowerExpr(arm.C), resType, arm.Span);
-            this.Emit(MirInst.MakeCopy(resLocal, resType, armVal, arm.Span));
-            if (needsArc) {
-                this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, resType, arm.Span));
-            }
-            this.RestoreStmtTemps(savedTemps, arm.Span);
-            this.PopScopeWithCleanup(arm.Span);
-            if (!this.IsCurTerminated()) {
-                this.Terminate(MirTerm.MakeGoto(mergeBB, arm.Span));
-            }
+            this.EmitSwitchArmStoreAndGoto(this.Arena.GetNode(armIds[i]), resLocal, resType, needsArc, mergeBB);
         }
 
         if (catchArmId >= 0) {
-            AstNode cArm = this.Arena.GetNode(catchArmId);
             this.SwitchToBlock(defaultBB);
-            this.PushScope();
-            List<int> savedTemps = this.SaveStmtTemps();
-            int cVal = this.BoxIfNeeded(this.LowerExpr(cArm.C), resType, cArm.Span);
-            this.Emit(MirInst.MakeCopy(resLocal, resType, cVal, cArm.Span));
-            if (needsArc) {
-                this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, resType, cArm.Span));
-            }
-            this.RestoreStmtTemps(savedTemps, cArm.Span);
-            this.PopScopeWithCleanup(cArm.Span);
-            if (!this.IsCurTerminated()) {
-                this.Terminate(MirTerm.MakeGoto(mergeBB, cArm.Span));
-            }
+            this.EmitSwitchArmStoreAndGoto(this.Arena.GetNode(catchArmId), resLocal, resType, needsArc, mergeBB);
         } else if (n.B >= 0) {
             this.SwitchToBlock(defaultBB);
             List<int> pending = this.SaveStmtTemps();
@@ -1339,6 +1493,21 @@ public partial class MirLowerer {
             this.TrackOwnedTemp(resLocal);
         }
         return true;
+    }
+
+    private void EmitSwitchArmStoreAndGoto(in AstNode arm, int resLocal, int resType, bool needsArc, int mergeBB) {
+        this.PushScope();
+        List<int> savedTemps = this.SaveStmtTemps();
+        int armVal = this.BoxIfNeeded(this.LowerExpr(arm.C), resType, arm.Span);
+        this.Emit(MirInst.MakeCopy(resLocal, resType, armVal, arm.Span));
+        if (needsArc) {
+            this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, resType, arm.Span));
+        }
+        this.RestoreStmtTemps(savedTemps, arm.Span);
+        this.PopScopeWithCleanup(arm.Span);
+        if (!this.IsCurTerminated()) {
+            this.Terminate(MirTerm.MakeGoto(mergeBB, arm.Span));
+        }
     }
 
     // ---- Dictionary<K, V> Foreach Slot-Direct `TryGetValue` / `ContainsKey` / `dict[k]` Fusion ----
@@ -1613,13 +1782,7 @@ public partial class MirLowerer {
         this.Terminate(MirTerm.MakeBranch(inRange, okBB, oobBB, sp));
 
         this.SwitchToBlock(okBB);
-        int absIdx = relIdx;
-        if (lf.StartOffset != 0) {
-            int offLoc = this.AllocTemp(i32, sp);
-            this.Emit(MirInst.MakeConstInt(offLoc, i32, (long)lf.StartOffset, sp));
-            absIdx = this.AllocTemp(i32, sp);
-            this.Emit(MirInst.MakeBinary(absIdx, i32, TokenKind.Plus, relIdx, offLoc, MirInstFlags.None(), sp));
-        }
+        int absIdx = this.EmitListSliceViewAbsIdx(lf, relIdx, sp);
         int rawElem = this.AllocTemp(elemT, sp);
         this.Emit(MirInst.MakeGetElem(rawElem, elemT, lf.BackingArrLocal, absIdx, sp));
         this.Emit(MirInst.MakeCopy(dst, elemT, rawElem, sp));
@@ -1675,13 +1838,7 @@ public partial class MirLowerer {
         int loopScopeDepth = this.scopes.Count;
         this.jumpStack.Add(new JumpTarget(exitBB, stepBB, loopScopeDepth, true));
         this.PushScope();
-        int absIdx = idxLoc;
-        if (lf.StartOffset != 0) {
-            int offLoc = this.AllocTemp(i32, sp);
-            this.Emit(MirInst.MakeConstInt(offLoc, i32, (long)lf.StartOffset, sp));
-            absIdx = this.AllocTemp(i32, sp);
-            this.Emit(MirInst.MakeBinary(absIdx, i32, TokenKind.Plus, idxLoc, offLoc, MirInstFlags.None(), sp));
-        }
+        int absIdx = this.EmitListSliceViewAbsIdx(lf, idxLoc, sp);
         int varSymId = this.Sema.GetNodeSymbol(foreachNodeId);
         int varType = this.SubstType(this.Sema.GetNodeType(foreachNodeId));
         if (varType <= 0) { varType = lf.ElemTypeId; }
@@ -1712,6 +1869,16 @@ public partial class MirLowerer {
         this.QueryEmitIncGoto(idxLoc, condBB, sp);
         this.SwitchToBlock(exitBB);
         return true;
+    }
+
+    private int EmitListSliceViewAbsIdx(ListSliceViewFrame lf, int relIdx, SourceSpan sp) {
+        if (lf.StartOffset == 0) { return relIdx; }
+        int i32 = this.Sema.Types.TypeI32;
+        int offLoc = this.AllocTemp(i32, sp);
+        this.Emit(MirInst.MakeConstInt(offLoc, i32, (long)lf.StartOffset, sp));
+        int absIdx = this.AllocTemp(i32, sp);
+        this.Emit(MirInst.MakeBinary(absIdx, i32, TokenKind.Plus, relIdx, offLoc, MirInstFlags.None(), sp));
+        return absIdx;
     }
 
     private bool InspectListSliceViewOnlyUses(int nodeId, int sliceSymId, int sliceNameId, bool isArray) {
@@ -1814,7 +1981,7 @@ public partial class MirLowerer {
         return true;
     }
 
-    private bool TryLowerDictTryGetUpdateIf(AstNode n) {
+    private bool TryLowerDictTryGetUpdateIf(in AstNode n) {
         if (this.InGctxContext() || this.unwindStack.Count > 0 || this.Interner == null || n.A < 0 || n.B < 0) {
             return false;
         }
@@ -1914,7 +2081,10 @@ public partial class MirLowerer {
         int keyType = this.SubstType(tArgs[0]);
         int valType = this.SubstType(tArgs[1]);
         if (this.NeedsArcType(valType) || this.curFunc.Locals[outLocal].TypeId != valType) { return false; }
-        int probeFid = this.EnsureGenericFuncSpec(fuseElseInsert ? getOrAddSym : findSym, dictType, null);
+        SplitSliceFrame keySlice = (fuseElseInsert && keyType == this.Sema.Types.TypeString) ? this.FindSplitSliceFrame(keyArgId) : null;
+        int getOrAddStrSliceSym = keySlice != null ? this.FindMethodByNameAndArity(dti.SymId, "GetOrAddEntryIndexStrSlice", 3) : 0;
+        bool useStrSliceProbe = keySlice != null && getOrAddStrSliceSym > 0;
+        int probeFid = this.EnsureGenericFuncSpec(useStrSliceProbe ? getOrAddStrSliceSym : (fuseElseInsert ? getOrAddSym : findSym), dictType, null);
         int getAtFid = this.EnsureGenericFuncSpec(getAtSym, dictType, null);
         int setAtFid = this.EnsureGenericFuncSpec(setAtSym, dictType, null);
         if (probeFid < 0 || getAtFid < 0 || setAtFid < 0) { return false; }
@@ -1923,13 +2093,22 @@ public partial class MirLowerer {
         int i32 = this.Sema.Types.TypeI32;
         int boolT = this.Sema.Types.TypeBool;
         int dictLoc = this.LowerExpr(cal.A);
-        int keyLoc = this.BoxIfNeeded(this.LowerExpr(keyArgId), keyType, sp);
 
         int eIdxLoc = this.AllocTemp(i32, sp);
-        int fSt = this.curFunc.ArgPool.Count;
-        this.curFunc.ArgPool.Add(dictLoc);
-        this.curFunc.ArgPool.Add(keyLoc);
-        this.Emit(MirInst.MakeCallDirectFunc(eIdxLoc, i32, probeFid, fSt, 2, cond.Span));
+        if (useStrSliceProbe) {
+            int fSt = this.curFunc.ArgPool.Count;
+            this.curFunc.ArgPool.Add(dictLoc);
+            this.curFunc.ArgPool.Add(keySlice.SrcStrLocal);
+            this.curFunc.ArgPool.Add(keySlice.SegStartLocal);
+            this.curFunc.ArgPool.Add(keySlice.SegLenLocal);
+            this.Emit(MirInst.MakeCallDirectFunc(eIdxLoc, i32, probeFid, fSt, 4, cond.Span));
+        } else {
+            int keyLoc = this.BoxIfNeeded(this.LowerExpr(keyArgId), keyType, sp);
+            int fSt = this.curFunc.ArgPool.Count;
+            this.curFunc.ArgPool.Add(dictLoc);
+            this.curFunc.ArgPool.Add(keyLoc);
+            this.Emit(MirInst.MakeCallDirectFunc(eIdxLoc, i32, probeFid, fSt, 2, cond.Span));
+        }
         this.FlushStmtTemps(sp);
 
         int zero = this.AllocTemp(i32, sp);
@@ -1951,11 +2130,7 @@ public partial class MirLowerer {
         this.Emit(MirInst.MakeCallDirectFunc(curValLoc, valType, getAtFid, gSt, 2, cond.Span));
         this.Emit(MirInst.MakeCopy(outLocal, valType, curValLoc, cond.Span));
         int newValLoc = this.BoxIfNeeded(this.LowerExpr(hitRhsId), valType, hitAssignSpan);
-        int sSt = this.curFunc.ArgPool.Count;
-        this.curFunc.ArgPool.Add(dictLoc);
-        this.curFunc.ArgPool.Add(eIdxLoc);
-        this.curFunc.ArgPool.Add(newValLoc);
-        this.Emit(MirInst.MakeCallDirectFunc(-1, this.Sema.Types.TypeVoid, setAtFid, sSt, 3, hitAssignSpan));
+        this.EmitDictSetEntryValueAt(setAtFid, dictLoc, eIdxLoc, newValLoc, hitAssignSpan);
         this.FlushStmtTemps(hitAssignSpan);
         this.PopScopeWithCleanup(sp);
         if (!this.IsCurTerminated()) {
@@ -1971,11 +2146,7 @@ public partial class MirLowerer {
             int insIdxLoc = this.AllocTemp(i32, missAssignSpan);
             this.Emit(MirInst.MakeBinary(insIdxLoc, i32, TokenKind.Minus, negOne, eIdxLoc, MirInstFlags.None(), missAssignSpan));
             int missValLoc = this.BoxIfNeeded(this.LowerExpr(missRhsId), valType, missAssignSpan);
-            int mSt = this.curFunc.ArgPool.Count;
-            this.curFunc.ArgPool.Add(dictLoc);
-            this.curFunc.ArgPool.Add(insIdxLoc);
-            this.curFunc.ArgPool.Add(missValLoc);
-            this.Emit(MirInst.MakeCallDirectFunc(-1, this.Sema.Types.TypeVoid, setAtFid, mSt, 3, missAssignSpan));
+            this.EmitDictSetEntryValueAt(setAtFid, dictLoc, insIdxLoc, missValLoc, missAssignSpan);
             this.FlushStmtTemps(missAssignSpan);
             this.PopScopeWithCleanup(sp);
         } else if (n.C >= 0) {
@@ -1989,5 +2160,242 @@ public partial class MirLowerer {
 
         this.SwitchToBlock(mergeBB);
         return true;
+    }
+
+    private bool TryLowerSeqDictTryGetUpdate(int blockNodeId, int stmtIdx, out int consumedStmts) {
+        consumedStmts = 0;
+        if (this.InGctxContext() || this.unwindStack.Count > 0 || this.Interner == null) {
+            return false;
+        }
+        AstNode blk = this.Arena.GetNode(blockNodeId);
+        if (stmtIdx + 1 >= blk.ListLen) { return false; }
+        int s0Id = this.Arena.GetChild(blockNodeId, stmtIdx);
+        if (this.StmtHasLabel(s0Id)) { return false; }
+        AstNode s0 = this.Arena.GetNode(s0Id);
+
+        int declStmtId = -1;
+        int tryStmtId = s0Id;
+        int assignStmtId = this.Arena.GetChild(blockNodeId, stmtIdx + 1);
+        int count = 2;
+        if (s0.Kind == AstKind.VarDecl) {
+            if (stmtIdx + 2 >= blk.ListLen) { return false; }
+            if ((s0.Flags & (AstFlags.Const() | AstFlags.Ref() | AstFlags.Weak())) != 0) { return false; }
+            declStmtId = s0Id;
+            tryStmtId = this.Arena.GetChild(blockNodeId, stmtIdx + 1);
+            assignStmtId = this.Arena.GetChild(blockNodeId, stmtIdx + 2);
+            count = 3;
+        }
+        if (this.StmtHasLabel(tryStmtId) || this.StmtHasLabel(assignStmtId)) { return false; }
+        AstNode tryStmt = this.Arena.GetNode(tryStmtId);
+        if (tryStmt.Kind != AstKind.ExprStmt || tryStmt.A < 0) { return false; }
+        AstNode callNode = this.Arena.GetNode(tryStmt.A);
+        if (callNode.Kind != AstKind.Call || callNode.ListLen != 2 || callNode.A < 0) { return false; }
+        AstNode cal = this.Arena.GetNode(callNode.A);
+        if (cal.Kind != AstKind.MemberAccess || cal.Op == TokenKind.QuestionDot || cal.A < 0 || cal.NameId <= 0) {
+            return false;
+        }
+        if (this.Interner.Get(cal.NameId) != "TryGetValue") { return false; }
+        if (this.Arena.GetNode(cal.A).Kind != AstKind.Ident) { return false; }
+        int dictSym = this.Sema.GetNodeSymbol(cal.A);
+        if (dictSym <= 0 || this.IsCellCapturedSym(dictSym)) { return false; }
+        Symbol ds = this.Sema.Symbols.GetSymbol(dictSym);
+        if (!ds.IsValid() || (ds.Kind != SymbolKind.Local && ds.Kind != SymbolKind.Param)) { return false; }
+        int dictType = this.Sema.Types.UnwrapRef(this.SubstType(this.GetNodeTypeSubst(cal.A)));
+        if (dictType <= 0 || MirGenericBuilder.HasOpenTypeParam(this.Sema.Types, dictType)) { return false; }
+        SemaType dti = this.Sema.Types.GetType(dictType);
+        if (dti.Kind != TypeKind.GenericInst || dti.SymId <= 0 || dti.ArgLen != 2) { return false; }
+        Symbol ownerSym = this.Sema.Symbols.GetSymbol(dti.SymId);
+        if (ownerSym.FullNameId <= 0 || this.Interner.Get(ownerSym.FullNameId) != "System.Collections.Generic.Dictionary") {
+            return false;
+        }
+        int getOrAddSym = this.FindMethodByNameAndArity(dti.SymId, "GetOrAddEntryIndex", 1);
+        int getAtSym = this.FindMethodByNameAndArity(dti.SymId, "GetEntryValueAt", 1);
+        int setAtSym = this.FindMethodByNameAndArity(dti.SymId, "SetEntryValueAt", 2);
+        if (getOrAddSym <= 0 || getAtSym <= 0 || setAtSym <= 0) { return false; }
+
+        int keyArgId = this.Arena.GetChild(tryStmt.A, 0);
+        if (keyArgId < 0) { return false; }
+        AstNode keyNode = this.Arena.GetNode(keyArgId);
+        int keySym = 0;
+        int keyArrSym = 0;
+        int keyIdxSym = 0;
+        if (keyNode.Kind == AstKind.Ident) {
+            keySym = this.Sema.GetNodeSymbol(keyArgId);
+            if (keySym <= 0 || this.IsCellCapturedSym(keySym)) { return false; }
+            Symbol ks = this.Sema.Symbols.GetSymbol(keySym);
+            if (!ks.IsValid() || (ks.Kind != SymbolKind.Local && ks.Kind != SymbolKind.Param)) { return false; }
+        } else if (keyNode.Kind == AstKind.IndexAccess && keyNode.Op != TokenKind.QuestionDot &&
+                   keyNode.ListLen == 1 && keyNode.A >= 0) {
+            int subIdxId = this.Arena.GetChild(keyArgId, 0);
+            if (this.Arena.GetNode(keyNode.A).Kind != AstKind.Ident ||
+                this.Arena.GetNode(subIdxId).Kind != AstKind.Ident) {
+                return false;
+            }
+            keyArrSym = this.Sema.GetNodeSymbol(keyNode.A);
+            keyIdxSym = this.Sema.GetNodeSymbol(subIdxId);
+            int kaTy = this.Sema.Types.UnwrapRef(this.SubstType(this.GetNodeTypeSubst(keyNode.A)));
+            if (keyArrSym <= 0 || keyIdxSym <= 0 || kaTy <= 0 ||
+                this.Sema.Types.GetType(kaTy).Kind != TypeKind.Array ||
+                this.IsCellCapturedSym(keyArrSym) || this.IsCellCapturedSym(keyIdxSym)) {
+                return false;
+            }
+            Symbol asy = this.Sema.Symbols.GetSymbol(keyArrSym);
+            Symbol isy = this.Sema.Symbols.GetSymbol(keyIdxSym);
+            if (!asy.IsValid() || !isy.IsValid() ||
+                (asy.Kind != SymbolKind.Local && asy.Kind != SymbolKind.Param) ||
+                (isy.Kind != SymbolKind.Local && isy.Kind != SymbolKind.Param)) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+
+        int outArgId = this.Arena.GetChild(tryStmt.A, 1);
+        AstNode outArg = this.Arena.GetNode(outArgId);
+        if (outArg.Kind != AstKind.RefExpr || outArg.A < 0 || this.Arena.GetNode(outArg.A).Kind != AstKind.Ident) {
+            return false;
+        }
+        int outSym = this.Sema.GetNodeSymbol(outArg.A);
+        if (outSym <= 0 || outSym == dictSym || outSym == keySym || outSym == keyArrSym || outSym == keyIdxSym ||
+            this.IsCellCapturedSym(outSym)) {
+            return false;
+        }
+        List<int> tArgs = this.Sema.Types.GetTypeArgs(dictType);
+        int keyType = this.SubstType(tArgs[0]);
+        int valType = this.SubstType(tArgs[1]);
+        if (this.NeedsArcType(valType)) { return false; }
+
+        int outLocal = -1;
+        if (declStmtId >= 0) {
+            if (this.Sema.GetNodeSymbol(declStmtId) != outSym) { return false; }
+            int declTy = this.GetNodeTypeSubst(declStmtId);
+            if (declTy <= 0) { declTy = this.SubstType(this.Sema.Symbols.GetSymbol(outSym).TypeId); }
+            if (declTy != valType) { return false; }
+        } else {
+            if (!this.symToLocal.TryGetValue(outSym, out outLocal) || outLocal < 0) { return false; }
+            if (this.curFunc.Locals[outLocal].IsRef || this.curFunc.Locals[outLocal].TypeId != valType) { return false; }
+        }
+
+        int nextIdx = declStmtId >= 0 ? stmtIdx + 2 : stmtIdx + 1;
+        int midStmtId = -1;
+        int rhsId = -1;
+        SourceSpan assignSpan = tryStmt.Span;
+        bool matchedAssign = this.TryMatchSingleDictKeyAssignStmt(assignStmtId, dictSym, keySym, keyArrSym, keyIdxSym, out rhsId, out assignSpan);
+        if (!matchedAssign && nextIdx + 1 < blk.ListLen) {
+            int candMidId = assignStmtId;
+            int candAssignId = this.Arena.GetChild(blockNodeId, nextIdx + 1);
+            if (!this.StmtHasLabel(candAssignId)) {
+                AstNode candMid = this.Arena.GetNode(candMidId);
+                if (candMid.Kind == AstKind.ExprStmt && candMid.A >= 0) {
+                    bool midSafe = keySym > 0
+                        ? !this.AstMayMutateDictOrKey(candMid.A, dictSym, keySym, 0)
+                        : (!this.AstMayMutateDictOrKey(candMid.A, dictSym, keyArrSym, 0) &&
+                           !this.AstMayMutateDictOrKey(candMid.A, dictSym, keyIdxSym, 0));
+                    if (midSafe) {
+                        AstNode midExpr = this.Arena.GetNode(candMid.A);
+                        if (midExpr.Kind == AstKind.Unary &&
+                            (midExpr.Op == TokenKind.PlusPlus || midExpr.Op == TokenKind.MinusMinus) &&
+                            midExpr.A >= 0) {
+                            int uSym = this.Sema.GetNodeSymbol(midExpr.A);
+                            if (uSym == dictSym || (keySym > 0 && uSym == keySym) ||
+                                (keyArrSym > 0 && uSym == keyArrSym) || (keyIdxSym > 0 && uSym == keyIdxSym)) {
+                                midSafe = false;
+                            }
+                        }
+                    }
+                    if (midSafe && this.TryMatchSingleDictKeyAssignStmt(candAssignId, dictSym, keySym, keyArrSym, keyIdxSym, out rhsId, out assignSpan)) {
+                        midStmtId = candMidId;
+                        assignStmtId = candAssignId;
+                        count = count + 1;
+                        matchedAssign = true;
+                    }
+                }
+            }
+        }
+        if (!matchedAssign) { return false; }
+
+        SplitSliceFrame keySlice = keyType == this.Sema.Types.TypeString ? this.FindSplitSliceFrame(keyArgId) : null;
+        int getOrAddStrSliceSym = keySlice != null ? this.FindMethodByNameAndArity(dti.SymId, "GetOrAddEntryIndexStrSlice", 3) : 0;
+        bool useStrSliceProbe = keySlice != null && getOrAddStrSliceSym > 0;
+        int probeFid = this.EnsureGenericFuncSpec(useStrSliceProbe ? getOrAddStrSliceSym : getOrAddSym, dictType, null);
+        int getAtFid = this.EnsureGenericFuncSpec(getAtSym, dictType, null);
+        int setAtFid = this.EnsureGenericFuncSpec(setAtSym, dictType, null);
+        if (probeFid < 0 || getAtFid < 0 || setAtFid < 0) { return false; }
+
+        if (declStmtId >= 0) {
+            outLocal = this.LowerVarDecl(declStmtId);
+            if (outLocal < 0) { return false; }
+        }
+
+        SourceSpan sp = callNode.Span;
+        int i32 = this.Sema.Types.TypeI32;
+        int boolT = this.Sema.Types.TypeBool;
+        int dictLoc = this.LowerExpr(cal.A);
+
+        int eIdxLoc = this.AllocTemp(i32, sp);
+        if (useStrSliceProbe) {
+            int fSt = this.curFunc.ArgPool.Count;
+            this.curFunc.ArgPool.Add(dictLoc);
+            this.curFunc.ArgPool.Add(keySlice.SrcStrLocal);
+            this.curFunc.ArgPool.Add(keySlice.SegStartLocal);
+            this.curFunc.ArgPool.Add(keySlice.SegLenLocal);
+            this.Emit(MirInst.MakeCallDirectFunc(eIdxLoc, i32, probeFid, fSt, 4, sp));
+        } else {
+            int keyLoc = this.BoxIfNeeded(this.LowerExpr(keyArgId), keyType, sp);
+            int fSt = this.curFunc.ArgPool.Count;
+            this.curFunc.ArgPool.Add(dictLoc);
+            this.curFunc.ArgPool.Add(keyLoc);
+            this.Emit(MirInst.MakeCallDirectFunc(eIdxLoc, i32, probeFid, fSt, 2, sp));
+        }
+        this.FlushStmtTemps(sp);
+
+        int zero = this.AllocTemp(i32, sp);
+        this.Emit(MirInst.MakeConstInt(zero, i32, 0L, sp));
+        int hitLoc = this.AllocTemp(boolT, sp);
+        this.Emit(MirInst.MakeCmp(hitLoc, boolT, TokenKind.GreaterEq, eIdxLoc, zero, MirInstFlags.None(), sp));
+        int slotIdxLoc = this.AllocTemp(i32, sp);
+
+        int hitBB = this.curFunc.AddBlock();
+        int missBB = this.curFunc.AddBlock();
+        int storeBB = this.curFunc.AddBlock();
+        this.Terminate(MirTerm.MakeBranch(hitLoc, hitBB, missBB, sp));
+
+        this.SwitchToBlock(hitBB);
+        int curValLoc = this.AllocTemp(valType, sp);
+        int gSt = this.curFunc.ArgPool.Count;
+        this.curFunc.ArgPool.Add(dictLoc);
+        this.curFunc.ArgPool.Add(eIdxLoc);
+        this.Emit(MirInst.MakeCallDirectFunc(curValLoc, valType, getAtFid, gSt, 2, sp));
+        this.Emit(MirInst.MakeCopy(outLocal, valType, curValLoc, sp));
+        this.Emit(MirInst.MakeCopy(slotIdxLoc, i32, eIdxLoc, sp));
+        this.Terminate(MirTerm.MakeGoto(storeBB, sp));
+
+        this.SwitchToBlock(missBB);
+        this.EmitDefaultInitInto(outLocal, valType, sp);
+        int negOne = this.AllocTemp(i32, sp);
+        this.Emit(MirInst.MakeConstInt(negOne, i32, -1L, sp));
+        int insIdxLoc = this.AllocTemp(i32, sp);
+        this.Emit(MirInst.MakeBinary(insIdxLoc, i32, TokenKind.Minus, negOne, eIdxLoc, MirInstFlags.None(), sp));
+        this.Emit(MirInst.MakeCopy(slotIdxLoc, i32, insIdxLoc, sp));
+        this.Terminate(MirTerm.MakeGoto(storeBB, sp));
+
+        this.SwitchToBlock(storeBB);
+        if (midStmtId >= 0) {
+            this.LowerStmt(midStmtId);
+        }
+        int newValLoc = this.BoxIfNeeded(this.LowerExpr(rhsId), valType, assignSpan);
+        this.EmitDictSetEntryValueAt(setAtFid, dictLoc, slotIdxLoc, newValLoc, assignSpan);
+        this.FlushStmtTemps(assignSpan);
+
+        consumedStmts = count;
+        return true;
+    }
+
+    private void EmitDictSetEntryValueAt(int setAtFid, int dictLoc, int idxLoc, int valLoc, SourceSpan sp) {
+        int st = this.curFunc.ArgPool.Count;
+        this.curFunc.ArgPool.Add(dictLoc);
+        this.curFunc.ArgPool.Add(idxLoc);
+        this.curFunc.ArgPool.Add(valLoc);
+        this.Emit(MirInst.MakeCallDirectFunc(-1, this.Sema.Types.TypeVoid, setAtFid, st, 3, sp));
     }
 }

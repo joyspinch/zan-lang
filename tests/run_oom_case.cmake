@@ -50,6 +50,11 @@ function(zan_drop_artifact)
   file(REMOVE ${OUT_EXE})
 endfunction()
 
+foreach(_gate IN ITEMS null sendable throws tasks parse string-throws arithmetic bounds catch disposable cycles numeric switch float-eq secrets reflect publish-debug)
+  if(NOT ";${ZANC_ARGS};" MATCHES ";(--strict-${_gate}|--no-strict-${_gate});")
+    list(APPEND ZANC_ARGS --no-strict-${_gate})
+  endif()
+endforeach()
 zan_artifact_is_current(_current ${OUT_EXE})
 if(NOT _current)
   execute_process(

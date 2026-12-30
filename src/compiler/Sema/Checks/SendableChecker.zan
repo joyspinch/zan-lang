@@ -35,6 +35,9 @@ public class SendableChecker {
     private Dictionary<int, string> classReason;
     private int curMethodSym;
     private int curMethodDecl;
+    private bool curIsAsync;
+    private bool curIsUiContext;
+    private int bgLambdaDepth;
     private bool strict;
 
     private SendableChecker(AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag,
@@ -58,6 +61,9 @@ public class SendableChecker {
         this.classReason = new Dictionary<int, string>();
         this.curMethodSym = 0;
         this.curMethodDecl = -1;
+        this.curIsAsync = false;
+        this.curIsUiContext = false;
+        this.bgLambdaDepth = 0;
     }
 
     public static void Check(AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag,
@@ -80,6 +86,9 @@ public class SendableChecker {
             if (this.IsLibNode(s.AstNodeId)) { continue; }
             this.curMethodSym = sid;
             this.curMethodDecl = s.AstNodeId;
+            this.curIsAsync = (s.Flags & AstFlags.Async()) != 0 || (decl.Flags & AstFlags.Async()) != 0;
+            this.curIsUiContext = s.ParentSymId > 0 && this.IsUiControlType(this.sema.Symbols.GetSymbol(s.ParentSymId).TypeId);
+            this.bgLambdaDepth = 0;
             this.Visit(decl.B);
             this.CheckUiAfterAwait(decl.B);
         }
@@ -91,8 +100,9 @@ public class SendableChecker {
         if (n.Kind == AstKind.MethodDecl || n.Kind == AstKind.ClassDecl || n.Kind == AstKind.StructDecl) {
             return; // nested declarations are visited as their own symbols
         }
+        bool isBgLaunch = false;
         if (n.Kind == AstKind.Call) {
-            this.CheckCall(nodeId, n);
+            isBgLaunch = this.CheckCall(nodeId, n);
         } else if (n.Kind == AstKind.Assign) {
             this.CheckAssign(n);
         }
@@ -100,33 +110,49 @@ public class SendableChecker {
         this.Visit(n.B);
         this.Visit(n.C);
         this.Visit(n.D);
+        if (isBgLaunch) { this.bgLambdaDepth = this.bgLambdaDepth + 1; }
         for (int i = 0; i < n.ListLen; i = i + 1) {
             this.Visit(this.arena.GetChild(nodeId, i));
         }
+        if (isBgLaunch) { this.bgLambdaDepth = this.bgLambdaDepth - 1; }
     }
 
     // --- send points ----------------------------------------------------------
 
-    private void CheckCall(int nodeId, AstNode n) {
-        if (n.ListLen < 1) { return; }
+    private bool CheckCall(int nodeId, in AstNode n) {
         int called = this.sema.GetNodeSymbol(nodeId);
         if (called <= 0 && n.A >= 0) { called = this.sema.GetNodeSymbol(n.A); }
-        if (called <= 0) { return; }
+        if (called <= 0) { return false; }
         Symbol cs = this.sema.Symbols.GetSymbol(called);
-        if (cs.Kind != SymbolKind.Method || cs.ParentSymId <= 0) { return; }
+        if (cs.Kind != SymbolKind.Method || cs.ParentSymId <= 0) { return false; }
         Symbol owner = this.sema.Symbols.GetSymbol(cs.ParentSymId);
         string ownerName = this.interner.Get(owner.NameId);
         string ownerFull = owner.FullNameId > 0 ? this.interner.Get(owner.FullNameId) : ownerName;
         string mName = this.interner.Get(cs.NameId);
+
+        if ((this.curIsAsync || this.curIsUiContext) && this.bgLambdaDepth == 0 &&
+            SendableChecker.IsBlockingSyncCall(ownerFull, ownerName, mName)) {
+            string ctxLabel = this.curIsUiContext ? "[UiThreadOnly] UI thread context" : "async method";
+            string callLabel = ownerName + "." + mName;
+            this.ReportBlockingCall(
+                "synchronous blocking call '" + callLabel + "' inside " + ctxLabel,
+                n.Span
+            );
+        }
+
+        if (n.ListLen < 1) { return false; }
         int argId = this.UnwrapArg(this.arena.GetChild(nodeId, 0));
-        if (argId < 0) { return; }
+        if (argId < 0) { return false; }
         if (ownerFull == "System.Threading.Thread" && mName == "Start") {
             this.CheckThreadBody(argId, "Thread.Start");
+            return true;
         } else if (ownerFull == "System.Threading.TaskScheduler" && (mName == "StartBackground" || mName == "RunSafe")) {
             this.CheckThreadBody(argId, "TaskScheduler." + mName);
+            return true;
         } else if ((ownerFull == "System.Task" || ownerName == "Task") && (mName == "Run" || mName == "Spawn") &&
                    this.IsLibSymbol(owner)) {
             this.CheckThreadBody(argId, "Task." + mName);
+            return true;
         } else if (SendableChecker.IsPayloadSend(ownerFull, mName)) {
             this.CheckPayloadArg(argId, ownerName, mName);
         } else if (ownerFull == "System.Collections.Concurrent.ConcurrentDictionary" &&
@@ -137,9 +163,38 @@ public class SendableChecker {
                 this.CheckPayloadArg(valArg, ownerName, mName);
             }
         }
+        return false;
     }
 
-    private void CheckAssign(AstNode n) {
+    private static bool IsBlockingSyncCall(string ownerFull, string ownerName, string mName) {
+        if (ownerFull == "System.Threading.Thread" && mName == "Sleep") { return true; }
+        if ((ownerFull == "System.Task" || ownerName == "Task") &&
+            (mName == "Wait" || mName == "WaitAll" || mName == "WaitAny" || mName == "GetResult")) { return true; }
+        if (ownerFull == "System.IO.File" &&
+            (mName == "ReadAllText" || mName == "ReadAllBytes" || mName == "ReadAllLines" ||
+             mName == "WriteAllText" || mName == "WriteAllBytes" || mName == "WriteAllLines" ||
+             mName == "AppendAllText" || mName == "Copy")) { return true; }
+        if (ownerFull == "System.Console" && (mName == "ReadLine" || mName == "ReadKey")) { return true; }
+        if ((ownerFull == "System.Net.Sockets.Socket" || ownerFull == "System.Net.Sockets.TcpClient" ||
+             ownerFull == "System.Net.Sockets.TcpListener") &&
+            (mName == "Connect" || mName == "Receive" || mName == "Send" || mName == "Accept" || mName == "AcceptTcpClient")) {
+            return true;
+        }
+        if (ownerFull == "System.Net.Http.HttpClient" &&
+            (mName == "GetString" || mName == "GetBytes" || mName == "Send")) { return true; }
+        return false;
+    }
+
+    private void ReportBlockingCall(string message, SourceSpan span) {
+        string hint = "use an async equivalent (e.g. 'await Task.Delay(...)') or offload blocking work via 'Task.Run(() => ...)'";
+        if (this.strict) {
+            this.diag.Error("E3120", message, span, hint);
+        } else {
+            this.diag.Warning("W2225", message, span, hint);
+        }
+    }
+
+    private void CheckAssign(in AstNode n) {
         if (n.A < 0 || n.B < 0) { return; }
         AstNode lhs = this.arena.GetNode(n.A);
         if (lhs.Kind != AstKind.IndexAccess || lhs.A < 0) { return; }
@@ -292,7 +347,7 @@ public class SendableChecker {
         return false;
     }
 
-    private bool IsUiDispatchCall(int nodeId, AstNode n) {
+    private bool IsUiDispatchCall(int nodeId, in AstNode n) {
         int called = this.sema.GetNodeSymbol(nodeId);
         if (called <= 0 && n.A >= 0) { called = this.sema.GetNodeSymbol(n.A); }
         if (called <= 0) { return false; }
@@ -436,7 +491,7 @@ public class SendableChecker {
         }
     }
 
-    private void CheckLambdaCaptures(int lamId, AstNode lam, string site) {
+    private void CheckLambdaCaptures(int lamId, in AstNode lam, string site) {
         List<int> capSyms = new List<int>();
         List<int> capNodes = new List<int>();
         int thisNode = -1;
@@ -515,14 +570,14 @@ public class SendableChecker {
         }
     }
 
-    private bool DeclaredInside(Symbol s, SourceSpan lamSpan) {
+    private bool DeclaredInside(in Symbol s, SourceSpan lamSpan) {
         if (s.AstNodeId < 0 || s.AstNodeId >= this.arena.NodeCount()) { return true; }
         SourceSpan d = this.arena.GetNode(s.AstNodeId).Span;
         if (d.FileId != lamSpan.FileId) { return true; }
         return d.Start >= lamSpan.Start && d.Start < lamSpan.Start + lamSpan.Length;
     }
 
-    private bool IsMemberOfEnclosingType(Symbol s) {
+    private bool IsMemberOfEnclosingType(in Symbol s) {
         if (this.curMethodSym <= 0 || s.ParentSymId <= 0) { return false; }
         int owner = this.sema.Symbols.GetSymbol(this.curMethodSym).ParentSymId;
         int guard = 0;
@@ -563,7 +618,7 @@ public class SendableChecker {
 
     // A variable declared inside a loop body is a fresh variable each iteration; a `for`
     // header variable (and anything declared before the loop) is shared by all iterations.
-    private bool FreshPerIteration(int loopId, AstNode loop, int declStart) {
+    private bool FreshPerIteration(int loopId, in AstNode loop, int declStart) {
         if (loop.Kind == AstKind.ForStmt) {
             return loop.D >= 0 && SendableChecker.SpanHas(this.arena.GetNode(loop.D).Span, declStart);
         }
@@ -764,7 +819,7 @@ public class SendableChecker {
         return true;
     }
 
-    private bool IsComputedProperty(Symbol ms) {
+    private bool IsComputedProperty(in Symbol ms) {
         if (ms.AstNodeId < 0 || ms.AstNodeId >= this.arena.NodeCount()) { return false; }
         AstNode pn = this.arena.GetNode(ms.AstNodeId);
         if (pn.Kind != AstKind.PropertyDecl || pn.B < 0) { return false; }
@@ -807,7 +862,7 @@ public class SendableChecker {
 
     // --- library filter (same rule as NoAllocChecker) ---------------------------------
 
-    private bool IsLibSymbol(Symbol s) {
+    private bool IsLibSymbol(in Symbol s) {
         if (s.AstNodeId < 0) { return true; }
         return this.IsLibNode(s.AstNodeId);
     }

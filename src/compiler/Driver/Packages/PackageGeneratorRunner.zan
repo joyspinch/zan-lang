@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using Zan.Compiler.Base;
+using Zan.Compiler.Driver.GuiViewGen;
+using Zan.Compiler.Driver.MvcGen;
 using Zan.Compiler.Frontend;
 
 namespace Zan.Compiler.Driver;
@@ -42,9 +44,9 @@ public class PackageGeneratorRunner {
 
     /// <summary>
     /// Runs all active package generators, collecting generated .zan units, structured
-    /// diagnostics sidecars (&lt;genOut&gt;.diag.jsonl), and precompiled zero-copy .rodata
-    /// blobs (&lt;genOut&gt;.rodata/**). Any staging directories that must stay alive until
-    /// codegen finishes are appended to <paramref name="retainedWorkDirs"/> for later cleanup.
+    /// diagnostics sidecars (&lt;genOut&gt;.diag.jsonl), dependency sidecars (&lt;genOut&gt;.deps),
+    /// and precompiled zero-copy .rodata blobs (&lt;genOut&gt;.rodata/**). Any staging directories
+    /// that must stay alive until codegen finishes are appended to <paramref name="retainedWorkDirs"/>.
     /// </summary>
     public static bool RunAll(
         List<PackageGeneratorEntry> generators,
@@ -61,15 +63,48 @@ public class PackageGeneratorRunner {
         List<string> genEmbedFilters,
         List<string> retainedWorkDirs
     ) {
+        return PackageGeneratorRunner.RunAll(
+            generators, arena, interner, sourceMap, diag, target, opts, parser, unitRoots, logVerbose,
+            genEmbedSpecs, genEmbedFilters, retainedWorkDirs, null
+        );
+    }
+
+    public static bool RunAll(
+        List<PackageGeneratorEntry> generators,
+        AstArena arena,
+        StringInterner interner,
+        SourceMap sourceMap,
+        DiagEngine diag,
+        TargetSpec target,
+        CompileOptions opts,
+        Parser parser,
+        List<int> unitRoots,
+        bool logVerbose,
+        List<string> genEmbedSpecs,
+        List<string> genEmbedFilters,
+        List<string> retainedWorkDirs,
+        List<string> genDepFiles
+    ) {
         if (generators == null || generators.Count == 0) { return true; }
 
-        string anchor = (opts != null && opts.OutputPath != null && opts.OutputPath.Length > 0)
-            ? opts.OutputPath
-            : ((opts != null && opts.InputFiles != null && opts.InputFiles.Count > 0) ? opts.InputFiles[0] : "a.zan");
-        string workDir = PackageGeneratorRunner.CreateGenWorkDir(anchor);
-        if (workDir.Length == 0) {
-            diag.Error("D0010", "cannot prepare package generator staging directory", SourceSpan.Invalid());
-            return false;
+        bool needExternalWorkDir = false;
+        for (int gIdx = 0; gIdx < generators.Count; gIdx = gIdx + 1) {
+            if (!PackageGeneratorRunner.IsBuiltinGenerator(generators[gIdx].ToolName)) {
+                needExternalWorkDir = true;
+                break;
+            }
+        }
+
+        string workDir = "";
+        if (needExternalWorkDir) {
+            string anchor = (opts != null && opts.OutputPath != null && opts.OutputPath.Length > 0)
+                ? opts.OutputPath
+                : ((opts != null && opts.InputFiles != null && opts.InputFiles.Count > 0) ? opts.InputFiles[0] : "a.zan");
+            workDir = PackageGeneratorRunner.CreateGenWorkDir(anchor);
+            if (workDir.Length == 0) {
+                diag.Error("D0010", "cannot prepare package generator staging directory", SourceSpan.Invalid());
+                return false;
+            }
         }
 
         string stdlibDir = PackageDiscovery.FindStdlibDir();
@@ -84,17 +119,21 @@ public class PackageGeneratorRunner {
             workDir
         );
 
-        string metaPath = workDir + "/declarations.json";
+        string metaPath = needExternalWorkDir ? (workDir + "/declarations.json") : "";
         bool ok = true;
         bool retainWorkDir = false;
         List<string> tempFiles = new List<string>();
-        tempFiles.Add(metaPath);
+        if (needExternalWorkDir) {
+            tempFiles.Add(metaPath);
+        }
 
         try {
-            File.WriteAllText(metaPath, metaJson);
-            if (!File.Exists(metaPath)) {
-                diag.Error("D0010", "cannot write package generator metadata '" + metaPath + "'", SourceSpan.Invalid());
-                ok = false;
+            if (needExternalWorkDir) {
+                File.WriteAllText(metaPath, metaJson);
+                if (!File.Exists(metaPath)) {
+                    diag.Error("D0010", "cannot write package generator metadata '" + metaPath + "'", SourceSpan.Invalid());
+                    ok = false;
+                }
             }
 
             string disableGens = Environment.GetEnvironmentVariable("ZAN_DISABLE_GENERATORS");
@@ -131,74 +170,139 @@ public class PackageGeneratorRunner {
                     ok = false;
                     break;
                 }
-                string toolPath = PackageGeneratorRunner.ResolveGeneratorExecutable(entry.ToolName, entry.PackageDir);
-                string genOutPath = workDir + "/gen-" + Convert.ToString(gIdx) + ".zan";
-                string diagSidecarPath = genOutPath + ".diag.jsonl";
-                string rodataDir = genOutPath + ".rodata";
-                tempFiles.Add(genOutPath);
-                tempFiles.Add(diagSidecarPath);
 
-                if (logVerbose) {
-                    Console.WriteLine("[pkg-gen] running " + entry.PackageName + " generator: " + toolPath);
-                }
-
-                List<string> args = new List<string>();
-                args.Add("--generate");
-                args.Add("auto");
-                args.Add(metaPath);
-                args.Add(genOutPath);
-
-                int genTimeoutMs = PackageGeneratorRunner.ResolveGeneratorTimeoutMs();
-                int rc = genTimeoutMs > 0
-                    ? Process.RunSafe(toolPath, args, genTimeoutMs)
-                    : Process.RunWithStandardStreams(toolPath, args);
-                if (rc < 0) {
-                    diag.Error(
-                        "D0010",
-                        "cannot find generator '" + entry.ToolName + "' declared by package '" + entry.PackageName + "'",
-                        SourceSpan.Invalid()
-                    );
-                    ok = false;
-                    break;
-                }
-
-                // Ingest structured generator diagnostics (<genOut>.diag.jsonl) before checking rc
-                // so generators can report exact .html/.css/.zan file:line:col errors without D0011 noise.
-                int sidecarErrors = 0;
-                if (File.Exists(diagSidecarPath)) {
-                    sidecarErrors = PackageGeneratorRunner.ImportDiagnosticsJsonl(diagSidecarPath, sourceMap, diag);
-                    if (File.Exists(diagSidecarPath)) { File.Delete(diagSidecarPath); }
-                }
-
-                if (rc != 0) {
-                    if (sidecarErrors == 0) {
-                        diag.Error(
-                            "D0011",
-                            "generator '" + entry.ToolName + "' for package '" + entry.PackageName + "' failed (exit " + Convert.ToString(rc) + ")",
-                            SourceSpan.Invalid()
-                        );
+                string genSrc = "";
+                if (PackageGeneratorRunner.IsBuiltinGenerator(entry.ToolName)) {
+                    if (logVerbose) {
+                        Console.WriteLine("[pkg-gen] running built-in " + entry.PackageName + " generator in-process: " + entry.ToolName);
                     }
-                    ok = false;
-                    break;
-                }
-                if (sidecarErrors > 0) {
-                    ok = false;
-                    break;
-                }
-
-                if (genEmbedSpecs != null && genEmbedFilters != null && Directory.Exists(rodataDir)) {
-                    int staged = PackageGeneratorRunner.StageRoDataDir(rodataDir, genEmbedSpecs, genEmbedFilters);
-                    if (staged > 0) {
-                        retainWorkDir = true;
-                        if (logVerbose) {
-                            Console.WriteLine("[pkg-gen] staged " + Convert.ToString(staged) + " .rodata blob(s) from " + entry.PackageName);
+                    if (entry.ToolName == "zan-mvc") {
+                        string errMsg = "";
+                        int rc = MvcRoutesGenerator.RunInProcess(metaJson, "auto", out genSrc, out errMsg);
+                        if (rc != 0) {
+                            diag.Error(
+                                "D0011",
+                                errMsg.Length > 0 ? errMsg : ("built-in generator '" + entry.ToolName + "' for package '" + entry.PackageName + "' failed (exit " + Convert.ToString(rc) + ")"),
+                                SourceSpan.Invalid()
+                            );
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        List<string> diagLines = new List<string>();
+                        int rc = GuiViewGen.RunInProcess(metaJson, entry.PackageDir, out genSrc, diagLines, genDepFiles);
+                        int diagErrors = diagLines.Count > 0
+                            ? PackageGeneratorRunner.ImportDiagnosticsLines(diagLines, sourceMap, diag)
+                            : 0;
+                        if (rc != 0) {
+                            if (diagErrors == 0) {
+                                diag.Error(
+                                    "D0011",
+                                    "built-in generator '" + entry.ToolName + "' for package '" + entry.PackageName + "' failed (exit " + Convert.ToString(rc) + ")",
+                                    SourceSpan.Invalid()
+                                );
+                            }
+                            ok = false;
+                            break;
+                        }
+                        if (diagErrors > 0) {
+                            ok = false;
+                            break;
                         }
                     }
-                }
+                } else {
+                    string toolPath = PackageGeneratorRunner.ResolveGeneratorExecutable(entry.ToolName, entry.PackageDir);
+                    string genOutPath = workDir + "/gen-" + Convert.ToString(gIdx) + ".zan";
+                    string diagSidecarPath = genOutPath + ".diag.jsonl";
+                    string depsSidecarPath = genOutPath + ".deps";
+                    string rodataDir = genOutPath + ".rodata";
+                    tempFiles.Add(genOutPath);
+                    tempFiles.Add(diagSidecarPath);
+                    tempFiles.Add(depsSidecarPath);
 
-                if (!File.Exists(genOutPath)) { continue; }
-                string genSrc = File.ReadAllText(genOutPath);
-                if (File.Exists(genOutPath)) { File.Delete(genOutPath); }
+                    if (genDepFiles != null && File.Exists(toolPath)) {
+                        genDepFiles.Add(Path.GetFullPath(toolPath).Replace("\\", "/"));
+                    }
+                    if (logVerbose) {
+                        Console.WriteLine("[pkg-gen] running " + entry.PackageName + " generator: " + toolPath);
+                    }
+
+                    List<string> args = new List<string>();
+                    args.Add("--generate");
+                    args.Add("auto");
+                    args.Add(metaPath);
+                    args.Add(genOutPath);
+
+                    int genTimeoutMs = PackageGeneratorRunner.ResolveGeneratorTimeoutMs();
+                    int rc = genTimeoutMs > 0
+                        ? Process.RunSafe(toolPath, args, genTimeoutMs)
+                        : Process.RunWithStandardStreams(toolPath, args);
+                    if (rc < 0) {
+                        diag.Error(
+                            "D0010",
+                            "cannot find generator '" + entry.ToolName + "' declared by package '" + entry.PackageName + "'",
+                            SourceSpan.Invalid()
+                        );
+                        ok = false;
+                        break;
+                    }
+
+                    // Ingest structured generator diagnostics (<genOut>.diag.jsonl) before checking rc
+                    // so generators can report exact .html/.css/.zan file:line:col errors without D0011 noise.
+                    int sidecarErrors = 0;
+                    if (File.Exists(diagSidecarPath)) {
+                        sidecarErrors = PackageGeneratorRunner.ImportDiagnosticsJsonl(diagSidecarPath, sourceMap, diag);
+                        if (File.Exists(diagSidecarPath)) { File.Delete(diagSidecarPath); }
+                    }
+
+                    if (rc != 0) {
+                        if (sidecarErrors == 0) {
+                            diag.Error(
+                                "D0011",
+                                "generator '" + entry.ToolName + "' for package '" + entry.PackageName + "' failed (exit " + Convert.ToString(rc) + ")",
+                                SourceSpan.Invalid()
+                            );
+                        }
+                        ok = false;
+                        break;
+                    }
+                    if (sidecarErrors > 0) {
+                        ok = false;
+                        break;
+                    }
+
+                    // Ingest external generator input dependencies (<genOut>.deps) so WholeBuildManifest
+                    // and --emit-deps track edits to .html/.css/asset inputs read by package generators.
+                    if (File.Exists(depsSidecarPath)) {
+                        if (genDepFiles != null) {
+                            string rawDeps = File.ReadAllText(depsSidecarPath);
+                            if (rawDeps != null && rawDeps.Length > 0) {
+                                List<string> depLines = rawDeps.Split("\n");
+                                for (int di = 0; di < depLines.Count; di = di + 1) {
+                                    string dp = depLines[di].Trim();
+                                    if (dp.Length > 0 && File.Exists(dp)) {
+                                        genDepFiles.Add(Path.GetFullPath(dp).Replace("\\", "/"));
+                                    }
+                                }
+                            }
+                        }
+                        if (File.Exists(depsSidecarPath)) { File.Delete(depsSidecarPath); }
+                    }
+
+                    if (genEmbedSpecs != null && genEmbedFilters != null && Directory.Exists(rodataDir)) {
+                        int staged = PackageGeneratorRunner.StageRoDataDir(rodataDir, genEmbedSpecs, genEmbedFilters);
+                        if (staged > 0) {
+                            retainWorkDir = true;
+                            if (logVerbose) {
+                                Console.WriteLine("[pkg-gen] staged " + Convert.ToString(staged) + " .rodata blob(s) from " + entry.PackageName);
+                            }
+                        }
+                    }
+
+                    if (!File.Exists(genOutPath)) { continue; }
+                    genSrc = File.ReadAllText(genOutPath);
+                    if (File.Exists(genOutPath)) { File.Delete(genOutPath); }
+                }
 
                 if (!PackageGeneratorRunner.HasNonWhitespace(genSrc)) { continue; }
 
@@ -224,10 +328,12 @@ public class PackageGeneratorRunner {
                     File.Delete(tempFiles[i]);
                 }
             }
-            if (ok && retainWorkDir && retainedWorkDirs != null) {
-                retainedWorkDirs.Add(workDir);
-            } else if (Directory.Exists(workDir)) {
-                Directory.DeleteRecursive(workDir);
+            if (workDir.Length > 0) {
+                if (ok && retainWorkDir && retainedWorkDirs != null) {
+                    retainedWorkDirs.Add(workDir);
+                } else if (Directory.Exists(workDir)) {
+                    Directory.DeleteRecursive(workDir);
+                }
             }
         }
 
@@ -1026,6 +1132,10 @@ public class PackageGeneratorRunner {
         return val;
     }
 
+    private static bool IsBuiltinGenerator(string toolName) {
+        return toolName == "zan-gui-gen" || toolName == "zan-mvc";
+    }
+
     private static bool IsSafeGeneratorToolName(string toolName) {
         if (toolName == null || toolName.Length == 0) { return false; }
         if (toolName.Contains("..") || toolName.Contains("/") || toolName.Contains("\\")) { return false; }
@@ -1050,6 +1160,15 @@ public class PackageGeneratorRunner {
         bool hasExe = isWin && toolName.ToLower().EndsWith(".exe");
 
         List<string> candidates = new List<string>();
+        // Prefer package-local generator binaries first so each package runs its own version-matched tool.
+        if (pkgDir != null && pkgDir.Length > 0) {
+            string pd = pkgDir.Replace("\\", "/");
+            if (isWin && !hasExe) { candidates.Add(pd + "/tools/" + toolName + ".exe"); }
+            candidates.Add(pd + "/tools/" + toolName);
+            if (isWin && !hasExe) { candidates.Add(pd + "/" + toolName + ".exe"); }
+            candidates.Add(pd + "/" + toolName);
+        }
+
         string procPath = Environment.ProcessPath;
         if (procPath != null && procPath.Length > 0) {
             string exeDir = Path.GetDirectoryName(procPath);
@@ -1064,14 +1183,6 @@ public class PackageGeneratorRunner {
 
         if (isWin && !hasExe) { candidates.Add("build/" + toolName + ".exe"); }
         candidates.Add("build/" + toolName);
-
-        if (pkgDir != null && pkgDir.Length > 0) {
-            string pd = pkgDir.Replace("\\", "/");
-            if (isWin && !hasExe) { candidates.Add(pd + "/" + toolName + ".exe"); }
-            candidates.Add(pd + "/" + toolName);
-            if (isWin && !hasExe) { candidates.Add(pd + "/tools/" + toolName + ".exe"); }
-            candidates.Add(pd + "/tools/" + toolName);
-        }
 
         for (int i = 0; i < candidates.Count; i = i + 1) {
             // Resolve first: File.Exists also tries a relative path against the
@@ -1107,10 +1218,7 @@ public class PackageGeneratorRunner {
     }
 
     private static int StageRoDataDir(string rodataDir, List<string> specs, List<string> filters) {
-        string normRoot = rodataDir.Replace("\\", "/");
-        while (normRoot.Length > 1 && normRoot.EndsWith("/")) {
-            normRoot = normRoot.Substring(0, normRoot.Length - 1);
-        }
+        string normRoot = CompilerPath.TrimTrailingSlash(rodataDir.Replace("\\", "/"));
         List<string> files = Directory.GetFiles(normRoot, "*", true);
         int staged = 0;
         for (int i = 0; i < files.Count; i = i + 1) {
@@ -1131,12 +1239,22 @@ public class PackageGeneratorRunner {
         if (diag == null || !File.Exists(diagPath)) { return 0; }
         string text = File.ReadAllText(diagPath);
         if (text == null || text.Length == 0) { return 0; }
-        int errCount = 0;
+        List<string> lines = new List<string>();
         int start = 0;
         for (int i = 0; i <= text.Length; i = i + 1) {
             if (i < text.Length && (text[i] & 255) != 10) { continue; }
             string line = text.Substring(start, i - start).Trim();
             start = i + 1;
+            if (line.Length > 0) { lines.Add(line); }
+        }
+        return PackageGeneratorRunner.ImportDiagnosticsLines(lines, sourceMap, diag);
+    }
+
+    private static int ImportDiagnosticsLines(List<string> lines, SourceMap sourceMap, DiagEngine diag) {
+        if (diag == null || lines == null || lines.Count == 0) { return 0; }
+        int errCount = 0;
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string line = lines[i].Trim();
             if (line.Length == 0) { continue; }
 
             string sevStr = PackageGeneratorRunner.JsonGetString(line, "severity");
@@ -1152,7 +1270,11 @@ public class PackageGeneratorRunner {
             if (msg.Length == 0) { continue; }
 
             DiagSeverity sev = DiagSeverity.Error;
-            string sevLow = sevStr.Trim().ToLower();
+            int sLo = 0;
+            int sHi = sevStr.Length;
+            while (sLo < sHi && sevStr[sLo] <= ' ') { sLo = sLo + 1; }
+            while (sHi > sLo && sevStr[sHi - 1] <= ' ') { sHi = sHi - 1; }
+            string sevLow = (sLo == 0 && sHi == sevStr.Length) ? sevStr.ToLower() : sevStr.Substring(sLo, sHi - sLo).ToLower();
             if (sevLow == "warning" || sevLow == "warn") {
                 sev = DiagSeverity.Warning;
             } else if (sevLow == "note" || sevLow == "info") {

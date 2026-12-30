@@ -1,0 +1,304 @@
+using System;
+using System.Collections.Generic;
+
+namespace Zan.Compiler.Driver.GuiViewGen;
+
+public static class CssSelectors {
+    private static bool IsInteractivePseudo(string p) {
+        return p == "hover" || p == "active" || p == "focus" || p == "disabled" || p == "checked";
+    }
+
+    private static bool IsIdentChar(char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+    }
+
+    public static SimpleSelector? ParseSimpleSelector(string tok) {
+        string s = tok.Trim();
+        if (s.Length == 0) { return null; }
+        SimpleSelector ss = new SimpleSelector();
+
+        // Extract :not(...)
+        while (true) {
+            int idx = s.IndexOf(":not(");
+            if (idx < 0) { break; }
+            int close = s.IndexOf(')', idx + 5);
+            if (close < 0) { break; }
+            string inner = s.Substring(idx + 5, close - idx - 5).Trim();
+            SimpleSelector? ns = CssSelectors.ParseSimpleSelector(inner);
+            if (ns != null) { ss.NotSelectors.Add(ns); }
+            s = s.Substring(0, idx) + s.Substring(close + 1, s.Length - close - 1);
+        }
+
+        // Extract [...]
+        while (true) {
+            int lb = s.IndexOf('[');
+            if (lb < 0) { break; }
+            int rb = s.IndexOf(']', lb + 1);
+            if (rb < 0) { break; }
+            string inner = s.Substring(lb + 1, rb - lb - 1).Trim();
+            int eq = inner.IndexOf('=');
+            if (eq < 0) {
+                if (inner.Length > 0) { ss.Attrs.Add(new AttrCond(inner.ToLower(), "", "")); }
+            } else {
+                string op = "=";
+                int nameEnd = eq;
+                if (eq > 0) {
+                    char prev = inner[eq - 1];
+                    if (prev == '~' || prev == '^' || prev == '$' || prev == '*') {
+                        op = inner.Substring(eq - 1, 2);
+                        nameEnd = eq - 1;
+                    }
+                }
+                int aLo = 0;
+                int aHi = nameEnd;
+                while (aLo < aHi && inner[aLo] <= ' ') { aLo = aLo + 1; }
+                while (aHi > aLo && inner[aHi - 1] <= ' ') { aHi = aHi - 1; }
+                string attrName = inner.Substring(aLo, aHi - aLo).ToLower();
+                string attrVal = inner.Substring(eq + 1, inner.Length - eq - 1).Trim();
+                if (attrVal.Length >= 2 && ((attrVal[0] == '"' && attrVal[attrVal.Length - 1] == '"') ||
+                                            (attrVal[0] == '\'' && attrVal[attrVal.Length - 1] == '\''))) {
+                    attrVal = attrVal.Substring(1, attrVal.Length - 2);
+                }
+                if (attrName.Length > 0) { ss.Attrs.Add(new AttrCond(attrName, op, attrVal)); }
+            }
+            s = s.Substring(0, lb) + s.Substring(rb + 1, s.Length - rb - 1);
+        }
+
+        // Extract :pseudo or :pseudo(...)
+        while (true) {
+            int col = s.IndexOf(':');
+            if (col < 0) { break; }
+            int j = col + 1;
+            while (j < s.Length && ((s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z') || s[j] == '-')) {
+                j = j + 1;
+            }
+            if (j < s.Length && s[j] == '(') {
+                int rp = s.IndexOf(')', j + 1);
+                if (rp > j) { j = rp + 1; }
+            }
+            if (j == col + 1) { break; }
+            int pLo = col + 1;
+            int pHi = j;
+            while (pLo < pHi && s[pLo] <= ' ') { pLo = pLo + 1; }
+            while (pHi > pLo && s[pHi - 1] <= ' ') { pHi = pHi - 1; }
+            string p = s.Substring(pLo, pHi - pLo).ToLower();
+            if (CssSelectors.IsInteractivePseudo(p)) { ss.StatePseudo = p; }
+            else { ss.StructPseudos.Add(p); }
+            s = s.Substring(0, col) + s.Substring(j, s.Length - j);
+        }
+
+        // Parse tag, #id, .class
+        int pos = 0;
+        int n = s.Length;
+        if (pos < n && (s[pos] == '*' || (s[pos] >= 'a' && s[pos] <= 'z') || (s[pos] >= 'A' && s[pos] <= 'Z'))) {
+            if (s[pos] == '*') {
+                pos = pos + 1;
+            } else {
+                int start = pos;
+                while (pos < n && CssSelectors.IsIdentChar(s[pos])) { pos = pos + 1; }
+                ss.Tag = s.Substring(start, pos - start).ToLower();
+            }
+        }
+        while (pos < n) {
+            if (s[pos] == '#' || s[pos] == '.') {
+                char kind = s[pos];
+                pos = pos + 1;
+                int start = pos;
+                while (pos < n && CssSelectors.IsIdentChar(s[pos])) { pos = pos + 1; }
+                if (pos > start) {
+                    string name = s.Substring(start, pos - start);
+                    if (kind == '#') { ss.IdName = name; }
+                    else { ss.Classes.Add(name); }
+                }
+            } else {
+                pos = pos + 1;
+            }
+        }
+
+        if (ss.Tag.Length == 0 && ss.IdName.Length == 0 && ss.Classes.Count == 0 &&
+            ss.Attrs.Count == 0 && ss.StructPseudos.Count == 0 && ss.NotSelectors.Count == 0 &&
+            ss.StatePseudo.Length == 0) {
+            return null;
+        }
+        return ss;
+    }
+
+    public static CssRule? ParseSelectorChain(string sel, int order) {
+        StringBuilder spaced = new StringBuilder();
+        int parenDepth = 0;
+        int bracketDepth = 0;
+        for (int i = 0; i < sel.Length; i = i + 1) {
+            char c = sel[i];
+            if (c == '(') { parenDepth = parenDepth + 1; }
+            else if (c == ')' && parenDepth > 0) { parenDepth = parenDepth - 1; }
+            else if (c == '[') { bracketDepth = bracketDepth + 1; }
+            else if (c == ']' && bracketDepth > 0) { bracketDepth = bracketDepth - 1; }
+            if (parenDepth == 0 && bracketDepth == 0 && (c == '>' || c == '+' || c == '~')) {
+                spaced.Append(" ");
+                spaced.Append(c);
+                spaced.Append(" ");
+            } else {
+                spaced.Append(c);
+            }
+        }
+
+        List<string> toks = CssValues.SplitWhitespace(spaced.ToString());
+        if (toks.Count == 0) { return null; }
+        CssRule rule = new CssRule();
+        rule.SpecOrder = order;
+        string comb = "";
+        for (int i = 0; i < toks.Count; i = i + 1) {
+            string tok = toks[i];
+            if (tok == ">" || tok == "+" || tok == "~") {
+                comb = tok;
+                continue;
+            }
+            SimpleSelector? ss = CssSelectors.ParseSimpleSelector(tok);
+            if (ss == null) { return null; }
+            rule.Parts.Add(new SelectorPart(comb, ss));
+            if (ss.IdName.Length > 0) { rule.SpecId = rule.SpecId + 1; }
+            rule.SpecCls = rule.SpecCls + ss.Classes.Count + ss.Attrs.Count + ss.StructPseudos.Count;
+            if (ss.Tag.Length > 0) { rule.SpecTag = rule.SpecTag + 1; }
+            comb = " ";
+        }
+        if (rule.Parts.Count == 0) { return null; }
+        rule.Pseudo = rule.Parts[rule.Parts.Count - 1].Sel.StatePseudo;
+        return rule;
+    }
+
+    private static List<int> SiblingsOf(List<ViewNode> nodes, int nodeIdx) {
+        List<int> res = new List<int>();
+        if (nodeIdx == 0) { res.Add(0); return res; }
+        int p = nodes[nodeIdx].ParentIdx;
+        for (int i = 1; i < nodes.Count; i = i + 1) {
+            if (nodes[i].ParentIdx == p) { res.Add(i); }
+        }
+        return res;
+    }
+
+    private static bool MatchNth(string expr, int pos1) {
+        string e = expr.Replace(" ", "").ToLower();
+        if (e == "odd") { return (pos1 % 2) == 1; }
+        if (e == "even") { return (pos1 % 2) == 0; }
+        int exact = 0;
+        if (CssValues.TryParseInt(e, out exact)) { return pos1 == exact; }
+        int nIdx = e.IndexOf('n');
+        if (nIdx >= 0) {
+            string aStr = e.Substring(0, nIdx);
+            int a = 1;
+            if (aStr == "" || aStr == "+") { a = 1; }
+            else if (aStr == "-") { a = -1; }
+            else if (!CssValues.TryParseInt(aStr, out a)) { return false; }
+            int b = 0;
+            if (nIdx + 1 < e.Length) {
+                if (!CssValues.TryParseInt(e.Substring(nIdx + 1, e.Length - nIdx - 1), out b)) { return false; }
+            }
+            if (a == 0) { return pos1 == b; }
+            int diff = pos1 - b;
+            return (diff % a) == 0 && (diff / a) >= 0;
+        }
+        return false;
+    }
+
+    public static bool MatchesSimple(List<ViewNode> nodes, int nodeIdx, SimpleSelector ss) {
+        ViewNode node = nodes[nodeIdx];
+        if (ss.Tag.Length > 0 && node.Tag.ToLower() != ss.Tag) { return false; }
+        if (ss.IdName.Length > 0 && node.GetAttr("id").Trim() != ss.IdName) { return false; }
+        if (ss.Classes.Count > 0) {
+            List<string> nodeCls = CssValues.SplitWhitespace(node.GetAttr("class"));
+            for (int i = 0; i < ss.Classes.Count; i = i + 1) {
+                bool found = false;
+                for (int j = 0; j < nodeCls.Count; j = j + 1) {
+                    if (nodeCls[j] == ss.Classes[i]) { found = true; break; }
+                }
+                if (!found) { return false; }
+            }
+        }
+        for (int i = 0; i < ss.Attrs.Count; i = i + 1) {
+            AttrCond ac = ss.Attrs[i];
+            if (!node.HasAttr(ac.Name)) { return false; }
+            string v = node.GetAttr(ac.Name);
+            if (ac.Op == "=" && v != ac.Value) { return false; }
+            if (ac.Op == "^=" && !v.StartsWith(ac.Value)) { return false; }
+            if (ac.Op == "$=" && !v.EndsWith(ac.Value)) { return false; }
+            if (ac.Op == "*=" && !v.Contains(ac.Value)) { return false; }
+            if (ac.Op == "~=") {
+                List<string> ws = CssValues.SplitWhitespace(v);
+                bool ok = false;
+                for (int k = 0; k < ws.Count; k = k + 1) { if (ws[k] == ac.Value) { ok = true; break; } }
+                if (!ok) { return false; }
+            }
+        }
+        if (ss.StructPseudos.Count > 0) {
+            List<int> sibs = CssSelectors.SiblingsOf(nodes, nodeIdx);
+            int pos = 1;
+            for (int k = 0; k < sibs.Count; k = k + 1) { if (sibs[k] == nodeIdx) { pos = k + 1; break; } }
+            for (int i = 0; i < ss.StructPseudos.Count; i = i + 1) {
+                string sp = ss.StructPseudos[i];
+                if (sp == "first-child" && pos != 1) { return false; }
+                else if (sp == "last-child" && pos != sibs.Count) { return false; }
+                else if (sp == "only-child" && sibs.Count != 1) { return false; }
+                else if (sp.StartsWith("nth-child(") && sp.EndsWith(")")) {
+                    if (!CssSelectors.MatchNth(sp.Substring(10, sp.Length - 11), pos)) { return false; }
+                }
+            }
+        }
+        for (int i = 0; i < ss.NotSelectors.Count; i = i + 1) {
+            if (CssSelectors.MatchesSimple(nodes, nodeIdx, ss.NotSelectors[i])) { return false; }
+        }
+        return true;
+    }
+
+    public static bool MatchesChain(List<ViewNode> nodes, int nodeIdx, List<SelectorPart> parts) {
+        if (parts.Count == 0) { return false; }
+        if (!CssSelectors.MatchesSimple(nodes, nodeIdx, parts[parts.Count - 1].Sel)) { return false; }
+        int curIdx = nodeIdx;
+        for (int i = parts.Count - 2; i >= 0; i = i - 1) {
+            string comb = parts[i + 1].Comb;
+            SimpleSelector target = parts[i].Sel;
+            if (comb == ">") {
+                if (curIdx == 0) { return false; }
+                int p = nodes[curIdx].ParentIdx;
+                if (!CssSelectors.MatchesSimple(nodes, p, target)) { return false; }
+                curIdx = p;
+            } else if (comb == "+") {
+                List<int> sibs = CssSelectors.SiblingsOf(nodes, curIdx);
+                int idxIn = -1;
+                for (int k = 0; k < sibs.Count; k = k + 1) { if (sibs[k] == curIdx) { idxIn = k; break; } }
+                if (idxIn <= 0 || !CssSelectors.MatchesSimple(nodes, sibs[idxIn - 1], target)) { return false; }
+                curIdx = sibs[idxIn - 1];
+            } else if (comb == "~") {
+                List<int> sibs = CssSelectors.SiblingsOf(nodes, curIdx);
+                int idxIn = -1;
+                for (int k = 0; k < sibs.Count; k = k + 1) { if (sibs[k] == curIdx) { idxIn = k; break; } }
+                bool found = false;
+                for (int j = idxIn - 1; j >= 0; j = j - 1) {
+                    if (CssSelectors.MatchesSimple(nodes, sibs[j], target)) {
+                        curIdx = sibs[j]; found = true; break;
+                    }
+                }
+                if (!found) { return false; }
+            } else {
+                if (curIdx == 0) { return false; }
+                bool found = false;
+                int p = nodes[curIdx].ParentIdx;
+                while (true) {
+                    if (CssSelectors.MatchesSimple(nodes, p, target)) {
+                        curIdx = p; found = true; break;
+                    }
+                    if (p == 0) { break; }
+                    p = nodes[p].ParentIdx;
+                }
+                if (!found) { return false; }
+            }
+        }
+        return true;
+    }
+
+    public static bool RuleLessThan(CssRule a, CssRule b) {
+        if (a.SpecId != b.SpecId) { return a.SpecId < b.SpecId; }
+        if (a.SpecCls != b.SpecCls) { return a.SpecCls < b.SpecCls; }
+        if (a.SpecTag != b.SpecTag) { return a.SpecTag < b.SpecTag; }
+        return a.SpecOrder < b.SpecOrder;
+    }
+}

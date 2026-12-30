@@ -15,10 +15,17 @@ namespace Zan.Compiler.Driver;
 ///   A9004: Multiple top-level public types in a single file
 ///   A9005: Non-PascalCase public type or public method (auto-fixit capitalizes first letter)
 ///   A9006: Unused 'using' namespace import (auto-fixit removes the import line)
+///   A9007: Control-flow nesting depth exceeds 4 levels
+///   A9008: Top-level public type name mismatches filename
+///   A9009: Unused local variable
+///   A9010: Unreachable statement after unconditional terminator
+///   A9011: Unused private method
+///   A9012: String-concatenated SQL query or hand-built JSON HTTP response
 /// </summary>
 public class AiStrictGate {
     private const int MaxFileLines = 2500;
     private const int MaxMethodLines = 350;
+    private const int MaxNestingDepth = 4;
 
     /// <summary>Runs all strict AI architecture checks across user compilation units.</summary>
     public static void Check(
@@ -33,14 +40,20 @@ public class AiStrictGate {
         }
         if (sema.UnitRoots == null) { return; }
 
+        // Pre-pass: collect all referenced method symbols across all units for A9011.
+        HashSet<int> referencedMethodSyms = new HashSet<int>();
+        for (int i = 0; i < sema.UnitRoots.Count; i = i + 1) {
+            AiStrictGate.CollectReferencedMethods(sema.UnitRoots[i], arena, sema, referencedMethodSyms);
+        }
+
         for (int i = 0; i < sema.UnitRoots.Count; i = i + 1) {
             int unitId = sema.UnitRoots[i];
             AstNode un = arena.GetNode(unitId);
             SourceFile sf = sourceMap.GetFile(un.A);
-            if (sf == null || sf.Path.StartsWith("<builtin:")) {
+            if (sf == null || sf.Path.StartsWith("<builtin:") || !NullFlowChecker.IsUserFile(sourceMap, un.A)) {
                 continue;
             }
-            AiStrictGate.CheckUnit(unitId, sf, arena, sema, interner, diag);
+            AiStrictGate.CheckUnit(unitId, sf, arena, sema, interner, diag, referencedMethodSyms);
         }
     }
 
@@ -50,7 +63,8 @@ public class AiStrictGate {
         AstArena arena,
         SemaResult sema,
         StringInterner interner,
-        DiagEngine diag
+        DiagEngine diag,
+        HashSet<int> referencedMethodSyms
     ) {
         // A9002: File line limit (<= 2500 lines).
         int totalLines = sf.LineCount();
@@ -68,7 +82,7 @@ public class AiStrictGate {
             );
         }
 
-        // Collect used namespaces across this unit for A9006, and track public types for A9004.
+        // Collect used namespaces across this unit for A9006, and track public types for A9004 / A9008.
         HashSet<string> usedNamespaces = new HashSet<string>();
         HashSet<int> reportedDoubleUnderscore = new HashSet<int>();
         List<int> usingNodes = new List<int>();
@@ -118,8 +132,13 @@ public class AiStrictGate {
             }
         }
 
-        // Walk the full unit AST for A9001, A9003, A9005, and namespace usage collection.
-        AiStrictGate.WalkNode(unitId, sf, arena, sema, interner, diag, usedNamespaces, reportedDoubleUnderscore);
+        // A9008: Top-level public type name must match filename (TypeName.zan or TypeName.<Facet>.zan).
+        if (publicTopTypes.Count == 1) {
+            AiStrictGate.CheckTypeFileNameMatch(publicTopTypes[0], sf, arena, interner, diag);
+        }
+
+        // Walk the full unit AST for A9001, A9003, A9005, A9007, A9009-A9012, and namespace usage collection.
+        AiStrictGate.WalkNode(unitId, sf, arena, sema, interner, diag, usedNamespaces, reportedDoubleUnderscore, referencedMethodSyms);
 
         // A9006: Unused 'using' namespace imports.
         for (int u = 0; u < usingNodes.Count; u = u + 1) {
@@ -164,7 +183,8 @@ public class AiStrictGate {
         StringInterner interner,
         DiagEngine diag,
         HashSet<string> usedNamespaces,
-        HashSet<int> reportedDoubleUnderscore
+        HashSet<int> reportedDoubleUnderscore,
+        HashSet<int> referencedMethodSyms
     ) {
         if (nodeId < 0 || nodeId >= arena.NodeCount()) { return; }
         AstNode n = arena.GetNode(nodeId);
@@ -197,13 +217,13 @@ public class AiStrictGate {
             }
         }
 
-        // A9003: Oversized method/ctor/operator (> 350 lines).
+        // A9003, A9007, A9009, A9011 on method/ctor/operator declarations.
         if ((n.Kind == AstKind.MethodDecl || n.Kind == AstKind.CtorDecl || n.Kind == AstKind.OperatorDecl) && n.Span.IsValid()) {
+            string mName = n.NameId > 0 ? interner.Get(n.NameId) : "<method>";
             int sLine = sf.ResolveLineCol(n.Span.Start).Line;
             int eLine = sf.ResolveLineCol(n.Span.End()).Line;
             int lineSpan = eLine - sLine + 1;
             if (lineSpan > MaxMethodLines) {
-                string mName = n.NameId > 0 ? interner.Get(n.NameId) : "<method>";
                 diag.ReportRich(
                     DiagSeverity.Error,
                     "A9003",
@@ -215,6 +235,37 @@ public class AiStrictGate {
                     null
                 );
             }
+            if (n.B >= 0) {
+                AiStrictGate.CheckNestingDepth(n.B, 0, mName, arena, diag);
+                AiStrictGate.CheckUnusedLocals(n.B, arena, sema, interner, diag);
+            }
+            if (n.Kind == AstKind.MethodDecl && (n.Flags & AstFlags.Private()) != 0 &&
+                (n.Flags & AstFlags.Override()) == 0 && (n.Flags & AstFlags.Extern()) == 0 &&
+                mName != "Main" && !mName.StartsWith("op_") && !AiStrictGate.HasAttrChild(nodeId, arena)) {
+                int mSym = sema.GetNodeSymbol(nodeId);
+                if (mSym > 0 && !referencedMethodSyms.Contains(mSym)) {
+                    diag.ReportRich(
+                        DiagSeverity.Error,
+                        "A9011",
+                        "ai-gate",
+                        "unused private method '" + mName + "'",
+                        n.Span,
+                        "Remove dead private method '" + mName + "' or call it from the owning type.",
+                        null,
+                        null
+                    );
+                }
+            }
+        }
+
+        // A9010: Unreachable statement after unconditional terminator in Block / SwitchCase.
+        if (n.Kind == AstKind.Block || n.Kind == AstKind.SwitchCase) {
+            AiStrictGate.CheckUnreachableInList(nodeId, arena, diag);
+        }
+
+        // A9012: String-concatenated SQL or hand-built JSON HTTP responses.
+        if (n.Kind == AstKind.Call || n.Kind == AstKind.Assign) {
+            AiStrictGate.CheckSqlAndJsonSinks(nodeId, n, arena, sema, interner, diag);
         }
 
         // A9005: Non-PascalCase public type or public method (exempt extern FFI symbols and op_* operator hooks).
@@ -247,19 +298,19 @@ public class AiStrictGate {
         }
 
         if (n.A >= 0 && n.Kind != AstKind.Unit) {
-            AiStrictGate.WalkNode(n.A, sf, arena, sema, interner, diag, usedNamespaces, reportedDoubleUnderscore);
+            AiStrictGate.WalkNode(n.A, sf, arena, sema, interner, diag, usedNamespaces, reportedDoubleUnderscore, referencedMethodSyms);
         }
         if (n.B >= 0) {
-            AiStrictGate.WalkNode(n.B, sf, arena, sema, interner, diag, usedNamespaces, reportedDoubleUnderscore);
+            AiStrictGate.WalkNode(n.B, sf, arena, sema, interner, diag, usedNamespaces, reportedDoubleUnderscore, referencedMethodSyms);
         }
         if (n.C >= 0) {
-            AiStrictGate.WalkNode(n.C, sf, arena, sema, interner, diag, usedNamespaces, reportedDoubleUnderscore);
+            AiStrictGate.WalkNode(n.C, sf, arena, sema, interner, diag, usedNamespaces, reportedDoubleUnderscore, referencedMethodSyms);
         }
         if (n.D >= 0) {
-            AiStrictGate.WalkNode(n.D, sf, arena, sema, interner, diag, usedNamespaces, reportedDoubleUnderscore);
+            AiStrictGate.WalkNode(n.D, sf, arena, sema, interner, diag, usedNamespaces, reportedDoubleUnderscore, referencedMethodSyms);
         }
         for (int i = 0; i < n.ListLen; i = i + 1) {
-            AiStrictGate.WalkNode(arena.GetChild(nodeId, i), sf, arena, sema, interner, diag, usedNamespaces, reportedDoubleUnderscore);
+            AiStrictGate.WalkNode(arena.GetChild(nodeId, i), sf, arena, sema, interner, diag, usedNamespaces, reportedDoubleUnderscore, referencedMethodSyms);
         }
     }
 
@@ -392,5 +443,442 @@ public class AiStrictGate {
 
     private static bool IsIdentChar(int ch) {
         return (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95;
+    }
+
+    // --- A9007: Control-flow nesting depth > 4 (flattening else-if chains) ---
+
+    private static void CheckNestingDepth(int nodeId, int depth, string methodName, AstArena arena, DiagEngine diag) {
+        if (nodeId < 0 || nodeId >= arena.NodeCount()) { return; }
+        AstNode n = arena.GetNode(nodeId);
+        if (n.Kind == AstKind.MethodDecl || n.Kind == AstKind.CtorDecl || n.Kind == AstKind.ClassDecl || n.Kind == AstKind.StructDecl) {
+            return;
+        }
+        if (n.Kind == AstKind.IfStmt) {
+            int nextDepth = depth + 1;
+            if (nextDepth > MaxNestingDepth) {
+                diag.ReportRich(
+                    DiagSeverity.Error,
+                    "A9007",
+                    "ai-gate",
+                    "control-flow nesting depth in '" + methodName + "' exceeds " + Convert.ToString(MaxNestingDepth) + " levels (depth " + Convert.ToString(nextDepth) + ")",
+                    n.Span,
+                    "Flatten deep branches with guard clauses (early 'return'/'continue') or extract a helper method.",
+                    null,
+                    null
+                );
+                return;
+            }
+            AiStrictGate.CheckNestingDepth(n.B, nextDepth, methodName, arena, diag);
+            if (n.C >= 0) {
+                AstNode elseNode = arena.GetNode(n.C);
+                if (elseNode.Kind == AstKind.IfStmt) {
+                    AiStrictGate.CheckNestingDepth(n.C, depth, methodName, arena, diag);
+                } else {
+                    AiStrictGate.CheckNestingDepth(n.C, nextDepth, methodName, arena, diag);
+                }
+            }
+            return;
+        }
+        if (n.Kind == AstKind.WhileStmt || n.Kind == AstKind.DoWhileStmt || n.Kind == AstKind.ForStmt ||
+            n.Kind == AstKind.ForeachStmt || n.Kind == AstKind.SwitchStmt || n.Kind == AstKind.TryStmt ||
+            n.Kind == AstKind.LockStmt || n.Kind == AstKind.UsingStmt) {
+            int nextDepth = depth + 1;
+            if (nextDepth > MaxNestingDepth) {
+                diag.ReportRich(
+                    DiagSeverity.Error,
+                    "A9007",
+                    "ai-gate",
+                    "control-flow nesting depth in '" + methodName + "' exceeds " + Convert.ToString(MaxNestingDepth) + " levels (depth " + Convert.ToString(nextDepth) + ")",
+                    n.Span,
+                    "Flatten deep branches with guard clauses (early 'return'/'continue') or extract a helper method.",
+                    null,
+                    null
+                );
+                return;
+            }
+            if (n.Kind == AstKind.WhileStmt || n.Kind == AstKind.LockStmt || n.Kind == AstKind.UsingStmt) {
+                AiStrictGate.CheckNestingDepth(n.B, nextDepth, methodName, arena, diag);
+            } else if (n.Kind == AstKind.DoWhileStmt) {
+                AiStrictGate.CheckNestingDepth(n.A, nextDepth, methodName, arena, diag);
+            } else if (n.Kind == AstKind.ForStmt) {
+                AiStrictGate.CheckNestingDepth(n.D, nextDepth, methodName, arena, diag);
+            } else if (n.Kind == AstKind.ForeachStmt) {
+                AiStrictGate.CheckNestingDepth(n.C, nextDepth, methodName, arena, diag);
+            } else if (n.Kind == AstKind.TryStmt) {
+                AiStrictGate.CheckNestingDepth(n.A, nextDepth, methodName, arena, diag);
+                AiStrictGate.CheckNestingDepth(n.B, nextDepth, methodName, arena, diag);
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    AstNode cc = arena.GetNode(arena.GetChild(nodeId, i));
+                    if (cc.Kind == AstKind.CatchClause) {
+                        AiStrictGate.CheckNestingDepth(cc.C, nextDepth, methodName, arena, diag);
+                    }
+                }
+            } else if (n.Kind == AstKind.SwitchStmt) {
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    AiStrictGate.CheckNestingDepth(arena.GetChild(nodeId, i), nextDepth, methodName, arena, diag);
+                }
+            }
+            return;
+        }
+        if (n.A >= 0) { AiStrictGate.CheckNestingDepth(n.A, depth, methodName, arena, diag); }
+        if (n.B >= 0) { AiStrictGate.CheckNestingDepth(n.B, depth, methodName, arena, diag); }
+        if (n.C >= 0) { AiStrictGate.CheckNestingDepth(n.C, depth, methodName, arena, diag); }
+        if (n.D >= 0) { AiStrictGate.CheckNestingDepth(n.D, depth, methodName, arena, diag); }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            AiStrictGate.CheckNestingDepth(arena.GetChild(nodeId, i), depth, methodName, arena, diag);
+        }
+    }
+
+    // --- A9008: Public top-level type name vs filename ---
+
+    private static void CheckTypeFileNameMatch(int typeNodeId, SourceFile sf, AstArena arena, StringInterner interner, DiagEngine diag) {
+        if (sf == null || sf.Path == null || sf.Path.StartsWith("<") || sf.Path.EndsWith(".generated.zan")) { return; }
+        AstNode tn = arena.GetNode(typeNodeId);
+        if (tn.NameId <= 0) { return; }
+        string typeName = interner.Get(tn.NameId);
+        if (typeName.Length == 0 || typeName == "Program" || typeName == "Main") { return; }
+        string path = sf.Path;
+        int slash = path.LastIndexOf('/');
+        int bslash = path.LastIndexOf('\\');
+        if (bslash > slash) { slash = bslash; }
+        string fileName = slash >= 0 ? path.Substring(slash + 1, path.Length - slash - 1) : path;
+        string baseName = fileName.EndsWith(".zan") ? fileName.Substring(0, fileName.Length - 4) : fileName;
+        if (baseName.Length == 0 || baseName == "Program" || baseName == "Main") { return; }
+        if (baseName == typeName || baseName.StartsWith(typeName + ".")) { return; }
+        diag.ReportRich(
+            DiagSeverity.Error,
+            "A9008",
+            "ai-gate",
+            "public type '" + typeName + "' does not match filename '" + fileName + "'",
+            tn.Span,
+            "Rename the file to '" + typeName + ".zan' (or '" + typeName + ".<Facet>.zan') or align the type name with '" + baseName + "'.",
+            null,
+            null
+        );
+    }
+
+    // --- A9009: Unused local variable ---
+
+    private static void CheckUnusedLocals(int bodyId, AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag) {
+        List<int> declNodes = new List<int>();
+        List<int> declSyms = new List<int>();
+        HashSet<int> usedSyms = new HashSet<int>();
+        AiStrictGate.CollectLocalsAndUses(bodyId, false, arena, sema, declNodes, declSyms, usedSyms);
+        for (int i = 0; i < declSyms.Count; i = i + 1) {
+            int sym = declSyms[i];
+            if (usedSyms.Contains(sym)) { continue; }
+            AstNode dn = arena.GetNode(declNodes[i]);
+            string name = dn.NameId > 0 ? interner.Get(dn.NameId) : "";
+            if (name.Length == 0 || name == "_" || name.StartsWith("$") || name.StartsWith("__")) { continue; }
+            diag.ReportRich(
+                DiagSeverity.Error,
+                "A9009",
+                "ai-gate",
+                "unused local variable '" + name + "'",
+                dn.Span,
+                "Remove unused local '" + name + "' or discard intentionally with '_'.",
+                null,
+                null
+            );
+        }
+    }
+
+    private static void CollectLocalsAndUses(
+        int nodeId,
+        bool inUsingResource,
+        AstArena arena,
+        SemaResult sema,
+        List<int> declNodes,
+        List<int> declSyms,
+        HashSet<int> usedSyms
+    ) {
+        if (nodeId < 0 || nodeId >= arena.NodeCount()) { return; }
+        AstNode n = arena.GetNode(nodeId);
+        if (n.Kind == AstKind.MethodDecl || n.Kind == AstKind.CtorDecl || n.Kind == AstKind.ClassDecl || n.Kind == AstKind.StructDecl) {
+            return;
+        }
+        if (n.Kind == AstKind.VarDecl) {
+            if (!inUsingResource) {
+                int sym = sema.GetNodeSymbol(nodeId);
+                if (sym > 0) {
+                    Symbol s = sema.Symbols.GetSymbol(sym);
+                    if (s.Kind == SymbolKind.Local) {
+                        declNodes.Add(nodeId);
+                        declSyms.Add(sym);
+                    }
+                }
+            }
+            if (n.B >= 0) {
+                AiStrictGate.CollectLocalsAndUses(n.B, false, arena, sema, declNodes, declSyms, usedSyms);
+            }
+            return;
+        }
+        if (n.Kind == AstKind.UsingStmt) {
+            if (n.A >= 0) { AiStrictGate.CollectLocalsAndUses(n.A, true, arena, sema, declNodes, declSyms, usedSyms); }
+            if (n.B >= 0) { AiStrictGate.CollectLocalsAndUses(n.B, false, arena, sema, declNodes, declSyms, usedSyms); }
+            return;
+        }
+        if (n.Kind == AstKind.Ident) {
+            int sym = sema.GetNodeSymbol(nodeId);
+            if (sym > 0) { usedSyms.Add(sym); }
+            return;
+        }
+        if (n.A >= 0) { AiStrictGate.CollectLocalsAndUses(n.A, false, arena, sema, declNodes, declSyms, usedSyms); }
+        if (n.B >= 0) { AiStrictGate.CollectLocalsAndUses(n.B, false, arena, sema, declNodes, declSyms, usedSyms); }
+        if (n.C >= 0) { AiStrictGate.CollectLocalsAndUses(n.C, false, arena, sema, declNodes, declSyms, usedSyms); }
+        if (n.D >= 0) { AiStrictGate.CollectLocalsAndUses(n.D, false, arena, sema, declNodes, declSyms, usedSyms); }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            AiStrictGate.CollectLocalsAndUses(arena.GetChild(nodeId, i), false, arena, sema, declNodes, declSyms, usedSyms);
+        }
+    }
+
+    // --- A9010: Unreachable statement after unconditional terminator ---
+
+    private static void CheckUnreachableInList(int listNodeId, AstArena arena, DiagEngine diag) {
+        AstNode n = arena.GetNode(listNodeId);
+        bool terminated = false;
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int cid = arena.GetChild(listNodeId, i);
+            if (cid < 0) { continue; }
+            AstNode c = arena.GetNode(cid);
+            if (c.Kind == AstKind.LabelStmt) {
+                terminated = false;
+                continue;
+            }
+            if (terminated) {
+                diag.ReportRich(
+                    DiagSeverity.Error,
+                    "A9010",
+                    "ai-gate",
+                    "unreachable statement after unconditional control-flow transfer",
+                    c.Span,
+                    "Remove unreachable dead code or fix the preceding return/throw/break/continue/goto.",
+                    null,
+                    null
+                );
+                return;
+            }
+            if (c.Kind == AstKind.ReturnStmt || c.Kind == AstKind.ThrowStmt ||
+                c.Kind == AstKind.BreakStmt || c.Kind == AstKind.ContinueStmt ||
+                c.Kind == AstKind.GotoStmt) {
+                terminated = true;
+            }
+        }
+    }
+
+    // --- A9011: Unused private method helpers ---
+
+    private static void CollectReferencedMethods(int nodeId, AstArena arena, SemaResult sema, HashSet<int> referencedMethodSyms) {
+        if (nodeId < 0 || nodeId >= arena.NodeCount()) { return; }
+        AstNode n = arena.GetNode(nodeId);
+        if (n.Kind != AstKind.MethodDecl && n.Kind != AstKind.CtorDecl && n.Kind != AstKind.OperatorDecl) {
+            int sym = sema.GetNodeSymbol(nodeId);
+            if (sym > 0) {
+                Symbol s = sema.Symbols.GetSymbol(sym);
+                if (s.Kind == SymbolKind.Method) {
+                    referencedMethodSyms.Add(sym);
+                }
+            }
+        }
+        if (n.A >= 0 && n.Kind != AstKind.Unit) {
+            AiStrictGate.CollectReferencedMethods(n.A, arena, sema, referencedMethodSyms);
+        }
+        if (n.B >= 0) { AiStrictGate.CollectReferencedMethods(n.B, arena, sema, referencedMethodSyms); }
+        if (n.C >= 0) { AiStrictGate.CollectReferencedMethods(n.C, arena, sema, referencedMethodSyms); }
+        if (n.D >= 0) { AiStrictGate.CollectReferencedMethods(n.D, arena, sema, referencedMethodSyms); }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            AiStrictGate.CollectReferencedMethods(arena.GetChild(nodeId, i), arena, sema, referencedMethodSyms);
+        }
+    }
+
+    private static bool HasAttrChild(int nodeId, AstArena arena) {
+        AstNode n = arena.GetNode(nodeId);
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            int cid = arena.GetChild(nodeId, i);
+            if (cid >= 0 && arena.GetNode(cid).Kind == AstKind.AttrNode) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // --- A9012: String-concatenated SQL & hand-built JSON HTTP responses ---
+
+    private static void CheckSqlAndJsonSinks(int nodeId, in AstNode n, AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag) {
+        if (n.Kind == AstKind.Assign && n.A >= 0 && n.B >= 0) {
+            string lhsName = AiStrictGate.ExtractTargetName(n.A, arena, interner);
+            if ((lhsName == "CommandText" || lhsName == "Sql" || lhsName == "QueryText") &&
+                AiStrictGate.IsDynamicStringExpr(n.B, arena, sema, interner) &&
+                AiStrictGate.ExprContainsSqlKeyword(n.B, arena, interner)) {
+                diag.ReportRich(
+                    DiagSeverity.Error,
+                    "A9012",
+                    "ai-gate",
+                    "SQL query assigned to '" + lhsName + "' uses dynamic string concatenation/interpolation",
+                    n.Span,
+                    "Use parameterized SQL queries (e.g. '@p0' / command parameters) instead of string concatenation.",
+                    null,
+                    null
+                );
+            }
+            return;
+        }
+        if (n.Kind != AstKind.Call || n.ListLen < 1) { return; }
+        string callName = AiStrictGate.ExtractTargetName(n.A, arena, interner);
+        if (callName.Length == 0) { return; }
+
+        bool isSqlSink = callName == "Query" || callName == "QueryAsync" || callName == "QueryFirst" ||
+                         callName == "QueryFirstOrDefault" || callName == "QuerySingle" ||
+                         callName == "Execute" || callName == "ExecuteAsync" || callName == "ExecuteScalar" ||
+                         callName == "ExecuteNonQuery" || callName == "ExecuteReader" ||
+                         callName == "Prepare" || callName == "RawSql" || callName == "FromSql" || callName == "FromSqlRaw";
+        if (isSqlSink) {
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                int argId = AiStrictGate.UnwrapNamedArg(arena.GetChild(nodeId, i), arena);
+                if (AiStrictGate.IsDynamicStringExpr(argId, arena, sema, interner) &&
+                    AiStrictGate.ExprContainsSqlKeyword(argId, arena, interner)) {
+                    diag.ReportRich(
+                        DiagSeverity.Error,
+                        "A9012",
+                        "ai-gate",
+                        "SQL query passed to '" + callName + "' uses dynamic string concatenation/interpolation",
+                        n.Span,
+                        "Use parameterized SQL queries with bind parameters instead of concatenating values into SQL strings.",
+                        null,
+                        null
+                    );
+                    return;
+                }
+            }
+        }
+
+        bool isJsonSink = callName == "Json" || callName == "SendJson" || callName == "WriteJson" ||
+                          callName == "OkJson" || callName == "JsonResponse" || callName == "ReplyJson";
+        bool isGenericResp = callName == "Content" || callName == "Send" || callName == "Write" ||
+                             callName == "Ok" || callName == "Respond";
+        if (isJsonSink || isGenericResp) {
+            bool hasJsonContentType = isJsonSink;
+            if (!hasJsonContentType) {
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    int argId = AiStrictGate.UnwrapNamedArg(arena.GetChild(nodeId, i), arena);
+                    if (AiStrictGate.ExprContainsLiteralSubstringCI(argId, "application/json", arena, interner)) {
+                        hasJsonContentType = true;
+                        break;
+                    }
+                }
+            }
+            if (hasJsonContentType) {
+                for (int i = 0; i < n.ListLen; i = i + 1) {
+                    int argId = AiStrictGate.UnwrapNamedArg(arena.GetChild(nodeId, i), arena);
+                    if (AiStrictGate.IsDynamicStringExpr(argId, arena, sema, interner) &&
+                        (AiStrictGate.ExprContainsLiteralSubstringCI(argId, "{", arena, interner) ||
+                         AiStrictGate.ExprContainsLiteralSubstringCI(argId, "[", arena, interner))) {
+                        diag.ReportRich(
+                            DiagSeverity.Error,
+                            "A9012",
+                            "ai-gate",
+                            "hand-built JSON string passed to '" + callName + "'",
+                            n.Span,
+                            "Serialize a typed DTO/struct (e.g. JsonSerializer.Serialize) instead of manually concatenating JSON strings.",
+                            null,
+                            null
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    private static int UnwrapNamedArg(int argId, AstArena arena) {
+        if (argId < 0 || argId >= arena.NodeCount()) { return -1; }
+        AstNode a = arena.GetNode(argId);
+        return a.Kind == AstKind.NamedArg ? a.A : argId;
+    }
+
+    private static string ExtractTargetName(int nodeId, AstArena arena, StringInterner interner) {
+        if (nodeId < 0 || nodeId >= arena.NodeCount()) { return ""; }
+        AstNode n = arena.GetNode(nodeId);
+        if ((n.Kind == AstKind.Ident || n.Kind == AstKind.MemberAccess) && n.NameId > 0) {
+            return interner.Get(n.NameId);
+        }
+        return "";
+    }
+
+    private static bool IsDynamicStringExpr(int exprId, AstArena arena, SemaResult sema, StringInterner interner) {
+        if (exprId < 0 || exprId >= arena.NodeCount()) { return false; }
+        AstNode e = arena.GetNode(exprId);
+        if (e.Kind == AstKind.InterpString) { return true; }
+        if (e.Kind == AstKind.Binary && e.Op == TokenKind.Plus) {
+            int tid = sema.GetNodeType(exprId);
+            bool isStr = tid > 0 && sema.Types.GetType(tid).Kind == TypeKind.String;
+            if (!isStr) {
+                AstNode la = e.A >= 0 ? arena.GetNode(e.A) : e;
+                AstNode lb = e.B >= 0 ? arena.GetNode(e.B) : e;
+                isStr = (e.A >= 0 && la.Kind == AstKind.LitString) || (e.B >= 0 && lb.Kind == AstKind.LitString);
+            }
+            if (!isStr) { return false; }
+            // Pure string-literal + string-literal folding is static; require at least one non-literal leaf.
+            return AiStrictGate.ContainsNonLiteralLeaf(exprId, arena);
+        }
+        if (e.Kind == AstKind.Call) {
+            string fn = AiStrictGate.ExtractTargetName(e.A, arena, interner);
+            if (fn == "Format" || fn == "Concat") { return true; }
+        }
+        return false;
+    }
+
+    private static bool ContainsNonLiteralLeaf(int nodeId, AstArena arena) {
+        if (nodeId < 0 || nodeId >= arena.NodeCount()) { return false; }
+        AstNode n = arena.GetNode(nodeId);
+        if (n.Kind == AstKind.LitString) { return false; }
+        if (n.Kind == AstKind.Binary && n.Op == TokenKind.Plus) {
+            return AiStrictGate.ContainsNonLiteralLeaf(n.A, arena) || AiStrictGate.ContainsNonLiteralLeaf(n.B, arena);
+        }
+        return true;
+    }
+
+    private static bool ExprContainsSqlKeyword(int nodeId, AstArena arena, StringInterner interner) {
+        return AiStrictGate.ExprContainsLiteralSubstringCI(nodeId, "select ", arena, interner) ||
+               AiStrictGate.ExprContainsLiteralSubstringCI(nodeId, "insert ", arena, interner) ||
+               AiStrictGate.ExprContainsLiteralSubstringCI(nodeId, "update ", arena, interner) ||
+               AiStrictGate.ExprContainsLiteralSubstringCI(nodeId, "delete ", arena, interner) ||
+               AiStrictGate.ExprContainsLiteralSubstringCI(nodeId, "drop ", arena, interner) ||
+               AiStrictGate.ExprContainsLiteralSubstringCI(nodeId, "alter ", arena, interner) ||
+               AiStrictGate.ExprContainsLiteralSubstringCI(nodeId, " where ", arena, interner) ||
+               AiStrictGate.ExprContainsLiteralSubstringCI(nodeId, " from ", arena, interner);
+    }
+
+    private static bool ExprContainsLiteralSubstringCI(int nodeId, string needleLower, AstArena arena, StringInterner interner) {
+        if (nodeId < 0 || nodeId >= arena.NodeCount()) { return false; }
+        AstNode n = arena.GetNode(nodeId);
+        if (n.Kind == AstKind.LitString && n.NameId > 0) {
+            string s = interner.Get(n.NameId);
+            return AiStrictGate.ContainsCI(s, needleLower);
+        }
+        if (n.A >= 0 && AiStrictGate.ExprContainsLiteralSubstringCI(n.A, needleLower, arena, interner)) { return true; }
+        if (n.B >= 0 && AiStrictGate.ExprContainsLiteralSubstringCI(n.B, needleLower, arena, interner)) { return true; }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            if (AiStrictGate.ExprContainsLiteralSubstringCI(arena.GetChild(nodeId, i), needleLower, arena, interner)) { return true; }
+        }
+        return false;
+    }
+
+    private static bool ContainsCI(string haystack, string needleLower) {
+        if (haystack == null || needleLower == null || needleLower.Length == 0 || haystack.Length < needleLower.Length) {
+            return false;
+        }
+        int maxStart = haystack.Length - needleLower.Length;
+        for (int i = 0; i <= maxStart; i = i + 1) {
+            bool ok = true;
+            for (int j = 0; j < needleLower.Length; j = j + 1) {
+                int hc = haystack[i + j] & 255;
+                if (hc >= 65 && hc <= 90) { hc = hc + 32; }
+                int nc = needleLower[j] & 255;
+                if (hc != nc) { ok = false; break; }
+            }
+            if (ok) { return true; }
+        }
+        return false;
     }
 }

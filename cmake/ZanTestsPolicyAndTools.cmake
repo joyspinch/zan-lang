@@ -613,7 +613,7 @@ add_test(NAME diag_sendable_delegate_generic_await
   COMMAND ${CMAKE_COMMAND}
     -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/sendable_delegate_generic_await.zan
-    "-DZANC_ARGS=--auto-stdlib;--strict-sendable;--check-only"
+    "-DZANC_ARGS=--auto-stdlib;--strict-sendable;--no-strict-null;--check-only"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_sendable_delegate_generic_await${_exe_ext}
     "-DEXPECT_REGEX=error: \\[E310[79]\\]"
     "-DEXPECT_ERROR_LINES=23;32;40;44;48"
@@ -661,7 +661,7 @@ foreach(_mode IN ITEMS default opt_out publish strict)
       set(_errors "7;8;9;10;11;12;19;22;23;24;25;27;30;32;34;36")
       set(_warnings "7;8;9;10;11;12;13;14;15;16;17;18;19;20;21;22;22;23;24;25;26;27;28;30;31;32;33;34;36;37")
     endif()
-    if(_mode STREQUAL "publish" OR _mode STREQUAL "strict")
+    if(_mode STREQUAL "default" OR _mode STREQUAL "publish" OR _mode STREQUAL "strict")
       list(LENGTH _errors _arith_count)
       add_test(NAME ${_case} COMMAND ${CMAKE_COMMAND}
         -DZANC=${_zanc2_tool_compiler} -DSRC=${_arith_src}
@@ -685,14 +685,15 @@ foreach(_mode IN ITEMS default opt_out strict publish release)
   set(_args --auto-stdlib --check-only -ferror-limit=0)
   if(_mode STREQUAL "default")
     set(_case diag_discarded_task)
+    list(APPEND _args --no-strict-sendable)
   elseif(_mode STREQUAL "opt_out")
     list(APPEND _args --no-strict-tasks --no-strict-sendable --release)
   elseif(_mode STREQUAL "strict")
-    list(APPEND _args --strict-tasks)
+    list(APPEND _args --strict-tasks --no-strict-sendable)
   else()
     list(APPEND _args --${_mode} --no-strict-sendable)
   endif()
-  if(_mode STREQUAL "default" OR _mode STREQUAL "opt_out")
+  if(_mode STREQUAL "opt_out")
     add_test(NAME ${_case} COMMAND ${CMAKE_COMMAND}
       -DZANC=${_zanc2_tool_compiler} -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/discarded_task.zan
       "-DZANC_ARGS=${_args}" -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/${_case}${_exe_ext}
@@ -750,7 +751,7 @@ foreach(_kind IN ITEMS forward_parse forward_string batch_parse batch_string han
   set(_task_src ${CMAKE_SOURCE_DIR}/tests/diag/task_${_kind}.zan)
   add_test(NAME ${_case} COMMAND ${CMAKE_COMMAND}
     -DZANC=${_zanc2_tool_compiler} -DSRC=${_task_src}
-    "-DZANC_ARGS=--auto-stdlib;--check-only" -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/${_case}${_exe_ext}
+    "-DZANC_ARGS=--auto-stdlib;--no-strict-parse;--no-strict-string-throws;--no-strict-tasks;--check-only" -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/${_case}${_exe_ext}
     "-DEXPECT_REGEX=warning: \\[${_task_warning}\\]" "-DEXPECT_WARN_LINES=${_task_warnings}"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_warning.cmake)
   add_test(NAME ${_case}_publish COMMAND ${CMAKE_COMMAND}
@@ -767,17 +768,18 @@ foreach(_mode IN ITEMS default opt_out strict publish)
   set(_args --auto-stdlib --check-only)
   if(_mode STREQUAL "default")
     set(_case diag_string_throw_risk)
+    list(APPEND _args --no-strict-parse)
   elseif(_mode STREQUAL "opt_out")
     list(APPEND _args --no-strict-string-throws --no-strict-tasks --release)
   elseif(_mode STREQUAL "strict")
-    list(APPEND _args --strict-string-throws)
+    list(APPEND _args --strict-string-throws --no-strict-tasks --no-strict-parse)
   else()
     list(APPEND _args --publish --no-strict-parse)
   endif()
-  if(_mode STREQUAL "publish" OR _mode STREQUAL "strict")
+  if(_mode STREQUAL "default" OR _mode STREQUAL "publish" OR _mode STREQUAL "strict")
     set(_string_count 10)
     set(_discarded_sites "")
-    if(_mode STREQUAL "publish")
+    if(_mode STREQUAL "default" OR _mode STREQUAL "publish")
       set(_string_count 11)
       set(_discarded_sites 28)
     endif()
@@ -800,15 +802,17 @@ endforeach()
 # Include more than one batch of thrown classes and check every location.
 foreach(_mode IN ITEMS default opt_out publish strict)
   set(_args --auto-stdlib --check-only)
-  if(_mode STREQUAL "opt_out")
+  if(_mode STREQUAL "default")
+    list(APPEND _args --no-strict-parse --no-strict-string-throws)
+  elseif(_mode STREQUAL "opt_out")
     list(APPEND _args --no-strict-throws --release)
   elseif(_mode STREQUAL "publish")
     list(APPEND _args --publish --no-strict-parse --no-strict-string-throws)
   elseif(_mode STREQUAL "strict")
-    list(APPEND _args --strict-throws)
+    list(APPEND _args --strict-throws --no-strict-parse --no-strict-string-throws)
   endif()
   set(_case diag_object_throw_risk_${_mode})
-  if(_mode STREQUAL "publish" OR _mode STREQUAL "strict")
+  if(_mode STREQUAL "default" OR _mode STREQUAL "publish" OR _mode STREQUAL "strict")
     add_test(NAME ${_case} COMMAND ${CMAKE_COMMAND}
       -DZANC=${_zanc2_tool_compiler} -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/object_throw_risk.zan
       "-DZANC_ARGS=${_args}" -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/${_case}${_exe_ext}
@@ -827,7 +831,7 @@ endforeach()
 # Task-returning delegates can fail during invocation or at the subsequent wait.
 add_test(NAME diag_async_callback_risk COMMAND ${CMAKE_COMMAND}
   -DZANC=${_zanc2_tool_compiler} -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/async_callback_risk.zan
-  "-DZANC_ARGS=--auto-stdlib;--check-only" -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_async_callback_risk${_exe_ext}
+  "-DZANC_ARGS=--auto-stdlib;--no-strict-parse;--no-strict-string-throws;--no-strict-throws;--no-strict-tasks;--check-only" -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_async_callback_risk${_exe_ext}
   "-DEXPECT_REGEX=warning: \\[W221[256]\\]" "-DEXPECT_WARN_LINES=5;6;8;10;11;13;15;16;17"
   -P ${CMAKE_SOURCE_DIR}/tests/run_compile_warning.cmake)
 add_test(NAME diag_async_callback_risk_publish COMMAND ${CMAKE_COMMAND}
@@ -840,7 +844,7 @@ set_tests_properties(diag_async_callback_risk diag_async_callback_risk_publish P
 # Rebinding a delegate leaves earlier tasks and saved aliases intact.
 add_test(NAME diag_callback_rebind COMMAND ${CMAKE_COMMAND}
   -DZANC=${_zanc2_tool_compiler} -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/callback_rebind.zan
-  "-DZANC_ARGS=--auto-stdlib;--check-only" -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_callback_rebind${_exe_ext}
+  "-DZANC_ARGS=--auto-stdlib;--no-strict-parse;--no-strict-string-throws;--no-strict-throws;--no-strict-tasks;--check-only" -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_callback_rebind${_exe_ext}
   "-DEXPECT_REGEX=warning: \\[W221[256]\\]" "-DEXPECT_WARN_LINES=4;5;6;8;9;10;11;27;32;35;37;42;63;64;65;68;69"
   -P ${CMAKE_SOURCE_DIR}/tests/run_compile_warning.cmake)
 add_test(NAME diag_callback_rebind_publish COMMAND ${CMAKE_COMMAND}
@@ -853,7 +857,7 @@ set_tests_properties(diag_callback_rebind diag_callback_rebind_publish PROPERTIE
 # Resolve known interface and virtual receivers before propagating task and callback failures.
 add_test(NAME diag_dispatch_risk COMMAND ${CMAKE_COMMAND}
   -DZANC=${_zanc2_tool_compiler} -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/dispatch_risk.zan
-  "-DZANC_ARGS=--auto-stdlib;--check-only" -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_dispatch_risk${_exe_ext}
+  "-DZANC_ARGS=--auto-stdlib;--no-strict-parse;--no-strict-string-throws;--no-strict-throws;--no-strict-tasks;--check-only" -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_dispatch_risk${_exe_ext}
   "-DEXPECT_REGEX=warning: \\[W221[256]\\]" "-DEXPECT_WARN_LINES=9;10;13;17;25;30;34;72;74"
   -P ${CMAKE_SOURCE_DIR}/tests/run_compile_warning.cmake)
 add_test(NAME diag_dispatch_risk_publish COMMAND ${CMAKE_COMMAND}
@@ -866,7 +870,7 @@ set_tests_properties(diag_dispatch_risk diag_dispatch_risk_publish PROPERTIES TI
 # Keep receiver implementations and exception handlers separate across calls and relays.
 add_test(NAME diag_dispatch_argument COMMAND ${CMAKE_COMMAND}
   -DZANC=${_zanc2_tool_compiler} -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/dispatch_argument.zan
-  "-DZANC_ARGS=--auto-stdlib;--check-only" -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_dispatch_argument${_exe_ext}
+  "-DZANC_ARGS=--auto-stdlib;--no-strict-parse;--no-strict-string-throws;--no-strict-throws;--no-strict-tasks;--check-only" -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_dispatch_argument${_exe_ext}
   "-DEXPECT_REGEX=warning: \\[W221[256]\\]" "-DEXPECT_WARN_LINES=8;9;17;25;28;29;32;83;94;102"
   -P ${CMAKE_SOURCE_DIR}/tests/run_compile_warning.cmake)
 add_test(NAME diag_dispatch_argument_publish COMMAND ${CMAKE_COMMAND}
@@ -879,7 +883,7 @@ set_tests_properties(diag_dispatch_argument diag_dispatch_argument_publish PROPE
 # Field bindings belong to the constructed instance, including saved methods and pending tasks.
 add_test(NAME diag_dispatch_field COMMAND ${CMAKE_COMMAND}
   -DZANC=${_zanc2_tool_compiler} -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/dispatch_field.zan
-  "-DZANC_ARGS=--auto-stdlib;--check-only" -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_dispatch_field${_exe_ext}
+  "-DZANC_ARGS=--auto-stdlib;--no-strict-parse;--no-strict-string-throws;--no-strict-throws;--no-strict-tasks;--check-only" -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_dispatch_field${_exe_ext}
   "-DEXPECT_REGEX=warning: \\[W221[256]\\]" "-DEXPECT_WARN_LINES=8;9;16;17;20;28;54;96;97;100"
   -P ${CMAKE_SOURCE_DIR}/tests/run_compile_warning.cmake)
 add_test(NAME diag_dispatch_field_publish COMMAND ${CMAKE_COMMAND}
@@ -891,7 +895,7 @@ set_tests_properties(diag_dispatch_field diag_dispatch_field_publish PROPERTIES 
 
 add_test(NAME diag_dispatch_factory COMMAND ${CMAKE_COMMAND}
   -DZANC=${_zanc2_tool_compiler} -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/dispatch_factory.zan
-  "-DZANC_ARGS=--auto-stdlib;--check-only" -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_dispatch_factory${_exe_ext}
+  "-DZANC_ARGS=--auto-stdlib;--no-strict-parse;--no-strict-string-throws;--no-strict-throws;--no-strict-tasks;--check-only" -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_dispatch_factory${_exe_ext}
   "-DEXPECT_REGEX=warning: \\[W221[256]\\]" "-DEXPECT_WARN_LINES=8;9;12;16;17;41"
   -P ${CMAKE_SOURCE_DIR}/tests/run_compile_warning.cmake)
 add_test(NAME diag_dispatch_factory_publish COMMAND ${CMAKE_COMMAND}
@@ -903,7 +907,7 @@ set_tests_properties(diag_dispatch_factory diag_dispatch_factory_publish PROPERT
 
 add_test(NAME diag_dispatch_property COMMAND ${CMAKE_COMMAND}
   -DZANC=${_zanc2_tool_compiler} -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/dispatch_property.zan
-  "-DZANC_ARGS=--auto-stdlib;--check-only" -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_dispatch_property${_exe_ext}
+  "-DZANC_ARGS=--auto-stdlib;--no-strict-parse;--no-strict-string-throws;--no-strict-throws;--no-strict-tasks;--check-only" -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_dispatch_property${_exe_ext}
   "-DEXPECT_REGEX=warning: \\[W221[256]\\]" "-DEXPECT_WARN_LINES=5;6;9;10;17;18;27"
   -P ${CMAKE_SOURCE_DIR}/tests/run_compile_warning.cmake)
 add_test(NAME diag_dispatch_property_publish COMMAND ${CMAKE_COMMAND}
@@ -915,7 +919,7 @@ set_tests_properties(diag_dispatch_property diag_dispatch_property_publish PROPE
 
 add_test(NAME diag_dispatch_indexer COMMAND ${CMAKE_COMMAND}
   -DZANC=${_zanc2_tool_compiler} -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/dispatch_indexer.zan
-  "-DZANC_ARGS=--auto-stdlib;--check-only" -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_dispatch_indexer${_exe_ext}
+  "-DZANC_ARGS=--auto-stdlib;--no-strict-parse;--no-strict-string-throws;--no-strict-throws;--no-strict-tasks;--check-only" -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_dispatch_indexer${_exe_ext}
   "-DEXPECT_REGEX=warning: \\[W221[2456]\\]" "-DEXPECT_WARN_LINES=92;93;94;95;96;5;6;9;10;16;20;22;26;34;37;48;49;53;117;120;123;126"
   -P ${CMAKE_SOURCE_DIR}/tests/run_compile_warning.cmake)
 add_test(NAME diag_dispatch_indexer_publish COMMAND ${CMAKE_COMMAND}
@@ -945,7 +949,7 @@ foreach(_mode IN ITEMS default opt_out publish strict)
     list(APPEND _parse_args --strict-parse)
   endif()
   set(_case diag_callback_parse_${_mode})
-  if(_mode STREQUAL "publish" OR _mode STREQUAL "strict")
+  if(_mode STREQUAL "default" OR _mode STREQUAL "publish" OR _mode STREQUAL "strict")
     add_test(NAME ${_case} COMMAND ${CMAKE_COMMAND}
       -DZANC=${_zanc2_tool_compiler} -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/callback_parse.zan
       "-DZANC_ARGS=${_parse_args}" -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/${_case}${_exe_ext}
@@ -960,7 +964,7 @@ foreach(_mode IN ITEMS default opt_out publish strict)
   endif()
   set_tests_properties(${_case} PROPERTIES TIMEOUT 60)
   set(_case diag_parse_risk_${_mode})
-  if(_mode STREQUAL "publish" OR _mode STREQUAL "strict")
+  if(_mode STREQUAL "default" OR _mode STREQUAL "publish" OR _mode STREQUAL "strict")
     add_test(NAME ${_case} COMMAND ${CMAKE_COMMAND}
       -DZANC=${_zanc2_tool_compiler} -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/parse_risk.zan
       "-DZANC_ARGS=${_parse_args}" -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/${_case}${_exe_ext}
@@ -978,19 +982,31 @@ foreach(_mode IN ITEMS default opt_out publish strict)
   set_tests_properties(${_case} PROPERTIES TIMEOUT 60)
 endforeach()
 
-# S8 nullable-reference flow (NullFlowChecker + TypeChecker S0202/S0203): default mode warns
-# only for `T?` values reaching non-nullable targets; --strict-null adds null literals and
-# turns every report into E3108. Guarded / `!` / `T?`-target / `?.` uses stay silent.
+# S8 nullable-reference flow (NullFlowChecker + TypeChecker S0202/S0203): strict by default
+# (including `-g` debug builds) turning every nullable-flow violation into E3108; explicit
+# `--no-strict-null` downgrades to S0203 warnings. Guarded / `!` / `T?`-target / `?.` uses stay silent.
 add_test(NAME diag_null_flow_default
   COMMAND ${CMAKE_COMMAND}
     -DZANC=${_zanc2_tool_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/null_flow.zan
-    "-DZANC_ARGS=--auto-stdlib"
+    "-DZANC_ARGS=--auto-stdlib;--check-only"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_null_flow_default${_exe_ext}
-    "-DEXPECT_REGEX=warning: \\[S0203\\]"
-    "-DEXPECT_WARN_LINES=22;32;37;40;56;60;64;68;72;78;84;88;92;97"
-    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_warning.cmake)
+    "-DEXPECT_REGEX=error: \\[E3108\\]"
+    "-DEXPECT_ERROR_LINES=10;22;26;32;37;38;40;41;42;56;60;64;68;72;78;84;88;92;97"
+    "-DEXPECT_ERROR_COUNT=19"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_null_flow_default PROPERTIES TIMEOUT 60)
+add_test(NAME diag_null_flow_debug
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=${_zanc2_tool_compiler}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/null_flow.zan
+    "-DZANC_ARGS=-g;--auto-stdlib;--check-only"
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_null_flow_debug${_exe_ext}
+    "-DEXPECT_REGEX=error: \\[E3108\\]"
+    "-DEXPECT_ERROR_LINES=10;22;26;32;37;38;40;41;42;56;60;64;68;72;78;84;88;92;97"
+    "-DEXPECT_ERROR_COUNT=19"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
+set_tests_properties(diag_null_flow_debug PROPERTIES TIMEOUT 60)
 add_test(NAME diag_null_flow_strict
   COMMAND ${CMAKE_COMMAND}
     -DZANC=${_zanc2_tool_compiler}
@@ -1045,9 +1061,10 @@ add_test(NAME diag_null_flow_stdlib_default
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/null_flow_stdlib.zan
     "-DZANC_ARGS=--auto-stdlib;--check-only"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_null_flow_stdlib_default${_exe_ext}
-    "-DEXPECT_REGEX=warning: \\[S0203\\]"
-    "-DEXPECT_WARN_LINES=12;20;23;31;34;41;48;55;62;69;72;79;86;93;100"
-    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_warning.cmake)
+    "-DEXPECT_REGEX=error: \\[E3108\\]"
+    "-DEXPECT_ERROR_LINES=12;20;23;31;34;41;48;55;62;69;72;79;86;93;100"
+    "-DEXPECT_ERROR_COUNT=15"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_null_flow_stdlib_default PROPERTIES TIMEOUT 60)
 add_test(NAME diag_null_flow_stdlib_strict
   COMMAND ${CMAKE_COMMAND}
@@ -1060,6 +1077,39 @@ add_test(NAME diag_null_flow_stdlib_strict
     "-DEXPECT_ERROR_COUNT=15"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_null_flow_stdlib_strict PROPERTIES TIMEOUT 60)
+
+# Default-on compile-time performance & bloat lints (PerfLintChecker: W2217-W2220).
+# Enabled in both default and `-g` debug builds; suppressed in `--strictness learn`.
+add_test(NAME diag_perf_lint_default
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=${_zanc2_tool_compiler}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/perf_lint.zan
+    "-DZANC_ARGS=--auto-stdlib;--check-only"
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_perf_lint_default${_exe_ext}
+    "-DEXPECT_REGEX=warning: \\[(W221[789]|W2220)\\]"
+    "-DEXPECT_WARN_LINES=10;16;21;27"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_warning.cmake)
+set_tests_properties(diag_perf_lint_default PROPERTIES TIMEOUT 60)
+add_test(NAME diag_perf_lint_debug
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=${_zanc2_tool_compiler}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/perf_lint.zan
+    "-DZANC_ARGS=-g;--auto-stdlib;--check-only"
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_perf_lint_debug${_exe_ext}
+    "-DEXPECT_REGEX=warning: \\[(W221[789]|W2220)\\]"
+    "-DEXPECT_WARN_LINES=10;16;21;27"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_warning.cmake)
+set_tests_properties(diag_perf_lint_debug PROPERTIES TIMEOUT 60)
+add_test(NAME diag_perf_lint_learn
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=${_zanc2_tool_compiler}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/perf_lint.zan
+    "-DZANC_ARGS=--strictness;learn;--auto-stdlib;--check-only"
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_perf_lint_learn${_exe_ext}
+    "-DEXPECT_REGEX=warning: \\[(W221[789]|W2220)\\]"
+    "-DEXPECT_WARN_LINES="
+    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_warning.cmake)
+set_tests_properties(diag_perf_lint_learn PROPERTIES TIMEOUT 60)
 
 # Compound TypeError in expected delegate return (e.g. Task<MissingType> / MissingType[])
 # must not overwrite the lambda body's inferred return type (731e661b).
@@ -1856,7 +1906,7 @@ list(SORT _zanfmt_srcs)
 set(_zanfmt_exe ${CMAKE_BINARY_DIR}/zanfmt${_exe_ext})
 add_custom_command(OUTPUT ${_zanfmt_exe}
     COMMAND "${_zanc2_tool_compiler}" ${_zanfmt_srcs}
-            --no-packages --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags} -O2 -o ${_zanfmt_exe}
+            --no-packages --no-strict-null --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags} -O2 -o ${_zanfmt_exe}
     DEPENDS ${_zanc2_tool_rt_deps} ${_zanfmt_srcs}
     COMMENT "Building lexer-backed zanfmt from Zan source")
 # The target cannot be called `zanfmt`: on platforms with no executable suffix
@@ -1898,7 +1948,7 @@ list(SORT _zandoc_srcs)
 set(_zandoc_exe ${CMAKE_BINARY_DIR}/zandoc${_exe_ext})
 add_custom_command(OUTPUT ${_zandoc_exe}
     COMMAND "${_zanc2_tool_compiler}" ${_zandoc_srcs}
-            --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags} -O2 -o ${_zandoc_exe}
+            --no-strict-null --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags} -O2 -o ${_zandoc_exe}
     DEPENDS ${_zanc2_tool_rt_deps} ${_zandoc_srcs}
     COMMENT "Building AST-backed zandoc from Zan source")
 add_custom_target(zandoc_tool ALL DEPENDS ${_zandoc_exe})
@@ -1921,7 +1971,7 @@ list(SORT _zancheck_srcs)
 set(_zancheck_exe ${CMAKE_BINARY_DIR}/zan-check${_exe_ext})
 add_custom_command(OUTPUT ${_zancheck_exe}
     COMMAND "${_zanc2_tool_compiler}" ${_zancheck_srcs}
-            --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" --package-project ${CMAKE_SOURCE_DIR} ${_zanc2_tool_rt_flags} -O2 -o ${_zancheck_exe}
+            --no-strict-null --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" --package-project ${CMAKE_SOURCE_DIR} ${_zanc2_tool_rt_flags} -O2 -o ${_zancheck_exe}
     DEPENDS ${_zanc2_tool_rt_deps} ${_zancheck_srcs}
     COMMENT "Building AST-backed zan-check from Zan source")
 add_custom_target(zancheck_tool ALL DEPENDS ${_zancheck_exe})

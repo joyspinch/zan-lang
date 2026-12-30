@@ -1,0 +1,271 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+
+namespace Zan.Compiler.Driver.GuiViewGen;
+
+public class CssBundle {
+    public PropMap RootTokens = new PropMap();
+    public List<string> ThemeOrder = new List<string>();
+    public Dictionary<string, PropMap> NamedThemes = new Dictionary<string, PropMap>();
+    public Dictionary<string, string> CssVars = new Dictionary<string, string>();
+    public Dictionary<string, PropMap> Keyframes = new Dictionary<string, PropMap>();
+    public List<CssRule> Rules = new List<CssRule>();
+    public List<string> LoadedFiles = new List<string>();
+    public bool HasCustomThemeTokens = false;
+
+    public CssBundle Clone() {
+        CssBundle c = new CssBundle();
+        c.RootTokens = this.RootTokens.Clone();
+        for (int i = 0; i < this.ThemeOrder.Count; i = i + 1) {
+            string k = this.ThemeOrder[i];
+            c.ThemeOrder.Add(k);
+            PropMap themeVal = null;
+            if (this.NamedThemes.TryGetValue(k, out themeVal) && themeVal != null) {
+                c.NamedThemes[k] = themeVal.Clone();
+            }
+        }
+        foreach (string k in this.CssVars) {
+            c.CssVars[k] = this.CssVars[k];
+        }
+        foreach (string k in this.Keyframes) {
+            c.Keyframes[k] = this.Keyframes[k].Clone();
+        }
+        for (int i = 0; i < this.Rules.Count; i = i + 1) {
+            c.Rules.Add(this.Rules[i]);
+        }
+        for (int i = 0; i < this.LoadedFiles.Count; i = i + 1) {
+            c.LoadedFiles.Add(this.LoadedFiles[i]);
+        }
+        c.HasCustomThemeTokens = this.HasCustomThemeTokens;
+        return c;
+    }
+
+    public bool HasLoaded(string resolvedPath) {
+        for (int i = 0; i < this.LoadedFiles.Count; i = i + 1) {
+            if (this.LoadedFiles[i] == resolvedPath) { return true; }
+        }
+        return false;
+    }
+
+    public void LoadFile(string cssPath) {
+        if (cssPath == null || cssPath.Length == 0 || !File.Exists(cssPath)) { return; }
+        string resolved = Path.GetFullPath(cssPath).Replace("\\", "/");
+        if (this.HasLoaded(resolved)) { return; }
+        this.LoadedFiles.Add(resolved);
+        string raw = File.ReadAllText(resolved);
+        string? dir = Path.GetDirectoryName(resolved);
+        this.LoadText(raw, dir ?? ".");
+    }
+
+    private static string StripCssComments(string raw) {
+        StringBuilder sb = new StringBuilder();
+        int n = raw.Length;
+        int i = 0;
+        while (i < n) {
+            int cs = raw.IndexOf("/*", i);
+            if (cs < 0) {
+                sb.Append(raw.Substring(i, n - i));
+                break;
+            }
+            if (cs > i) { sb.Append(raw.Substring(i, cs - i)); }
+            int end = raw.IndexOf("*/", cs + 2);
+            if (end < 0) { break; }
+            i = end + 2;
+        }
+        return sb.ToString();
+    }
+
+    private static string ExtractQuoted(string s) {
+        int q1 = s.IndexOf('"');
+        int q2 = s.IndexOf('\'');
+        int start = -1;
+        char q = '"';
+        if (q1 >= 0 && (q2 < 0 || q1 < q2)) { start = q1; q = '"'; }
+        else if (q2 >= 0) { start = q2; q = '\''; }
+        if (start < 0) { return ""; }
+        int end = s.IndexOf(q, start + 1);
+        if (end < 0) { return ""; }
+        return s.Substring(start + 1, end - start - 1);
+    }
+
+    public void LoadText(string raw, string baseDir) {
+        if (raw == null || raw.Length == 0) { return; }
+        string clean = CssBundle.StripCssComments(raw);
+
+        // Process @import directives and remove them
+        StringBuilder noImp = new StringBuilder();
+        int n = clean.Length;
+        int idx = 0;
+        while (idx < n) {
+            int imp = clean.IndexOf("@import", idx);
+            if (imp < 0) {
+                noImp.Append(clean.Substring(idx, n - idx));
+                break;
+            }
+            noImp.Append(clean.Substring(idx, imp - idx));
+            int semi = clean.IndexOf(';', imp);
+            if (semi < 0) { break; }
+            string stmt = clean.Substring(imp, semi - imp);
+            string href = CssBundle.ExtractQuoted(stmt);
+            if (href.Length > 0) {
+                this.LoadFile(Path.Combine(baseDir, href));
+            }
+            idx = semi + 1;
+        }
+        clean = noImp.ToString();
+
+        // Parse selector { body } blocks (brace-depth aware for @keyframes nested blocks)
+        n = clean.Length;
+        int pos = 0;
+        while (pos < n) {
+            int lb = clean.IndexOf('{', pos);
+            if (lb < 0) { break; }
+            int depth = 1;
+            int rb = -1;
+            for (int bi = lb + 1; bi < n; bi = bi + 1) {
+                if (clean[bi] == '{') { depth = depth + 1; }
+                else if (clean[bi] == '}') {
+                    depth = depth - 1;
+                    if (depth == 0) { rb = bi; break; }
+                }
+            }
+            if (rb < 0) { break; }
+            string selGroup = clean.Substring(pos, lb - pos).Trim();
+            string body = clean.Substring(lb + 1, rb - lb - 1);
+            pos = rb + 1;
+            if (selGroup.Length == 0) { continue; }
+
+            if (selGroup.StartsWith("@keyframes")) {
+                string kfName = selGroup.Substring(10, selGroup.Length - 10).Trim();
+                if (kfName.Length > 0) {
+                    this.ParseKeyframesBody(kfName, body);
+                }
+                continue;
+            }
+
+            if (selGroup == ":root") {
+                List<DeclPair> decls = CssProperties.ParseDecls(body);
+                for (int i = 0; i < decls.Count; i = i + 1) {
+                    if (decls[i].Key.StartsWith("--")) {
+                        this.CssVars[decls[i].Key] = decls[i].Value;
+                    }
+                }
+                PropMap parsed = CssProperties.ParseThemeBlock(body, this.CssVars);
+                parsed.Remove("_listed");
+                if (parsed.Count() > 0) {
+                    this.RootTokens.UpdateFrom(parsed);
+                    this.HasCustomThemeTokens = true;
+                }
+                continue;
+            }
+
+            if (selGroup.Contains("[data-theme")) {
+                PropMap parsed = CssProperties.ParseThemeBlock(body, this.CssVars);
+                int dtIdx = selGroup.IndexOf("[data-theme");
+                string dtSlice = selGroup.Substring(dtIdx, selGroup.Length - dtIdx);
+                string themeKey = CssBundle.ExtractQuoted(dtSlice).Trim();
+                if (themeKey.Length > 0 && parsed.Count() > 0) {
+                    if (!this.NamedThemes.ContainsKey(themeKey)) {
+                        PropMap created = this.RootTokens.Clone();
+                        created.Set("Name", PropVal.OfString(themeKey));
+                        this.ThemeOrder.Add(themeKey);
+                        this.NamedThemes[themeKey] = created;
+                    }
+                    this.NamedThemes[themeKey].UpdateFrom(parsed);
+                    this.HasCustomThemeTokens = true;
+                }
+                continue;
+            }
+
+            List<string> subSels = selGroup.Split(',');
+            for (int si = 0; si < subSels.Count; si = si + 1) {
+                string subSel = subSels[si].Trim();
+                if (subSel.Length == 0 || subSel.StartsWith("@")) { continue; }
+                CssRule? rule = CssSelectors.ParseSelectorChain(subSel, this.Rules.Count);
+                if (rule == null) { continue; }
+                PropMap decls = CssProperties.ParseNodeStyleBlock(body, this.CssVars, rule.Pseudo);
+                if (decls.Count() > 0) {
+                    for (int di = 0; di < decls.Keys.Count; di = di + 1) {
+                        string dk = decls.Keys[di];
+                        PropVal? dv = decls.Get(dk);
+                        if (dv != null) { rule.Decls[dk] = dv; }
+                    }
+                    this.Rules.Add(rule);
+                }
+            }
+        }
+    }
+
+    public PropMap MatchNode(List<ViewNode> nodes, int nodeIdx) {
+        List<CssRule> matched = new List<CssRule>();
+        for (int i = 0; i < this.Rules.Count; i = i + 1) {
+            CssRule r = this.Rules[i];
+            if (CssSelectors.MatchesChain(nodes, nodeIdx, r.Parts)) {
+                matched.Add(r);
+            }
+        }
+        // Insertion sort by specificity (stable)
+        for (int i = 1; i < matched.Count; i = i + 1) {
+            CssRule cur = matched[i];
+            int j = i - 1;
+            while (j >= 0 && CssSelectors.RuleLessThan(cur, matched[j])) {
+                matched[j + 1] = matched[j];
+                j = j - 1;
+            }
+            matched[j + 1] = cur;
+        }
+        PropMap merged = new PropMap();
+        for (int i = 0; i < matched.Count; i = i + 1) {
+            foreach (string k in matched[i].Decls) {
+                merged.Set(k, matched[i].Decls[k]);
+            }
+        }
+        PropVal? animNamePv = merged.Get("_AnimName");
+        PropMap kf = null;
+        if (animNamePv != null && animNamePv.Kind == 3 && this.Keyframes.TryGetValue(animNamePv.StrVal, out kf) && kf != null) {
+            merged.UpdateFrom(kf);
+        }
+        merged.Remove("_AnimName");
+        return merged;
+    }
+
+    private void ParseKeyframesBody(string kfName, string body) {
+        PropMap kf = new PropMap();
+        int bn = body.Length;
+        int bp = 0;
+        while (bp < bn) {
+            int klb = body.IndexOf('{', bp);
+            if (klb < 0) { break; }
+            int krb = body.IndexOf('}', klb + 1);
+            if (krb < 0) { break; }
+            int sLo = bp;
+            int sHi = klb;
+            while (sLo < sHi && body[sLo] <= ' ') { sLo = sLo + 1; }
+            while (sHi > sLo && body[sHi - 1] <= ' ') { sHi = sHi - 1; }
+            string stop = body.Substring(sLo, sHi - sLo).ToLower();
+            string kbody = body.Substring(klb + 1, krb - klb - 1);
+            bp = krb + 1;
+            bool isFrom = stop == "from" || stop == "0%" || stop.StartsWith("0%,") || stop.Contains("from");
+            bool isTo = stop == "to" || stop == "100%" || stop.EndsWith("100%") || stop.Contains("to");
+            if (!isFrom && !isTo) { continue; }
+            PropMap parsed = CssProperties.ParseNodeStyleBlock(kbody, this.CssVars, "");
+            PropVal? ox = parsed.Get("OffsetX");
+            PropVal? oy = parsed.Get("OffsetY");
+            PropVal? op = parsed.Get("Opacity");
+            if (isFrom) {
+                if (ox != null) { kf.Set("AnimFromX", PropVal.OfInt(ox.IntVal)); }
+                if (oy != null) { kf.Set("AnimFromY", PropVal.OfInt(oy.IntVal)); }
+                if (op != null) { kf.Set("AnimFromOpacity", PropVal.OfInt(op.IntVal)); }
+            }
+            if (isTo) {
+                if (ox != null) { kf.Set("AnimToX", PropVal.OfInt(ox.IntVal)); }
+                if (oy != null) { kf.Set("AnimToY", PropVal.OfInt(oy.IntVal)); }
+                if (op != null) { kf.Set("AnimToOpacity", PropVal.OfInt(op.IntVal)); }
+            }
+        }
+        if (kf.Count() > 0) {
+            this.Keyframes[kfName] = kf;
+        }
+    }
+}

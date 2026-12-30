@@ -15,8 +15,16 @@ if(STRICT)
 else()
   set(_strict_flag "")
 endif()
+# Runtime-trap cases intentionally trigger div-by-zero / OOB / downcast traps
+# at execution time, so opt out of compile-time static gates unless overridden.
+set(_rt_optout)
+foreach(_gate IN ITEMS null throws arithmetic bounds parse string-throws tasks catch numeric switch float-eq secrets reflect publish-debug)
+  if(NOT ";${ZANC_ARGS};" MATCHES ";(--strict-${_gate}|--no-strict-${_gate});")
+    list(APPEND _rt_optout --no-strict-${_gate})
+  endif()
+endforeach()
 execute_process(
-  COMMAND ${ZANC} ${SRC} -o ${OUT_EXE} ${ZANC_ARGS} ${_strict_flag}
+  COMMAND ${ZANC} ${SRC} -o ${OUT_EXE} ${_rt_optout} ${ZANC_ARGS} ${_strict_flag}
   RESULT_VARIABLE compile_rc
   OUTPUT_VARIABLE compile_out
   ERROR_VARIABLE compile_err)

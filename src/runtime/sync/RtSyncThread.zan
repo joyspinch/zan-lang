@@ -174,26 +174,21 @@ public static class RtSyncThread {
         }
     }
 
+    static void ThreadTrampolineBody(nint arg) {
+        BackendDelegateInvoke(arg);
+        BackendDelegateRelease(arg);
+        ThreadDetach();
+        Atomic.FetchAdd(ref s_activeThreads, -1, MemoryOrder.Release);
+    }
+
 #if WINDOWS
     [Export("__zan_sync_win_thread_trampoline")]
     [Visibility("hidden")]
-    static uint WinThreadTrampoline(nint arg) {
-        BackendDelegateInvoke(arg);
-        BackendDelegateRelease(arg);
-        ThreadDetach();
-        Atomic.FetchAdd(ref s_activeThreads, -1, MemoryOrder.Release);
-        return 0U;
-    }
+    static uint WinThreadTrampoline(nint arg) { ThreadTrampolineBody(arg); return 0U; }
 #else
     [Export("__zan_sync_posix_thread_trampoline")]
     [Visibility("hidden")]
-    static nint PosixThreadTrampoline(nint arg) {
-        BackendDelegateInvoke(arg);
-        BackendDelegateRelease(arg);
-        ThreadDetach();
-        Atomic.FetchAdd(ref s_activeThreads, -1, MemoryOrder.Release);
-        return (nint)0;
-    }
+    static nint PosixThreadTrampoline(nint arg) { ThreadTrampolineBody(arg); return (nint)0; }
 #endif
 
     [Export("zan_thread_start")]
@@ -309,12 +304,38 @@ public static class RtSyncThread {
     [DllImport("crt", EntryPoint = "zan_rt_oom_hit")]
     static extern int RtOomHit(nint site);
 
-    static nint MonBucketFindLocked(nint b, nint obj) {
-        nint sb = NativeMemory.Read<nint>(b + (nint)MonOff.B_HEAD);
+    static nint MonBucketFindWithPrevLocked(nint b, nint obj, out nint ppOut) {
+        nint pp = b + (nint)MonOff.B_HEAD;
+        nint sb = NativeMemory.Read<nint>(pp);
         while (sb != (nint)0 && NativeMemory.Read<nint>(sb + (nint)MonOff.SB_OBJ) != obj) {
-            sb = NativeMemory.Read<nint>(sb + (nint)MonOff.SB_NEXT);
+            pp = sb + (nint)MonOff.SB_NEXT;
+            sb = NativeMemory.Read<nint>(pp);
         }
+        ppOut = pp;
         return sb;
+    }
+
+    static void MonBlockLinkHeadLocked(nint b, nint sb, nint obj, ulong owner) {
+        NativeMemory.Write<nint>(sb + (nint)MonOff.SB_OBJ, obj);
+        NativeMemory.Write<uint>(sb + (nint)MonOff.SB_REC, 1U);
+        NativeMemory.Write<uint>(sb + (nint)MonOff.SB_WAITERS, 0U);
+        Atomic.StoreAt<ulong>(sb + (nint)MonOff.SB_OWNER, owner, MemoryOrder.Relaxed);
+        NativeMemory.Write<nint>(sb + (nint)MonOff.SB_NEXT, NativeMemory.Read<nint>(b + (nint)MonOff.B_HEAD));
+        NativeMemory.Write<nint>(b + (nint)MonOff.B_HEAD, sb);
+    }
+
+    static void MonParkWakeOne(nint sb) {
+#if WINDOWS
+        SyncPlat.WinAcquireSrw(sb + (nint)MonOff.SB_PARK_LOCK);
+        NativeMemory.Write<uint>(sb + (nint)MonOff.SB_WAKE_SEQ, NativeMemory.Read<uint>(sb + (nint)MonOff.SB_WAKE_SEQ) + 1U);
+        SyncPlat.WinWakeCv(sb + (nint)MonOff.SB_PARK_CV);
+        SyncPlat.WinReleaseSrw(sb + (nint)MonOff.SB_PARK_LOCK);
+#else
+        SyncPlat.PosixMutexLock(sb + (nint)MonOff.SB_PARK_LOCK);
+        NativeMemory.Write<uint>(sb + (nint)MonOff.SB_WAKE_SEQ, NativeMemory.Read<uint>(sb + (nint)MonOff.SB_WAKE_SEQ) + 1U);
+        SyncPlat.PosixCondSignal(sb + (nint)MonOff.SB_PARK_CV);
+        SyncPlat.PosixMutexUnlock(sb + (nint)MonOff.SB_PARK_LOCK);
+#endif
     }
 
     static nint MonBlockPopFreeLocked(nint b) {
@@ -388,13 +409,12 @@ public static class RtSyncThread {
         bool fast = MonLock(b);
         nint excess = (nint)0;
         nint sb = (nint)0;
+        nint unusedPp = (nint)0;
         while (true) {
             ulong curThin = Atomic.LoadAt<ulong>(b + (nint)MonOff.B_THIN_OBJ, MemoryOrder.Acquire);
             bool objIsThin = (uobj & 7UL) == 0UL && (curThin & ~MonOff.THIN_FLAGS_MASK) == uobj;
-            sb = MonBucketFindLocked(b, obj);
-            if (sb != (nint)0) {
-                break;
-            }
+            sb = MonBucketFindWithPrevLocked(b, obj, out unusedPp);
+            if (sb != (nint)0) break;
             nint cand = excess != (nint)0 ? excess : MonBlockPopFreeLocked(b);
             if (cand == (nint)0) {
                 MonUnlock(b, fast);
@@ -415,12 +435,7 @@ public static class RtSyncThread {
                     excess = cand;
                     continue;
                 }
-                NativeMemory.Write<nint>(cand + (nint)MonOff.SB_OBJ, obj);
-                NativeMemory.Write<uint>(cand + (nint)MonOff.SB_REC, 1U);
-                NativeMemory.Write<uint>(cand + (nint)MonOff.SB_WAITERS, 0U);
-                Atomic.StoreAt<ulong>(cand + (nint)MonOff.SB_OWNER, MonOff.THIN_OWNER_SENTINEL, MemoryOrder.Relaxed);
-                NativeMemory.Write<nint>(cand + (nint)MonOff.SB_NEXT, NativeMemory.Read<nint>(b + (nint)MonOff.B_HEAD));
-                NativeMemory.Write<nint>(b + (nint)MonOff.B_HEAD, cand);
+                MonBlockLinkHeadLocked(b, cand, obj, MonOff.THIN_OWNER_SENTINEL);
                 sb = cand;
                 break;
             }
@@ -431,12 +446,7 @@ public static class RtSyncThread {
                 excess = cand;
                 continue;
             }
-            NativeMemory.Write<nint>(cand + (nint)MonOff.SB_OBJ, obj);
-            NativeMemory.Write<uint>(cand + (nint)MonOff.SB_REC, 1U);
-            NativeMemory.Write<uint>(cand + (nint)MonOff.SB_WAITERS, 0U);
-            Atomic.StoreAt<ulong>(cand + (nint)MonOff.SB_OWNER, self, MemoryOrder.Relaxed);
-            NativeMemory.Write<nint>(cand + (nint)MonOff.SB_NEXT, NativeMemory.Read<nint>(b + (nint)MonOff.B_HEAD));
-            NativeMemory.Write<nint>(b + (nint)MonOff.B_HEAD, cand);
+            MonBlockLinkHeadLocked(b, cand, obj, self);
             MonUnlock(b, fast);
             return;
         }
@@ -528,28 +538,14 @@ public static class RtSyncThread {
     [NoInline]
     static void MonitorExitThinSlow(nint obj, nint b) {
         bool fast = MonLock(b);
-        nint pp = b + (nint)MonOff.B_HEAD;
-        nint sb = NativeMemory.Read<nint>(pp);
-        while (sb != (nint)0 && NativeMemory.Read<nint>(sb + (nint)MonOff.SB_OBJ) != obj) {
-            pp = sb + (nint)MonOff.SB_NEXT;
-            sb = NativeMemory.Read<nint>(pp);
-        }
+        nint pp = (nint)0;
+        nint sb = MonBucketFindWithPrevLocked(b, obj, out pp);
         nint destroySb = (nint)0;
         if (sb != (nint)0) {
             Atomic.StoreAt<ulong>(sb + (nint)MonOff.SB_OWNER, 0UL, MemoryOrder.Relaxed);
             if (NativeMemory.Read<uint>(sb + (nint)MonOff.SB_WAITERS) > 0U) {
                 Atomic.StoreAt<ulong>(b + (nint)MonOff.B_THIN_OBJ, MonOff.THIN_HAS_HEAD, MemoryOrder.Release);
-#if WINDOWS
-                SyncPlat.WinAcquireSrw(sb + (nint)MonOff.SB_PARK_LOCK);
-                NativeMemory.Write<uint>(sb + (nint)MonOff.SB_WAKE_SEQ, NativeMemory.Read<uint>(sb + (nint)MonOff.SB_WAKE_SEQ) + 1U);
-                SyncPlat.WinWakeCv(sb + (nint)MonOff.SB_PARK_CV);
-                SyncPlat.WinReleaseSrw(sb + (nint)MonOff.SB_PARK_LOCK);
-#else
-                SyncPlat.PosixMutexLock(sb + (nint)MonOff.SB_PARK_LOCK);
-                NativeMemory.Write<uint>(sb + (nint)MonOff.SB_WAKE_SEQ, NativeMemory.Read<uint>(sb + (nint)MonOff.SB_WAKE_SEQ) + 1U);
-                SyncPlat.PosixCondSignal(sb + (nint)MonOff.SB_PARK_CV);
-                SyncPlat.PosixMutexUnlock(sb + (nint)MonOff.SB_PARK_LOCK);
-#endif
+                MonParkWakeOne(sb);
                 MonUnlock(b, fast);
                 return;
             }
@@ -584,13 +580,8 @@ public static class RtSyncThread {
         }
 
         bool fast = MonLock(b);
-        nint pp = b + (nint)MonOff.B_HEAD;
-        nint sb = NativeMemory.Read<nint>(pp);
-        while (sb != (nint)0 && NativeMemory.Read<nint>(sb + (nint)MonOff.SB_OBJ) != obj) {
-            pp = sb + (nint)MonOff.SB_NEXT;
-            sb = NativeMemory.Read<nint>(pp);
-        }
-
+        nint pp = (nint)0;
+        nint sb = MonBucketFindWithPrevLocked(b, obj, out pp);
         if (sb == (nint)0 || Atomic.LoadAt<ulong>(sb + (nint)MonOff.SB_OWNER, MemoryOrder.Relaxed) != self) {
             MonUnlock(b, fast);
             return;
@@ -604,17 +595,7 @@ public static class RtSyncThread {
         Atomic.StoreAt<ulong>(sb + (nint)MonOff.SB_OWNER, 0UL, MemoryOrder.Relaxed);
 
         if (NativeMemory.Read<uint>(sb + (nint)MonOff.SB_WAITERS) > 0U) {
-#if WINDOWS
-            SyncPlat.WinAcquireSrw(sb + (nint)MonOff.SB_PARK_LOCK);
-            NativeMemory.Write<uint>(sb + (nint)MonOff.SB_WAKE_SEQ, NativeMemory.Read<uint>(sb + (nint)MonOff.SB_WAKE_SEQ) + 1U);
-            SyncPlat.WinWakeCv(sb + (nint)MonOff.SB_PARK_CV);
-            SyncPlat.WinReleaseSrw(sb + (nint)MonOff.SB_PARK_LOCK);
-#else
-            SyncPlat.PosixMutexLock(sb + (nint)MonOff.SB_PARK_LOCK);
-            NativeMemory.Write<uint>(sb + (nint)MonOff.SB_WAKE_SEQ, NativeMemory.Read<uint>(sb + (nint)MonOff.SB_WAKE_SEQ) + 1U);
-            SyncPlat.PosixCondSignal(sb + (nint)MonOff.SB_PARK_CV);
-            SyncPlat.PosixMutexUnlock(sb + (nint)MonOff.SB_PARK_LOCK);
-#endif
+            MonParkWakeOne(sb);
             MonUnlock(b, fast);
             return;
         }
@@ -976,6 +957,49 @@ public static class RtSyncThread {
         }
     }
 
+    static void ParLock(nint lk) {
+#if WINDOWS
+        SyncPlat.WinAcquireSrw(lk);
+#else
+        SyncPlat.PosixMutexLock(lk);
+#endif
+    }
+
+    static void ParUnlock(nint lk) {
+#if WINDOWS
+        SyncPlat.WinReleaseSrw(lk);
+#else
+        SyncPlat.PosixMutexUnlock(lk);
+#endif
+    }
+
+    static void ParCvWait(nint cv, nint lk) {
+#if WINDOWS
+        SyncPlat.WinSleepCvSrw(cv, lk, SyncPlat.INFINITE_WAIT, 0U);
+#else
+        SyncPlat.PosixCondWait(cv, lk);
+#endif
+    }
+
+    static void ParCvBroadcast(nint cv) {
+#if WINDOWS
+        SyncPlat.WinWakeAllCv(cv);
+#else
+        SyncPlat.PosixCondBroadcast(cv);
+#endif
+    }
+
+    static void ParExecRange(nint fnPtr, nint cloRec, int isRange, long startL, long endL) {
+        if (isRange != 0) {
+            if (cloRec != (nint)0) NativeMemory.InvokeVoidWithCC<nint, int, int>("c", fnPtr, cloRec, (int)startL, (int)endL);
+            else NativeMemory.InvokeVoidWithCC<int, int>("c", fnPtr, (int)startL, (int)endL);
+        } else if (cloRec != (nint)0) {
+            for (long i = startL; i < endL; i++) NativeMemory.InvokeVoidWithCC<nint, int>("c", fnPtr, cloRec, (int)i);
+        } else {
+            for (long i = startL; i < endL; i++) NativeMemory.InvokeVoidWithCC<int>("c", fnPtr, (int)i);
+        }
+    }
+
     static void ParRunJob(nint jobPtr) {
         nint fnPtr = NativeMemory.Read<nint>(jobPtr);
         nint cloRec = NativeMemory.Read<nint>(jobPtr + (nint)8);
@@ -983,29 +1007,12 @@ public static class RtSyncThread {
         long chunkL = (long)NativeMemory.Read<int>(jobPtr + (nint)24);
         int isRange = NativeMemory.Read<int>(jobPtr + (nint)28);
         nint nextPtr = jobPtr + (nint)32;
-
         while (true) {
             long sL = Atomic.FetchAddAt<long>(nextPtr, chunkL, MemoryOrder.Relaxed);
             if (sL >= toL) break;
             long eL = sL + chunkL;
             if (eL > toL) eL = toL;
-            if (isRange != 0) {
-                if (cloRec != (nint)0) {
-                    NativeMemory.InvokeVoidWithCC<nint, int, int>("c", fnPtr, cloRec, (int)sL, (int)eL);
-                } else {
-                    NativeMemory.InvokeVoidWithCC<int, int>("c", fnPtr, (int)sL, (int)eL);
-                }
-            } else {
-                if (cloRec != (nint)0) {
-                    for (long i = sL; i < eL; i++) {
-                        NativeMemory.InvokeVoidWithCC<nint, int>("c", fnPtr, cloRec, (int)i);
-                    }
-                } else {
-                    for (long i = sL; i < eL; i++) {
-                        NativeMemory.InvokeVoidWithCC<int>("c", fnPtr, (int)i);
-                    }
-                }
-            }
+            ParExecRange(fnPtr, cloRec, isRange, sL, eL);
         }
     }
 
@@ -1015,25 +1022,11 @@ public static class RtSyncThread {
         nint cvWork = NativeMemory.AddressOf(ref s_parCvWork);
         nint cvDone = NativeMemory.AddressOf(ref s_parCvDone);
         while (true) {
-#if WINDOWS
-        SyncPlat.WinAcquireSrw(lk);
-#else
-        SyncPlat.PosixMutexLock(lk);
-#endif
-            while (s_parGeneration == myGen) {
-#if WINDOWS
-                SyncPlat.WinSleepCvSrw(cvWork, lk, SyncPlat.INFINITE_WAIT, 0U);
-#else
-                SyncPlat.PosixCondWait(cvWork, lk);
-#endif
-            }
+            ParLock(lk);
+            while (s_parGeneration == myGen) ParCvWait(cvWork, lk);
             myGen = s_parGeneration;
             nint job = s_parActiveJob;
-#if WINDOWS
-            SyncPlat.WinReleaseSrw(lk);
-#else
-            SyncPlat.PosixMutexUnlock(lk);
-#endif
+            ParUnlock(lk);
 
             if (job != (nint)0) {
                 ParInForSet(true);
@@ -1041,41 +1034,21 @@ public static class RtSyncThread {
                 ParInForSet(false);
             }
 
-#if WINDOWS
-            SyncPlat.WinAcquireSrw(lk);
-#else
-            SyncPlat.PosixMutexLock(lk);
-#endif
+            ParLock(lk);
             s_parWorkersFinished++;
-            if (s_parWorkersFinished == s_parActiveWorkers) {
-#if WINDOWS
-                SyncPlat.WinWakeAllCv(cvDone);
-#else
-                SyncPlat.PosixCondBroadcast(cvDone);
-#endif
-            }
-#if WINDOWS
-            SyncPlat.WinReleaseSrw(lk);
-#else
-            SyncPlat.PosixMutexUnlock(lk);
-#endif
+            if (s_parWorkersFinished == s_parActiveWorkers) ParCvBroadcast(cvDone);
+            ParUnlock(lk);
         }
     }
 
 #if WINDOWS
     [Export("__zan_sync_par_worker_win")]
     [Visibility("hidden")]
-    static uint ParWorkerWin(nint unused) {
-        ParWorkerLoop();
-        return 0U;
-    }
+    static uint ParWorkerWin(nint unused) { ParWorkerLoop(); return 0U; }
 #else
     [Export("__zan_sync_par_worker_posix")]
     [Visibility("hidden")]
-    static nint ParWorkerPosix(nint unused) {
-        ParWorkerLoop();
-        return (nint)0;
-    }
+    static nint ParWorkerPosix(nint unused) { ParWorkerLoop(); return (nint)0; }
 #endif
 
     static void ParEnsureInit() {
@@ -1129,23 +1102,7 @@ public static class RtSyncThread {
 
         long total = (long)to - (long)from;
         if (ParInForGet() || total <= 1L) {
-            if (isRange != 0) {
-                if (cloRec != (nint)0) {
-                    NativeMemory.InvokeVoidWithCC<nint, int, int>("c", fnPtr, cloRec, from, to);
-                } else {
-                    NativeMemory.InvokeVoidWithCC<int, int>("c", fnPtr, from, to);
-                }
-            } else {
-                if (cloRec != (nint)0) {
-                    for (long i = (long)from; i < (long)to; i++) {
-                        NativeMemory.InvokeVoidWithCC<nint, int>("c", fnPtr, cloRec, (int)i);
-                    }
-                } else {
-                    for (long i = (long)from; i < (long)to; i++) {
-                        NativeMemory.InvokeVoidWithCC<int>("c", fnPtr, (int)i);
-                    }
-                }
-            }
+            ParExecRange(fnPtr, cloRec, isRange, (long)from, (long)to);
             return;
         }
 
@@ -1179,56 +1136,26 @@ public static class RtSyncThread {
         nint cvWork = NativeMemory.AddressOf(ref s_parCvWork);
         nint cvDone = NativeMemory.AddressOf(ref s_parCvDone);
 
-#if WINDOWS
-        SyncPlat.WinAcquireSrw(lk);
-#else
-        SyncPlat.PosixMutexLock(lk);
-#endif
-        while (s_parDispatchBusy != 0) {
-#if WINDOWS
-            SyncPlat.WinSleepCvSrw(cvDone, lk, SyncPlat.INFINITE_WAIT, 0U);
-#else
-            SyncPlat.PosixCondWait(cvDone, lk);
-#endif
-        }
+        ParLock(lk);
+        while (s_parDispatchBusy != 0) ParCvWait(cvDone, lk);
         s_parDispatchBusy = 1;
         s_parActiveJob = jobPtr;
         s_parWorkersFinished = 0;
         s_parActiveWorkers = nw;
         s_parGeneration++;
-#if WINDOWS
-        SyncPlat.WinWakeAllCv(cvWork);
-        SyncPlat.WinReleaseSrw(lk);
-#else
-        SyncPlat.PosixCondBroadcast(cvWork);
-        SyncPlat.PosixMutexUnlock(lk);
-#endif
+        ParCvBroadcast(cvWork);
+        ParUnlock(lk);
 
         ParInForSet(true);
         ParRunJob(jobPtr);
         ParInForSet(false);
 
-#if WINDOWS
-        SyncPlat.WinAcquireSrw(lk);
-#else
-        SyncPlat.PosixMutexLock(lk);
-#endif
-        while (s_parWorkersFinished < s_parActiveWorkers) {
-#if WINDOWS
-            SyncPlat.WinSleepCvSrw(cvDone, lk, SyncPlat.INFINITE_WAIT, 0U);
-#else
-            SyncPlat.PosixCondWait(cvDone, lk);
-#endif
-        }
+        ParLock(lk);
+        while (s_parWorkersFinished < s_parActiveWorkers) ParCvWait(cvDone, lk);
         s_parActiveJob = (nint)0;
         s_parDispatchBusy = 0;
-#if WINDOWS
-        SyncPlat.WinWakeAllCv(cvDone);
-        SyncPlat.WinReleaseSrw(lk);
-#else
-        SyncPlat.PosixCondBroadcast(cvDone);
-        SyncPlat.PosixMutexUnlock(lk);
-#endif
+        ParCvBroadcast(cvDone);
+        ParUnlock(lk);
     }
 
     [Export("zan_parallel_for")]

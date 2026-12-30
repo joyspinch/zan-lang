@@ -224,26 +224,26 @@ def render_zan_registry(entries):
         out.append('    public const string %s = "%s";' % (code_id, code_id))
     out.extend([
         "",
-        "    private static HashSet<string> knownCodes = null;",
-        "    private static HashSet<string> warningCodes = null;",
-        "    private static HashSet<string> noteCodes = null;",
+        "    private static readonly HashSet<string> knownCodes = DiagCodes.BuildKnown();",
+        "    private static readonly HashSet<string> warningCodes = DiagCodes.BuildWarnings();",
+        "    private static readonly HashSet<string> noteCodes = DiagCodes.BuildNotes();",
         "",
         "    /// <summary>该编号是否已登记。</summary>",
         "    public static bool IsKnownCode(string code) {",
         "        if (code == null || code.Length == 0) { return false; }",
-        "        return DiagCodes.Known().Contains(code);",
+        "        return DiagCodes.knownCodes.Contains(code);",
         "    }",
         "",
         "    /// <summary>该编号是否是告警级。</summary>",
         "    public static bool IsWarningCode(string code) {",
         "        if (code == null || code.Length == 0) { return false; }",
-        "        return DiagCodes.Warnings().Contains(code);",
+        "        return DiagCodes.warningCodes.Contains(code);",
         "    }",
         "",
         "    /// <summary>该编号是否是提示级。</summary>",
         "    public static bool IsNoteCode(string code) {",
         "        if (code == null || code.Length == 0) { return false; }",
-        "        return DiagCodes.Notes().Contains(code);",
+        "        return DiagCodes.noteCodes.Contains(code);",
         "    }",
         "",
         "    /// <summary>该编号是否是错误级。</summary>",
@@ -253,39 +253,33 @@ def render_zan_registry(entries):
         "            && !DiagCodes.IsNoteCode(code);",
         "    }",
         "",
-        "    private static HashSet<string> Known() {",
-        "        if (DiagCodes.knownCodes == null) {",
-        "            DiagCodes.knownCodes = new HashSet<string>();",
+        "    private static HashSet<string> BuildKnown() {",
+        "        HashSet<string> codes = new HashSet<string>();",
     ])
     for family in sorted(by_family):
-        out.append("            DiagCodes.Add%s(DiagCodes.knownCodes);" % family)
+        out.append("        DiagCodes.Add%s(codes);" % family)
     out.extend([
-        "        }",
-        "        return DiagCodes.knownCodes;",
+        "        return codes;",
         "    }",
         "",
-        "    private static HashSet<string> Warnings() {",
-        "        if (DiagCodes.warningCodes == null) {",
-        "            DiagCodes.warningCodes = new HashSet<string>();",
+        "    private static HashSet<string> BuildWarnings() {",
+        "        HashSet<string> codes = new HashSet<string>();",
     ])
     for family in sorted(by_family):
         if any(level == "W" for _c, level in by_family[family]):
-            out.append("            DiagCodes.AddWarnings%s(DiagCodes.warningCodes);" % family)
+            out.append("        DiagCodes.AddWarnings%s(codes);" % family)
     out.extend([
-        "        }",
-        "        return DiagCodes.warningCodes;",
+        "        return codes;",
         "    }",
         "",
-        "    private static HashSet<string> Notes() {",
-        "        if (DiagCodes.noteCodes == null) {",
-        "            DiagCodes.noteCodes = new HashSet<string>();",
+        "    private static HashSet<string> BuildNotes() {",
+        "        HashSet<string> codes = new HashSet<string>();",
     ])
     for family in sorted(by_family):
         if any(level == "N" for _c, level in by_family[family]):
-            out.append("            DiagCodes.AddNotes%s(DiagCodes.noteCodes);" % family)
+            out.append("        DiagCodes.AddNotes%s(codes);" % family)
     out.extend([
-        "        }",
-        "        return DiagCodes.noteCodes;",
+        "        return codes;",
         "    }",
         "",
     ])

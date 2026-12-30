@@ -34,7 +34,9 @@ public class ArcCycleChecker {
     private SemaResult sema;
     private StringInterner interner;
     private DiagEngine diag;
+    private SourceMap sourceMap;
     private bool strictCycles;
+    private bool strictClosureCycles;
 
     private List<int> classSyms;
     private Dictionary<int, int> classToIdx;
@@ -48,12 +50,14 @@ public class ArcCycleChecker {
     private int timer;
     private List<List<int>> sccs;
 
-    private ArcCycleChecker(AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag, bool strictCycles) {
+    private ArcCycleChecker(AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag, SourceMap sourceMap, bool strictCycles, bool strictClosureCycles) {
         this.arena = arena;
         this.sema = sema;
         this.interner = interner;
         this.diag = diag;
+        this.sourceMap = sourceMap != null ? sourceMap : (diag != null ? diag.GetSourceMap() : null);
         this.strictCycles = strictCycles;
+        this.strictClosureCycles = strictClosureCycles;
         this.classSyms = new List<int>();
         this.classToIdx = new Dictionary<int, int>();
         this.adj = new List<List<ArcOwnershipEdge>>();
@@ -67,20 +71,24 @@ public class ArcCycleChecker {
 
     /// <summary>Runs static ARC strong-reference cycle analysis on all user classes in SemaResult.</summary>
     public static int Check(AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag) {
-        return ArcCycleChecker.Check(arena, sema, interner, diag, false);
+        return ArcCycleChecker.Check(arena, sema, interner, diag, null, false, false);
     }
 
     public static int Check(AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag, bool strictCycles) {
+        return ArcCycleChecker.Check(arena, sema, interner, diag, null, strictCycles, false);
+    }
+
+    public static int Check(AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag, SourceMap sourceMap, bool strictCycles, bool strictClosureCycles) {
         if (arena == null || sema == null || sema.Symbols == null || sema.Types == null || diag == null) {
             return 0;
         }
-        ArcCycleChecker checker = new ArcCycleChecker(arena, sema, interner, diag, strictCycles);
+        ArcCycleChecker checker = new ArcCycleChecker(arena, sema, interner, diag, sourceMap, strictCycles, strictClosureCycles);
         return checker.Run();
     }
 
     private DiagSeverity SeverityFor(SourceSpan span) {
         if (!this.strictCycles) { return DiagSeverity.Warning; }
-        SourceMap sm = this.diag != null ? this.diag.GetSourceMap() : null;
+        SourceMap sm = this.sourceMap != null ? this.sourceMap : (this.diag != null ? this.diag.GetSourceMap() : null);
         if (sm != null && !NullFlowChecker.IsUserFile(sm, span.FileId)) {
             return DiagSeverity.Warning;
         }
@@ -109,10 +117,11 @@ public class ArcCycleChecker {
                 }
             }
         }
+        reported = reported + this.CheckClosureThisCycles();
         return reported;
     }
 
-    private bool IsUserClass(Symbol s) {
+    private bool IsUserClass(in Symbol s) {
         if (!s.IsValid() || s.Kind != SymbolKind.Class) { return false; }
         if ((s.Flags & AstFlags.Static()) != 0) { return false; }
         if (s.AstNodeId < 0) { return false; }
@@ -664,5 +673,172 @@ public class ArcCycleChecker {
             insertSpan.Start,
             "weak "
         );
+    }
+
+    // --- Closure capturing 'this' stored into a strong field of 'this' (E3117 / W2222) ---
+
+    private int CheckClosureThisCycles() {
+        int reported = 0;
+        for (int idx = 0; idx < this.classSyms.Count; idx = idx + 1) {
+            int clsSymId = this.classSyms[idx];
+            Symbol cs = this.sema.Symbols.GetSymbol(clsSymId);
+            if (cs.AstNodeId < 0) { continue; }
+            SourceSpan clsSpan = this.arena.GetNode(cs.AstNodeId).Span;
+            if (this.sourceMap != null && !NullFlowChecker.IsUserFile(this.sourceMap, clsSpan.FileId)) {
+                continue;
+            }
+            int mCount = this.sema.Symbols.GetMemberCount(clsSymId);
+            for (int i = 0; i < mCount; i = i + 1) {
+                int memSymId = this.sema.Symbols.GetMember(clsSymId, i);
+                Symbol ms = this.sema.Symbols.GetSymbol(memSymId);
+                if (!ms.IsValid() || ms.IsStatic()) { continue; }
+                if (ms.Kind != SymbolKind.Method && ms.Kind != SymbolKind.Ctor) { continue; }
+                if (ms.AstNodeId < 0 || ms.AstNodeId >= this.arena.NodeCount()) { continue; }
+                AstNode decl = this.arena.GetNode(ms.AstNodeId);
+                if (decl.B < 0) { continue; }
+                Dictionary<int, int> thisLambdas = new Dictionary<int, int>();
+                reported = reported + this.ScanBodyForClosureThisCycle(decl.B, clsSymId, thisLambdas);
+            }
+        }
+        return reported;
+    }
+
+    private int ScanBodyForClosureThisCycle(int nodeId, int clsSymId, Dictionary<int, int> thisLambdas) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return 0; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.ClassDecl || n.Kind == AstKind.StructDecl || n.Kind == AstKind.MethodDecl || n.Kind == AstKind.CtorDecl) {
+            return 0;
+        }
+        int count = 0;
+        if (n.Kind == AstKind.VarDecl && n.B >= 0) {
+            int rhsLam = this.ResolveThisCapturingLambda(n.B, clsSymId, thisLambdas);
+            if (rhsLam >= 0) {
+                int localSym = this.sema.GetNodeSymbol(nodeId);
+                if (localSym > 0) {
+                    thisLambdas[localSym] = rhsLam;
+                }
+            }
+        } else if (n.Kind == AstKind.Assign && n.A >= 0 && n.B >= 0) {
+            int fieldSym = this.ResolveStrongThisField(n.A, clsSymId);
+            if (fieldSym > 0) {
+                int rhsLam = this.ResolveThisCapturingLambda(n.B, clsSymId, thisLambdas);
+                if (rhsLam >= 0) {
+                    string clsName = this.GetSymName(clsSymId);
+                    string fName = this.GetSymName(fieldSym);
+                    string msg = "ARC closure retain cycle: closure capturing 'this' is stored in strong member '" + clsName + "." + fName + "'";
+                    string hint = "clear '" + fName + "' in Dispose(), pass a weak/explicit handle instead of capturing 'this', or use a static delegate";
+                    if (this.strictClosureCycles) {
+                        this.diag.Error("E3117", msg, n.Span, hint);
+                    } else {
+                        this.diag.Warning("W2222", msg, n.Span, hint);
+                    }
+                    count = count + 1;
+                }
+            } else {
+                AstNode lhs = this.arena.GetNode(n.A);
+                if (lhs.Kind == AstKind.Ident) {
+                    int lsym = this.sema.GetNodeSymbol(n.A);
+                    if (lsym > 0) {
+                        int rhsLam = this.ResolveThisCapturingLambda(n.B, clsSymId, thisLambdas);
+                        if (rhsLam >= 0) {
+                            thisLambdas[lsym] = rhsLam;
+                        }
+                    }
+                }
+            }
+        }
+        count = count + this.ScanBodyForClosureThisCycle(n.A, clsSymId, thisLambdas);
+        count = count + this.ScanBodyForClosureThisCycle(n.B, clsSymId, thisLambdas);
+        count = count + this.ScanBodyForClosureThisCycle(n.C, clsSymId, thisLambdas);
+        count = count + this.ScanBodyForClosureThisCycle(n.D, clsSymId, thisLambdas);
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            count = count + this.ScanBodyForClosureThisCycle(this.arena.GetChild(nodeId, i), clsSymId, thisLambdas);
+        }
+        return count;
+    }
+
+    private int ResolveStrongThisField(int lhsId, int clsSymId) {
+        if (lhsId < 0 || lhsId >= this.arena.NodeCount()) { return 0; }
+        AstNode lhs = this.arena.GetNode(lhsId);
+        int symId = 0;
+        if (lhs.Kind == AstKind.MemberAccess && lhs.A >= 0) {
+            AstNode recv = this.arena.GetNode(lhs.A);
+            if (recv.Kind != AstKind.ThisExpr) { return 0; }
+            symId = this.sema.GetNodeSymbol(lhsId);
+        } else if (lhs.Kind == AstKind.Ident) {
+            symId = this.sema.GetNodeSymbol(lhsId);
+        } else {
+            return 0;
+        }
+        if (symId <= 0) { return 0; }
+        Symbol fs = this.sema.Symbols.GetSymbol(symId);
+        if (!fs.IsValid() || fs.IsStatic()) { return 0; }
+        if (fs.Kind != SymbolKind.Field && fs.Kind != SymbolKind.Property) { return 0; }
+        if ((fs.Flags & AstFlags.Weak()) != 0) { return 0; }
+        if (!this.IsMemberOfClass(fs, clsSymId)) { return 0; }
+        return symId;
+    }
+
+    private int ResolveThisCapturingLambda(int exprId, int clsSymId, Dictionary<int, int> thisLambdas) {
+        if (exprId < 0 || exprId >= this.arena.NodeCount()) { return -1; }
+        AstNode e = this.arena.GetNode(exprId);
+        if (e.Kind == AstKind.LambdaExpr) {
+            return this.LambdaCapturesThis(e.A, clsSymId) ? exprId : -1;
+        }
+        if (e.Kind == AstKind.Ident) {
+            int sym = this.sema.GetNodeSymbol(exprId);
+            int lamId = -1;
+            if (sym > 0 && thisLambdas.TryGetValue(sym, out lamId)) {
+                return lamId;
+            }
+        }
+        return -1;
+    }
+
+    private bool LambdaCapturesThis(int nodeId, int clsSymId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return false; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.ClassDecl || n.Kind == AstKind.StructDecl || n.Kind == AstKind.MethodDecl) {
+            return false;
+        }
+        if (n.Kind == AstKind.ThisExpr || n.Kind == AstKind.BaseExpr) {
+            return true;
+        }
+        if (n.Kind == AstKind.Ident) {
+            int sym = this.sema.GetNodeSymbol(nodeId);
+            if (sym > 0) {
+                Symbol s = this.sema.Symbols.GetSymbol(sym);
+                if (!s.IsStatic() && (s.Kind == SymbolKind.Field || s.Kind == SymbolKind.Property || s.Kind == SymbolKind.Method) &&
+                    this.IsMemberOfClass(s, clsSymId)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (n.Kind == AstKind.MemberAccess) {
+            return this.LambdaCapturesThis(n.A, clsSymId);
+        }
+        if (this.LambdaCapturesThis(n.A, clsSymId)) { return true; }
+        if (this.LambdaCapturesThis(n.B, clsSymId)) { return true; }
+        if (this.LambdaCapturesThis(n.C, clsSymId)) { return true; }
+        if (this.LambdaCapturesThis(n.D, clsSymId)) { return true; }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            if (this.LambdaCapturesThis(this.arena.GetChild(nodeId, i), clsSymId)) { return true; }
+        }
+        return false;
+    }
+
+    private bool IsMemberOfClass(in Symbol s, int clsSymId) {
+        if (clsSymId <= 0 || s.ParentSymId <= 0) { return false; }
+        int cur = clsSymId;
+        int guard = 0;
+        while (cur > 0 && guard < 32) {
+            if (cur == s.ParentSymId) { return true; }
+            Symbol cs = this.sema.Symbols.GetSymbol(cur);
+            if (cs.BaseSymId == cur) { break; }
+            cur = cs.BaseSymId;
+            guard = guard + 1;
+        }
+        return false;
     }
 }

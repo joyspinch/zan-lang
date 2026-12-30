@@ -54,7 +54,7 @@ public partial class MirLowerer {
                ti.Kind == TypeKind.GenericInst || ti.Kind == TypeKind.Array;
     }
 
-    private bool IsPureNoThrowLinqMemberAccess(int exprId, AstNode e, int paramSymId, int paramNameId) {
+    private bool IsPureNoThrowLinqMemberAccess(int exprId, in AstNode e, int paramSymId, int paramNameId) {
         if (e.Op == TokenKind.QuestionDot || e.A < 0) { return false; }
         // Inside an active try/catch/finally block, keep original stage-by-stage eager evaluation
         // so any null-element NullReferenceException observes exact eager stage ordering.
@@ -87,18 +87,20 @@ public partial class MirLowerer {
         }
     }
 
+    private int EmitCastIfNeeded(int val, int curType, int dstType, SourceSpan sp) {
+        if (curType == dstType) { return val; }
+        int cLoc = this.AllocTemp(dstType, sp);
+        this.Emit(MirInst.MakeCast(cLoc, dstType, val, sp));
+        return cLoc;
+    }
+
     private void EmitFusedTerminalUpdate(
         int termKind, int curVal, int curType, int exprType,
         int accLocal, int foundLocal, int stepBB, int exitBB, SourceSpan sp
     ) {
-        int i32 = this.Sema.Types.TypeI32;
         int boolT = this.Sema.Types.TypeBool;
         if (termKind == 1) {
-            int addVal = curVal;
-            if (curType != exprType) {
-                addVal = this.AllocTemp(exprType, sp);
-                this.Emit(MirInst.MakeCast(addVal, exprType, curVal, sp));
-            }
+            int addVal = this.EmitCastIfNeeded(curVal, curType, exprType, sp);
             int nextAcc = this.AllocTemp(exprType, sp);
             this.Emit(MirInst.MakeBinary(nextAcc, exprType, TokenKind.Plus, accLocal, addVal, MirInstFlags.None(), sp));
             this.Emit(MirInst.MakeCopy(accLocal, exprType, nextAcc, sp));
@@ -106,11 +108,7 @@ public partial class MirLowerer {
             return;
         }
         if (termKind == 2) {
-            int oneLoc = this.AllocTemp(i32, sp);
-            this.Emit(MirInst.MakeConstInt(oneLoc, i32, 1L, sp));
-            int nextCnt = this.AllocTemp(i32, sp);
-            this.Emit(MirInst.MakeBinary(nextCnt, i32, TokenKind.Plus, accLocal, oneLoc, MirInstFlags.None(), sp));
-            this.Emit(MirInst.MakeCopy(accLocal, i32, nextCnt, sp));
+            this.QueryEmitInc(accLocal, sp);
             this.Terminate(MirTerm.MakeGoto(stepBB, sp));
             return;
         }
@@ -120,11 +118,7 @@ public partial class MirLowerer {
             return;
         }
         if (termKind == 5 || termKind == 6) {
-            int val = curVal;
-            if (curType != exprType) {
-                val = this.AllocTemp(exprType, sp);
-                this.Emit(MirInst.MakeCast(val, exprType, curVal, sp));
-            }
+            int val = this.EmitCastIfNeeded(curVal, curType, exprType, sp);
             if (exprType == this.Sema.Types.TypeF64) {
                 int notNan = this.AllocTemp(boolT, sp);
                 this.Emit(MirInst.MakeCmp(notNan, boolT, TokenKind.EqEq, val, val, MirInstFlags.None(), sp));
@@ -150,11 +144,7 @@ public partial class MirLowerer {
         }
         if (termKind == 7) {
             int resVal = this.BoxIfNeeded(curVal, exprType, sp);
-            if (this.curFunc.Locals[resVal].TypeId != exprType) {
-                int cLoc = this.AllocTemp(exprType, sp);
-                this.Emit(MirInst.MakeCast(cLoc, exprType, resVal, sp));
-                resVal = cLoc;
-            }
+            resVal = this.EmitCastIfNeeded(resVal, this.curFunc.Locals[resVal].TypeId, exprType, sp);
             this.Emit(MirInst.MakeCopy(accLocal, exprType, resVal, sp));
             if (this.NeedsArcType(exprType)) {
                 this.Emit(MirInst.MakeArcOp(MirOp.Retain, accLocal, exprType, sp));
@@ -170,7 +160,7 @@ public partial class MirLowerer {
     private int TryLowerFusedQueryTerminal(
         int callNodeId, int queryNodeId, int listSymId,
         int termKind, int termPSym, int termPName, int termBody,
-        AstNode callN, int exprType
+        in AstNode callN, int exprType
     ) {
         AstNode qn = this.Arena.GetNode(queryNodeId);
         if (qn.A < 0 || qn.ListLen < 1) { return -1; }
@@ -232,16 +222,8 @@ public partial class MirLowerer {
         this.Terminate(MirTerm.MakeBranch(srcNonNull, startBB, exitBB, sp));
 
         this.SwitchToBlock(startBB);
-        int srcArr = srcLocal;
-        int limitLoc = -1;
-        if (srcIsArr) {
-            limitLoc = this.AllocTemp(i32, sp);
-            this.Emit(MirInst.MakeGetField(limitLoc, i32, srcLocal, 0, -1, MirInstFlags.ArrayLength(), sp));
-        } else {
-            int rawCnt = this.EmitListField(srcLocal, srcType, rawCountSym, i32, sp);
-            srcArr = this.EmitListField(srcLocal, srcType, rawItemsSym, srcItemsType, sp);
-            limitLoc = this.EmitClampedListItemsLimit(rawCnt, srcArr, srcItemsType, sp);
-        }
+        int srcArr = -1;
+        int limitLoc = this.EmitFusedSrcArrAndLimit(srcLocal, srcType, srcIsArr, rawItemsSym, rawCountSym, srcItemsType, sp, out srcArr);
         int idxLoc = this.AllocTemp(i32, sp);
         this.Emit(MirInst.MakeConstInt(idxLoc, i32, 0L, sp));
         this.Terminate(MirTerm.MakeGoto(condBB, sp));
@@ -264,14 +246,8 @@ public partial class MirLowerer {
         List<int> prevNames = new List<int>();
 
         int rangeSym = this.Sema.GetNodeSymbol(queryNodeId);
-        int prevRS = -1;
-        bool hadRS = rangeSym > 0 && this.symToLocal.TryGetValue(rangeSym, out prevRS);
-        boundSyms.Add(rangeSym); hadSyms.Add(hadRS); prevSyms.Add(prevRS);
-        if (rangeSym > 0) { this.symToLocal[rangeSym] = elemVal; }
-        int prevRN = -1;
-        bool hadRN = qn.NameId > 0 && this.curExtraNameLocals.TryGetValue(qn.NameId, out prevRN);
-        boundNames.Add(qn.NameId); hadNames.Add(hadRN); prevNames.Add(prevRN);
-        if (qn.NameId > 0) { this.curExtraNameLocals[qn.NameId] = elemVal; }
+        this.QueryBindLocalVar(rangeSym, qn.NameId, elemVal,
+            boundSyms, boundNames, hadSyms, prevSyms, hadNames, prevNames);
 
         for (int i = 0; i < qn.ListLen - 1; i = i + 1) {
             int cid = this.Arena.GetChild(queryNodeId, i);
@@ -281,15 +257,8 @@ public partial class MirLowerer {
                 if (lTy <= 0 || this.Sema.Types.IsError(lTy)) { lTy = this.Sema.Types.TypeObject; }
                 int rawLet = this.LowerExpr(c.A);
                 int lLoc = this.BoxIfNeeded(rawLet, lTy, c.Span);
-                int lSym = this.Sema.GetNodeSymbol(cid);
-                int pLS = -1;
-                bool hLS = lSym > 0 && this.symToLocal.TryGetValue(lSym, out pLS);
-                boundSyms.Add(lSym); hadSyms.Add(hLS); prevSyms.Add(pLS);
-                if (lSym > 0) { this.symToLocal[lSym] = lLoc; }
-                int pLN = -1;
-                bool hLN = c.NameId > 0 && this.curExtraNameLocals.TryGetValue(c.NameId, out pLN);
-                boundNames.Add(c.NameId); hadNames.Add(hLN); prevNames.Add(pLN);
-                if (c.NameId > 0) { this.curExtraNameLocals[c.NameId] = lLoc; }
+                this.QueryBindLocalVar(this.Sema.GetNodeSymbol(cid), c.NameId, lLoc,
+                    boundSyms, boundNames, hadSyms, prevSyms, hadNames, prevNames);
             } else {
                 int predVal = this.LowerExpr(c.A);
                 int passBB = this.curFunc.AddBlock();
@@ -557,38 +526,32 @@ public partial class MirLowerer {
         return false;
     }
 
-    private int EmitNonNegClampI32(int valLoc, SourceSpan sp) {
+    private int EmitFusedSrcArrAndLimit(
+        int srcLocal, int srcType, bool srcIsArr, int rawItemsSym, int rawCountSym, int srcItemsType,
+        SourceSpan sp, out int srcArr
+    ) {
         int i32 = this.Sema.Types.TypeI32;
-        int boolT = this.Sema.Types.TypeBool;
-        int zero = this.AllocTemp(i32, sp);
-        this.Emit(MirInst.MakeConstInt(zero, i32, 0L, sp));
-        int res = this.AllocTemp(i32, sp);
-        int isPos = this.AllocTemp(boolT, sp);
-        this.Emit(MirInst.MakeCmp(isPos, boolT, TokenKind.Greater, valLoc, zero, MirInstFlags.None(), sp));
-        int posBB = this.curFunc.AddBlock();
-        int zeroBB = this.curFunc.AddBlock();
-        int doneBB = this.curFunc.AddBlock();
-        this.Terminate(MirTerm.MakeBranch(isPos, posBB, zeroBB, sp));
-        this.SwitchToBlock(posBB);
-        this.Emit(MirInst.MakeCopy(res, i32, valLoc, sp));
-        this.Terminate(MirTerm.MakeGoto(doneBB, sp));
-        this.SwitchToBlock(zeroBB);
-        this.Emit(MirInst.MakeCopy(res, i32, zero, sp));
-        this.Terminate(MirTerm.MakeGoto(doneBB, sp));
-        this.SwitchToBlock(doneBB);
-        return res;
+        if (srcIsArr) {
+            srcArr = srcLocal;
+            int lim = this.AllocTemp(i32, sp);
+            this.Emit(MirInst.MakeGetField(lim, i32, srcLocal, 0, -1, MirInstFlags.ArrayLength(), sp));
+            return lim;
+        }
+        int rawCnt = this.EmitListField(srcLocal, srcType, rawCountSym, i32, sp);
+        srcArr = this.EmitListField(srcLocal, srcType, rawItemsSym, srcItemsType, sp);
+        return this.EmitClampedListItemsLimit(rawCnt, srcArr, srcItemsType, sp);
     }
 
-    private int EmitMinI32(int aLoc, int bLoc, SourceSpan sp) {
+    private int EmitSelectI32(TokenKind cmpOp, int aLoc, int bLoc, SourceSpan sp) {
         int i32 = this.Sema.Types.TypeI32;
         int boolT = this.Sema.Types.TypeBool;
         int res = this.AllocTemp(i32, sp);
-        int le = this.AllocTemp(boolT, sp);
-        this.Emit(MirInst.MakeCmp(le, boolT, TokenKind.LessEq, aLoc, bLoc, MirInstFlags.None(), sp));
+        int cmp = this.AllocTemp(boolT, sp);
+        this.Emit(MirInst.MakeCmp(cmp, boolT, cmpOp, aLoc, bLoc, MirInstFlags.None(), sp));
         int aBB = this.curFunc.AddBlock();
         int bBB = this.curFunc.AddBlock();
         int doneBB = this.curFunc.AddBlock();
-        this.Terminate(MirTerm.MakeBranch(le, aBB, bBB, sp));
+        this.Terminate(MirTerm.MakeBranch(cmp, aBB, bBB, sp));
         this.SwitchToBlock(aBB);
         this.Emit(MirInst.MakeCopy(res, i32, aLoc, sp));
         this.Terminate(MirTerm.MakeGoto(doneBB, sp));
@@ -597,6 +560,17 @@ public partial class MirLowerer {
         this.Terminate(MirTerm.MakeGoto(doneBB, sp));
         this.SwitchToBlock(doneBB);
         return res;
+    }
+
+    private int EmitNonNegClampI32(int valLoc, SourceSpan sp) {
+        int i32 = this.Sema.Types.TypeI32;
+        int zero = this.AllocTemp(i32, sp);
+        this.Emit(MirInst.MakeConstInt(zero, i32, 0L, sp));
+        return this.EmitSelectI32(TokenKind.Greater, valLoc, zero, sp);
+    }
+
+    private int EmitMinI32(int aLoc, int bLoc, SourceSpan sp) {
+        return this.EmitSelectI32(TokenKind.LessEq, aLoc, bLoc, sp);
     }
 
     private int[] PrepareFusedLinqWindowAndCounters(
@@ -779,7 +753,7 @@ public partial class MirLowerer {
         return res;
     }
 
-    private int TryLowerFusedLinqExtendedChain(int nodeId, AstNode callee, int callSymId, AstNode n, int exprType) {
+    private int TryLowerFusedLinqExtendedChain(int nodeId, in AstNode callee, int callSymId, in AstNode n, int exprType) {
         if (exprType <= 0 || MirGenericBuilder.HasOpenTypeParam(this.Sema.Types, exprType)) { return -1; }
         int listSymId = this.FindGenericListSymId();
         if (listSymId <= 0) { return -1; }
@@ -900,16 +874,8 @@ public partial class MirLowerer {
         this.Terminate(MirTerm.MakeBranch(srcNonNull, startBB, exitBB, sp));
 
         this.SwitchToBlock(startBB);
-        int srcArr = srcLocal;
-        int limitLoc = -1;
-        if (rootIsArray) {
-            limitLoc = this.AllocTemp(i32, sp);
-            this.Emit(MirInst.MakeGetField(limitLoc, i32, srcLocal, 0, -1, MirInstFlags.ArrayLength(), sp));
-        } else {
-            int rawCnt = this.EmitListField(srcLocal, rootListType, rawCountSym, i32, sp);
-            srcArr = this.EmitListField(srcLocal, rootListType, rawItemsSym, rootItemsType, sp);
-            limitLoc = this.EmitClampedListItemsLimit(rawCnt, srcArr, rootItemsType, sp);
-        }
+        int srcArr = -1;
+        int limitLoc = this.EmitFusedSrcArrAndLimit(srcLocal, rootListType, rootIsArray, rawItemsSym, rawCountSym, rootItemsType, sp, out srcArr);
         int startIdxLoc = this.AllocTemp(i32, sp);
         this.Emit(MirInst.MakeConstInt(startIdxLoc, i32, 0L, sp));
         int[] stageCounters = this.PrepareFusedLinqWindowAndCounters(stageKinds, stageBodies, ref startIdxLoc, ref limitLoc, sp);
@@ -1213,7 +1179,7 @@ public partial class MirLowerer {
     }
 
     private bool IsHoistableMultiFromStageSource(
-        int srcExprId, int queryNodeId, AstNode qn, int maxClauseIdx, List<int> stageSym, List<int> stageName, int curStage
+        int srcExprId, int queryNodeId, in AstNode qn, int maxClauseIdx, List<int> stageSym, List<int> stageName, int curStage
     ) {
         if (srcExprId < 0) { return false; }
         AstNode sn = this.Arena.GetNode(srcExprId);
@@ -1241,7 +1207,7 @@ public partial class MirLowerer {
     }
 
     private bool TryCollectMultiFromQueryStages(
-        int queryNodeId, AstNode qn, bool isForeach, AstNode fn, int listSymId, int rawItemsSym,
+        int queryNodeId, in AstNode qn, bool isForeach, in AstNode fn, int listSymId, int rawItemsSym,
         List<int> stageClauseIdx, List<int> stageSrcExpr, List<int> stageSym, List<int> stageName,
         List<int> stageSrcType, List<int> stageKind, List<int> stageElemType, List<int> stageItemsType,
         out int projExprId, out SourceSpan projSpan
@@ -1447,6 +1413,7 @@ public partial class MirLowerer {
         List<int> prevSyms = new List<int>();
         List<bool> hadNames = new List<bool>();
         List<int> prevNames = new List<int>();
+        List<int> stageLets = new List<int>();
 
         for (int s = 0; s < nStages; s = s + 1) {
             int stageStart = stageClauseIdx[s] + 1;
@@ -1534,7 +1501,7 @@ public partial class MirLowerer {
             boundNames.Add(rName); hadNames.Add(hadRN); prevNames.Add(prevRN);
             if (rName > 0) { this.curExtraNameLocals[rName] = elemHolds[s]; }
 
-            List<int> stageLets = new List<int>();
+            stageLets.Clear();
             for (int ci = stageStart; ci < stageEnd; ci = ci + 1) {
                 int cid = this.Arena.GetChild(queryNodeId, ci);
                 AstNode c = this.Arena.GetNode(cid);
@@ -1636,8 +1603,19 @@ public partial class MirLowerer {
         return true;
     }
 
+    private int AllocMultiFromTrackedTemp(int ty, List<int> arcCleanupLocs, List<int> arcCleanupTypes, SourceSpan sp) {
+        int loc = this.AllocTemp(ty, sp);
+        if (this.NeedsArcType(ty)) {
+            this.Emit(MirInst.MakeConstNull(loc, ty, sp));
+            this.RegisterArcLocal(loc);
+            arcCleanupLocs.Add(loc);
+            arcCleanupTypes.Add(ty);
+        }
+        return loc;
+    }
+
     private void InitMultiFromStageFrames(
-        int queryNodeId, AstNode qn, int nStages, int rawItemsSym, int rawCountSym,
+        int queryNodeId, in AstNode qn, int nStages, int rawItemsSym, int rawCountSym,
         List<int> stageClauseIdx, List<int> stageSrcExpr, List<int> stageSym, List<int> stageName,
         List<int> stageSrcType, List<int> stageKind, List<int> stageElemType, List<int> stageItemsType,
         int[] srcLocals, int[] srcArrs, int[] srcLens, int[] idxLocs, int[] elemHolds,
@@ -1686,32 +1664,12 @@ public partial class MirLowerer {
                     this.SwitchToBlock(doneABB);
                 }
             } else {
-                srcLocals[s] = this.AllocTemp(sTy, sp);
-                if (this.NeedsArcType(sTy)) {
-                    this.Emit(MirInst.MakeConstNull(srcLocals[s], sTy, sp));
-                    this.RegisterArcLocal(srcLocals[s]);
-                    arcCleanupLocs.Add(srcLocals[s]);
-                    arcCleanupTypes.Add(sTy);
-                }
+                srcLocals[s] = this.AllocMultiFromTrackedTemp(sTy, arcCleanupLocs, arcCleanupTypes, sp);
                 if (stageKind[s] == 2) {
-                    int iTy = stageItemsType[s];
-                    srcArrs[s] = this.AllocTemp(iTy, sp);
-                    if (this.NeedsArcType(iTy)) {
-                        this.Emit(MirInst.MakeConstNull(srcArrs[s], iTy, sp));
-                        this.RegisterArcLocal(srcArrs[s]);
-                        arcCleanupLocs.Add(srcArrs[s]);
-                        arcCleanupTypes.Add(iTy);
-                    }
+                    srcArrs[s] = this.AllocMultiFromTrackedTemp(stageItemsType[s], arcCleanupLocs, arcCleanupTypes, sp);
                 }
             }
-            int eTy = stageElemType[s];
-            elemHolds[s] = this.AllocTemp(eTy, sp);
-            if (this.NeedsArcType(eTy)) {
-                this.Emit(MirInst.MakeConstNull(elemHolds[s], eTy, sp));
-                this.RegisterArcLocal(elemHolds[s]);
-                arcCleanupLocs.Add(elemHolds[s]);
-                arcCleanupTypes.Add(eTy);
-            }
+            elemHolds[s] = this.AllocMultiFromTrackedTemp(stageElemType[s], arcCleanupLocs, arcCleanupTypes, sp);
             condBBs[s] = this.curFunc.AddBlock();
             stepReleaseBBs[s] = this.curFunc.AddBlock();
             stepIncBBs[s] = this.curFunc.AddBlock();
@@ -1762,7 +1720,7 @@ public partial class MirLowerer {
     }
 
     private void EmitMultiFromForeachTail(
-        int foreachNodeId, AstNode fn, int projExprId, SourceSpan projSpan, int outElemType,
+        int foreachNodeId, in AstNode fn, int projExprId, SourceSpan projSpan, int outElemType,
         int loopScopeDepth, int cleanupExitBB, int lastStepBB,
         List<int> boundSyms, List<int> boundNames, List<bool> hadSyms, List<int> prevSyms,
         List<bool> hadNames, List<int> prevNames, SourceSpan sp
@@ -1829,11 +1787,7 @@ public partial class MirLowerer {
         this.SwitchToBlock(fastAddBB);
         // SetElem (EmitStoreArrayElemValue) retains ARC elements for resArr[outIdx].
         this.Emit(MirInst.MakeSetElem(resArr, outIdx, projVal, outElemType, projSpan));
-        int oneOut = this.AllocTemp(i32, projSpan);
-        this.Emit(MirInst.MakeConstInt(oneOut, i32, 1L, projSpan));
-        int nextOut = this.AllocTemp(i32, projSpan);
-        this.Emit(MirInst.MakeBinary(nextOut, i32, TokenKind.Plus, outIdx, oneOut, MirInstFlags.None(), projSpan));
-        this.Emit(MirInst.MakeCopy(outIdx, i32, nextOut, projSpan));
+        this.QueryEmitInc(outIdx, projSpan);
         this.Terminate(MirTerm.MakeGoto(afterAddBB, projSpan));
 
         this.SwitchToBlock(slowAddBB);
@@ -1856,11 +1810,7 @@ public partial class MirLowerer {
             this.Emit(MirInst.MakeCopy(resArr, resItemsType, grownBuf, projSpan));
             this.Emit(MirInst.MakeCopy(resCap, i32, nextCap, projSpan));
             this.Emit(MirInst.MakeSetElem(resArr, outIdx, projVal, outElemType, projSpan));
-            int oneG = this.AllocTemp(i32, projSpan);
-            this.Emit(MirInst.MakeConstInt(oneG, i32, 1L, projSpan));
-            int nextOutG = this.AllocTemp(i32, projSpan);
-            this.Emit(MirInst.MakeBinary(nextOutG, i32, TokenKind.Plus, outIdx, oneG, MirInstFlags.None(), projSpan));
-            this.Emit(MirInst.MakeCopy(outIdx, i32, nextOutG, projSpan));
+            this.QueryEmitInc(outIdx, projSpan);
         } else {
             this.EmitListSetField(resList, outListType, rawCountSym, i32, outIdx, projSpan);
             this.QueryListAdd(listSymId, resList, outListType, projVal, projSpan);

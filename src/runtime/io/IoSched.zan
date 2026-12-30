@@ -726,10 +726,6 @@ public static partial class IoSched {
         CoNotifyFrom(w);
     }
 
-    static void CoSubmit(nint frame, nint step) {
-        CoSubmitWithWorker(CoSelf(), frame, step);
-    }
-
     static void CoSubmitBatchWithWorker(nint w, nint tasks, ulong count) {
         if (tasks == (nint)0 || count == 0UL) return;
         if (w == (nint)0) {
@@ -761,6 +757,25 @@ public static partial class IoSched {
         CoSubmitBatchWithWorker(CoSelf(), tasks, count);
     }
 
+    static bool TryQueueCoFrame(nint sw, nint frame, nint step) {
+        for (;;) {
+            long s = Atomic.LoadAt<long>(frame + (nint)FH_SCHED, MemoryOrder.Acquire);
+            if ((s & (CO_DEAD | CO_QUEUED)) != 0L) return false;
+            if ((s & CO_RUNNING) != 0L) {
+                long selfq = (sw != (nint)0 && NativeMemory.AsRef<nint>((sw) + (nint)(WK_CUR)) == frame) ? CO_SELFQ : 0L;
+                Atomic.StoreAt<nint>(frame + (nint)FH_PENDING, step, MemoryOrder.Relaxed);
+                if (Atomic.CompareExchangeBoolAt<long>(frame + (nint)FH_SCHED, s, s | CO_NOTIFIED | selfq,
+                                                       MemoryOrder.AcqRel, MemoryOrder.Acquire))
+                    return false;
+                continue;
+            }
+            if (Atomic.CompareExchangeBoolAt<long>(frame + (nint)FH_SCHED, s, s | CO_QUEUED,
+                                                   MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+                return true;
+            }
+        }
+    }
+
     [Export("zan_co_ready_batch")]
     public static void CoReadyBatch(nint tasks, ulong count) {
         if (tasks == (nint)0 || count == 0UL) return;
@@ -774,27 +789,7 @@ public static partial class IoSched {
             nint frame = NativeMemory.AsRef<nint>((tasks) + (nint)((long)i * 16L));
             nint step = NativeMemory.AsRef<nint>((tasks) + (nint)((long)i * 16L + 8L));
             if (step == (nint)0 || frame == (nint)0) continue;
-
-            bool queued = false;
-            for (;;) {
-                long s = Atomic.LoadAt<long>(frame + (nint)FH_SCHED, MemoryOrder.Acquire);
-                if ((s & CO_DEAD) != 0L) break;
-                if ((s & CO_QUEUED) != 0L) break;
-                if ((s & CO_RUNNING) != 0L) {
-                    long selfq = (sw != (nint)0 && NativeMemory.AsRef<nint>((sw) + (nint)(WK_CUR)) == frame) ? CO_SELFQ : 0L;
-                    Atomic.StoreAt<nint>(frame + (nint)FH_PENDING, step, MemoryOrder.Relaxed);
-                    if (Atomic.CompareExchangeBoolAt<long>(frame + (nint)FH_SCHED, s, s | CO_NOTIFIED | selfq,
-                                                           MemoryOrder.AcqRel, MemoryOrder.Acquire))
-                        break;
-                    continue;
-                }
-                if (Atomic.CompareExchangeBoolAt<long>(frame + (nint)FH_SCHED, s, s | CO_QUEUED,
-                                                       MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
-                    queued = true;
-                    break;
-                }
-            }
-            if (queued) {
+            if (TryQueueCoFrame(sw, frame, step)) {
                 NativeMemory.AsRef<nint>((rbp) + (nint)((long)nRun * 16L)) = frame;
                 NativeMemory.AsRef<nint>((rbp) + (nint)((long)nRun * 16L + 8L)) = step;
                 nRun++;
@@ -812,26 +807,7 @@ public static partial class IoSched {
         if (step == (nint)0 || frame == (nint)0) return;
         EnsureSchedInited();
         nint sw = CoSelfFromTls(tls);
-        bool queued = false;
-        for (;;) {
-            long s = Atomic.LoadAt<long>(frame + (nint)FH_SCHED, MemoryOrder.Acquire);
-            if ((s & CO_DEAD) != 0L) break;
-            if ((s & CO_QUEUED) != 0L) break;
-            if ((s & CO_RUNNING) != 0L) {
-                long selfq = (sw != (nint)0 && NativeMemory.AsRef<nint>((sw) + (nint)(WK_CUR)) == frame) ? CO_SELFQ : 0L;
-                Atomic.StoreAt<nint>(frame + (nint)FH_PENDING, step, MemoryOrder.Relaxed);
-                if (Atomic.CompareExchangeBoolAt<long>(frame + (nint)FH_SCHED, s, s | CO_NOTIFIED | selfq,
-                                                       MemoryOrder.AcqRel, MemoryOrder.Acquire))
-                    break;
-                continue;
-            }
-            if (Atomic.CompareExchangeBoolAt<long>(frame + (nint)FH_SCHED, s, s | CO_QUEUED,
-                                                   MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
-                queued = true;
-                break;
-            }
-        }
-        if (queued) CoSubmitWithWorker(sw, frame, step);
+        if (TryQueueCoFrame(sw, frame, step)) CoSubmitWithWorker(sw, frame, step);
         PoolEnsure();
     }
 
@@ -953,8 +929,7 @@ public static partial class IoSched {
         IoPlat.CMemset(frame, 0, req);
     }
 
-    [Export("__zan_co_frame_alloc")]
-    public static nint CoFrameAlloc(ulong size) {
+    static nint CoFrameAllocCore(ulong size) {
         ulong req = size != 0UL ? size : 1UL;
         if (req > 0xFFFFFFFFFFFFFFE0UL) return (nint)0;
         uint c = FrameSizeClass(req);
@@ -984,7 +959,15 @@ public static partial class IoSched {
         ZeroFrameBodyFast(frame, req);
         EnsureLiveCountHook();
         CoLiveAddDelta(tls, 1L);
-        IoPlat.TaskFrameAllocator(frame, NativeMemory.FunctionPointer(FrameRecycle));
+        return frame;
+    }
+
+    [Export("__zan_co_frame_alloc")]
+    public static nint CoFrameAlloc(ulong size) {
+        nint frame = CoFrameAllocCore(size);
+        if (frame != (nint)0) {
+            IoPlat.TaskFrameAllocator(frame, NativeMemory.FunctionPointer(FrameRecycle));
+        }
         return frame;
     }
 
@@ -1019,37 +1002,10 @@ public static partial class IoSched {
 
     [Export("__zan_co_frame_alloc_fast")]
     public static nint CoFrameAllocFast(ulong size) {
-        ulong req = size != 0UL ? size : 1UL;
-        if (req > 0xFFFFFFFFFFFFFFE0UL) return (nint)0;
-        uint c = FrameSizeClass(req);
-        ulong allocSz = ClassAllocSize(c, req);
-        ulong totalSz = PFX_SIZE + allocSz;
-
-        nint tls = IoPlat.GetTls(true);
-        nint pfx = (nint)0;
-        if (c < (uint)IoConst.ZAN_CO_FRAME_CLASSES && tls != (nint)0) {
-            long cntOff = IoConst.TLS_FRM_CNT + (long)c * 8L;
-            ulong cnt = NativeMemory.AsRef<ulong>((tls) + (nint)(cntOff));
-            if (cnt > 0UL) {
-                cnt--;
-                NativeMemory.AsRef<ulong>((tls) + (nint)(cntOff)) = cnt;
-                long baseOff = IoConst.TLS_FRM_ITEMS + (long)c * (long)IoConst.ZAN_CO_FRAME_POOL_CAP * 8L;
-                pfx = NativeMemory.AsRef<nint>((tls) + (nint)(baseOff + (long)cnt * 8L));
-            }
-        }
-        if (pfx == (nint)0) {
-            pfx = IoPlat.CMalloc(totalSz);
-            if (pfx == (nint)0) return (nint)0;
-        }
-        NativeMemory.AsRef<uint>((pfx) + (nint)(PFX_MAGIC)) = ZAN_CO_FRAME_MAGIC;
-        NativeMemory.AsRef<uint>((pfx) + (nint)(PFX_CLASS)) = c;
-        NativeMemory.AsRef<ulong>((pfx) + (nint)(PFX_ACTUAL)) = req;
-        nint frame = pfx + (nint)PFX_SIZE;
-        ZeroFrameBodyFast(frame, req);
-        EnsureLiveCountHook();
-        CoLiveAddDelta(tls, 1L);
-        if (IoPlat.TaskProfileActive() != 0) {
-            NativeMemory.AsRef<uint>((pfx) + (nint)(PFX_CLASS)) = c | PFX_TRACKED;
+        nint frame = CoFrameAllocCore(size);
+        if (frame != (nint)0 && IoPlat.TaskProfileActive() != 0) {
+            nint pfx = frame - (nint)PFX_SIZE;
+            NativeMemory.AsRef<uint>((pfx) + (nint)(PFX_CLASS)) |= PFX_TRACKED;
             IoPlat.TaskFrameConfig(frame, frame + (nint)CO_HDR_DONE, frame + (nint)CO_HDR_CANCEL);
         }
         return frame;

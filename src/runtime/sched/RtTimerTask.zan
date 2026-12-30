@@ -621,12 +621,7 @@ static public class RtTimerTask {
         SetProfileSlice(previous);
 
         nint prof = NativeMemory.Read<nint>(sp + (nint)TaskOff.SL_PROFILE);
-        if (prof != (nint)0) {
-            ProfileLock();
-            nint deadProf = ProfileDecRefLocked(prof);
-            ProfileUnlock();
-            ProfileFree(deadProf);
-        }
+        if (prof != (nint)0) ProfileReleaseReport(prof);
         ProfileResume(previous);
         SetCurrentFrame(prevFrame);
     }
@@ -950,16 +945,22 @@ static public class RtTimerTask {
         return total + 1UL;
     }
 
-    [Export("zan_task_frame_config")]
-    public static void FrameConfig(nint frame, nint done, nint cancel) {
+    static nint LockLiveEntryOrAbort(nint frame, bool createSlot, out nint sh) {
         if (frame == (nint)0) RtPlat.CAbort();
-        nint sh = ShardOf(frame);
+        sh = ShardOf(frame);
         TaskLock(sh);
-        nint entry = TaskSlot(sh, frame);
-        if (NativeMemory.Read<nint>(entry + (nint)TaskOff.E_RETIRE) != (nint)0) {
+        nint entry = createSlot ? TaskSlot(sh, frame) : TaskFrame(sh, frame);
+        if (entry == (nint)0 || NativeMemory.Read<nint>(entry + (nint)TaskOff.E_RETIRE) != (nint)0) {
             TaskUnlock(sh);
             RtPlat.CAbort();
         }
+        return entry;
+    }
+
+    [Export("zan_task_frame_config")]
+    public static void FrameConfig(nint frame, nint done, nint cancel) {
+        nint sh = (nint)0;
+        nint entry = LockLiveEntryOrAbort(frame, true, out sh);
         if (done != (nint)0) NativeMemory.Write<nint>(entry + (nint)TaskOff.E_DONE, done);
         if (cancel != (nint)0) NativeMemory.Write<nint>(entry + (nint)TaskOff.E_CANCEL, cancel);
         nint curSlice = GetProfileSlice();
@@ -986,12 +987,10 @@ static public class RtTimerTask {
 
     [Export("zan_task_frame_allocator")]
     public static void FrameAllocator(nint frame, nint release) {
-        if (frame == (nint)0 || release == (nint)0) RtPlat.CAbort();
-        nint sh = ShardOf(frame);
-        TaskLock(sh);
-        nint entry = TaskSlot(sh, frame);
-        if (NativeMemory.Read<nint>(entry + (nint)TaskOff.E_RETIRE) != (nint)0 ||
-            NativeMemory.Read<nint>(entry + (nint)TaskOff.E_ALLOC_REL) != (nint)0) {
+        if (release == (nint)0) RtPlat.CAbort();
+        nint sh = (nint)0;
+        nint entry = LockLiveEntryOrAbort(frame, true, out sh);
+        if (NativeMemory.Read<nint>(entry + (nint)TaskOff.E_ALLOC_REL) != (nint)0) {
             TaskUnlock(sh);
             RtPlat.CAbort();
         }
@@ -1001,14 +1000,9 @@ static public class RtTimerTask {
 
     [Export("zan_task_discard_config")]
     public static void DiscardConfig(nint frame, nint discard) {
-        if (frame == (nint)0 || discard == (nint)0) RtPlat.CAbort();
-        nint sh = ShardOf(frame);
-        TaskLock(sh);
-        nint entry = TaskSlot(sh, frame);
-        if (NativeMemory.Read<nint>(entry + (nint)TaskOff.E_RETIRE) != (nint)0) {
-            TaskUnlock(sh);
-            RtPlat.CAbort();
-        }
+        if (discard == (nint)0) RtPlat.CAbort();
+        nint sh = (nint)0;
+        nint entry = LockLiveEntryOrAbort(frame, true, out sh);
         NativeMemory.Write<nint>(entry + (nint)TaskOff.E_DISCARD, discard);
         TaskUnlock(sh);
     }
@@ -1206,36 +1200,30 @@ static public class RtTimerTask {
         return token;
     }
 
-    [Export("zan_task_isdone")]
-    public static int TaskIsDone(ulong token) {
+    static int TaskQueryStatus(ulong token, bool asBool) {
         if (token == 0UL) return 1;
         nint sh = ShardOfToken(token);
         TaskLock(sh);
         nint entry = TaskFind(sh, token);
-        int done = 1;
+        int res = 1;
         if (entry != (nint)0 && NativeMemory.Read<nint>(entry + (nint)TaskOff.E_RETIRE) == (nint)0) {
             nint donePtr = NativeMemory.Read<nint>(entry + (nint)TaskOff.E_DONE);
-            done = (donePtr != (nint)0 && Atomic.LoadAt<int>(donePtr, MemoryOrder.Acquire) != 0) ? 1 : 0;
+            if (asBool) {
+                res = (donePtr != (nint)0 && Atomic.LoadAt<int>(donePtr, MemoryOrder.Acquire) != 0) ? 1 : 0;
+            } else {
+                res = donePtr != (nint)0 ? Atomic.LoadAt<int>(donePtr, MemoryOrder.Acquire) : 1;
+            }
         }
         TaskUnlock(sh);
-        return done;
+        return res;
     }
+
+    [Export("zan_task_isdone")]
+    public static int TaskIsDone(ulong token) => TaskQueryStatus(token, true);
 
     // 返回底层帧状态码：0 = 运行中，1 = 正常完成（无异常），2 = 异常失败（须经 Join 传播异常）。
     [Export("zan_task_status")]
-    public static int TaskStatus(ulong token) {
-        if (token == 0UL) return 1;
-        nint sh = ShardOfToken(token);
-        TaskLock(sh);
-        nint entry = TaskFind(sh, token);
-        int st = 1;
-        if (entry != (nint)0 && NativeMemory.Read<nint>(entry + (nint)TaskOff.E_RETIRE) == (nint)0) {
-            nint donePtr = NativeMemory.Read<nint>(entry + (nint)TaskOff.E_DONE);
-            st = donePtr != (nint)0 ? Atomic.LoadAt<int>(donePtr, MemoryOrder.Acquire) : 1;
-        }
-        TaskUnlock(sh);
-        return st;
-    }
+    public static int TaskStatus(ulong token) => TaskQueryStatus(token, false);
 
     [Export("zan_task_acquire")]
     public static nint TaskAcquire(ulong token, int consume) {
@@ -1467,23 +1455,12 @@ static public class RtTimerTask {
         ulong inc = 0UL;
         nint cs = (nint)0;
         if (child != (nint)0) {
-            cs = ShardOf(child);
-            TaskLock(cs);
-            nint c = TaskFrame(cs, child);
-            if (c == (nint)0 || NativeMemory.Read<nint>(c + (nint)TaskOff.E_RETIRE) != (nint)0) {
-                TaskUnlock(cs);
-                RtPlat.CAbort();
-            }
+            nint c = LockLiveEntryOrAbort(child, false, out cs);
             inc = NativeMemory.Read<ulong>(c + (nint)TaskOff.E_INC);
             TaskUnlock(cs);
         }
-        nint ps = ShardOf(parent);
-        TaskLock(ps);
-        nint p = TaskFrame(ps, parent);
-        if (p == (nint)0 || NativeMemory.Read<nint>(p + (nint)TaskOff.E_RETIRE) != (nint)0) {
-            TaskUnlock(ps);
-            RtPlat.CAbort();
-        }
+        nint ps = (nint)0;
+        nint p = LockLiveEntryOrAbort(parent, false, out ps);
         NativeMemory.Write<nint>(p + (nint)TaskOff.E_CHILD, child);
         NativeMemory.Write<ulong>(p + (nint)TaskOff.E_CHILD_INC, inc);
         nint cancelPtr = NativeMemory.Read<nint>(p + (nint)TaskOff.E_CANCEL);

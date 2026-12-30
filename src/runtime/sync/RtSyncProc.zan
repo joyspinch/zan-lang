@@ -3,25 +3,77 @@
 namespace Zan.Runtime.Sync;
 
 public static partial class RtSyncProc {
+#if WINDOWS
+    private static nint WinBuildWideCmdline(nint exe, nint args, int argc) {
+        nint cmdline = WinQuoteCmdline(exe, args, argc);
+        if (cmdline == (nint)0) return (nint)0;
+        nint wcmd = SyncPlat.Utf8ToWideAlloc(cmdline);
+        SyncPlat.CFree(cmdline);
+        return wcmd;
+    }
+
+    private static void WinInitStartupInfo(nint si, nint pi, nint stdOutErr) {
+        SyncPlat.CMemset(si, 0, 104UL);
+        NativeMemory.Write<uint>(si, 104U);
+        if (stdOutErr != (nint)(-1)) {
+            NativeMemory.Write<uint>(si + (nint)60, SyncPlat.STARTF_USESTDHANDLES);
+            NativeMemory.Write<nint>(si + (nint)88, stdOutErr);
+            NativeMemory.Write<nint>(si + (nint)96, stdOutErr);
+        }
+        SyncPlat.CMemset(pi, 0, 24UL);
+    }
+
+    private static void WinInitInheritSa(nint sa) {
+        SyncPlat.CMemset(sa, 0, 24UL);
+        NativeMemory.Write<uint>(sa, 24U);
+        NativeMemory.Write<int>(sa + (nint)16, 1);
+    }
+#else
+    private static nint PosixBuildArgv(nint exe, nint args, int argc) {
+        nint argv = SyncPlat.CMalloc(((ulong)argc + 2UL) * 8UL);
+        if (argv == (nint)0) return (nint)0;
+        NativeMemory.At<nint>(argv, 0L) = exe;
+        for (int i = 0; i < argc; i++) {
+            NativeMemory.At<nint>(argv, (long)(i + 1)) = NativeMemory.At<nint>(args, (long)i);
+        }
+        NativeMemory.At<nint>(argv, (long)(argc + 1)) = (nint)0;
+        return argv;
+    }
+
+    private static void PosixClosePair(int fd0, int fd1) {
+        if (fd0 >= 0) SyncPlat.PosixClose(fd0);
+        if (fd1 >= 0) SyncPlat.PosixClose(fd1);
+    }
+
+    private static int PosixWaitpidNoEintr(int pid, nint statusPtr, int flags) {
+        int waited = -1;
+        while (true) {
+            waited = SyncPlat.PosixWaitpid(pid, statusPtr, flags);
+            if (waited < 0 && SyncPlat.GetErrno() == SyncPlat.EINTR) continue;
+            return waited;
+        }
+    }
+
+    private static int PosixExitCodeFromStatus(int status) {
+        if (WIfExited(status)) return WExitStatus(status);
+        if (WIfSignaled(status)) return 128 + WTermSig(status);
+        return -1;
+    }
+#endif
+
     // ---- Common exported process API ----
 
     [Export("zan_proc_run_safe_timeout")]
     public static int RunSafeTimeout(nint exe, nint args, int argc, int timeoutMs) {
         if (exe == (nint)0 || argc < 0 || (argc > 0 && args == (nint)0)) return -1;
 #if WINDOWS
-        nint cmdline = WinQuoteCmdline(exe, args, argc);
-        if (cmdline == (nint)0) return -1;
-        nint wcmd = SyncPlat.Utf8ToWideAlloc(cmdline);
-        SyncPlat.CFree(cmdline);
+        nint wcmd = WinBuildWideCmdline(exe, args, argc);
         if (wcmd == (nint)0) return -1;
-
         SyncBuf128 siBuf = new SyncBuf128();
-        nint si = NativeMemory.AddressOf(ref siBuf);
-        SyncPlat.CMemset(si, 0, 104UL);
-        NativeMemory.Write<uint>(si, 104U); // cb = sizeof(STARTUPINFOW)
         SyncBuf24 piBuf = new SyncBuf24();
+        nint si = NativeMemory.AddressOf(ref siBuf);
         nint pi = NativeMemory.AddressOf(ref piBuf);
-        SyncPlat.CMemset(pi, 0, 24UL);
+        WinInitStartupInfo(si, pi, (nint)(-1));
 
         int ok = SyncPlat.WinCreateProcessW((nint)0, wcmd, (nint)0, (nint)0, 0, SyncPlat.CREATE_NO_WINDOW, (nint)0, (nint)0, si, pi);
         SyncPlat.CFree(wcmd);
@@ -41,13 +93,8 @@ public static partial class RtSyncProc {
         SyncPlat.WinCloseHandle(hThr);
         return exited ? (int)code : -1;
 #else
-        nint argv = SyncPlat.CMalloc(((ulong)argc + 2UL) * 8UL);
+        nint argv = PosixBuildArgv(exe, args, argc);
         if (argv == (nint)0) return -1;
-        NativeMemory.At<nint>(argv, 0L) = exe;
-        for (int i = 0; i < argc; i++) {
-            NativeMemory.At<nint>(argv, (long)(i + 1)) = NativeMemory.At<nint>(args, (long)i);
-        }
-        NativeMemory.At<nint>(argv, (long)(argc + 1)) = (nint)0;
 
         int pid = SyncPlat.PosixFork();
         if (pid < 0) {
@@ -69,16 +116,12 @@ public static partial class RtSyncProc {
             long left = deadline - RtSyncTime.MonotonicUs();
             if (left <= 0L) {
                 SyncPlat.PosixKill(pid, SyncPlat.SIGKILL);
-                while (SyncPlat.PosixWaitpid(pid, NativeMemory.AddressOf(ref status), 0) < 0 &&
-                       SyncPlat.GetErrno() == SyncPlat.EINTR) {
-                }
+                PosixWaitpidNoEintr(pid, NativeMemory.AddressOf(ref status), 0);
                 return -1;
             }
             SleepUs(left < 10000L ? left : 10000L);
         }
-        if (WIfExited(status)) return WExitStatus(status);
-        if (WIfSignaled(status)) return 128 + WTermSig(status);
-        return -1;
+        return PosixExitCodeFromStatus(status);
 #endif
     }
 
@@ -91,19 +134,13 @@ public static partial class RtSyncProc {
     public static int StartDetachedSafe(nint exe, nint args, int argc) {
         if (exe == (nint)0 || argc < 0 || (argc > 0 && args == (nint)0)) return -1;
 #if WINDOWS
-        nint cmdline = WinQuoteCmdline(exe, args, argc);
-        if (cmdline == (nint)0) return -1;
-        nint wcmd = SyncPlat.Utf8ToWideAlloc(cmdline);
-        SyncPlat.CFree(cmdline);
+        nint wcmd = WinBuildWideCmdline(exe, args, argc);
         if (wcmd == (nint)0) return -1;
-
         SyncBuf128 siBuf = new SyncBuf128();
-        nint si = NativeMemory.AddressOf(ref siBuf);
-        SyncPlat.CMemset(si, 0, 104UL);
-        NativeMemory.Write<uint>(si, 104U);
         SyncBuf24 piBuf = new SyncBuf24();
+        nint si = NativeMemory.AddressOf(ref siBuf);
         nint pi = NativeMemory.AddressOf(ref piBuf);
-        SyncPlat.CMemset(pi, 0, 24UL);
+        WinInitStartupInfo(si, pi, (nint)(-1));
 
         int ok = SyncPlat.WinCreateProcessW((nint)0, wcmd, (nint)0, (nint)0, 0,
                                             SyncPlat.CREATE_NO_WINDOW | SyncPlat.DETACHED_PROCESS,
@@ -114,13 +151,8 @@ public static partial class RtSyncProc {
         SyncPlat.WinCloseHandle(NativeMemory.Read<nint>(pi + (nint)8));
         return 0;
 #else
-        nint argv = SyncPlat.CMalloc(((ulong)argc + 2UL) * 8UL);
+        nint argv = PosixBuildArgv(exe, args, argc);
         if (argv == (nint)0) return -1;
-        NativeMemory.At<nint>(argv, 0L) = exe;
-        for (int i = 0; i < argc; i++) {
-            NativeMemory.At<nint>(argv, (long)(i + 1)) = NativeMemory.At<nint>(args, (long)i);
-        }
-        NativeMemory.At<nint>(argv, (long)(argc + 1)) = (nint)0;
         int res = LaunchDetached(exe, argv, (nint)0);
         SyncPlat.CFree(argv);
         return res;
@@ -131,44 +163,27 @@ public static partial class RtSyncProc {
     public static int StartProgramSafe(nint exe, nint logPath) {
         if (exe == (nint)0) return -1;
 #if WINDOWS
-        SyncBuf128 siBuf = new SyncBuf128();
-        nint si = NativeMemory.AddressOf(ref siBuf);
-        SyncPlat.CMemset(si, 0, 104UL);
-        NativeMemory.Write<uint>(si, 104U);
-        SyncBuf24 piBuf = new SyncBuf24();
-        nint pi = NativeMemory.AddressOf(ref piBuf);
-        SyncPlat.CMemset(pi, 0, 24UL);
-
         nint hLog = (nint)(-1);
-        uint flags = SyncPlat.DETACHED_PROCESS;
         if (logPath != (nint)0 && NativeMemory.Read<byte>(logPath) != (byte)0) {
             nint wlog = SyncPlat.Utf8ToWideAlloc(logPath);
             if (wlog != (nint)0) {
                 SyncBuf24 saBuf = new SyncBuf24();
                 nint sa = NativeMemory.AddressOf(ref saBuf);
-                SyncPlat.CMemset(sa, 0, 24UL);
-                NativeMemory.Write<uint>(sa, 24U);
-                NativeMemory.Write<int>(sa + (nint)16, 1);
+                WinInitInheritSa(sa);
                 hLog = SyncPlat.WinCreateFileW(wlog, SyncPlat.FILE_APPEND_DATA | SyncPlat.SYNCHRONIZE,
                                                SyncPlat.FILE_SHARE_RW, sa, SyncPlat.OPEN_ALWAYS,
                                                SyncPlat.FILE_ATTRIBUTE_NORMAL, (nint)0);
                 SyncPlat.CFree(wlog);
             }
         }
-        if (hLog != (nint)(-1)) {
-            NativeMemory.Write<uint>(si + (nint)60, SyncPlat.STARTF_USESTDHANDLES);
-            NativeMemory.Write<nint>(si + (nint)88, hLog);
-            NativeMemory.Write<nint>(si + (nint)96, hLog);
-            flags = SyncPlat.CREATE_NO_WINDOW;
-        }
+        SyncBuf128 siBuf = new SyncBuf128();
+        SyncBuf24 piBuf = new SyncBuf24();
+        nint si = NativeMemory.AddressOf(ref siBuf);
+        nint pi = NativeMemory.AddressOf(ref piBuf);
+        WinInitStartupInfo(si, pi, hLog);
+        uint flags = hLog != (nint)(-1) ? SyncPlat.CREATE_NO_WINDOW : SyncPlat.DETACHED_PROCESS;
 
-        nint cmdline = WinQuoteCmdline(exe, (nint)0, 0);
-        if (cmdline == (nint)0) {
-            if (hLog != (nint)(-1)) SyncPlat.WinCloseHandle(hLog);
-            return -1;
-        }
-        nint wcmd = SyncPlat.Utf8ToWideAlloc(cmdline);
-        SyncPlat.CFree(cmdline);
+        nint wcmd = WinBuildWideCmdline(exe, (nint)0, 0);
         if (wcmd == (nint)0) {
             if (hLog != (nint)(-1)) SyncPlat.WinCloseHandle(hLog);
             return -1;
@@ -208,9 +223,7 @@ public static partial class RtSyncProc {
 #if WINDOWS
         SyncBuf24 saBuf = new SyncBuf24();
         nint sa = NativeMemory.AddressOf(ref saBuf);
-        SyncPlat.CMemset(sa, 0, 24UL);
-        NativeMemory.Write<uint>(sa, 24U);
-        NativeMemory.Write<int>(sa + (nint)16, 1);
+        WinInitInheritSa(sa);
 
         nint hRead = (nint)0;
         nint hWrite = (nint)0;
@@ -220,25 +233,12 @@ public static partial class RtSyncProc {
         SyncPlat.WinSetHandleInformation(hRead, SyncPlat.HANDLE_FLAG_INHERIT, 0U);
 
         SyncBuf128 siBuf = new SyncBuf128();
-        nint si = NativeMemory.AddressOf(ref siBuf);
-        SyncPlat.CMemset(si, 0, 104UL);
-        NativeMemory.Write<uint>(si, 104U);
-        NativeMemory.Write<uint>(si + (nint)60, SyncPlat.STARTF_USESTDHANDLES);
-        NativeMemory.Write<nint>(si + (nint)88, hWrite);
-        NativeMemory.Write<nint>(si + (nint)96, hWrite);
-
         SyncBuf24 piBuf = new SyncBuf24();
+        nint si = NativeMemory.AddressOf(ref siBuf);
         nint pi = NativeMemory.AddressOf(ref piBuf);
-        SyncPlat.CMemset(pi, 0, 24UL);
+        WinInitStartupInfo(si, pi, hWrite);
 
-        nint cmdline = WinQuoteCmdline(exe, args, argc);
-        if (cmdline == (nint)0) {
-            SyncPlat.WinCloseHandle(hRead);
-            SyncPlat.WinCloseHandle(hWrite);
-            return -1;
-        }
-        nint wcmd = SyncPlat.Utf8ToWideAlloc(cmdline);
-        SyncPlat.CFree(cmdline);
+        nint wcmd = WinBuildWideCmdline(exe, args, argc);
         if (wcmd == (nint)0) {
             SyncPlat.WinCloseHandle(hRead);
             SyncPlat.WinCloseHandle(hWrite);
@@ -334,31 +334,25 @@ public static partial class RtSyncProc {
         int wrFd = NativeMemory.At<int>(pipefd, 1L);
         int fl = SyncPlat.PosixFcntl(rdFd, SyncPlat.F_GETFL, 0);
         if (fl < 0 || SyncPlat.PosixFcntl(rdFd, SyncPlat.F_SETFL, fl | SyncPlat.O_NONBLOCK) < 0) {
-            SyncPlat.PosixClose(rdFd);
-            SyncPlat.PosixClose(wrFd);
+            PosixClosePair(rdFd, wrFd);
             return -1;
         }
         ulong cap = 4096UL;
         ulong len = 0UL;
         nint buf = SyncPlat.CMalloc(cap);
-        nint argv = SyncPlat.CMalloc(((ulong)argc + 2UL) * 8UL);
+        nint argv = PosixBuildArgv(exe, args, argc);
         if (buf == (nint)0 || argv == (nint)0) {
             SyncPlat.CFree(buf);
             SyncPlat.CFree(argv);
-            SyncPlat.PosixClose(rdFd);
-            SyncPlat.PosixClose(wrFd);
+            PosixClosePair(rdFd, wrFd);
             return -1;
         }
-        NativeMemory.At<nint>(argv, 0L) = exe;
-        for (int i = 0; i < argc; i++) NativeMemory.At<nint>(argv, (long)(i + 1)) = NativeMemory.At<nint>(args, (long)i);
-        NativeMemory.At<nint>(argv, (long)(argc + 1)) = (nint)0;
 
         int pid = SyncPlat.PosixFork();
         if (pid < 0) {
             SyncPlat.CFree(buf);
             SyncPlat.CFree(argv);
-            SyncPlat.PosixClose(rdFd);
-            SyncPlat.PosixClose(wrFd);
+            PosixClosePair(rdFd, wrFd);
             return -1;
         }
         if (pid == 0) {
@@ -438,13 +432,7 @@ public static partial class RtSyncProc {
 
         if ((timedOut || failed) && !reaped) {
             SyncPlat.PosixKill(pid, SyncPlat.SIGKILL);
-            int waited = -1;
-            while (true) {
-                waited = SyncPlat.PosixWaitpid(pid, NativeMemory.AddressOf(ref status), 0);
-                if (waited < 0 && SyncPlat.GetErrno() == SyncPlat.EINTR) continue;
-                break;
-            }
-            if (waited != pid) failed = true;
+            if (PosixWaitpidNoEintr(pid, NativeMemory.AddressOf(ref status), 0) != pid) failed = true;
         }
         if (timedOut && !failed && !eof) {
             int pending = 0;
@@ -470,8 +458,8 @@ public static partial class RtSyncProc {
         NativeMemory.Write<nint>(outBuf, buf);
         NativeMemory.Write<int>(outLen, (int)len);
         if (!timedOut) {
-            if (WIfExited(status)) NativeMemory.Write<int>(exitCode, WExitStatus(status));
-            else if (WIfSignaled(status)) NativeMemory.Write<int>(exitCode, 128 + WTermSig(status));
+            int ec = PosixExitCodeFromStatus(status);
+            if (ec >= 0) NativeMemory.Write<int>(exitCode, ec);
         }
         return 0;
     }
@@ -544,8 +532,7 @@ public static partial class RtSyncProc {
 
     [Export("zan_proc_sandbox_dispose")]
     public static int SandboxDispose(nint handle, int pid, int input, int output) {
-        if (input >= 0) SyncPlat.PosixClose(input);
-        if (output >= 0) SyncPlat.PosixClose(output);
+        PosixClosePair(input, output);
         if (handle == (nint)0) return 0;
         int reaped = pid <= 0 ? 1 : 0;
         if (pid > 0) {
@@ -655,8 +642,7 @@ public static partial class RtSyncProc {
 
     [Export("zan_proc_spawn_managed_dispose")]
     public static int SpawnManagedDispose(int pid, int input, int output) {
-        if (input >= 0) SyncPlat.PosixClose(input);
-        if (output >= 0) SyncPlat.PosixClose(output);
+        PosixClosePair(input, output);
         if (pid <= 0) return 1;
         SpawnManagedKill(pid);
         int code = SpawnManagedWait(pid, 1);
@@ -673,17 +659,11 @@ public static partial class RtSyncProc {
 
     [Export("zan_proc_spawn_dispose")]
     public static void SpawnDispose(int pid, int input, int output) {
-        if (input >= 0) SyncPlat.PosixClose(input);
-        if (output >= 0) SyncPlat.PosixClose(output);
+        PosixClosePair(input, output);
         if (pid <= 0) return;
         int status = 0;
-        int waited = -1;
-        while (true) {
-            waited = SyncPlat.PosixWaitpid(pid, NativeMemory.AddressOf(ref status), SyncPlat.WNOHANG);
-            if (waited < 0 && SyncPlat.GetErrno() == SyncPlat.EINTR) continue;
-            break;
-        }
-        if (waited < 0 || (waited == pid && (WIfExited(status) || WIfSignaled(status)))) return;
+        int waited = PosixWaitpidNoEintr(pid, NativeMemory.AddressOf(ref status), SyncPlat.WNOHANG);
+        if (waited < 0 || (waited == pid && PosixExitCodeFromStatus(status) >= 0)) return;
         SpawnKill(pid);
         SpawnWait(pid, 0);
     }
