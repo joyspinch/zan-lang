@@ -19,14 +19,11 @@ param(
 # A compiler warning on stderr must not abort generation; only exit codes decide.
 $ErrorActionPreference = "Continue"
 $root = Split-Path -Parent $PSScriptRoot
+$IsWin = ($env:OS -eq 'Windows_NT') -or ($PSVersionTable.Platform -eq 'Win32NT')
+$ExeExt = if ($IsWin) { '.exe' } else { '' }
 if (-not $Packages)   { $Packages   = Join-Path $root 'packages' }
-if (-not $RepomapSrc) { $RepomapSrc = Join-Path $root 'tools\repomap\RepoMap.zan' }
-if (-not $GallerySrc) { $GallerySrc = Join-Path $root 'tools\mcp_server\gallery.json' }
-$genKnowledgeSources = @(
-  (Join-Path $root 'tools\genknowledge\GenKnowledge.zan')
-  (Join-Path $root 'tools\shared\gallery\GalleryIndex.zan')
-  (Join-Path $root 'tools\shared\gallery\GalleryResult.zan')
-)
+if (-not $RepomapSrc) { $RepomapSrc = Join-Path $root 'tools/repomap/RepoMap.zan' }
+if (-not $GallerySrc) { $GallerySrc = Join-Path $root 'tools/mcp_server/gallery.json' }
 
 # Everything past a Push-Location must be an absolute path.
 $Zanc   = (Resolve-Path $Zanc).Path
@@ -39,7 +36,7 @@ if (-not $WorkDir) { $WorkDir = Join-Path $toolDir '_knowledge_work' }
 
 # ---- API index (symbols.json) via RepoMap over stdlib + packages/*/src ----
 if (Test-Path $RepomapSrc) {
-  $repomapExe = Join-Path $toolDir 'repomap.exe'
+  $repomapExe = Join-Path $toolDir ('repomap' + $ExeExt)
   $repomapSources = @(Get-ChildItem -Path (Split-Path -Parent $RepomapSrc) -Filter *.zan -Recurse | Select-Object -ExpandProperty FullName)
   & $Zanc $repomapSources --auto-stdlib -o $repomapExe
   if ($LASTEXITCODE -eq 0 -and (Test-Path $repomapExe)) {
@@ -78,27 +75,23 @@ if (Test-Path $RepomapSrc) {
   Write-Output "KNOWLEDGE_WARN: $RepomapSrc missing; no API index generated"
 }
 
-# ---- gallery index through the cross-platform Zan tool --------------------
-if ((Test-Path $genKnowledgeSources) -notcontains $false -and (Test-Path $GallerySrc) -and (Test-Path $Stdlib)) {
-  $genKnowledgeExe = Join-Path $toolDir 'genknowledge.exe'
+# ---- gallery index via unified zan-mcp --gen-knowledge --------------------
+$mcpExe = Join-Path $toolDir ('zan-mcp' + $ExeExt)
+if (-not (Test-Path $mcpExe)) { $mcpExe = Join-Path (Join-Path $root 'build') ('zan-mcp' + $ExeExt) }
+if ((Test-Path $mcpExe) -and (Test-Path $GallerySrc)) {
   try {
-    & $Zanc @genKnowledgeSources --stdlib-path $Stdlib -o $genKnowledgeExe
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $genKnowledgeExe)) {
-      throw "GenKnowledge compile failed (exit code $LASTEXITCODE)"
-    }
-    $args = @('--root', $root, '--stdlib', $Stdlib, '--out', $OutDir, '--seed', $GallerySrc)
-    & $genKnowledgeExe @args
+    & $mcpExe --gen-knowledge --root $root --out $OutDir --seed $GallerySrc
     if ($LASTEXITCODE -ne 0) {
-      throw "GenKnowledge execution failed (exit code $LASTEXITCODE)"
+      throw "zan-mcp --gen-knowledge failed (exit code $LASTEXITCODE)"
     }
   } catch {
-    Write-Output "KNOWLEDGE_WARN: GenKnowledge failed: $_"
+    Write-Output "KNOWLEDGE_WARN: gallery generation failed: $_"
   }
   if (-not (Test-Path (Join-Path $OutDir 'gallery.json'))) {
     Write-Output "KNOWLEDGE_WARN: gallery generation failed; assistant example tool will be empty"
   }
 } else {
-  Write-Output "KNOWLEDGE_WARN: GenKnowledge inputs missing; gallery tool will be empty"
+  Write-Output "KNOWLEDGE_WARN: zan-mcp binary or gallery seed missing; gallery tool will be empty"
 }
 
 # ---- package & example catalogs for AI-assisted development ---------------
