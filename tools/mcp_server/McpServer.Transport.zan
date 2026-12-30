@@ -624,7 +624,7 @@ partial class McpServer {
         if (!File.Exists(full)) {
             return McpServer.RpcErrorDoc(id, 0 - 32002,
                 "resource not generated yet: " + rel
-                + "; run scripts/build_repomap.ps1 on this workspace");
+                + "; run " + McpServer.BuildRepomapHint() + " on this workspace");
         }
         JsonValue item = JsonValue.NewObject();
         item.Put("uri", JsonValue.NewStr(uri));
@@ -664,19 +664,24 @@ partial class McpServer {
             if (args.Has("file") || args.Has("line") || args.Has("col")) {
                 return await McpServer.FindRefsAt(args, requestKey);
             }
+            await McpServer.EnsureKnowledgeIndexAsync(requestKey);
             return McpServer.FindRefs(args.Str("name", ""), args.Int("limit", 30));
         }
         if (name == "zan_call_chain" || name == "call_chain" || name == "get_call_chain") {
+            await McpServer.EnsureKnowledgeIndexAsync(requestKey);
+            int d = args.Has("depth") ? args.Int("depth", 3) : args.Int("max_depth", 3);
             return McpServer.CallChain(args.Str("symbol", ""),
                                       args.Str("direction", "outgoing"),
-                                      args.Int("depth", 3));
+                                      d);
         }
         if (name == "zan_type_hierarchy" || name == "type_hierarchy" || name == "get_type_hierarchy") {
+            await McpServer.EnsureKnowledgeIndexAsync(requestKey);
             return McpServer.TypeHierarchy(args.Str("type", args.Str("name", "")));
         }
         if (name == "zan_blast_radius" || name == "blast_radius" || name == "analyze_impact") {
-            return McpServer.BlastRadius(args.Str("symbol", ""),
-                                        args.Int("depth", 4));
+            await McpServer.EnsureKnowledgeIndexAsync(requestKey);
+            int d = args.Has("depth") ? args.Int("depth", 4) : args.Int("max_depth", 4);
+            return McpServer.BlastRadius(args.Str("symbol", ""), d);
         }
         if (name == "zan_arch_check" || name == "arch_check" || name == "check_architecture") {
             return McpServer.ArchCheck();
@@ -693,6 +698,7 @@ partial class McpServer {
             return McpServer.RouteLookup(args);
         }
         if (name == "zan_change_impact" || name == "change_impact") {
+            await McpServer.EnsureKnowledgeIndexAsync(requestKey);
             return McpServer.ChangeImpact(args.Str("symbol", ""),
                                          args.Int("limit", 30));
         }
@@ -801,11 +807,19 @@ partial class McpServer {
         }
         if (code > 0 && FileInfo.GetLastWriteTime(McpServer.indexPath) < code) {
             McpServer.knowledgeStatus = "symbol index is stale; rebuild it "
-                + "with scripts/build_repomap.ps1";
+                + "with " + McpServer.BuildRepomapHint();
             return;
         }
         McpServer.knowledgeFresh = true;
         McpServer.knowledgeStatus = "knowledge artifacts are fresh";
+    }
+
+    static string BuildRepomapHint() {
+        #if WINDOWS
+        return "pwsh -File scripts/build_repomap.ps1";
+        #else
+        return "scripts/build_repomap.sh";
+        #endif
     }
 
     static string RefreshKnowledge() {
@@ -832,7 +846,7 @@ partial class McpServer {
             if (!File.Exists(McpServer.indexPath)) {
                 o.Put("symbols", JsonValue.NewStr(
                     "symbols.json is absent; generate it with: "
-                    + "powershell -File scripts/build_repomap.ps1 -Target stdlib"));
+                    + McpServer.BuildRepomapHint() + " stdlib"));
             } else {
                 o.Put("symbols", JsonValue.NewStr("symbols.json present"));
             }
@@ -877,10 +891,42 @@ partial class McpServer {
 
         JsonValue proj = JsonValue.NewObject();
         string entry = McpServer.DetectEntry();
+        List<string> entries = McpServer.DetectEntries();
+        List<string> archs = McpServer.DetectArchitectures();
+        List<string> buildSys = McpServer.DetectBuildSystem();
         proj.Put("entry", JsonValue.NewStr(entry));
         proj.Put("kind", JsonValue.NewStr(McpServer.DetectKind()));
+        JsonValue entriesArr = JsonValue.NewArray();
+        for (int ei = 0; ei < entries.Count; ei = ei + 1) {
+            entriesArr.Append(JsonValue.NewStr(entries[ei]));
+        }
+        proj.Put("entries", entriesArr);
+        if (archs.Count > 0) {
+            JsonValue archArr = JsonValue.NewArray();
+            for (int ai = 0; ai < archs.Count; ai = ai + 1) {
+                archArr.Append(JsonValue.NewStr(archs[ai]));
+            }
+            proj.Put("architectures", archArr);
+        }
+        if (buildSys.Count > 0) {
+            JsonValue buildArr = JsonValue.NewArray();
+            for (int bi = 0; bi < buildSys.Count; bi = bi + 1) {
+                buildArr.Append(JsonValue.NewStr(buildSys[bi]));
+            }
+            proj.Put("buildSystem", buildArr);
+        }
+        string pkgName = McpServer.ReadProjectManifestField("name");
+        if (pkgName != "") { proj.Put("name", JsonValue.NewStr(pkgName)); }
+        string pkgDesc = McpServer.ReadProjectManifestField("description");
+        if (pkgDesc != "") { proj.Put("description", JsonValue.NewStr(pkgDesc)); }
+        string pkgNs = McpServer.ReadProjectManifestField("namespace_root");
+        if (pkgNs != "") { proj.Put("namespaceRoot", JsonValue.NewStr(pkgNs)); }
         JsonValue dirs = JsonValue.NewArray();
         McpServer.AddIfDir(dirs, "src", "Zan sources");
+        McpServer.AddIfDir(dirs, "src/kernel", "OS kernel sources");
+        McpServer.AddIfDir(dirs, "src/boot", "Bootloader / early init sources");
+        McpServer.AddIfDir(dirs, "src/user", "Userspace programs and services");
+        McpServer.AddIfDir(dirs, "boards", "Target board / architecture configurations");
         McpServer.AddIfDir(dirs, "src/Controller", "MVC controllers: attribute-driven routes");
         McpServer.AddIfDir(dirs, "src/Model", "ORM models");
         McpServer.AddIfDir(dirs, "src/Dao", "data access");
@@ -892,10 +938,15 @@ partial class McpServer {
         McpServer.AddIfDir(dirs, "stdlib", "Zan standard library sources");
         McpServer.AddIfDir(dirs, "templates", "project templates");
         McpServer.AddIfDir(dirs, "examples", "runnable example programs");
+        McpServer.AddIfDir(dirs, "scripts", "build and verification scripts");
         McpServer.AddIfDir(dirs, "tests", "test suite");
         McpServer.AddIfDir(dirs, "docs", "documentation");
         proj.Put("directories", dirs);
         JsonValue cfg = JsonValue.NewArray();
+        McpServer.AddIfFile(cfg, "zan.pkg", "Zan package / project manifest");
+        McpServer.AddIfFile(cfg, "zan.proj", "Zan project build configuration");
+        McpServer.AddIfFile(cfg, "zan.boundaries.json", "Declarative cross-boundary call mappings");
+        McpServer.AddIfFile(cfg, ".zanmap/boundaries.json", "Declarative cross-boundary call mappings");
         McpServer.AddIfFile(cfg, "config/app.json",
             "runtime configuration, read at startup and NOT compiled in:"
             + " change behaviour here before changing code");
@@ -919,7 +970,7 @@ partial class McpServer {
             "zan_compile - compiles one snippet in an isolated directory;"
             + " use it to verify an API call before editing a real file"));
         McpServer.AddIfFile2(cmd, "test", "scripts/test.ps1",
-            "powershell -File scripts/test.ps1 smoke");
+            "pwsh -File scripts/test.ps1 smoke");
         McpServer.AddIfFile2(cmd, "languageServer",
             "toolchain/zan-lsp" + McpServer.ExeSuffix(),
             "toolchain/zan-lsp" + McpServer.ExeSuffix()
@@ -987,6 +1038,10 @@ partial class McpServer {
             "skills_list() then skill_read(name) - the project's own"
             + " procedures; read a body only when its summary fits the task."));
         how.Append(JsonValue.NewStr(
+            "zan_call_chain / zan_blast_radius / zan_find_refs / zan_type_hierarchy"
+            + " - semantic call graph, impact analysis, and overload-resolved"
+            + " references (auto-indexed on first use)."));
+        how.Append(JsonValue.NewStr(
             "zan_build_project(entry) / zan_compile(content) - compile and get"
             + " {ok, exitCode, diagnostics[], raw}."));
         how.Append(JsonValue.NewStr(
@@ -1003,9 +1058,9 @@ partial class McpServer {
         o.Put("resources", res);
         if (res.Count() == 0) {
             o.Put("resourcesHint", JsonValue.NewStr(
-                "No repo:// resources yet: they are the .zanmap/ artefacts of"
-                + " tools/repomap (repo.map.txt, symbols.json, routes.json)."
-                + " Generate them with: powershell -File scripts/build_repomap.ps1"));
+                "No repo:// resources yet: they are auto-generated on first"
+                + " zan_call_chain / zan_blast_radius / zan_find_refs call, or"
+                + " manually via: " + McpServer.BuildRepomapHint()));
         }
 
         JsonValue st = JsonValue.NewObject();
@@ -1020,6 +1075,7 @@ partial class McpServer {
         st.Put("exec", JsonValue.NewBool(McpServer.CanExec()));
         st.Put("writable", JsonValue.NewBool(McpServer.Mutable()));
         o.Put("available", st);
+        o.Put("indexStatus", McpServer.KnowledgeIndexStatusDoc());
 
         JsonValue next = JsonValue.NewArray();
         next.Append(JsonValue.NewStr(
@@ -1037,14 +1093,161 @@ partial class McpServer {
         return o;
     }
 
-    static string DetectEntry() {
-        if (File.Exists(McpServer.root + "/src/main.zan")) { return "src/main.zan"; }
-        if (File.Exists(McpServer.root + "/src/App.zan")) { return "src/App.zan"; }
-        if (File.Exists(McpServer.root + "/main.zan")) { return "main.zan"; }
+    static string ReadManifestFieldFromFile(string path, string key) {
+        if (!File.Exists(path)) { return ""; }
+        string raw = File.ReadAllText(path);
+        string trimmed = McpServer.Trim(raw);
+        if (trimmed.StartsWith("{")) {
+            JsonValue? doc = McpServer.ParseBody(trimmed);
+            if (doc != null && doc.IsObject()) {
+                return doc.Str(key, "");
+            }
+        }
+        List<string> lines = File.ReadAllLines(path);
+        string keyLower = key.ToLower();
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string line = McpServer.Trim(lines[i]);
+            if (line == "" || line.StartsWith("#") || line.StartsWith("//")) { continue; }
+            int eq = McpServer.Find(line, "=");
+            if (eq <= 0) { continue; }
+            string k = McpServer.Trim(line.Substring(0, eq)).ToLower();
+            if (k != keyLower) { continue; }
+            string val = McpServer.Trim(line.Substring(eq + 1, line.Length - eq - 1));
+            if (val.Length >= 2 && (val[0] & 255) == 34) {
+                int endQ = val.IndexOf("\"", 1);
+                if (endQ > 0) { return val.Substring(1, endQ - 1); }
+            }
+            if (val.Length >= 2 && (val[0] & 255) == 39) {
+                int endQ = val.IndexOf("'", 1);
+                if (endQ > 0) { return val.Substring(1, endQ - 1); }
+            }
+            return val;
+        }
         return "";
     }
 
+    static string ReadProjectManifestField(string key) {
+        string v = McpServer.ReadManifestFieldFromFile(McpServer.root + "/zan.pkg", key);
+        if (v != "") { return v; }
+        return McpServer.ReadManifestFieldFromFile(McpServer.root + "/zan.proj", key);
+    }
+
+    static void AddUniqueEntry(List<string> list, string rel) {
+        if (rel == "") { return; }
+        string norm = rel.Replace("\\", "/");
+        if (norm.StartsWith("./")) { norm = norm.Substring(2, norm.Length - 2); }
+        if (!File.Exists(McpServer.root + "/" + norm)) { return; }
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (list[i] == norm) { return; }
+        }
+        list.Add(norm);
+    }
+
+    static List<string> DetectEntries() {
+        List<string> entries = new List<string>();
+        string pkgEntry = McpServer.ReadProjectManifestField("entry");
+        if (pkgEntry != "") { McpServer.AddUniqueEntry(entries, pkgEntry); }
+        string mainEntry = McpServer.ReadProjectManifestField("main");
+        if (mainEntry != "") { McpServer.AddUniqueEntry(entries, mainEntry); }
+        McpServer.AddUniqueEntry(entries, "src/main.zan");
+        McpServer.AddUniqueEntry(entries, "src/App.zan");
+        McpServer.AddUniqueEntry(entries, "main.zan");
+
+        string[] subRoots = new string[4] { "src/kernel/core", "src/boot", "src/user", "src/apps" };
+        for (int s = 0; s < subRoots.Length; s = s + 1) {
+            string dir = McpServer.root + "/" + subRoots[s];
+            if (!Directory.Exists(dir)) { continue; }
+            List<string> fs = Directory.GetFileNames(dir);
+            for (int fi = 0; fi < fs.Count; fi = fi + 1) {
+                string fn = fs[fi];
+                if (!fn.EndsWith(".zan")) { continue; }
+                string low = fn.ToLower();
+                if (low == "main.zan" || low == "entry.zan" || low == "boot.zan"
+                    || low == "kernel.zan" || McpServer.Find(low, "kernel") >= 0) {
+                    McpServer.AddUniqueEntry(entries, subRoots[s] + "/" + fn);
+                }
+            }
+        }
+        return entries;
+    }
+
+    static string DetectEntry() {
+        List<string> entries = McpServer.DetectEntries();
+        if (entries.Count > 0) { return entries[0]; }
+        return "";
+    }
+
+    static List<string> DetectArchitectures() {
+        List<string> archs = new List<string>();
+        string mArch = McpServer.ReadProjectManifestField("arch");
+        if (mArch != "") { archs.Add(mArch); }
+        string mTarget = McpServer.ReadProjectManifestField("target");
+        if (mTarget != "" && mTarget != mArch) { archs.Add(mTarget); }
+
+        string boardsDir = McpServer.root + "/boards";
+        if (Directory.Exists(boardsDir)) {
+            List<string> dirs = Directory.GetDirectories(boardsDir);
+            for (int i = 0; i < dirs.Count; i = i + 1) {
+                string d = dirs[i];
+                bool seen = false;
+                for (int j = 0; j < archs.Count; j = j + 1) {
+                    if (archs[j] == d) { seen = true; break; }
+                }
+                if (!seen) { archs.Add(d); }
+            }
+            List<string> files = Directory.GetFileNames(boardsDir);
+            for (int i = 0; i < files.Count; i = i + 1) {
+                string f = files[i];
+                if (f.EndsWith(".json") || f.EndsWith(".toml") || f.EndsWith(".cfg") || f.EndsWith(".ld")) {
+                    int dot = f.LastIndexOf(".");
+                    string baseName = dot > 0 ? f.Substring(0, dot) : f;
+                    bool seen = false;
+                    for (int j = 0; j < archs.Count; j = j + 1) {
+                        if (archs[j] == baseName) { seen = true; break; }
+                    }
+                    if (!seen) { archs.Add(baseName); }
+                }
+            }
+        }
+        return archs;
+    }
+
+    static List<string> DetectBuildSystem() {
+        List<string> bs = new List<string>();
+        if (File.Exists(McpServer.root + "/zan.pkg")) { bs.Add("zan.pkg"); }
+        if (File.Exists(McpServer.root + "/zan.proj")) { bs.Add("zan.proj"); }
+        if (File.Exists(McpServer.root + "/CMakeLists.txt")) { bs.Add("CMakeLists.txt"); }
+        if (File.Exists(McpServer.root + "/Makefile")) { bs.Add("Makefile"); }
+        string scriptsDir = McpServer.root + "/scripts";
+        if (Directory.Exists(scriptsDir)) {
+            List<string> sfs = Directory.GetFileNames(scriptsDir);
+            for (int i = 0; i < sfs.Count; i = i + 1) {
+                string low = sfs[i].ToLower();
+                if (McpServer.Find(low, "build") >= 0 || McpServer.Find(low, "qemu") >= 0
+                    || McpServer.Find(low, "run") >= 0) {
+                    bs.Add("scripts/" + sfs[i]);
+                }
+            }
+        }
+        return bs;
+    }
+
     static string DetectKind() {
+        string explicitKind = McpServer.ReadProjectManifestField("kind");
+        if (explicitKind != "") { return explicitKind; }
+
+        string desc = McpServer.ReadProjectManifestField("description").ToLower();
+        bool hasKernelDir = Directory.Exists(McpServer.root + "/src/kernel");
+        bool hasBoardsDir = Directory.Exists(McpServer.root + "/boards");
+        bool descBareMetal = McpServer.Find(desc, "operating system") >= 0
+            || McpServer.Find(desc, "bare-metal") >= 0
+            || McpServer.Find(desc, "kernel") >= 0;
+        if (hasKernelDir || (hasBoardsDir && descBareMetal)) {
+            return "os-kernel";
+        }
+        if (hasBoardsDir || descBareMetal) {
+            return "bare-metal";
+        }
         if (Directory.Exists(McpServer.root + "/src/Controller")) {
             return "server-mvc: routes and permissions come from attributes"
                 + " evaluated at compile time -- [Route(\"api/[controller]/"
@@ -1056,8 +1259,13 @@ partial class McpServer {
                 + " API docs at /api/docs";
         }
         if (Directory.Exists(McpServer.root + "/views")) { return "server"; }
-        if (McpServer.DetectEntry() == "") { return "unknown"; }
-        return "program";
+        List<string> entries = McpServer.DetectEntries();
+        if (entries.Count > 1) { return "multi-entry"; }
+        if (entries.Count == 1) { return "program"; }
+        if (File.Exists(McpServer.root + "/zan.pkg")) { return "library"; }
+        List<string> buildSys = McpServer.DetectBuildSystem();
+        if (buildSys.Count > 0) { return "custom-build"; }
+        return "unknown";
     }
 
     static void AddIfDir(JsonValue arr, string rel, string desc) {

@@ -8,7 +8,7 @@ partial class McpServer {
         if (query == "") { return "error: 'query' is required"; }
         if (!File.Exists(McpServer.indexPath)) {
             return "error: symbol index not found at " + McpServer.indexPath
-                + "; generate it with: powershell -File scripts/build_repomap.ps1 -Target stdlib";
+                + "; generate it with: " + McpServer.BuildRepomapHint() + " stdlib";
         }
         List<string> lines = File.ReadAllLines(McpServer.indexPath);
         string qLower = query.ToLower();
@@ -250,7 +250,7 @@ partial class McpServer {
                     string temp = Path.GetTempPath();
                     if (temp == "") { throw new IOException("system temporary directory is unavailable"); }
                     response = Path.Combine(temp, "zan-mcp-refs-" + id + ".rsp");
-                    File.WriteAllText(response, list);
+                    McpServer.WriteFileText(response, list);
                     argv.Add("@" + response);
                 }
                 argv.Add("--package-project");
@@ -338,39 +338,106 @@ partial class McpServer {
         if (name == "") { return "error: 'name' is required"; }
         if (!File.Exists(McpServer.refsPath)) {
             return "error: reference index not found at " + McpServer.refsPath
-                + "; generate it with: powershell -File scripts/build_repomap.ps1";
+                + "; generate it with: " + McpServer.BuildRepomapHint();
         }
+        string qLower = name.ToLower();
         string simple = McpServer.AfterLastDot(name).ToLower();
+        bool hasParen = McpServer.Find(name, "(") >= 0;
+        bool hasDot = McpServer.Find(name, ".") >= 0;
         List<string> lines = File.ReadAllLines(McpServer.refsPath);
+        List<JsonValue> exactSymHits = new List<JsonValue>();
+        List<JsonValue> qualHits = new List<JsonValue>();
+        List<JsonValue> simpleHits = new List<JsonValue>();
+
         for (int i = 0; i < lines.Count; i = i + 1) {
-            if (McpServer.NameField(lines[i]) != simple) { continue; }
-            JsonValue? rec = McpServer.IndexRecord(lines[i]);
+            string line = lines[i];
+            string nf = McpServer.NameField(line);
+            if (nf == "") { continue; }
+            if (nf != simple && nf != qLower && McpServer.Find(line.ToLower(), qLower) < 0) {
+                continue;
+            }
+            JsonValue? rec = McpServer.IndexRecord(line);
             if (rec == null) { continue; }
-            JsonValue o = JsonValue.NewObject();
-            o.Put("name", JsonValue.NewStr(rec.Str("name", "")));
-            o.Put("kinds", rec.Get("kinds"));
-            o.Put("owners", rec.Get("owners"));
-            o.Put("defs", rec.Get("defs"));
-            o.Put("defCount", JsonValue.NewNum(
-                Convert.ToString(rec.Int("defCount", 0))));
-            o.Put("refCount", JsonValue.NewNum(
-                Convert.ToString(rec.Int("refCount", 0))));
-            o.Put("testRefs", JsonValue.NewNum(
-                Convert.ToString(rec.Int("testRefs", 0))));
-            o.Put("refs", McpServer.HeadOf(rec.Get("refs"), limit));
-            o.Put("subtypes", rec.Get("subtypes"));
-            o.Put("evidence", JsonValue.NewStr(
-                "text-level identifier matches minus declaration lines; not"
-                + " overload-resolved. 'subtypes' comes from declared bases."));
+            string symId = rec.Str("symbolId", "").ToLower();
+            string qual = rec.Str("qualifiedName", "").ToLower();
+            string recName = rec.Str("name", "").ToLower();
+            if (symId != "" && symId == qLower) {
+                exactSymHits.Add(rec);
+            } else if (hasDot && qual != "" && (qual == qLower || qual.EndsWith("." + qLower))) {
+                qualHits.Add(rec);
+            } else if (recName == simple || (!hasParen && qual != "" && qual == qLower)) {
+                simpleHits.Add(rec);
+            }
+        }
+
+        List<JsonValue> matched = exactSymHits;
+        if (matched.Count == 0 && qualHits.Count > 0) { matched = qualHits; }
+        if (matched.Count == 0) { matched = simpleHits; }
+
+        if (matched.Count == 0) {
+            JsonValue miss = JsonValue.NewObject();
+            miss.Put("name", JsonValue.NewStr(name));
+            miss.Put("refCount", JsonValue.NewNum("0"));
+            miss.Put("indexStatus", McpServer.KnowledgeIndexStatusDoc());
+            miss.Put("hint", JsonValue.NewStr(
+                "no indexed symbol matches; try a simple name, Type.Member, or full overload symbolId"));
+            return miss.ToJson();
+        }
+
+        if (matched.Count == 1) {
+            JsonValue rec = matched[0];
+            JsonValue o = McpServer.FormatRefRecord(rec, limit);
+            o.Put("indexStatus", McpServer.KnowledgeIndexStatusDoc());
             return o.ToJson();
         }
-        JsonValue miss = JsonValue.NewObject();
-        miss.Put("name", JsonValue.NewStr(name));
-        miss.Put("refCount", JsonValue.NewNum("0"));
-        miss.Put("hint", JsonValue.NewStr(
-            "no indexed name matches; the index keys simple names"
-            + " (\"ReadAllText\", not \"File.ReadAllText\")"));
-        return miss.ToJson();
+
+        JsonValue multi = JsonValue.NewObject();
+        multi.Put("name", JsonValue.NewStr(name));
+        string resMode = matched[0].Str("resolution", "lexical-fallback");
+        multi.Put("resolution", JsonValue.NewStr(resMode));
+        multi.Put("overloadCount", JsonValue.NewNum(Convert.ToString(matched.Count)));
+        JsonValue arr = JsonValue.NewArray();
+        int totalRefs = 0;
+        for (int i = 0; i < matched.Count; i = i + 1) {
+            totalRefs = totalRefs + matched[i].Int("refCount", 0);
+            arr.Append(McpServer.FormatRefRecord(matched[i], limit));
+        }
+        multi.Put("totalRefCount", JsonValue.NewNum(Convert.ToString(totalRefs)));
+        multi.Put("overloads", arr);
+        multi.Put("indexStatus", McpServer.KnowledgeIndexStatusDoc());
+        multi.Put("hint", JsonValue.NewStr(
+            "multiple distinct symbols/overloads matched; pass an exact 'symbolId' to narrow to one overload"));
+        return multi.ToJson();
+    }
+
+    static JsonValue FormatRefRecord(JsonValue rec, int limit) {
+        JsonValue o = JsonValue.NewObject();
+        o.Put("name", JsonValue.NewStr(rec.Str("name", "")));
+        string symId = rec.Str("symbolId", "");
+        if (symId != "") { o.Put("symbolId", JsonValue.NewStr(symId)); }
+        string qual = rec.Str("qualifiedName", "");
+        if (qual != "") { o.Put("qualifiedName", JsonValue.NewStr(qual)); }
+        string sig = rec.Str("sig", "");
+        if (sig != "") { o.Put("sig", JsonValue.NewStr(sig)); }
+        string resMode = rec.Str("resolution", "lexical-fallback");
+        o.Put("resolution", JsonValue.NewStr(resMode));
+        o.Put("kinds", rec.Get("kinds"));
+        o.Put("owners", rec.Get("owners"));
+        o.Put("defs", rec.Get("defs"));
+        o.Put("defCount", JsonValue.NewNum(Convert.ToString(rec.Int("defCount", 0))));
+        o.Put("refCount", JsonValue.NewNum(Convert.ToString(rec.Int("refCount", 0))));
+        o.Put("testRefs", JsonValue.NewNum(Convert.ToString(rec.Int("testRefs", 0))));
+        o.Put("refs", McpServer.HeadOf(rec.Get("refs"), limit));
+        o.Put("subtypes", rec.Get("subtypes"));
+        if (resMode == "semantic-overload-resolved") {
+            o.Put("evidence", JsonValue.NewStr(
+                "compiler-bound unique symbolId references (overload-resolved)."));
+        } else {
+            o.Put("evidence", JsonValue.NewStr(
+                "lexical-fallback identifier matches (not overload-resolved); "
+                + "compile cleanly with zanc to enable semantic overload resolution."));
+        }
+        return o;
     }
 
     static JsonValue HeadOf(JsonValue arr, int limit) {
@@ -443,7 +510,7 @@ partial class McpServer {
 
     static string NoIndex() {
         return "error: symbol index not found at " + McpServer.indexPath
-            + "; generate it with: powershell -File scripts/build_repomap.ps1";
+            + "; generate it with: " + McpServer.BuildRepomapHint();
     }
 
     // record, case-insensitively.
@@ -649,7 +716,7 @@ partial class McpServer {
         if (name == "") { return "error: 'symbol' is required"; }
         if (!File.Exists(McpServer.refsPath)) {
             return "error: reference index not found at " + McpServer.refsPath
-                + "; generate it with: powershell -File scripts/build_repomap.ps1";
+                + "; generate it with: " + McpServer.BuildRepomapHint();
         }
         string simple = McpServer.AfterLastDot(name).ToLower();
         List<string> lines = File.ReadAllLines(McpServer.refsPath);
@@ -803,24 +870,194 @@ partial class McpServer {
     }
 
 
-    static bool LoadCallGraph(Dictionary<string, JsonValue> byId, Dictionary<string, List<JsonValue>> byName) {
+    static string FindRepomapExe() {
+        string suffix = McpServer.ExeSuffix();
+        string exeDir = McpServer.TrimTrailingSep(Environment.ExeDir());
+        string p1 = exeDir + "/repomap" + suffix;
+        if (File.Exists(p1)) { return p1; }
+        string p2 = McpServer.sdkRoot + "/build/repomap" + suffix;
+        if (File.Exists(p2)) { return p2; }
+        string p3 = McpServer.sdkRoot + "/toolchain/repomap" + suffix;
+        if (File.Exists(p3)) { return p3; }
+        string p4 = McpServer.root + "/build/repomap" + suffix;
+        if (File.Exists(p4)) { return p4; }
+        return "";
+    }
+
+    static string WorkspaceMetaPath() {
+        return McpServer.root + "/.zanmap/index.meta.json";
+    }
+
+    static long LatestWorkspaceZanMtime() {
+        long latest = 0;
+        List<string> files = new List<string>();
+        McpServer.Walk("", McpServer.root, "*.zan", "", 5000, files, 0);
+        for (int i = 0; i < files.Count; i = i + 1) {
+            string rel = files[i];
+            if (rel.StartsWith(".zanmap/") || rel.StartsWith("build/")
+                || rel.StartsWith("bin/") || rel.StartsWith("obj/")
+                || rel.StartsWith("target/")) { continue; }
+            string abs = McpServer.root + "/" + rel;
+            if (!File.Exists(abs)) { continue; }
+            long mt = FileInfo.GetLastWriteTime(abs);
+            if (mt > latest) { latest = mt; }
+        }
+        string b1 = McpServer.root + "/.zanmap/boundaries.json";
+        if (File.Exists(b1)) {
+            long mt = FileInfo.GetLastWriteTime(b1);
+            if (mt > latest) { latest = mt; }
+        }
+        string b2 = McpServer.root + "/zan.boundaries.json";
+        if (File.Exists(b2)) {
+            long mt = FileInfo.GetLastWriteTime(b2);
+            if (mt > latest) { latest = mt; }
+        }
+        return latest;
+    }
+
+    static JsonValue KnowledgeIndexStatusDoc() {
+        JsonValue st = JsonValue.NewObject();
+        string wsCg = McpServer.root + "/.zanmap/callgraph.jsonl";
+        string wsRefs = McpServer.root + "/.zanmap/refs.json";
+        string cg = File.Exists(wsCg) ? wsCg : McpServer.callGraphPath;
+        string rf = File.Exists(wsRefs) ? wsRefs : McpServer.refsPath;
+        bool exists = File.Exists(cg) && File.Exists(rf);
+
+        string metaPath = McpServer.WorkspaceMetaPath();
+        if (!File.Exists(metaPath) && File.Exists(McpServer.knowledge + "/index.meta.json")) {
+            metaPath = McpServer.knowledge + "/index.meta.json";
+        }
+        JsonValue? meta = null;
+        if (File.Exists(metaPath)) {
+            meta = McpServer.ParseBody(File.ReadAllText(metaPath));
+        }
+
+        long latestSrc = McpServer.LatestWorkspaceZanMtime();
+        long genMtime = 0;
+        if (meta != null) {
+            genMtime = (long)meta.Int("generatedAtMtime", 0);
+        }
+        if (genMtime <= 0 && exists) {
+            genMtime = FileInfo.GetLastWriteTime(cg);
+        }
+        bool stale = !exists || (latestSrc > 0 && latestSrc > genMtime);
+
+        st.Put("exists", JsonValue.NewBool(exists));
+        st.Put("stale", JsonValue.NewBool(stale));
+        st.Put("schemaVersion", JsonValue.NewStr(meta != null ? meta.Str("schemaVersion", "2.0") : "legacy"));
+        st.Put("mode", JsonValue.NewStr(meta != null ? meta.Str("mode", "lexical-fallback") : (exists ? "lexical-fallback" : "missing")));
+        st.Put("overloadResolved", JsonValue.NewBool(meta != null && meta.Bool("overloadResolved", false)));
+        st.Put("totalSourceFiles", JsonValue.NewNum(Convert.ToString(meta != null ? meta.Int("totalSourceFiles", 0) : 0)));
+        st.Put("analyzedFiles", JsonValue.NewNum(Convert.ToString(meta != null ? meta.Int("analyzedFiles", 0) : 0)));
+        st.Put("coveragePercent", JsonValue.NewNum(Convert.ToString(meta != null ? meta.Int("coveragePercent", 0) : 0)));
+        st.Put("boundaryEdges", JsonValue.NewNum(Convert.ToString(meta != null ? meta.Int("boundaryEdges", 0) : 0)));
+        st.Put("unresolvedIndirectCalls", JsonValue.NewNum(Convert.ToString(meta != null ? meta.Int("unresolvedIndirectCalls", 0) : 0)));
+        st.Put("callGraphPath", JsonValue.NewStr(cg));
+        st.Put("refsPath", JsonValue.NewStr(rf));
+        return st;
+    }
+
+    static bool NeedsWorkspaceIndexRefresh() {
+        string wsCg = McpServer.root + "/.zanmap/callgraph.jsonl";
+        string wsRefs = McpServer.root + "/.zanmap/refs.json";
+        if (File.Exists(wsCg) && File.Exists(wsRefs)) {
+            McpServer.callGraphPath = wsCg;
+            McpServer.refsPath = wsRefs;
+            long latestSrc = McpServer.LatestWorkspaceZanMtime();
+            long genMtime = FileInfo.GetLastWriteTime(wsCg);
+            string metaPath = McpServer.WorkspaceMetaPath();
+            if (File.Exists(metaPath)) {
+                JsonValue? meta = McpServer.ParseBody(File.ReadAllText(metaPath));
+                if (meta != null) {
+                    long m = (long)meta.Int("generatedAtMtime", 0);
+                    if (m > genMtime) { genMtime = m; }
+                }
+            }
+            if (latestSrc <= 0 || genMtime >= latestSrc) {
+                return false;
+            }
+            return true;
+        }
+        return true;
+    }
+
+    static List<string> BuildRepomapArgv() {
+        List<string> argv = new List<string>();
+        argv.Add(McpServer.root);
+        argv.Add("--out");
+        argv.Add(McpServer.root + "/.zanmap");
+        if (McpServer.ZanToolsAvailable()) {
+            argv.Add("--zanc");
+            argv.Add(McpServer.zancPath);
+        }
+        return argv;
+    }
+
+    static void BindWorkspaceKnowledgePaths() {
+        string wsCg = McpServer.root + "/.zanmap/callgraph.jsonl";
+        string wsRefs = McpServer.root + "/.zanmap/refs.json";
+        if (File.Exists(wsCg)) { McpServer.callGraphPath = wsCg; }
+        if (File.Exists(wsRefs)) { McpServer.refsPath = wsRefs; }
+    }
+
+    static async void EnsureKnowledgeIndexAsync(string requestKey) {
+        if (!McpServer.NeedsWorkspaceIndexRefresh()) { return; }
+        string repomap = McpServer.FindRepomapExe();
+        if (repomap == "") { return; }
+        List<string> argv = McpServer.BuildRepomapArgv();
+        await McpServer.RunProcessAsync(repomap, argv, McpServer.root, requestKey,
+            McpServer.DEFAULT_PROCESS_TIMEOUT_MS, McpServer.DEFAULT_PROCESS_OUTPUT_BYTES, "");
+        McpServer.BindWorkspaceKnowledgePaths();
+    }
+
+    static void AddEdgeMapEntry(Dictionary<string, List<string>> map, string key, string val) {
+        List<string> list;
+        if (!map.TryGetValue(key, out list)) {
+            list = new List<string>();
+            map[key] = list;
+        }
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (list[i] == val) { return; }
+        }
+        list.Add(val);
+    }
+
+    static void LoadBoundaryEdges(Dictionary<string, List<string>> outEdges,
+                                  Dictionary<string, List<string>> inEdges) {
+        string path = McpServer.root + "/.zanmap/boundaries.json";
+        if (!File.Exists(path)) { path = McpServer.root + "/zan.boundaries.json"; }
+        if (!File.Exists(path)) { return; }
+        JsonValue? doc = McpServer.ParseBody(File.ReadAllText(path));
+        if (doc == null) { return; }
+        JsonValue edges = doc.IsArray() ? doc : doc.Get("edges");
+        if (edges == null || !edges.IsArray()) { return; }
+        for (int i = 0; i < edges.Count(); i = i + 1) {
+            JsonValue e = edges.At(i);
+            if (e == null) { continue; }
+            string from = e.Str("from", "");
+            string to = e.Str("to", "");
+            string kind = e.Str("kind", "boundary");
+            string note = e.Str("note", "");
+            if (from == "" || to == "") { continue; }
+            string outEnc = to + "|" + kind + "|1|" + note;
+            string inEnc = from + "|" + kind + "|1|" + note;
+            McpServer.AddEdgeMapEntry(outEdges, from, outEnc);
+            McpServer.AddEdgeMapEntry(inEdges, to, inEnc);
+        }
+    }
+
+    static bool LoadCallGraph(Dictionary<string, JsonValue> byId,
+                              Dictionary<string, List<JsonValue>> byName) {
         if (!File.Exists(McpServer.callGraphPath)) { return false; }
-        if (McpServer.callGraphPath.Length >= 6 && McpServer.callGraphPath.Substring(McpServer.callGraphPath.Length - 6, 6) == ".jsonl") {
+        if (McpServer.callGraphPath.Length >= 6
+            && McpServer.callGraphPath.Substring(McpServer.callGraphPath.Length - 6, 6) == ".jsonl") {
             List<string> lines = File.ReadAllLines(McpServer.callGraphPath);
             for (int i = 0; i < lines.Count; i = i + 1) {
                 string l = lines[i];
                 if (l.Length == 0) { continue; }
                 JsonValue? n = McpServer.ParseBody(l);
                 if (n == null) { continue; }
-                string id = n.Str("id", "");
-                string name = n.Str("name", "");
-                byId[id] = n;
-                List<JsonValue> list;
-                if (!byName.TryGetValue(name, out list)) {
-                    list = new List<JsonValue>();
-                    byName[name] = list;
-                }
-                list.Add(n);
+                McpServer.IndexCallNode(n, byId, byName);
             }
             return true;
         }
@@ -831,9 +1068,20 @@ partial class McpServer {
         if (nodes == null || !nodes.IsArray()) { return false; }
         for (int i = 0; i < nodes.Count(); i = i + 1) {
             JsonValue n = nodes.At(i);
-            string id = n.Str("id", "");
-            string name = n.Str("name", "");
-            byId[id] = n;
+            if (n != null) { McpServer.IndexCallNode(n, byId, byName); }
+        }
+        return true;
+    }
+
+    static void IndexCallNode(JsonValue n,
+                              Dictionary<string, JsonValue> byId,
+                              Dictionary<string, List<JsonValue>> byName) {
+        string id = n.Str("id", "");
+        string name = n.Str("name", "");
+        string qual = n.Str("qualifiedName", "");
+        if (id != "") { byId[id] = n; }
+        if (qual != "" && qual != id && !byId.ContainsKey(qual)) { byId[qual] = n; }
+        if (name != "") {
             List<JsonValue> list;
             if (!byName.TryGetValue(name, out list)) {
                 list = new List<JsonValue>();
@@ -841,79 +1089,229 @@ partial class McpServer {
             }
             list.Add(n);
         }
-        return true;
+    }
+
+    static JsonValue? ResolveCallNode(string symbol,
+                                      Dictionary<string, JsonValue> byId,
+                                      Dictionary<string, List<JsonValue>> byName,
+                                      out List<JsonValue> ambiguous) {
+        ambiguous = new List<JsonValue>();
+        JsonValue hitNode;
+        if (byId.TryGetValue(symbol, out hitNode)) { return hitNode; }
+        List<JsonValue> cands;
+        if (byName.TryGetValue(symbol, out cands)) {
+            if (cands.Count == 1) { return cands[0]; }
+            ambiguous = cands;
+            return null;
+        }
+        string simple = McpServer.AfterLastDot(symbol);
+        if (simple != symbol && byName.TryGetValue(simple, out cands)) {
+            string suffix = "." + symbol.ToLower();
+            string qLower = symbol.ToLower();
+            List<JsonValue> matched = new List<JsonValue>();
+            for (int i = 0; i < cands.Count; i = i + 1) {
+                string cid = cands[i].Str("id", "").ToLower();
+                string cq = cands[i].Str("qualifiedName", "").ToLower();
+                if (cid == qLower || cq == qLower || cid.EndsWith(suffix) || cq.EndsWith(suffix)) {
+                    matched.Add(cands[i]);
+                }
+            }
+            if (matched.Count == 1) { return matched[0]; }
+            if (matched.Count > 1) { ambiguous = matched; return null; }
+        }
+        return null;
+    }
+
+    static List<string> CollectNodeEdges(string nodeId,
+                                         JsonValue? node,
+                                         bool outgoing,
+                                         Dictionary<string, List<string>> boundaryOut,
+                                         Dictionary<string, List<string>> boundaryIn) {
+        List<string> result = new List<string>();
+        HashSet<string> seen = new HashSet<string>();
+        if (node != null) {
+            if (outgoing) {
+                JsonValue edges = node.Get("edges");
+                if (edges != null && edges.IsArray()) {
+                    for (int i = 0; i < edges.Count(); i = i + 1) {
+                        JsonValue e = edges.At(i);
+                        if (e == null) { continue; }
+                        string target = e.Str("target", e.Str("to", ""));
+                        if (target == "") { continue; }
+                        string kind = e.Str("kind", "static");
+                        bool resolved = e.Bool("resolved", true);
+                        string note = e.Str("note", "");
+                        string enc = target + "|" + kind + "|" + (resolved ? "1" : "0") + "|" + note;
+                        if (seen.Add(target + "|" + kind)) { result.Add(enc); }
+                    }
+                }
+            }
+            JsonValue rich = outgoing ? node.Get("calleeEdges") : node.Get("callerEdges");
+            if (rich != null && rich.IsArray()) {
+                for (int i = 0; i < rich.Count(); i = i + 1) {
+                    JsonValue e = rich.At(i);
+                    if (e == null) { continue; }
+                    string target = outgoing ? e.Str("to", e.Str("target", "")) : e.Str("from", "");
+                    if (target == "") { continue; }
+                    string kind = e.Str("kind", "static");
+                    bool resolved = e.Bool("resolved", true);
+                    string note = e.Str("note", "");
+                    string enc = target + "|" + kind + "|" + (resolved ? "1" : "0") + "|" + note;
+                    if (seen.Add(target + "|" + kind)) { result.Add(enc); }
+                }
+            }
+            JsonValue plain = outgoing ? node.Get("callees") : node.Get("callers");
+            if (plain != null && plain.IsArray()) {
+                for (int i = 0; i < plain.Count(); i = i + 1) {
+                    string target = McpServer.CleanJsonStr(plain.At(i).ToJson());
+                    if (target == "") { continue; }
+                    bool already = false;
+                    for (int r = 0; r < result.Count; r = r + 1) {
+                        if (result[r].StartsWith(target + "|")) { already = true; break; }
+                    }
+                    if (!already) {
+                        seen.Add(target + "|static");
+                        result.Add(target + "|static|1|");
+                    }
+                }
+            }
+        }
+        Dictionary<string, List<string>> bMap = outgoing ? boundaryOut : boundaryIn;
+        List<string> bList;
+        if (bMap.TryGetValue(nodeId, out bList)) {
+            for (int i = 0; i < bList.Count; i = i + 1) {
+                string enc = bList[i];
+                int p1 = enc.IndexOf("|");
+                int p2 = p1 >= 0 ? enc.IndexOf("|", p1 + 1) : -1;
+                string key = p2 > 0 ? enc.Substring(0, p2) : enc;
+                if (seen.Add(key)) { result.Add(enc); }
+            }
+        }
+        if (node != null) {
+            string qual = node.Str("qualifiedName", "");
+            if (qual != "" && qual != nodeId && bMap.TryGetValue(qual, out bList)) {
+                for (int i = 0; i < bList.Count; i = i + 1) {
+                    string enc = bList[i];
+                    int p1 = enc.IndexOf("|");
+                    int p2 = p1 >= 0 ? enc.IndexOf("|", p1 + 1) : -1;
+                    string key = p2 > 0 ? enc.Substring(0, p2) : enc;
+                    if (seen.Add(key)) { result.Add(enc); }
+                }
+            }
+        }
+        return result;
     }
 
     static string CallChain(string symbol, string direction, int maxDepth) {
         if (symbol == "") { return "error: 'symbol' is required (e.g. 'Program.Main' or 'CallTool')"; }
         if (!File.Exists(McpServer.callGraphPath)) {
             return "error: call graph not found at " + McpServer.callGraphPath
-                + "; generate it with: repomap.exe .";
+                + "; generate it with: " + McpServer.BuildRepomapHint();
         }
         Dictionary<string, JsonValue> byId = new Dictionary<string, JsonValue>();
         Dictionary<string, List<JsonValue>> byName = new Dictionary<string, List<JsonValue>>();
         if (!McpServer.LoadCallGraph(byId, byName)) {
             return "error: failed to load call graph from " + McpServer.callGraphPath;
         }
+        Dictionary<string, List<string>> boundaryOut = new Dictionary<string, List<string>>();
+        Dictionary<string, List<string>> boundaryIn = new Dictionary<string, List<string>>();
+        McpServer.LoadBoundaryEdges(boundaryOut, boundaryIn);
 
-        JsonValue? rootNode = null;
-        JsonValue hitNode;
-        List<JsonValue> cands;
-        if (byId.TryGetValue(symbol, out hitNode)) {
-            rootNode = hitNode;
-        } else if (byName.TryGetValue(symbol, out cands)) {
-            if (cands.Count == 1) {
-                rootNode = cands[0];
-            } else {
-                StringBuilder candMsg = new StringBuilder();
-                candMsg.Append("Ambiguous symbol '" + symbol + "', matches " + Convert.ToString(cands.Count) + " methods:\n");
-                for (int c = 0; c < cands.Count && c < 8; c = c + 1) {
-                    candMsg.Append("  - " + cands[c].Str("id", "") + " (" + cands[c].Str("file", "") + ":" + Convert.ToString(cands[c].Int("line", 0)) + ")\n");
-                }
-                candMsg.Append("Please specify full ID: ClassName.MethodName");
-                return candMsg.ToString();
+        List<JsonValue> ambiguous;
+        JsonValue? rootNode = McpServer.ResolveCallNode(symbol, byId, byName, out ambiguous);
+        if (rootNode == null && ambiguous.Count > 1) {
+            StringBuilder candMsg = new StringBuilder();
+            candMsg.Append("Ambiguous symbol '" + symbol + "', matches " + Convert.ToString(ambiguous.Count) + " methods:\n");
+            for (int c = 0; c < ambiguous.Count && c < 12; c = c + 1) {
+                candMsg.Append("  - " + ambiguous[c].Str("id", "") + " (" + ambiguous[c].Str("file", "")
+                    + ":" + Convert.ToString(ambiguous[c].Int("line", 0)) + ")");
+                string csig = ambiguous[c].Str("sig", "");
+                if (csig != "") { candMsg.Append(" :: " + csig); }
+                candMsg.Append("\n");
             }
+            candMsg.Append("Please specify exact symbol ID.");
+            return candMsg.ToString();
         }
 
-        if (rootNode == null) {
+        bool hasBoundaryRoot = boundaryOut.ContainsKey(symbol) || boundaryIn.ContainsKey(symbol);
+        if (rootNode == null && !hasBoundaryRoot) {
             return "Symbol '" + symbol + "' not found in project call graph.";
         }
 
         bool outgoing = (direction != "incoming");
+        JsonValue idxSt = McpServer.KnowledgeIndexStatusDoc();
         StringBuilder sb = new StringBuilder();
-        sb.Append("[Call Hierarchy (" + (outgoing ? "outgoing / Callee Tree" : "incoming / Caller Tree") + ", maxDepth=" + Convert.ToString(maxDepth) + ")]\n");
+        sb.Append("[Call Hierarchy (" + (outgoing ? "outgoing / Callee Tree" : "incoming / Caller Tree")
+            + ", maxDepth=" + Convert.ToString(maxDepth)
+            + ", mode=" + idxSt.Str("mode", "lexical-fallback")
+            + ", coverage=" + Convert.ToString(idxSt.Int("coveragePercent", 0)) + "%)]\n");
 
         List<string> visited = new List<string>();
-        McpServer.FormatCallTree(rootNode, byId, outgoing, 0, maxDepth, visited, sb);
+        string rootId = rootNode != null ? rootNode.Str("id", symbol) : symbol;
+        McpServer.FormatCallTree(rootId, rootNode, "", true, "", byId, boundaryOut, boundaryIn,
+            outgoing, 0, maxDepth, visited, sb);
         return sb.ToString();
     }
 
-    static void FormatCallTree(JsonValue current, Dictionary<string, JsonValue> byId, bool outgoing, int depth, int maxDepth, List<string> visited, StringBuilder sb) {
+    static void FormatCallTree(string nodeId,
+                               JsonValue? current,
+                               string edgeKind,
+                               bool edgeResolved,
+                               string edgeNote,
+                               Dictionary<string, JsonValue> byId,
+                               Dictionary<string, List<string>> boundaryOut,
+                               Dictionary<string, List<string>> boundaryIn,
+                               bool outgoing,
+                               int depth,
+                               int maxDepth,
+                               List<string> visited,
+                               StringBuilder sb) {
         string indent = "";
         for (int i = 0; i < depth; i = i + 1) { indent = indent + "  "; }
 
-        string id = current.Str("id", "");
-        string file = current.Str("file", "");
-        int line = current.Int("line", 0);
-        string sig = current.Str("sig", "");
-
         sb.Append(indent);
-        if (depth > 0) { sb.Append("├── "); }
-        sb.Append(id);
-        if (line > 0) {
-            sb.Append(" [");
-            sb.Append(file);
-            sb.Append(":");
-            sb.Append(Convert.ToString(line));
-            sb.Append("]");
+        if (depth > 0) {
+            sb.Append("├── ");
+            if (edgeKind != "" && edgeKind != "static") {
+                sb.Append("[");
+                sb.Append(edgeKind);
+                if (!edgeResolved) { sb.Append(":unresolved"); }
+                sb.Append("] ");
+            } else if (!edgeResolved) {
+                sb.Append("[unresolved] ");
+            }
         }
-        if (sig.Length > 0 && depth == 0) {
-            sb.Append(" :: ");
-            sb.Append(sig);
+        sb.Append(nodeId);
+        if (current != null) {
+            string file = current.Str("file", "");
+            int line = current.Int("line", 0);
+            string sig = current.Str("sig", "");
+            if (line > 0) {
+                sb.Append(" [");
+                sb.Append(file);
+                sb.Append(":");
+                sb.Append(Convert.ToString(line));
+                sb.Append("]");
+            }
+            if (sig.Length > 0 && depth == 0) {
+                sb.Append(" :: ");
+                sb.Append(sig);
+            }
+        } else if (depth > 0) {
+            bool hasMore = (outgoing ? boundaryOut.ContainsKey(nodeId) : boundaryIn.ContainsKey(nodeId));
+            if (!hasMore) {
+                sb.Append(edgeResolved ? " (external/boundary)" : " (dynamic/unresolved target)");
+            } else {
+                sb.Append(" (boundary)");
+            }
+        }
+        if (edgeNote != "") {
+            sb.Append(" — ");
+            sb.Append(edgeNote);
         }
 
         for (int v = 0; v < visited.Count; v = v + 1) {
-            if (visited[v] == id) {
+            if (visited[v] == nodeId) {
                 sb.Append(" (recursion)\n");
                 return;
             }
@@ -922,19 +1320,25 @@ partial class McpServer {
 
         if (depth >= maxDepth) { return; }
 
-        visited.Add(id);
+        visited.Add(nodeId);
 
-        JsonValue targets = outgoing ? current.Get("callees") : current.Get("callers");
-        if (targets != null && targets.IsArray()) {
-            for (int i = 0; i < targets.Count(); i = i + 1) {
-                string targetId = McpServer.CleanJsonStr(targets.At(i).ToJson());
-                JsonValue targetNode;
-                if (byId.TryGetValue(targetId, out targetNode)) {
-                    McpServer.FormatCallTree(targetNode, byId, outgoing, depth + 1, maxDepth, visited, sb);
-                } else {
-                    sb.Append(indent + "  ├── " + targetId + " (external/stdlib)\n");
-                }
-            }
+        List<string> edges = McpServer.CollectNodeEdges(nodeId, current, outgoing, boundaryOut, boundaryIn);
+        for (int i = 0; i < edges.Count; i = i + 1) {
+            string enc = edges[i];
+            int p1 = enc.IndexOf("|");
+            if (p1 <= 0) { continue; }
+            int p2 = enc.IndexOf("|", p1 + 1);
+            int p3 = p2 >= 0 ? enc.IndexOf("|", p2 + 1) : -1;
+            string targetId = enc.Substring(0, p1);
+            string kind = p2 > p1 ? enc.Substring(p1 + 1, p2 - p1 - 1) : "static";
+            bool resolved = !(p3 > p2 && enc.Substring(p2 + 1, p3 - p2 - 1) == "0");
+            string note = (p3 >= 0 && p3 + 1 < enc.Length) ? enc.Substring(p3 + 1, enc.Length - p3 - 1) : "";
+
+            JsonValue targetNode;
+            JsonValue? tNodeOpt = null;
+            if (byId.TryGetValue(targetId, out targetNode)) { tNodeOpt = targetNode; }
+            McpServer.FormatCallTree(targetId, tNodeOpt, kind, resolved, note,
+                byId, boundaryOut, boundaryIn, outgoing, depth + 1, maxDepth, visited, sb);
         }
 
         visited.RemoveAt(visited.Count - 1);
@@ -943,7 +1347,8 @@ partial class McpServer {
     static string TypeHierarchy(string typeName) {
         if (typeName == "") { return "error: 'type' is required"; }
         if (!File.Exists(McpServer.refsPath)) {
-            return "error: refs.json not found at " + McpServer.refsPath;
+            return "error: refs.json not found at " + McpServer.refsPath
+                + "; generate it with: " + McpServer.BuildRepomapHint();
         }
         List<string> lines = File.ReadAllLines(McpServer.refsPath);
         string simple = McpServer.AfterLastDot(typeName).ToLower();
@@ -982,48 +1387,126 @@ partial class McpServer {
         return sb.ToString();
     }
 
+    static bool IsBoundaryEdgeKind(string kind) {
+        return kind == "syscall" || kind == "ffi" || kind == "ipc"
+            || kind == "event" || kind == "boundary";
+    }
+
+    static bool LooksLikeTestPath(string path) {
+        string low = path.ToLower();
+        return low.StartsWith("tests/") || low.StartsWith("test/")
+            || McpServer.Find(low, "/tests/") >= 0 || McpServer.Find(low, "_test.") >= 0
+            || McpServer.Find(low, "test.zan") >= 0;
+    }
+
+    static void CollectSideEffectSignals(string text, List<string> signals, HashSet<string> seen) {
+        string low = text.ToLower();
+        string[] persistKeys = new string[11] {
+            "write", "delete", "remove", "truncate", "format", "flush",
+            "sync", "commit", "save", "vfs", "storage"
+        };
+        for (int i = 0; i < persistKeys.Length; i = i + 1) {
+            if (McpServer.Find(low, persistKeys[i]) >= 0) {
+                if (seen.Add("persistence/io")) { signals.Add("persistence/io (" + persistKeys[i] + ")"); }
+                break;
+            }
+        }
+        string[] kernelKeys = new string[8] {
+            "kernel", "syscall", "trap", "driver", "disk", "block", "alloc", "page"
+        };
+        for (int i = 0; i < kernelKeys.Length; i = i + 1) {
+            if (McpServer.Find(low, kernelKeys[i]) >= 0) {
+                if (seen.Add("kernel/system")) { signals.Add("kernel/system (" + kernelKeys[i] + ")"); }
+                break;
+            }
+        }
+        string[] secKeys = new string[5] { "auth", "token", "perm", "crypto", "security" };
+        for (int i = 0; i < secKeys.Length; i = i + 1) {
+            if (McpServer.Find(low, secKeys[i]) >= 0) {
+                if (seen.Add("security/auth")) { signals.Add("security/auth (" + secKeys[i] + ")"); }
+                break;
+            }
+        }
+    }
+
+    static int LookupTestRefsCount(string symbol) {
+        if (!File.Exists(McpServer.refsPath)) { return 0; }
+        string simple = McpServer.AfterLastDot(symbol).ToLower();
+        string qLower = symbol.ToLower();
+        List<string> lines = File.ReadAllLines(McpServer.refsPath);
+        int total = 0;
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string nf = McpServer.NameField(lines[i]);
+            if (nf != simple && nf != qLower) { continue; }
+            JsonValue? rec = McpServer.IndexRecord(lines[i]);
+            if (rec == null) { continue; }
+            string symId = rec.Str("symbolId", "").ToLower();
+            string qual = rec.Str("qualifiedName", "").ToLower();
+            if (symId == qLower || qual == qLower || nf == simple) {
+                total = total + rec.Int("testRefs", 0);
+            }
+        }
+        return total;
+    }
+
     static string BlastRadius(string symbol, int maxDepth) {
         if (symbol == "") { return "error: 'symbol' is required"; }
         if (!File.Exists(McpServer.callGraphPath)) {
-            return "error: call graph not found at " + McpServer.callGraphPath;
+            return "error: call graph not found at " + McpServer.callGraphPath
+                + "; generate it with: " + McpServer.BuildRepomapHint();
         }
         Dictionary<string, JsonValue> byId = new Dictionary<string, JsonValue>();
         Dictionary<string, List<JsonValue>> byName = new Dictionary<string, List<JsonValue>>();
         if (!McpServer.LoadCallGraph(byId, byName)) {
             return "error: failed to load call graph from " + McpServer.callGraphPath;
         }
+        Dictionary<string, List<string>> boundaryOut = new Dictionary<string, List<string>>();
+        Dictionary<string, List<string>> boundaryIn = new Dictionary<string, List<string>>();
+        McpServer.LoadBoundaryEdges(boundaryOut, boundaryIn);
 
-        JsonValue? rootNode = null;
-        JsonValue hitNode;
-        List<JsonValue> cands;
-        if (byId.TryGetValue(symbol, out hitNode)) { rootNode = hitNode; }
-        else if (byName.TryGetValue(symbol, out cands)) {
-            if (cands.Count == 1) { rootNode = cands[0]; }
-        }
-
-        if (rootNode == null) {
+        List<JsonValue> ambiguous;
+        JsonValue? rootNode = McpServer.ResolveCallNode(symbol, byId, byName, out ambiguous);
+        bool hasBoundaryRoot = boundaryOut.ContainsKey(symbol) || boundaryIn.ContainsKey(symbol);
+        if (rootNode == null && !hasBoundaryRoot) {
+            if (ambiguous.Count > 1) {
+                return "Ambiguous symbol '" + symbol + "' (" + Convert.ToString(ambiguous.Count)
+                    + " matches); pass exact symbolId.";
+            }
             return "Symbol '" + symbol + "' not found in call graph.";
         }
 
-        string rootId = rootNode.Str("id", "");
+        string rootId = rootNode != null ? rootNode.Str("id", symbol) : symbol;
+        string rootFile = rootNode != null ? rootNode.Str("file", "") : "";
+        int rootLine = rootNode != null ? rootNode.Int("line", 0) : 0;
+
         List<string> directCallers = new List<string>();
         List<string> indirectCallers = new List<string>();
+        List<string> crossBoundaryDeps = new List<string>();
         List<string> affectedFiles = new List<string>();
         HashSet<string> affectedSet = new HashSet<string>();
         Queue<string> queue = new Queue<string>();
         HashSet<string> visited = new HashSet<string>();
+        List<string> sideEffects = new List<string>();
+        HashSet<string> sideEffectSeen = new HashSet<string>();
 
         visited.Add(rootId);
-        string rootFile = rootNode.Str("file", "");
         if (rootFile.Length > 0 && affectedSet.Add(rootFile)) { affectedFiles.Add(rootFile); }
+        McpServer.CollectSideEffectSignals(rootId + " " + rootFile, sideEffects, sideEffectSeen);
 
-        JsonValue callers = rootNode.Get("callers");
-        if (callers != null && callers.IsArray()) {
-            for (int i = 0; i < callers.Count(); i = i + 1) {
-                string cid = McpServer.CleanJsonStr(callers.At(i).ToJson());
+        List<string> rootEdges = McpServer.CollectNodeEdges(rootId, rootNode, false, boundaryOut, boundaryIn);
+        for (int i = 0; i < rootEdges.Count; i = i + 1) {
+            string enc = rootEdges[i];
+            int p1 = enc.IndexOf("|");
+            if (p1 <= 0) { continue; }
+            int p2 = enc.IndexOf("|", p1 + 1);
+            string cid = enc.Substring(0, p1);
+            string kind = p2 > p1 ? enc.Substring(p1 + 1, p2 - p1 - 1) : "static";
+            if (visited.Add(cid)) {
                 directCallers.Add(cid);
                 queue.Enqueue(cid);
-                visited.Add(cid);
+            }
+            if (McpServer.IsBoundaryEdgeKind(kind)) {
+                crossBoundaryDeps.Add(cid + " -> [" + kind + "] " + rootId);
             }
         }
 
@@ -1033,28 +1516,90 @@ partial class McpServer {
             for (int q = 0; q < qLen; q = q + 1) {
                 string nextId = queue.Dequeue();
                 JsonValue n;
+                JsonValue? nOpt = null;
                 if (byId.TryGetValue(nextId, out n)) {
+                    nOpt = n;
                     string f = n.Str("file", "");
                     if (f.Length > 0 && affectedSet.Add(f)) { affectedFiles.Add(f); }
+                    McpServer.CollectSideEffectSignals(nextId + " " + f, sideEffects, sideEffectSeen);
+                } else {
+                    McpServer.CollectSideEffectSignals(nextId, sideEffects, sideEffectSeen);
+                }
 
-                    JsonValue upCallers = n.Get("callers");
-                    if (upCallers != null && upCallers.IsArray()) {
-                        for (int u = 0; u < upCallers.Count(); u = u + 1) {
-                            string upId = McpServer.CleanJsonStr(upCallers.At(u).ToJson());
-                            if (visited.Add(upId)) {
-                                indirectCallers.Add(upId);
-                                queue.Enqueue(upId);
-                            }
-                        }
+                List<string> upEdges = McpServer.CollectNodeEdges(nextId, nOpt, false, boundaryOut, boundaryIn);
+                for (int u = 0; u < upEdges.Count; u = u + 1) {
+                    string enc = upEdges[u];
+                    int p1 = enc.IndexOf("|");
+                    if (p1 <= 0) { continue; }
+                    int p2 = enc.IndexOf("|", p1 + 1);
+                    string upId = enc.Substring(0, p1);
+                    string kind = p2 > p1 ? enc.Substring(p1 + 1, p2 - p1 - 1) : "static";
+                    if (McpServer.IsBoundaryEdgeKind(kind)) {
+                        crossBoundaryDeps.Add(upId + " -> [" + kind + "] " + nextId);
+                    }
+                    if (visited.Add(upId)) {
+                        indirectCallers.Add(upId);
+                        queue.Enqueue(upId);
                     }
                 }
             }
             curDepth = curDepth + 1;
         }
 
+        int testFiles = 0;
+        for (int i = 0; i < affectedFiles.Count; i = i + 1) {
+            if (McpServer.LooksLikeTestPath(affectedFiles[i])) { testFiles = testFiles + 1; }
+        }
+        int testRefs = McpServer.LookupTestRefsCount(rootId);
+        JsonValue idxSt = McpServer.KnowledgeIndexStatusDoc();
+        string idxMode = idxSt.Str("mode", "lexical-fallback");
+        int coveragePct = idxSt.Int("coveragePercent", 0);
+        int unresolvedIndirect = idxSt.Int("unresolvedIndirectCalls", 0);
+        bool idxStale = idxSt.Bool("stale", false);
+        bool indexIncomplete = (idxMode != "semantic") || (coveragePct < 80) || idxStale;
+
+        int score = 0;
+        List<string> reasons = new List<string>();
+        if (directCallers.Count > 10) { score = score + 3; reasons.Add("high direct fan-in"); }
+        else if (directCallers.Count > 3) { score = score + 2; reasons.Add("moderate direct fan-in"); }
+        else if (directCallers.Count > 0) { score = score + 1; }
+
+        if (indirectCallers.Count > 25) { score = score + 3; reasons.Add("wide transitive fan-in"); }
+        else if (indirectCallers.Count > 8) { score = score + 2; reasons.Add("moderate transitive fan-in"); }
+        else if (indirectCallers.Count > 0) { score = score + 1; }
+
+        if (crossBoundaryDeps.Count > 0) {
+            score = score + 3;
+            reasons.Add("cross-boundary dependencies (" + Convert.ToString(crossBoundaryDeps.Count) + ")");
+        }
+        if (sideEffects.Count > 0) {
+            score = score + 3;
+            reasons.Add("critical/persistence side-effects");
+        }
+        if (testRefs == 0 && testFiles == 0) {
+            score = score + 2;
+            reasons.Add("no direct test coverage detected");
+        }
+        if (indexIncomplete) {
+            score = score + 1;
+            reasons.Add("incomplete/fallback call graph coverage");
+        }
+
+        string risk = "LOW";
+        if (score >= 8 || (crossBoundaryDeps.Count > 0 && sideEffects.Count > 0)) {
+            risk = "CRITICAL";
+        } else if (score >= 5 || crossBoundaryDeps.Count > 0 || sideEffects.Count > 0) {
+            risk = "HIGH";
+        } else if (score >= 2 || indexIncomplete) {
+            risk = "MEDIUM";
+        }
+        if (indexIncomplete) {
+            risk = risk + " (Uncertain - Incomplete Index)";
+        }
+
         StringBuilder sb = new StringBuilder();
         sb.Append("=== [Blast Radius / Impact Matrix for " + rootId + "] ===\n");
-        sb.Append("Target: " + rootNode.Str("file", "") + ":" + Convert.ToString(rootNode.Int("line", 0)) + "\n");
+        sb.Append("Target: " + rootFile + ":" + Convert.ToString(rootLine) + "\n");
         sb.Append("Direct Callers (" + Convert.ToString(directCallers.Count) + "):\n");
         for (int i = 0; i < directCallers.Count; i = i + 1) {
             sb.Append("  - " + directCallers[i]);
@@ -1076,12 +1621,51 @@ partial class McpServer {
         if (indirectCallers.Count > 15) {
             sb.Append("  ... and " + Convert.ToString(indirectCallers.Count - 15) + " more.\n");
         }
-
+        if (crossBoundaryDeps.Count > 0) {
+            sb.Append("Cross-Boundary Dependencies (" + Convert.ToString(crossBoundaryDeps.Count) + "):\n");
+            for (int i = 0; i < crossBoundaryDeps.Count && i < 15; i = i + 1) {
+                sb.Append("  - " + crossBoundaryDeps[i] + "\n");
+            }
+        }
         sb.Append("Total Affected Files: " + Convert.ToString(affectedFiles.Count) + "\n");
-        string risk = "Low";
-        if (directCallers.Count > 10 || indirectCallers.Count > 25) { risk = "HIGH (Critical Hub Symbol)"; }
-        else if (directCallers.Count > 3 || indirectCallers.Count > 8) { risk = "MEDIUM"; }
+        sb.Append("Side-Effect Profile: ");
+        if (sideEffects.Count == 0) {
+            sb.Append("none detected\n");
+        } else {
+            for (int i = 0; i < sideEffects.Count; i = i + 1) {
+                if (i > 0) { sb.Append(", "); }
+                sb.Append(sideEffects[i]);
+            }
+            sb.Append("\n");
+        }
+        sb.Append("Test Coverage: testRefs=" + Convert.ToString(testRefs)
+            + ", affectedTestFiles=" + Convert.ToString(testFiles) + "\n");
+        sb.Append("Index Coverage: mode=" + idxMode
+            + ", coverage=" + Convert.ToString(coveragePct) + "%"
+            + ", unresolvedIndirectCalls=" + Convert.ToString(unresolvedIndirect)
+            + ", stale=" + (idxStale ? "true" : "false") + "\n");
+        if (indexIncomplete || unresolvedIndirect > 0) {
+            sb.Append("UNCERTAINTY WARNING: ");
+            if (idxMode != "semantic") {
+                sb.Append("call graph is in " + idxMode + " mode (not full semantic analysis); ");
+            }
+            if (coveragePct < 80) {
+                sb.Append("semantic coverage is " + Convert.ToString(coveragePct) + "% (< 80%); ");
+            }
+            if (unresolvedIndirect > 0) {
+                sb.Append(Convert.ToString(unresolvedIndirect) + " unresolved indirect/delegate call(s) exist; ");
+            }
+            sb.Append("actual blast radius may be larger than statically observed.\n");
+        }
         sb.Append("Risk Rating: " + risk + "\n");
+        if (reasons.Count > 0) {
+            sb.Append("Risk Factors: ");
+            for (int i = 0; i < reasons.Count; i = i + 1) {
+                if (i > 0) { sb.Append("; "); }
+                sb.Append(reasons[i]);
+            }
+            sb.Append("\n");
+        }
         return sb.ToString();
     }
 

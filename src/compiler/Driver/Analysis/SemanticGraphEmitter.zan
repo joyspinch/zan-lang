@@ -1,0 +1,774 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+using Zan.Compiler.Sema;
+
+namespace Zan.Compiler.Driver;
+
+/// <summary>
+/// Emits compiler-resolved semantic call graph (callgraph.jsonl / callgraph.json),
+/// overload-resolved reference index (refs.json), and index metadata (index.meta.json)
+/// directly from SemaResult + SymbolTable + AstArena (--emit-semantic-graph &lt;dir&gt;).
+/// </summary>
+public class SemanticGraphEmitter {
+    private class CallEdgeInfo {
+        public string TargetId = "";
+        public string TargetSymbolId = "";
+        public string Kind = "static";
+        public bool Resolved = true;
+        public string File = "";
+        public int Line = 0;
+        public List<string> PossibleTargets = new List<string>();
+    }
+
+    private class CallNodeInfo {
+        public int SymId = 0;
+        public string Id = "";
+        public string SymbolId = "";
+        public string Name = "";
+        public string Owner = "";
+        public string Sig = "";
+        public string File = "";
+        public int Line = 0;
+        public List<string> Callees = new List<string>();
+        public HashSet<string> CalleeSet = new HashSet<string>();
+        public List<string> Callers = new List<string>();
+        public HashSet<string> CallerSet = new HashSet<string>();
+        public List<CallEdgeInfo> Edges = new List<CallEdgeInfo>();
+        public HashSet<string> EdgeKeySet = new HashSet<string>();
+    }
+
+    private class RefEntryInfo {
+        public int SymId = 0;
+        public string SymbolId = "";
+        public string Name = "";
+        public string QualifiedName = "";
+        public string Owner = "";
+        public string Kind = "";
+        public string Sig = "";
+        public List<string> Defs = new List<string>();
+        public HashSet<string> DefSet = new HashSet<string>();
+        public List<string> Refs = new List<string>();
+        public HashSet<string> RefSet = new HashSet<string>();
+        public int TestRefs = 0;
+        public List<string> Subtypes = new List<string>();
+        public HashSet<string> SubtypeSet = new HashSet<string>();
+    }
+
+    public static bool Emit(
+        string outDir,
+        string workspaceRoot,
+        AstArena arena,
+        SemaResult sema,
+        SourceMap sourceMap,
+        StringInterner interner,
+        List<int> unitRoots,
+        List<string> entryFiles,
+        out string error
+    ) {
+        error = "";
+        if (outDir == null || outDir.Length == 0 || arena == null || sema == null || sourceMap == null || interner == null) {
+            error = "invalid semantic graph emitter inputs";
+            return false;
+        }
+        if (!Directory.Exists(outDir)) {
+            Directory.CreateDirectory(outDir);
+        }
+
+        string normRoot = "";
+        if (workspaceRoot != null && workspaceRoot.Length > 0) {
+            normRoot = Path.GetFullPath(workspaceRoot).Replace("\\", "/");
+            int rootEnd = normRoot.Length;
+            while (rootEnd > 1 && (normRoot[rootEnd - 1] & 255) == 47) {
+                rootEnd = rootEnd - 1;
+            }
+            if (rootEnd < normRoot.Length) {
+                normRoot = normRoot.Substring(0, rootEnd);
+            }
+        }
+
+        HashSet<int> userFileIds = new HashSet<int>();
+        HashSet<string> entryKeys = new HashSet<string>();
+        if (entryFiles != null) {
+            for (int i = 0; i < entryFiles.Count; i = i + 1) {
+                string ep = Path.GetFullPath(entryFiles[i]).Replace("\\", "/");
+                if (OperatingSystem.IsWindows()) { ep = ep.ToLower(); }
+                entryKeys.Add(ep);
+            }
+        }
+
+        int fileCount = sourceMap.FileCount();
+        for (int fid = 0; fid < fileCount; fid = fid + 1) {
+            SourceFile sf = sourceMap.GetFile(fid);
+            if (sf == null || sf.Path == null || sf.Path.Length == 0) { continue; }
+            if (sf.Path.StartsWith("<builtin:") || sf.IsRuntimeSource) { continue; }
+            string abs = Path.GetFullPath(sf.Path).Replace("\\", "/");
+            string key = OperatingSystem.IsWindows() ? abs.ToLower() : abs;
+            bool isUser = entryKeys.Contains(key);
+            if (!isUser && normRoot.Length > 0) {
+                string rootCmp = OperatingSystem.IsWindows() ? normRoot.ToLower() : normRoot;
+                if (key.StartsWith(rootCmp + "/") && !sf.IsPackageDependency) {
+                    isUser = true;
+                }
+            }
+            if (isUser) {
+                userFileIds.Add(fid);
+            }
+        }
+
+        SymbolTable syms = sema.Symbols;
+        TypeInterner types = sema.Types;
+        int symCount = syms.SymbolCount();
+
+        // 1. Build subtype map (baseSymId -> direct derived type symIds).
+        Dictionary<int, List<int>> directSubtypes = new Dictionary<int, List<int>>();
+        for (int sid = 1; sid < symCount; sid = sid + 1) {
+            Symbol s = syms.GetSymbol(sid);
+            if (!s.IsTypeSymbol()) { continue; }
+            if (s.BaseSymId > 0) {
+                SemanticGraphEmitter.AddIntMapList(directSubtypes, s.BaseSymId, sid);
+            }
+            int iCount = syms.GetInterfaceCount(sid);
+            for (int ii = 0; ii < iCount; ii = ii + 1) {
+                int itid = syms.GetInterface(sid, ii);
+                int isym = types.GetType(itid).SymId;
+                if (isym > 0) {
+                    SemanticGraphEmitter.AddIntMapList(directSubtypes, isym, sid);
+                }
+            }
+        }
+
+        // 2. Count overloads per (ownerSymId, nameId) so single-overload methods keep clean `Type.Method` IDs
+        // while overloaded methods get `Type.Method(p1, p2)` IDs (and all methods have unique `symbolId`).
+        Dictionary<string, int> overloadCounts = new Dictionary<string, int>();
+        for (int sid = 1; sid < symCount; sid = sid + 1) {
+            Symbol s = syms.GetSymbol(sid);
+            if (s.Kind != SymbolKind.Method && s.Kind != SymbolKind.Ctor) { continue; }
+            string ovKey = Convert.ToString(s.ParentSymId) + ":" + Convert.ToString(s.NameId);
+            int cur = 0;
+            overloadCounts.TryGetValue(ovKey, out cur);
+            overloadCounts[ovKey] = cur + 1;
+        }
+
+        // 3. Index all user call nodes and user reference entries.
+        Dictionary<int, CallNodeInfo> callNodesBySym = new Dictionary<int, CallNodeInfo>();
+        Dictionary<string, CallNodeInfo> callNodesById = new Dictionary<string, CallNodeInfo>();
+        List<CallNodeInfo> callNodeList = new List<CallNodeInfo>();
+
+        Dictionary<int, RefEntryInfo> refBySym = new Dictionary<int, RefEntryInfo>();
+        List<RefEntryInfo> refList = new List<RefEntryInfo>();
+
+        for (int sid = 1; sid < symCount; sid = sid + 1) {
+            Symbol s = syms.GetSymbol(sid);
+            if (!s.IsValid() || s.NameId <= 0) { continue; }
+            string kindLabel = SemanticGraphEmitter.SymbolKindLabel(s.Kind);
+            if (kindLabel.Length == 0) { continue; }
+            if (s.Kind == SymbolKind.Local || s.Kind == SymbolKind.Param || s.Kind == SymbolKind.TypeParam || s.Kind == SymbolKind.Namespace) {
+                continue;
+            }
+            if (s.AstNodeId < 0 || s.AstNodeId >= arena.NodeCount()) { continue; }
+            AstNode declNode = arena.GetNode(s.AstNodeId);
+            if (!declNode.Span.IsValid() || !userFileIds.Contains(declNode.Span.FileId)) { continue; }
+
+            string relFile = SemanticGraphEmitter.RelPath(sourceMap, declNode.Span.FileId, normRoot);
+            SourceFile dsf = sourceMap.GetFile(declNode.Span.FileId);
+            int line = dsf != null ? dsf.ResolveLineCol(declNode.Span.Start).Line : 0;
+
+            string simpleName = interner.Get(s.NameId);
+            string ownerFull = SemanticGraphEmitter.GetOwnerFullName(s, syms, interner);
+            string ownerShort = SemanticGraphEmitter.GetOwnerShortName(s, syms, interner);
+            string paramTypes = SemanticGraphEmitter.FormatParamTypes(sid, syms, types, interner);
+            string fullSig = SemanticGraphEmitter.FormatSignature(sid, s, simpleName, syms, types, interner);
+            string canonicalSymId = SemanticGraphEmitter.BuildCanonicalSymbolId(sid, s, simpleName, ownerFull, paramTypes);
+            string displayId = SemanticGraphEmitter.BuildDisplayId(sid, s, simpleName, ownerShort, paramTypes, overloadCounts);
+
+            RefEntryInfo re = new RefEntryInfo();
+            re.SymId = sid;
+            re.SymbolId = canonicalSymId;
+            re.Name = simpleName;
+            re.QualifiedName = ownerShort.Length > 0 ? (ownerShort + "." + simpleName) : simpleName;
+            re.Owner = ownerFull;
+            re.Kind = kindLabel;
+            re.Sig = fullSig;
+            string defLoc = relFile + ":" + Convert.ToString(line);
+            if (re.DefSet.Add(defLoc)) { re.Defs.Add(defLoc); }
+
+            // Collect partial declarations too.
+            List<int> partials = syms.GetPartialDecls(sid);
+            for (int pi = 0; pi < partials.Count; pi = pi + 1) {
+                int pnid = partials[pi];
+                if (pnid < 0 || pnid >= arena.NodeCount()) { continue; }
+                AstNode pn = arena.GetNode(pnid);
+                if (!pn.Span.IsValid() || !userFileIds.Contains(pn.Span.FileId)) { continue; }
+                string pRel = SemanticGraphEmitter.RelPath(sourceMap, pn.Span.FileId, normRoot);
+                SourceFile psf = sourceMap.GetFile(pn.Span.FileId);
+                int pLine = psf != null ? psf.ResolveLineCol(pn.Span.Start).Line : 0;
+                string pLoc = pRel + ":" + Convert.ToString(pLine);
+                if (re.DefSet.Add(pLoc)) { re.Defs.Add(pLoc); }
+            }
+
+            if (s.IsTypeSymbol()) {
+                List<int> subs = SemanticGraphEmitter.CollectAllSubtypes(sid, directSubtypes);
+                for (int si = 0; si < subs.Count; si = si + 1) {
+                    Symbol subSym = syms.GetSymbol(subs[si]);
+                    string subName = subSym.FullNameId > 0 ? interner.Get(subSym.FullNameId) : (subSym.NameId > 0 ? interner.Get(subSym.NameId) : "");
+                    if (subName.Length > 0 && re.SubtypeSet.Add(subName)) {
+                        re.Subtypes.Add(subName);
+                    }
+                }
+            }
+
+            refBySym[sid] = re;
+            refList.Add(re);
+
+            if (s.Kind == SymbolKind.Method || s.Kind == SymbolKind.Ctor || s.Kind == SymbolKind.Dtor) {
+                CallNodeInfo cn = new CallNodeInfo();
+                cn.SymId = sid;
+                cn.Id = displayId;
+                cn.SymbolId = canonicalSymId;
+                cn.Name = simpleName;
+                cn.Owner = ownerFull;
+                cn.Sig = fullSig;
+                cn.File = relFile;
+                cn.Line = line;
+                callNodesBySym[sid] = cn;
+                callNodesById[displayId] = cn;
+                callNodeList.Add(cn);
+            }
+        }
+
+        // 4. Walk AST of user units to extract semantic call edges and compiler-bound references.
+        int totalEdges = 0;
+        int unresolvedIndirectCalls = 0;
+
+        if (unitRoots != null) {
+            for (int ui = 0; ui < unitRoots.Count; ui = ui + 1) {
+                int uid = unitRoots[ui];
+                if (uid < 0 || uid >= arena.NodeCount()) { continue; }
+                AstNode un = arena.GetNode(uid);
+                if (!userFileIds.Contains(un.A)) { continue; }
+                SemanticGraphEmitter.WalkAst(
+                    arena, sema, sourceMap, interner, normRoot,
+                    uid, 0, callNodesBySym, callNodesById, refBySym,
+                    directSubtypes, overloadCounts,
+                    ref totalEdges, ref unresolvedIndirectCalls
+                );
+            }
+        }
+
+        // 5. Wire reverse caller edges (including polymorphic possibleTargets).
+        for (int i = 0; i < callNodeList.Count; i = i + 1) {
+            CallNodeInfo caller = callNodeList[i];
+            for (int e = 0; e < caller.Edges.Count; e = e + 1) {
+                CallEdgeInfo edge = caller.Edges[e];
+                CallNodeInfo targetNode = null;
+                if (callNodesById.TryGetValue(edge.TargetId, out targetNode) && targetNode != null) {
+                    if (targetNode.CallerSet.Add(caller.Id)) {
+                        targetNode.Callers.Add(caller.Id);
+                    }
+                }
+                for (int pt = 0; pt < edge.PossibleTargets.Count; pt = pt + 1) {
+                    CallNodeInfo polyTarget = null;
+                    if (callNodesById.TryGetValue(edge.PossibleTargets[pt], out polyTarget) && polyTarget != null) {
+                        if (polyTarget.CallerSet.Add(caller.Id)) {
+                            polyTarget.Callers.Add(caller.Id);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. Write callgraph.jsonl and callgraph.json.
+        StringBuilder cgJsonl = new StringBuilder();
+        StringBuilder cgJson = new StringBuilder();
+        cgJson.Append("{\"schemaVersion\":2,\"mode\":\"semantic\",\"nodes\":[\n");
+        for (int i = 0; i < callNodeList.Count; i = i + 1) {
+            CallNodeInfo cn = callNodeList[i];
+            string lineJson = SemanticGraphEmitter.SerializeCallNode(cn);
+            cgJsonl.Append(lineJson);
+            cgJsonl.Append("\n");
+            if (i > 0) { cgJson.Append(",\n"); }
+            cgJson.Append(lineJson);
+        }
+        cgJson.Append("\n]}\n");
+        File.WriteAllText(outDir + "/callgraph.jsonl", cgJsonl.ToString());
+        File.WriteAllText(outDir + "/callgraph.json", cgJson.ToString());
+
+        // 7. Write overload-resolved refs.json (one JSON record per line inside array for fast streaming scan).
+        StringBuilder refsSb = new StringBuilder();
+        refsSb.Append("[\n");
+        for (int i = 0; i < refList.Count; i = i + 1) {
+            RefEntryInfo re = refList[i];
+            if (i > 0) { refsSb.Append(",\n"); }
+            refsSb.Append(SemanticGraphEmitter.SerializeRefEntry(re));
+        }
+        refsSb.Append("\n]\n");
+        File.WriteAllText(outDir + "/refs.json", refsSb.ToString());
+
+        // 8. Write index.meta.json.
+        CompilerJsonWriter mw = new CompilerJsonWriter();
+        mw.BeginObject();
+        mw.PropInt("schemaVersion", 2);
+        mw.PropStr("mode", "semantic");
+        mw.PropBool("overloadResolved", true);
+        mw.PropInt("analyzedFiles", userFileIds.Count());
+        mw.PropInt("callNodes", callNodeList.Count);
+        mw.PropInt("callEdges", totalEdges);
+        mw.PropInt("unresolvedIndirectCalls", unresolvedIndirectCalls);
+        mw.PropInt("symbolCount", refList.Count);
+        mw.EndObject();
+        File.WriteAllText(outDir + "/index.meta.json", mw.ToString() + "\n");
+
+        return true;
+    }
+
+    private static void WalkAst(
+        AstArena arena,
+        SemaResult sema,
+        SourceMap sourceMap,
+        StringInterner interner,
+        string normRoot,
+        int nodeId,
+        int enclosingCallableSymId,
+        Dictionary<int, CallNodeInfo> callNodesBySym,
+        Dictionary<string, CallNodeInfo> callNodesById,
+        Dictionary<int, RefEntryInfo> refBySym,
+        Dictionary<int, List<int>> directSubtypes,
+        Dictionary<string, int> overloadCounts,
+        ref int totalEdges,
+        ref int unresolvedIndirectCalls
+    ) {
+        if (nodeId < 0 || nodeId >= arena.NodeCount()) { return; }
+        AstNode n = arena.GetNode(nodeId);
+
+        int nextCallable = enclosingCallableSymId;
+        if (n.Kind == AstKind.MethodDecl || n.Kind == AstKind.CtorDecl || n.Kind == AstKind.DtorDecl || n.Kind == AstKind.OperatorDecl) {
+            int declSym = sema.GetNodeSymbol(nodeId);
+            if (declSym > 0 && callNodesBySym.ContainsKey(declSym)) {
+                nextCallable = declSym;
+            }
+        }
+
+        // Record compiler-bound symbol references (overload-resolved).
+        if (!SemanticGraphEmitter.IsDeclarationKind(n.Kind) && n.Span.IsValid()) {
+            int boundSym = sema.GetNodeSymbol(nodeId);
+            if (boundSym > 0) {
+                RefEntryInfo re = null;
+                if (refBySym.TryGetValue(boundSym, out re) && re != null) {
+                    string rel = SemanticGraphEmitter.RelPath(sourceMap, n.Span.FileId, normRoot);
+                    SourceFile sf = sourceMap.GetFile(n.Span.FileId);
+                    SourceLineCol lc = sf != null ? sf.ResolveLineCol(n.Span.Start) : new SourceLineCol(0, 0);
+                    string defKey = rel + ":" + Convert.ToString(lc.Line);
+                    if (!re.DefSet.Contains(defKey)) {
+                        string refSite = rel + ":" + Convert.ToString(lc.Line) + ":" + Convert.ToString(lc.Column);
+                        if (re.RefSet.Add(refSite)) {
+                            re.Refs.Add(refSite);
+                            if (SemanticGraphEmitter.IsTestPath(rel)) {
+                                re.TestRefs = re.TestRefs + 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Record semantic call edges inside enclosing callable.
+        if (nextCallable > 0 && (n.Kind == AstKind.Call || n.Kind == AstKind.NewObj)) {
+            CallNodeInfo caller = null;
+            if (callNodesBySym.TryGetValue(nextCallable, out caller) && caller != null) {
+                SemanticGraphEmitter.RecordCallSite(
+                    arena, sema, sourceMap, interner, normRoot,
+                    nodeId, n, caller, directSubtypes, overloadCounts,
+                    ref totalEdges, ref unresolvedIndirectCalls
+                );
+            }
+        }
+
+        if (n.A >= 0 && n.Kind != AstKind.Unit) {
+            SemanticGraphEmitter.WalkAst(arena, sema, sourceMap, interner, normRoot, n.A, nextCallable, callNodesBySym, callNodesById, refBySym, directSubtypes, overloadCounts, ref totalEdges, ref unresolvedIndirectCalls);
+        }
+        if (n.B >= 0) {
+            SemanticGraphEmitter.WalkAst(arena, sema, sourceMap, interner, normRoot, n.B, nextCallable, callNodesBySym, callNodesById, refBySym, directSubtypes, overloadCounts, ref totalEdges, ref unresolvedIndirectCalls);
+        }
+        if (n.C >= 0) {
+            SemanticGraphEmitter.WalkAst(arena, sema, sourceMap, interner, normRoot, n.C, nextCallable, callNodesBySym, callNodesById, refBySym, directSubtypes, overloadCounts, ref totalEdges, ref unresolvedIndirectCalls);
+        }
+        if (n.D >= 0) {
+            SemanticGraphEmitter.WalkAst(arena, sema, sourceMap, interner, normRoot, n.D, nextCallable, callNodesBySym, callNodesById, refBySym, directSubtypes, overloadCounts, ref totalEdges, ref unresolvedIndirectCalls);
+        }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            SemanticGraphEmitter.WalkAst(arena, sema, sourceMap, interner, normRoot, arena.GetChild(nodeId, i), nextCallable, callNodesBySym, callNodesById, refBySym, directSubtypes, overloadCounts, ref totalEdges, ref unresolvedIndirectCalls);
+        }
+    }
+
+    private static void RecordCallSite(
+        AstArena arena,
+        SemaResult sema,
+        SourceMap sourceMap,
+        StringInterner interner,
+        string normRoot,
+        int callNodeId,
+        AstNode callNode,
+        CallNodeInfo caller,
+        Dictionary<int, List<int>> directSubtypes,
+        Dictionary<string, int> overloadCounts,
+        ref int totalEdges,
+        ref int unresolvedIndirectCalls
+    ) {
+        SymbolTable syms = sema.Symbols;
+        TypeInterner types = sema.Types;
+
+        int calleeSymId = sema.GetNodeSymbol(callNodeId);
+        if (calleeSymId <= 0 && callNode.A >= 0 && callNode.A < arena.NodeCount()) {
+            calleeSymId = sema.GetNodeSymbol(callNode.A);
+        }
+
+        string relFile = callNode.Span.IsValid() ? SemanticGraphEmitter.RelPath(sourceMap, callNode.Span.FileId, normRoot) : caller.File;
+        SourceFile sf = callNode.Span.IsValid() ? sourceMap.GetFile(callNode.Span.FileId) : null;
+        int line = sf != null ? sf.ResolveLineCol(callNode.Span.Start).Line : 0;
+
+        CallEdgeInfo edge = new CallEdgeInfo();
+        edge.File = relFile;
+        edge.Line = line;
+
+        bool resolvedMethod = false;
+        if (calleeSymId > 0) {
+            Symbol cs = syms.GetSymbol(calleeSymId);
+            if (cs.Kind == SymbolKind.Method || cs.Kind == SymbolKind.Ctor || cs.Kind == SymbolKind.Dtor) {
+                resolvedMethod = true;
+                string simpleName = cs.NameId > 0 ? interner.Get(cs.NameId) : "";
+                string ownerFull = SemanticGraphEmitter.GetOwnerFullName(cs, syms, interner);
+                string ownerShort = SemanticGraphEmitter.GetOwnerShortName(cs, syms, interner);
+                string paramTypes = SemanticGraphEmitter.FormatParamTypes(calleeSymId, syms, types, interner);
+
+                edge.TargetSymbolId = SemanticGraphEmitter.BuildCanonicalSymbolId(calleeSymId, cs, simpleName, ownerFull, paramTypes);
+                edge.TargetId = SemanticGraphEmitter.BuildDisplayId(calleeSymId, cs, simpleName, ownerShort, paramTypes, overloadCounts);
+                edge.Resolved = true;
+
+                Symbol ownerSym = cs.ParentSymId > 0 ? syms.GetSymbol(cs.ParentSymId) : new Symbol();
+                bool isExtern = (cs.Flags & AstFlags.Extern()) != 0 || cs.DllNameId > 0;
+                bool isIface = ownerSym.IsValid() && ownerSym.Kind == SymbolKind.Interface;
+                bool isVirtual = (cs.Flags & AstFlags.Virtual()) != 0 || (cs.Flags & AstFlags.Abstract()) != 0 || (cs.Flags & AstFlags.Override()) != 0;
+                bool isGeneric = syms.GetTypeParamCount(calleeSymId) > 0 || (cs.ParentSymId > 0 && syms.GetTypeParamCount(cs.ParentSymId) > 0);
+
+                if (isExtern) {
+                    edge.Kind = "ffi";
+                } else if (isIface) {
+                    edge.Kind = "interface";
+                } else if (isVirtual) {
+                    edge.Kind = "virtual";
+                } else if (isGeneric) {
+                    edge.Kind = "generic";
+                } else {
+                    edge.Kind = "static";
+                }
+
+                // Expand virtual/interface dispatch to all known overrides/implementations.
+                if ((isIface || isVirtual) && cs.ParentSymId > 0 && cs.NameId > 0) {
+                    int pCount = syms.GetParamCount(calleeSymId);
+                    List<int> subs = SemanticGraphEmitter.CollectAllSubtypes(cs.ParentSymId, directSubtypes);
+                    HashSet<string> ptSeen = new HashSet<string>();
+                    for (int si = 0; si < subs.Count; si = si + 1) {
+                        int subId = subs[si];
+                        int mCount = syms.GetMemberCount(subId);
+                        for (int mi = 0; mi < mCount; mi = mi + 1) {
+                            int mid = syms.GetMember(subId, mi);
+                            Symbol ms = syms.GetSymbol(mid);
+                            if (ms.Kind != SymbolKind.Method || ms.NameId != cs.NameId) { continue; }
+                            if (syms.GetParamCount(mid) != pCount) { continue; }
+                            string subOwnerShort = SemanticGraphEmitter.GetOwnerShortName(ms, syms, interner);
+                            string subParams = SemanticGraphEmitter.FormatParamTypes(mid, syms, types, interner);
+                            string subDisp = SemanticGraphEmitter.BuildDisplayId(mid, ms, simpleName, subOwnerShort, subParams, overloadCounts);
+                            if (subDisp != edge.TargetId && ptSeen.Add(subDisp)) {
+                                edge.PossibleTargets.Add(subDisp);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!resolvedMethod) {
+            if (callNode.Kind == AstKind.NewObj) {
+                int newTid = sema.GetNodeType(callNodeId);
+                string tName = newTid > 0 ? types.FormatType(newTid, syms, interner) : "<unknown-type>";
+                edge.TargetId = tName + ".ctor";
+                edge.TargetSymbolId = tName + ".ctor()";
+                edge.Kind = "static";
+                edge.Resolved = true;
+            } else {
+                // Delegate / function pointer / indirect dynamic call: explicitly preserve as unresolved!
+                string label = "<indirect>";
+                string kind = "indirect";
+                if (callNode.A >= 0 && callNode.A < arena.NodeCount()) {
+                    int calleeTid = sema.GetNodeType(callNode.A);
+                    SemaType cti = types.GetType(calleeTid);
+                    if (cti.Kind == TypeKind.Delegate || cti.Kind == TypeKind.Func) {
+                        kind = "delegate";
+                        label = types.FormatType(calleeTid, syms, interner);
+                    } else if (cti.Kind == TypeKind.Ptr) {
+                        kind = "indirect";
+                        label = types.FormatType(calleeTid, syms, interner);
+                    } else if (calleeSymId > 0) {
+                        Symbol ds = syms.GetSymbol(calleeSymId);
+                        if (ds.NameId > 0) {
+                            label = interner.Get(ds.NameId);
+                            kind = "delegate";
+                        }
+                    }
+                }
+                edge.TargetId = "<unresolved:" + kind + ":" + label + ">";
+                edge.TargetSymbolId = edge.TargetId;
+                edge.Kind = kind;
+                edge.Resolved = false;
+                unresolvedIndirectCalls = unresolvedIndirectCalls + 1;
+            }
+        }
+
+        string edgeKey = edge.TargetSymbolId + "|" + edge.Kind + "|" + Convert.ToString(edge.Line);
+        if (caller.EdgeKeySet.Add(edgeKey)) {
+            caller.Edges.Add(edge);
+            totalEdges = totalEdges + 1;
+        }
+        if (caller.CalleeSet.Add(edge.TargetId)) {
+            caller.Callees.Add(edge.TargetId);
+        }
+        for (int pt = 0; pt < edge.PossibleTargets.Count; pt = pt + 1) {
+            if (caller.CalleeSet.Add(edge.PossibleTargets[pt])) {
+                caller.Callees.Add(edge.PossibleTargets[pt]);
+            }
+        }
+    }
+
+    private static string SerializeCallNode(CallNodeInfo cn) {
+        CompilerJsonWriter jw = new CompilerJsonWriter();
+        jw.BeginObject();
+        jw.PropStr("id", cn.Id);
+        jw.PropStr("symbolId", cn.SymbolId);
+        jw.PropStr("name", cn.Name);
+        jw.PropStr("owner", cn.Owner);
+        jw.PropStr("sig", cn.Sig);
+        jw.PropStr("file", cn.File);
+        jw.PropInt("line", cn.Line);
+        jw.BeginPropArray("callees");
+        for (int i = 0; i < cn.Callees.Count; i = i + 1) { jw.ElemStr(cn.Callees[i]); }
+        jw.EndArray();
+        jw.BeginPropArray("callers");
+        for (int i = 0; i < cn.Callers.Count; i = i + 1) { jw.ElemStr(cn.Callers[i]); }
+        jw.EndArray();
+        jw.BeginPropArray("edges");
+        for (int i = 0; i < cn.Edges.Count; i = i + 1) {
+            CallEdgeInfo e = cn.Edges[i];
+            jw.BeginObject();
+            jw.PropStr("target", e.TargetId);
+            jw.PropStr("targetSymbolId", e.TargetSymbolId);
+            jw.PropStr("kind", e.Kind);
+            jw.PropBool("resolved", e.Resolved);
+            jw.PropStr("file", e.File);
+            jw.PropInt("line", e.Line);
+            if (e.PossibleTargets.Count > 0) {
+                jw.BeginPropArray("possibleTargets");
+                for (int pt = 0; pt < e.PossibleTargets.Count; pt = pt + 1) {
+                    jw.ElemStr(e.PossibleTargets[pt]);
+                }
+                jw.EndArray();
+            }
+            jw.EndObject();
+        }
+        jw.EndArray();
+        jw.EndObject();
+        return jw.ToString();
+    }
+
+    private static string SerializeRefEntry(RefEntryInfo re) {
+        CompilerJsonWriter jw = new CompilerJsonWriter();
+        jw.BeginObject();
+        jw.PropStr("symbolId", re.SymbolId);
+        jw.PropStr("name", re.Name);
+        jw.PropStr("qualifiedName", re.QualifiedName);
+        jw.PropStr("owner", re.Owner);
+        jw.PropStr("kind", re.Kind);
+        jw.PropStr("sig", re.Sig);
+        jw.PropStr("resolution", "semantic-overload-resolved");
+        jw.BeginPropArray("kinds");
+        jw.ElemStr(re.Kind);
+        jw.EndArray();
+        jw.BeginPropArray("owners");
+        if (re.Owner.Length > 0) { jw.ElemStr(re.Owner); }
+        jw.EndArray();
+        jw.BeginPropArray("defs");
+        for (int i = 0; i < re.Defs.Count; i = i + 1) { jw.ElemStr(re.Defs[i]); }
+        jw.EndArray();
+        jw.PropInt("defCount", re.Defs.Count);
+        jw.PropInt("refCount", re.Refs.Count);
+        jw.PropInt("testRefs", re.TestRefs);
+        jw.BeginPropArray("refs");
+        for (int i = 0; i < re.Refs.Count; i = i + 1) { jw.ElemStr(re.Refs[i]); }
+        jw.EndArray();
+        jw.BeginPropArray("subtypes");
+        for (int i = 0; i < re.Subtypes.Count; i = i + 1) { jw.ElemStr(re.Subtypes[i]); }
+        jw.EndArray();
+        jw.EndObject();
+        return jw.ToString();
+    }
+
+    private static string BuildCanonicalSymbolId(int symId, Symbol s, string simpleName, string ownerFull, string paramTypes) {
+        string prefix = ownerFull.Length > 0 ? (ownerFull + "." + simpleName) : simpleName;
+        if (s.Kind == SymbolKind.Method || s.Kind == SymbolKind.Ctor) {
+            return prefix + "(" + paramTypes + ")";
+        }
+        return prefix;
+    }
+
+    private static string BuildDisplayId(int symId, Symbol s, string simpleName, string ownerShort, string paramTypes, Dictionary<string, int> overloadCounts) {
+        string prefix = ownerShort.Length > 0 ? (ownerShort + "." + simpleName) : simpleName;
+        if (s.Kind == SymbolKind.Method || s.Kind == SymbolKind.Ctor) {
+            string ovKey = Convert.ToString(s.ParentSymId) + ":" + Convert.ToString(s.NameId);
+            int cnt = 0;
+            if (overloadCounts.TryGetValue(ovKey, out cnt) && cnt > 1) {
+                return prefix + "(" + paramTypes + ")";
+            }
+        }
+        return prefix;
+    }
+
+    private static string GetOwnerFullName(Symbol s, SymbolTable syms, StringInterner interner) {
+        if (s.ParentSymId <= 0) { return ""; }
+        Symbol p = syms.GetSymbol(s.ParentSymId);
+        if (!p.IsValid() || p.Kind == SymbolKind.Namespace) {
+            return p.FullNameId > 0 ? interner.Get(p.FullNameId) : (p.NameId > 0 ? interner.Get(p.NameId) : "");
+        }
+        if (p.FullNameId > 0) { return interner.Get(p.FullNameId); }
+        if (p.NameId > 0) { return interner.Get(p.NameId); }
+        return "";
+    }
+
+    private static string GetOwnerShortName(Symbol s, SymbolTable syms, StringInterner interner) {
+        if (s.ParentSymId <= 0) { return ""; }
+        Symbol p = syms.GetSymbol(s.ParentSymId);
+        if (!p.IsValid() || p.Kind == SymbolKind.Namespace) { return ""; }
+        return p.NameId > 0 ? interner.Get(p.NameId) : "";
+    }
+
+    private static string FormatParamTypes(int symId, SymbolTable syms, TypeInterner types, StringInterner interner) {
+        int pCount = syms.GetParamCount(symId);
+        if (pCount <= 0) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < pCount; i = i + 1) {
+            if (i > 0) { sb.Append(", "); }
+            Symbol ps = syms.GetSymbol(syms.GetParam(symId, i));
+            sb.Append(types.FormatType(ps.TypeId, syms, interner));
+        }
+        return sb.ToString();
+    }
+
+    private static string FormatSignature(int symId, Symbol s, string simpleName, SymbolTable syms, TypeInterner types, StringInterner interner) {
+        if (s.Kind == SymbolKind.Method || s.Kind == SymbolKind.Ctor) {
+            int retTypeId = s.TypeId;
+            if (s.Kind != SymbolKind.Ctor && retTypeId > 0) {
+                SemaType fnTi = types.GetType(retTypeId);
+                if (fnTi.Kind == TypeKind.Func && fnTi.ElemTypeId > 0) {
+                    retTypeId = fnTi.ElemTypeId;
+                }
+            }
+            string retStr = s.Kind == SymbolKind.Ctor ? "void" : types.FormatType(retTypeId, syms, interner);
+            return retStr + " " + simpleName + "(" + SemanticGraphEmitter.FormatParamTypes(symId, syms, types, interner) + ")";
+        }
+        if (s.Kind == SymbolKind.Field || s.Kind == SymbolKind.Property) {
+            return types.FormatType(s.TypeId, syms, interner) + " " + simpleName;
+        }
+        return SemanticGraphEmitter.SymbolKindLabel(s.Kind) + " " + simpleName;
+    }
+
+    private static void AddIntMapList(Dictionary<int, List<int>> map, int key, int val) {
+        List<int> list = null;
+        if (!map.TryGetValue(key, out list) || list == null) {
+            list = new List<int>();
+            map[key] = list;
+        }
+        list.Add(val);
+    }
+
+    private static List<int> CollectAllSubtypes(int baseSymId, Dictionary<int, List<int>> directSubtypes) {
+        List<int> res = new List<int>();
+        HashSet<int> seen = new HashSet<int>();
+        List<int> work = new List<int>();
+        work.Add(baseSymId);
+        int head = 0;
+        while (head < work.Count) {
+            int cur = work[head];
+            head = head + 1;
+            List<int> kids = null;
+            if (!directSubtypes.TryGetValue(cur, out kids) || kids == null) { continue; }
+            for (int i = 0; i < kids.Count; i = i + 1) {
+                int k = kids[i];
+                if (seen.Add(k)) {
+                    res.Add(k);
+                    work.Add(k);
+                }
+            }
+        }
+        return res;
+    }
+
+    private static string RelPath(SourceMap sourceMap, int fileId, string normRoot) {
+        SourceFile sf = sourceMap.GetFile(fileId);
+        if (sf == null || sf.Path == null) { return ""; }
+        string abs = Path.GetFullPath(sf.Path).Replace("\\", "/");
+        if (normRoot.Length > 0) {
+            string absCmp = OperatingSystem.IsWindows() ? abs.ToLower() : abs;
+            string rootCmp = OperatingSystem.IsWindows() ? normRoot.ToLower() : normRoot;
+            if (absCmp.StartsWith(rootCmp + "/")) {
+                return abs.Substring(normRoot.Length + 1, abs.Length - normRoot.Length - 1);
+            }
+        }
+        return abs;
+    }
+
+    private static bool IsTestPath(string rel) {
+        string low = rel.ToLower();
+        return low.StartsWith("tests/") || low.StartsWith("test/") || low.Contains("/tests/") || low.Contains("_test.zan");
+    }
+
+    private static string SymbolKindLabel(SymbolKind kind) {
+        switch (kind) {
+            case SymbolKind.Field: return "field";
+            case SymbolKind.Property: return "property";
+            case SymbolKind.Method: return "method";
+            case SymbolKind.Ctor: return "constructor";
+            case SymbolKind.Dtor: return "destructor";
+            case SymbolKind.Class: return "class";
+            case SymbolKind.Struct: return "struct";
+            case SymbolKind.Interface: return "interface";
+            case SymbolKind.Enum: return "enum";
+            case SymbolKind.EnumMember: return "enumMember";
+            case SymbolKind.Delegate: return "delegate";
+            default: return "";
+        }
+    }
+
+    private static bool IsDeclarationKind(AstKind kind) {
+        switch (kind) {
+            case AstKind.ClassDecl:
+            case AstKind.StructDecl:
+            case AstKind.InterfaceDecl:
+            case AstKind.EnumDecl:
+            case AstKind.DelegateDecl:
+            case AstKind.FieldDecl:
+            case AstKind.PropertyDecl:
+            case AstKind.MethodDecl:
+            case AstKind.OperatorDecl:
+            case AstKind.CtorDecl:
+            case AstKind.DtorDecl:
+            case AstKind.ParamDecl:
+            case AstKind.EnumMember:
+            case AstKind.TypeParamDecl:
+                return true;
+            default:
+                return false;
+        }
+    }
+}

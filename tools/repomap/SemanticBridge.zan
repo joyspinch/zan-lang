@@ -1,0 +1,265 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+
+namespace RepoMap;
+
+class BoundaryEdge {
+    public string from = "";
+    public string to = "";
+    public string kind = "static";
+    public string note = "";
+
+    public static BoundaryEdge Create(string f, string t, string k, string n) {
+        BoundaryEdge e = new BoundaryEdge();
+        e.from = f;
+        e.to = t;
+        e.kind = k;
+        e.note = n;
+        return e;
+    }
+}
+
+class SemanticBridge {
+    static string ExeSuffix() {
+        #if WINDOWS
+        return ".exe";
+        #else
+        return "";
+        #endif
+    }
+
+    public static string FindZanc(string explicitZanc, string scanRoot) {
+        if (explicitZanc.Length > 0 && File.Exists(explicitZanc)) { return explicitZanc; }
+        string envZanc = Environment.GetEnvironmentVariable("ZANC");
+        if (envZanc != null && envZanc.Length > 0 && File.Exists(envZanc)) { return envZanc; }
+
+        string ext = SemanticBridge.ExeSuffix();
+        string exeDir = Environment.ExeDir();
+        if (exeDir == null) { exeDir = ""; }
+        exeDir = SemanticBridge.TrimTrailingSlash(exeDir.Replace("\\", "/"));
+        string root = SemanticBridge.TrimTrailingSlash(scanRoot.Replace("\\", "/"));
+
+        List<string> cands = new List<string>();
+        if (exeDir.Length > 0) {
+            cands.Add(exeDir + "/zanc" + ext);
+            cands.Add(exeDir + "/../build/zanc" + ext);
+            cands.Add(exeDir + "/../toolchain/zanc" + ext);
+            cands.Add(exeDir + "/toolchain/zanc" + ext);
+        }
+        if (root.Length > 0) {
+            cands.Add(root + "/build/zanc" + ext);
+            cands.Add(root + "/toolchain/zanc" + ext);
+            cands.Add(root + "/../zan-lang/build/zanc" + ext);
+        }
+        for (int i = 0; i < cands.Count; i = i + 1) {
+            if (File.Exists(cands[i])) { return cands[i]; }
+        }
+        return "";
+    }
+
+    public static bool TryEmitSemanticGraph(string scanRoot, string outDir,
+                                            List<FileInfo> files, string explicitZanc) {
+        string zanc = SemanticBridge.FindZanc(explicitZanc, scanRoot);
+        if (zanc.Length == 0) { return false; }
+
+        List<string> zanPaths = new List<string>();
+        for (int i = 0; i < files.Count; i = i + 1) {
+            if (!Str.EndsWith(files[i].path, ".zan")) { continue; }
+            if (Str.StartsWith(files[i].path, "tests/")) { continue; }
+            string abs = Path.GetFullPath(files[i].abs).Replace("\\", "/");
+            zanPaths.Add(abs);
+        }
+        if (zanPaths.Count == 0) { return false; }
+
+        string rspPath = outDir + "/.semantic_sources.rsp";
+        StringBuilder rsp = new StringBuilder();
+        for (int i = 0; i < zanPaths.Count; i = i + 1) {
+            rsp.Append("\"");
+            rsp.Append(zanPaths[i]);
+            rsp.Append("\"\n");
+        }
+        File.WriteAllText(rspPath, rsp.ToString());
+
+        List<string> argv = new List<string>();
+        argv.Add("@" + rspPath);
+        argv.Add("--auto-stdlib");
+        string absRoot = Path.GetFullPath(scanRoot).Replace("\\", "/");
+        if (File.Exists(absRoot + "/zan.proj") || File.Exists(absRoot + "/zan.pkg")) {
+            argv.Add("--package-project");
+            argv.Add(absRoot);
+        }
+        argv.Add("--emit-semantic-graph");
+        argv.Add(outDir);
+        argv.Add("--semantic-graph-root");
+        argv.Add(absRoot);
+
+        int rc = Process.RunSafe(zanc, argv, 90000);
+        if (File.Exists(rspPath)) { File.Delete(rspPath); }
+        if (rc != 0) { return false; }
+        return File.Exists(outDir + "/callgraph.jsonl") && File.Exists(outDir + "/refs.json");
+    }
+
+    public static List<BoundaryEdge> LoadBoundaries(string scanRoot, string outDir) {
+        List<BoundaryEdge> edges = new List<BoundaryEdge>();
+        List<string> paths = new List<string>();
+        paths.Add(outDir + "/boundaries.json");
+        paths.Add(scanRoot + "/zan.boundaries.json");
+        paths.Add(scanRoot + "/.zanmap/boundaries.json");
+
+        string chosen = "";
+        for (int i = 0; i < paths.Count; i = i + 1) {
+            if (File.Exists(paths[i])) {
+                chosen = paths[i];
+                break;
+            }
+        }
+        if (chosen.Length == 0) { return edges; }
+
+        string raw = File.ReadAllText(chosen);
+        int pos = 0;
+        while (pos < raw.Length) {
+            int ob = Str.Find(raw, "{", pos);
+            if (ob < 0) { break; }
+            int cb = Str.Find(raw, "}", ob + 1);
+            if (cb < 0) { break; }
+            string obj = raw.Substring(ob, cb - ob + 1);
+            pos = cb + 1;
+            string from = SemanticBridge.JsonStringField(obj, "from");
+            string to = SemanticBridge.JsonStringField(obj, "to");
+            if (from.Length == 0 || to.Length == 0) { continue; }
+            string kind = SemanticBridge.JsonStringField(obj, "kind");
+            if (kind.Length == 0) { kind = "static"; }
+            string note = SemanticBridge.JsonStringField(obj, "note");
+            edges.Add(BoundaryEdge.Create(from, to, kind, note));
+        }
+        return edges;
+    }
+
+    public static int ApplyBoundariesToNodes(string scanRoot, string outDir, List<CallNode> nodes) {
+        List<BoundaryEdge> edges = SemanticBridge.LoadBoundaries(scanRoot, outDir);
+        if (edges.Count == 0) { return 0; }
+        Dictionary<string, CallNode> byId = new Dictionary<string, CallNode>();
+        for (int i = 0; i < nodes.Count; i = i + 1) {
+            byId[nodes[i].id] = nodes[i];
+        }
+        for (int i = 0; i < edges.Count; i = i + 1) {
+            BoundaryEdge e = edges[i];
+            CallNode fromNode;
+            if (!byId.TryGetValue(e.from, out fromNode)) {
+                fromNode = CallNode.Create(e.from, SemanticBridge.AfterDot(e.from),
+                    SemanticBridge.BeforeDot(e.from), "<boundary>", 0, "");
+                nodes.Add(fromNode);
+                byId[e.from] = fromNode;
+            }
+            CallNode.AddUnique(fromNode.callees, e.to);
+
+            CallNode toNode;
+            if (!byId.TryGetValue(e.to, out toNode)) {
+                toNode = CallNode.Create(e.to, SemanticBridge.AfterDot(e.to),
+                    SemanticBridge.BeforeDot(e.to), "<boundary>", 0, "");
+                nodes.Add(toNode);
+                byId[e.to] = toNode;
+            }
+            CallNode.AddUnique(toNode.callers, e.from);
+        }
+        return edges.Count;
+    }
+
+    public static int CountBoundaries(string scanRoot, string outDir) {
+        return SemanticBridge.LoadBoundaries(scanRoot, outDir).Count;
+    }
+
+    public static void FinalizeIndexMeta(string outDir, string mode, bool overloadResolved,
+                                         int totalSourceFiles, int zanSourceFiles,
+                                         int callNodes, int boundaryEdges) {
+        string metaPath = outDir + "/index.meta.json";
+        int analyzedFiles = totalSourceFiles;
+        int unresolvedIndirect = 0;
+        int callEdges = 0;
+        int symbolCount = 0;
+        if (mode == "semantic" && File.Exists(metaPath)) {
+            string existing = File.ReadAllText(metaPath);
+            int af = SemanticBridge.JsonIntField(existing, "analyzedFiles", -1);
+            if (af >= 0) { analyzedFiles = af; }
+            int cn = SemanticBridge.JsonIntField(existing, "callNodes", -1);
+            if (cn >= 0) { callNodes = cn; }
+            callEdges = SemanticBridge.JsonIntField(existing, "callEdges", 0);
+            unresolvedIndirect = SemanticBridge.JsonIntField(existing, "unresolvedIndirectCalls", 0);
+            symbolCount = SemanticBridge.JsonIntField(existing, "symbolCount", 0);
+        }
+        int denom = totalSourceFiles > 0 ? totalSourceFiles : 1;
+        int pct = (analyzedFiles * 100) / denom;
+        if (pct > 100) { pct = 100; }
+        long mtime = File.Exists(outDir + "/callgraph.jsonl")
+            ? System.IO.FileInfo.GetLastWriteTime(outDir + "/callgraph.jsonl")
+            : 0;
+
+        StringBuilder sb = new StringBuilder();
+        sb.Append("{\n");
+        sb.Append("  \"schemaVersion\": 2,\n");
+        sb.Append("  \"mode\": \"" + Str.JsonEsc(mode) + "\",\n");
+        sb.Append("  \"overloadResolved\": " + (overloadResolved ? "true" : "false") + ",\n");
+        sb.Append("  \"totalSourceFiles\": " + Convert.ToString(totalSourceFiles) + ",\n");
+        sb.Append("  \"zanSourceFiles\": " + Convert.ToString(zanSourceFiles) + ",\n");
+        sb.Append("  \"analyzedFiles\": " + Convert.ToString(analyzedFiles) + ",\n");
+        sb.Append("  \"coveragePercent\": " + Convert.ToString(pct) + ",\n");
+        sb.Append("  \"callNodes\": " + Convert.ToString(callNodes) + ",\n");
+        sb.Append("  \"callEdges\": " + Convert.ToString(callEdges) + ",\n");
+        sb.Append("  \"boundaryEdges\": " + Convert.ToString(boundaryEdges) + ",\n");
+        sb.Append("  \"unresolvedIndirectCalls\": " + Convert.ToString(unresolvedIndirect) + ",\n");
+        sb.Append("  \"symbolCount\": " + Convert.ToString(symbolCount) + ",\n");
+        sb.Append("  \"generatedAtMtime\": " + Convert.ToString(mtime) + "\n");
+        sb.Append("}\n");
+        File.WriteAllText(metaPath, sb.ToString());
+    }
+
+    static string JsonStringField(string obj, string key) {
+        string pat = "\"" + key + "\"";
+        int p = Str.Find(obj, pat, 0);
+        if (p < 0) { return ""; }
+        int colon = Str.Find(obj, ":", p + pat.Length);
+        if (colon < 0) { return ""; }
+        int q1 = Str.Find(obj, "\"", colon + 1);
+        if (q1 < 0) { return ""; }
+        int q2 = Str.Find(obj, "\"", q1 + 1);
+        if (q2 < 0) { return ""; }
+        return obj.Substring(q1 + 1, q2 - q1 - 1);
+    }
+
+    static int JsonIntField(string obj, string key, int dflt) {
+        string pat = "\"" + key + "\"";
+        int p = Str.Find(obj, pat, 0);
+        if (p < 0) { return dflt; }
+        int colon = Str.Find(obj, ":", p + pat.Length);
+        if (colon < 0) { return dflt; }
+        int i = colon + 1;
+        while (i < obj.Length && Str.IsSpaceByte(obj[i] & 255)) { i = i + 1; }
+        int start = i;
+        while (i < obj.Length && (obj[i] & 255) >= 48 && (obj[i] & 255) <= 57) { i = i + 1; }
+        if (i <= start) { return dflt; }
+        return Convert.ToInt32(obj.Substring(start, i - start));
+    }
+
+    static string AfterDot(string s) {
+        int cut = s.LastIndexOf(".");
+        if (cut < 0) { return s; }
+        return s.Substring(cut + 1, s.Length - cut - 1);
+    }
+
+    static string BeforeDot(string s) {
+        int cut = s.LastIndexOf(".");
+        if (cut < 0) { return ""; }
+        return s.Substring(0, cut);
+    }
+
+    static string TrimTrailingSlash(string s) {
+        int end = s.Length;
+        while (end > 1 && (s[end - 1] & 255) == 47) {
+            end = end - 1;
+        }
+        return end < s.Length ? s.Substring(0, end) : s;
+    }
+}
