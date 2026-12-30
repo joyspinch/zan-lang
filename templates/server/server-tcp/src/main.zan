@@ -1,24 +1,21 @@
 using System;
 using Zan.Net;
+using Zan.Web.Protocols;
 
 /*
- * {{NAME}} —— 基于 Worker 统一宿主的 TCP 行协议服务器（迷你聊天室）。
+ * {{NAME}} —— 基于 ProtocolServer + LineProtocol 的 TCP 行协议服务器（迷你聊天室）。
  *
- * Worker 内建 accept、一连接一协程、断线检测；业务只写三个回调：
+ * LineProtocol 自动处理 TCP 字节流的半包/粘包切分、\r\n 剥离与超长行上限；
+ * ProtocolServer 统一承接连接上限、逐帧异常隔离与多协议并跑；业务只写三个回调：
  *   onConnect  新连接：登记会话、发欢迎语
- *   onMessage  收到字节：按行切分，逐行交给 ChatRoom 执行命令；返回值回给本连接
+ *   onMessage  收到一整行命令：交给 ChatRoom 执行；返回文本由协议层自动补换行回写
  *   onClose    断开：注销会话、通知其他人
- *
- *   src/main.zan      启动与回调接线（本文件）
- *   src/Session.zan   每连接状态：昵称 + 未成行的半截缓冲
- *   src/ChatRoom.zan  协议与广播：命令解析、在线表
  *
  * 协议：一行一条命令（\n 结尾，\r 自动去掉），回复同样一行一条。
  *   HELP | PING | TIME | ECHO <文本> | NICK <昵称> | SAY <文本> | WHO | QUIT
  *
  * 配置走环境变量：HOST（默认 127.0.0.1）、PORT（默认 9000）。
- * 试一试（开两个终端模拟两个用户）：
- *   nc 127.0.0.1 9000
+ * 试一试：nc 127.0.0.1 9000
  */
 public class Program {
     static async int Run() {
@@ -27,13 +24,14 @@ public class Program {
         int p = 0;
         if (int.TryParse(Program.Env("PORT", ""), out p) && p > 0 && p < 65536) { port = p; }
 
-        Worker server = new Worker("tcp", host, port);
-        server.onConnect = Program.OnConnect;
-        server.onMessage = Program.OnMessage;
-        server.onClose = Program.OnClose;
+        ProtocolServer server = new ProtocolServer()
+            .MaxBufferBytes(4096)
+            .OnConnect(Program.OnConnect)
+            .OnClose(Program.OnClose)
+            .AddProtocol(host, port, new LineProtocol(), Program.OnMessage);
 
         Console.WriteLine("{{NAME}} listening on tcp://" + host + ":" + Convert.ToString(port));
-        await Worker.RunAll();            /* 永不返回 */
+        int _r = await server.Run();      /* 永不返回 */
         return 0;
     }
 
@@ -43,31 +41,22 @@ public class Program {
         conn.Send("欢迎来到 {{NAME}}，你是 " + s.nick + "。输入 HELP 查看命令。\n");
     }
 
-    /* TCP 是字节流：一次收到的可能是半行，也可能是好几行。
-     * Session 攒住半截，凑够整行才执行；所有回复拼在一起一次发回。 */
-    static async string OnMessage(Connection conn, string data) {
-        Session s = ChatRoom.Find(conn);
+    /* 经 LineProtocol 分帧后，每次回调保证是一整行（已剥离 \r\n）。 */
+    static async string OnMessage(Connection conn, string line) {
+        Session? s = ChatRoom.Find(conn);
         if (s == null) { return ""; }
-        string reply = "";
-        List<string> lines = s.Feed(data);
-        if (s.overflowed) {
-            s.overflowed = false;
-            reply = "ERR 行太长（上限 4096 字符），已丢弃\n";
-        }
-        for (int i = 0; i < lines.Count; i++) {
-            reply = reply + ChatRoom.Execute(s, lines[i]);
-            if (s.quitting) { break; }
-        }
+        string reply = ChatRoom.Execute(s, line);
         if (s.quitting) {
-            conn.Send(reply);
+            if (reply.Length > 0) { conn.Send(reply); }
             conn.Close();
             return "";
         }
+        if (reply.EndsWith("\n")) { reply = reply.Substring(0, reply.Length - 1); }
         return reply;
     }
 
     static async void OnClose(Connection conn) {
-        Session s = ChatRoom.Leave(conn);
+        Session? s = ChatRoom.Leave(conn);
         if (s != null) { Console.WriteLine("[close] " + s.nick); }
     }
 
@@ -78,6 +67,6 @@ public class Program {
     }
 
     static void Main() {
-        int r = await Run();
+        int _r = await Run();
     }
 }

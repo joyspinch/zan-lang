@@ -1,70 +1,69 @@
 using System;
-using Zan.Data;
-using Zan.Json;
+using System.Collections.Generic;
 using Zan.Web;
 
 namespace Zan.Mvc;
 
-/* 通知实时通道（架构 §2.2 WP-2）：自 Flow 的 FlowHub 泛化上移的连接注册表，
-   全模块共用。Notifies.Stream 打开时登记、断开时注销；业务侧经 Notify.Send
-   推送，只管投递，不关心谁在线。
-   双通道：WebSocket 长连接为主（WebWs.Upgrade(ctx)，升级前路由/权限已生效），SSE 为
-   回退（老代理/老客户端）。并行数组；协程模型下每条连接由各自协程维护，Push 只
-   在短请求协程里跑，注册表增删由 Stream 协程同步做，无跨协程撕裂。
-   写方唯一：WS 会话循环只 Recv 不写，Push 是会话出站的唯一协程——两条推送协程
-   并发写同一条会话才可能撕裂帧字节，本注册表从结构上排除了这种形态。
-   per-worker 注册表：跨 worker 增量一期不做（单 worker 内 Push 即全量）；落库为
-   准 + 版本号轮询机制见架构 §3.2，T13 IM 时启用。 */
+/* 通知实时通道（架构 §2.2 WP-2）：
+   - WebSocket 主通道直接收敛到 Zan.Web.WsHub（线程安全、按 userId 路由、关闭/EOF 自动注销），
+     不再在模板层重复维护 wsIds/wsConns 并行数组。
+   - SSE 仅保留给老代理/老客户端回退。
+   业务侧只需调用 NotifyHub.Push / PushTyped，无需关心连接表维护。 */
 public class NotifyHub {
-    /* WS 主通道（payload 的 type 字段供客户端分派事件）。 */
-    static List<int> wsIds = new List<int>();
-    static List<WsSession> wsConns = new List<WsSession>();
+    /* WS 主通道：复用框架 WsHub（内置写锁与断线对称自动注销）。 */
+    static WsHub wsHub = new WsHub();
     /* SSE 回退通道。 */
+    static object sseLock = new object();
     static List<int> sseIds = new List<int>();
     static List<HttpContext> sseConns = new List<HttpContext>();
 
-    static void JoinWs(int userId, WsSession conn) {
-        NotifyHub.LeaveWs(conn);
-        NotifyHub.wsIds.Add(userId);
-        NotifyHub.wsConns.Add(conn);
+    public static void JoinWs(int userId, WsSession conn) {
+        if (conn == null) { return; }
+        NotifyHub.wsHub.Register(Convert.ToString(userId), conn);
     }
 
-    static void LeaveWs(WsSession conn) {
-        int at = NotifyHub.wsConns.IndexOf(conn);
-        if (at >= 0) {
-            NotifyHub.wsConns.RemoveAt(at);
-            NotifyHub.wsIds.RemoveAt(at);
+    public static void LeaveWs(WsSession conn) {
+        if (conn == null) { return; }
+        NotifyHub.wsHub.Unregister(conn);
+    }
+
+    public static void JoinSse(int userId, HttpContext conn) {
+        if (conn == null) { return; }
+        lock (NotifyHub.sseLock) {
+            int at = NotifyHub.sseConns.IndexOf(conn);
+            if (at >= 0) {
+                NotifyHub.sseConns.RemoveAt(at);
+                NotifyHub.sseIds.RemoveAt(at);
+            }
+            NotifyHub.sseIds.Add(userId);
+            NotifyHub.sseConns.Add(conn);
         }
     }
 
-    static void JoinSse(int userId, HttpContext conn) {
-        NotifyHub.LeaveSse(conn);
-        NotifyHub.sseIds.Add(userId);
-        NotifyHub.sseConns.Add(conn);
-    }
-
-    static void LeaveSse(HttpContext conn) {
-        int at = NotifyHub.sseConns.IndexOf(conn);
-        if (at >= 0) {
-            NotifyHub.sseConns.RemoveAt(at);
-            NotifyHub.sseIds.RemoveAt(at);
+    public static void LeaveSse(HttpContext conn) {
+        if (conn == null) { return; }
+        lock (NotifyHub.sseLock) {
+            int at = NotifyHub.sseConns.IndexOf(conn);
+            if (at >= 0) {
+                NotifyHub.sseConns.RemoveAt(at);
+                NotifyHub.sseIds.RemoveAt(at);
+            }
         }
     }
 
-    /* 向某用户的在线连接推一条指定 type 的实时帧；不在线则静默跳过（落库
-       已是可靠通道）。type 字段供 WS 客户端分派（SSE 客户端事件名同 type）；
-       业务 kind（assign/mention/done/alert/info/message）原样保留，两通道
-       收到的是同一份 JSON。 */
+    /* 向某用户的在线连接推一条指定 type 的实时帧；不在线则静默跳过（落库已是可靠通道）。 */
     public static async void PushTyped(int userId, string type, string json) {
-        for (int i = NotifyHub.wsConns.Count - 1; i >= 0; i = i - 1) {
-            if (NotifyHub.wsIds[i] != userId) { continue; }
-            WsSession s = NotifyHub.wsConns[i];
-            bool ok = await s.SendText(json);
-            if (!ok) { NotifyHub.LeaveWs(s); }
+        await NotifyHub.wsHub.SendToUser(Convert.ToString(userId), json);
+        List<HttpContext> targets = new List<HttpContext>();
+        lock (NotifyHub.sseLock) {
+            for (int j = NotifyHub.sseConns.Count - 1; j >= 0; j = j - 1) {
+                if (NotifyHub.sseIds[j] == userId) {
+                    targets.Add(NotifyHub.sseConns[j]);
+                }
+            }
         }
-        for (int j = NotifyHub.sseConns.Count - 1; j >= 0; j = j - 1) {
-            if (NotifyHub.sseIds[j] != userId) { continue; }
-            HttpContext c = NotifyHub.sseConns[j];
+        for (int k = 0; k < targets.Count; k = k + 1) {
+            HttpContext c = targets[k];
             bool ok2 = await c.SseSend(type, json);
             if (!ok2) { NotifyHub.LeaveSse(c); }
         }
