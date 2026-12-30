@@ -19,8 +19,8 @@ public partial class MainWindow : Window {
 <window title="发布记录" width="640" height="400">
     <div class="column" pad="16" gap="12">
         <div class="row" gap="8">
-            <p flex="1" bind="Status"></p>
-            <button class="primary" @click="Confirm">确认</button>
+            <p id="status" flex="1" bind="Status"></p>
+            <button id="confirm" class="primary" @click="Confirm">确认</button>
         </div>
     </div>
 </window>

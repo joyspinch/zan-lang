@@ -81,4 +81,4 @@ description: 用 Zan.Gui 标准控件设计、实现和评审桌面窗口、表�
 
 - `Window` 子类与同名 HTML 对应。`zan-gui-gen` 生成视图，应用 CSS 管局部样式。优先标准控件、实例状态和直接事件绑定。避免给单窗口增加空壳转发层。
 - 修改独立仓 `src/Zan/Gui/`，内置主题真源为 `Themes/theme.css`。在包根运行 `bash build.sh`，检查生成表、严格空检查、无头测试和 Demo。不要手改生成表或主仓按锁恢复的包副本。
-- 实例见 `examples/demo/MainWindow.zan`、同名 HTML 和 `styles.css`。先确认用户的 SDK、生成器和依赖锁对应同版。旧项目附录中的宿主和事件接口仅用于迁移识别。
+- 实例见 `examples/demo/MainWindow.zan`、同名 HTML 和 `styles.css`。先确认用户的 SDK、生成器和依赖锁对应同版。迁移时按当前生成器、组件和宿主核实旧接口。

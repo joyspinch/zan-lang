@@ -14,6 +14,11 @@
 | 导航与数据 | `DataNavigationTest.zan` | 行高、表头与末行、横滚、折叠、连续翻页、组合节点重建后显式配置 |
 | 反馈与浮层 | `FeedbackGeometryTest.zan`、`OverlayGeometryTest.zan` | 进度跨位、折叠、三行提示、消息堆叠、短窗正文、模态焦点与输入隔离 |
 | 菜单与表单 | `ContextMenuRoutingTest.zan`、`MenuAndFormTest.zan`、`FormExtraTest.zan` | 冒泡与拦截、面板边界、键盘、关闭和校验 |
+| 刷新与遮挡 | `InteractionPerfGateTest.zan` | 定时唤醒间隔、局部脏区、覆盖层顺序和表面刷新范围。由 `GuiHeadlessTest.zan` 调用，不能证明硬件帧率 |
+
+### 重现短窗换肤
+
+`SkinInteractionTest.ShortDrawer` 在四档缩放下从 240×208 开始。按实际滚动区域滚到底，用 `HitTest` 验末项，检查标题与关闭入口、屏外选项的命中裁剪。再用键盘回到动效开关、翻页、移到末项，确认前主题保持原值。确认后放大到 640×580，检查双列和无残留偏移，逆向遍历后退出，核对草稿及焦点。实窗另测连续滚轮、按下后移出、中文与长英文、跨屏缩放。
 
 ## 取样方法
 

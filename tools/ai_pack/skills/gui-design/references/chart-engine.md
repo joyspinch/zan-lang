@@ -1,6 +1,6 @@
 # Chart 引擎改造与渲染探针——逐坑手册
 
-区分独立图表包与桌面窗口。切换皮肤只更新画布、坐标轴、网格、数据系列与提示的配色和表面。固定数据、范围与缩放复查刻度、图例断行和命中位置。避免在曲线和数据标签下播放纹理或流光。以下历史渲染探针仅适用于对应引擎和后端。
+区分独立图表包与桌面窗口。切换皮肤只更新画布、坐标轴、网格、数据系列与提示的配色和表面。固定数据、范围与缩放复查刻度、图例断行和命中位置。避免在曲线和数据标签下播放纹理或流光。实际入口位于 `zan-gui-charts/src/Zan/Gui/Charts/`。配置看 `Core/ChartThemes.zan` 和 `Core/ChartOptionJson.zan`，交互与联动看 `Render/ChartWidget.zan`、`Render/ChartLinkGroup.zan`，系列实现看 `Series/`。下文涉及 ECharts 的选项、渲染算法及对拍方法仅适用于需要相应兼容行为的图表项目。
 
 > SKILL.md 主干只留入口；图表渲染改造、探针方法与官方语义对齐的逐坑在此。
 
@@ -46,24 +46,14 @@
   根级 option.color(整表替换主题调色板)都必须跳过 chart::series-N
   的 CSS 覆写——常驻基线主题包一上,不带守卫的覆写通道会把
   multiple-x-axis 这类自带调色板的图逐槽盖回默认色,而且渲染不报
-  错、只有颜色对不上(真实案例:echarts6.css 设为 App 缺省包当天)。
+  错、只有颜色对不上。
 - **值对系列([[ts,v],...])落在 points 而不是 data,分发判定要照顾**:
   "点系列→lines"的判定若排在堆叠判定之前,stack+time 图永远走不到
   堆叠面积渲染器,两条同名 stack 系列各自按原始值画(真实案例:
   line-tooltip-touch 粉带不堆叠,DispatchKind 里换两行顺序即修)。
-- **Keyed 复用保留式 ChartView 实例,跨帧悬停状态归属实例字段**:宿主
-  通过 `ChartView.CachedOwner(key, ...)` 或持久持有的 `ChartView` 实例跨帧
-  渲染,`lastHoverHit`/`lastHoverOver` 等悬停状态直接保存在 `ChartView`
-  实例上(并在 `Dispose()` 中清理),不再使用全局 `HoverSlot*` 静态槽表。
-  注意:若每帧直接 `new ChartView(o)` 而不保留/缓存实例,fadeFocus 渐隐
-  读"上一帧命中"仍会丢失,必须复用保留实例或通过 `CachedOwner` 按 key 持有。
-- **GUI 重绘是按需的:hitTester hover 变化才调度,图表内部悬停要自己
-  补帧**:App 的 mousemove 只在 hitTester hover id 变化时置
-  needsRedraw,而系列命中(currentHit)不在 hitTester 里——光标停在
-  数据点上后没有任何下一帧,晚一帧的渐隐/item 卡永远不渲染。实测:
-  同一时刻导航行 CSS :hover 会亮(hitTester 链活),图表拾取却"死";
-  修法是 DispatchPointerEvents 在 hitChanged/entered/left 时补
-  `needsRedraw = true`。
+- **复用图表实例**。在同一 `ChartWidget` 上移动指针，记录 `BaseCacheHits`、`BaseCacheMisses`。分别改变缩放、数据、主题和大小，核对底层命令是否按需更新。离开后检查十字线与提示消失。
+- **多图联动**。改变 `ZoomStart`、`ZoomEnd` 后检查轴范围与命中。使用 `ChartLinkGroup` 时保留组的生命周期，测试移除一张图后其他图仍正常。减少动效单独核对 `EnableAnimation` 和最终的 `AnimProgress`。
+
 - **悬停命中要对齐官方 linePrecision:类目折线拾取含线段距离,不只
   数据点半径**:官方 trigger:'item' 沿整条折线可悬停;只拿"最近数据
   点 < 抓取半径"判定时,线段中段悬停毫无反应(真实案例:bump 图圆点
@@ -194,37 +184,9 @@
   跳,与 d<k 分支语义等价)+原生 int[]/CSR 邻接——8111→78ms(真实案例:
   graph-webkit-dep nn=513 首帧卡 8s)。插桩标记必须放进嫌疑函数内部
   (入口/出参两侧),只框调用侧会把热点错钉到别的段,白改一轮。
-- **重活下放后台的现成定式 = Thread.Start + app.Post(捕获闭包)**:
-  worker 只做纯计算(不触 UI 状态),成品经 `app.Post( => {收货})`
-  整只移交——App.Post 自带 window.Wake(唤醒阻塞中的 WaitEvent),
-  DrainPosts 执行后自动置 needsRedraw,不用自己搭互斥队列;UI 侧用
-    pending 槽画「加载中…」占位(范例 ImageHttp.zan)。--nomouse/
-    回放/审查这类"单帧截图必须终态"的路径保持同步装载。
-- **PropertyGrid 编辑器是共享行几何下的真实子控件**：Input、SelectBox、Switch
-  与操作 Button 由行容器 Add/Remove，继承同一 App、裁剪与输入归属。布局期先
-  `MeasureTree(app)`，再将编辑槽位的完整矩形交给 `Arrange(ex, ey, ew, eh)`；
-  绘制沿现有树执行，不在 Paint 临时挂树。SelectBox 历史兼容签名为
-  `void Render(App,int,int,int)`，转发共享 RenderAt，不负责安装输入所有权。
-  编辑槽高须受行内可用高度约束，不能让默认自然高度撑破紧凑行或覆盖下一行。
-- **长属性检查器的分组折叠走 retained children 与 routed Click**：
-  `PropSpec.Section`（`PropKind.Section`）对应真实分组 Button，经标准 Click 调用
-  `ToggleSection`；折叠状态同时更新可见行、`ContentHeight` 与滚动量程。
-  移出可见集合的编辑器经树操作退休输入；需要拦截冒泡时在路由处理器调用
-  `e.Handle()`，不用 `Ui.ClickedIn` 几何轮询，图标继续使用标准 IconView。
-- **HTML+CSS+Zan 设计稿零胶水规范与纯矢量图标体系（从截图还原精美客户端铁律）**:
-- **窗口装配**。2.x 由生成器处理同名 HTML。图表区域尺寸从宿主已分配的内容盒取得。见 [窗口入口](html-window.md)。
-  - **无边框窗口右上角系统控制按钮保护区（SetCaptionZone）**:声明 `data-win-chrome="false"` 沉浸式无边框窗口时，若标题栏高度生效，Win32 的 `WM_NCHITTEST` 会将整个窗口顶栏判定为 `HTCAPTION (2)` 导致拖拽吞掉右上角按钮点击；必须在 `OnLoad` 中调用 `form.GetApp().SetCaptionZone(width)`（如 `form.GetApp().Scale(160)`）为右上角功能区（菜单/最小化/最大化/关闭）保留非拖拽客户区。
-  - **Tabler SVG 纯矢量图标铁律(杜绝伪 Unicode 字符)**:按钮与图标控件一律声明标准 SVG 矢量名(如 `icon="player-play"`、`icon="player-skip-back"`、`icon="player-skip-forward"`、`icon="heart"`、`icon="volume"`、`icon="reload"`、`icon="playlist"`、`icon="chevron-down"` 等),走内置 997+ Tabler SVG 矢量图标集经 nanosvg 矢量光栅化与 GPU 贴图缓存。严禁使用 `▶`、`⏮`、`❤` 等 Unicode 假字符冒充图标。
-  - **Nanosvg 矢量图元约束与动态透明 SVG 规范**:
-    1. 颜色 Hex 解析：nanosvg 只接受 3 位或 6 位 Hex（`#RGB` / `#RRGGBB`），不支持 8 位 Hex（`#AARRGGBB` 会解析失败并静默回落为灰色 `#808080`）；透明度必须使用标准 XML 属性：`opacity="0.5"`、`fill-opacity="0.3"` 或 `stroke-opacity="0.8"`。
-    2. 几何图元限制：nanosvg 不解析 `<text>` 标签，动态矢量芯片、HUD 刻度等指示图形必须由 `<path>`、`<polygon>`、`<line>`、`<circle>`、`<rect>` 等几何图元绘制。
-    3. 动态透明 SVG 承载：通过 `Image.Src.Set("data:image/svg+xml;utf8," + svg)` 动态帧刷新时，图片控件必须在 CSS 中显式声明 `background: transparent; border: none;`，消除基础皮肤默认占位灰底。
-  - **高性能帧循环动画（FrameHook）**:复杂 2.5D/动态视觉（如雷达扫描、呼吸光晕、状态气泡）通过 `Form.FrameHook(OnFrameAnimation)` 注册帧回调，利用 `Stopwatch.GetMicroseconds() / 1000` 实施帧率节流（如 90ms / ~11 FPS）；每帧计算离散步进增量构造动态 SVG 并更新，调用 `form.GetApp().RequestRedraw()` 实现丝滑低占用原生动画。
-  - **HTML 文本与布局容器语义映射**:原生 `div` 标签映射为纯无格式布局容器(`Panel`,不绘制自身文本)。段落与标题必须使用语义标签 `<p>` 或 `<h1>`~`<h6>`(映射为 `Typography` 排版控件),行内文案使用 `<label>` 或 `<span>`(映射为 `Label` 控件)。当 `div` 元素承载动态单行文本胶囊时，声明 `display: block; white-space: nowrap;` 触发 `ArrangeFlow` 块流完成排版绘制。容器排版纵向排列时必须显式声明 `display: flex; flex-direction: column;` 避免子元素横向挤占。
-- **分段单选按钮（Segmented Buttons）文字安全内边距阈值**:
-  判定是否由下拉框升格为单行分段按钮时，文字宽度测量 `tw` 必须预留至少 `app.Scale(16)`
-  的安全 padding（左右各 8px），否则在高 DPI 或多字宽下极易贴边或溢出截断；放不下时应
-  平滑自动回退为下拉单选框。
+- **后台计算与窗口装配**。按 [窗口入口](html-window.md) 编译，图表使用宿主分配的内容盒。`Window.RunAsync` 执行耗时计算，其他线程的结果经 `Window.Dispatch` 回填。检查请求是否仍为最新，再更新模型。取证时等待加载完成信号并设置超时。
+- **属性编辑与分组**。输入、选择、开关和按钮共用行边界，折叠后重算可见行、滚动范围与焦点。分段按钮放不下完整文案和同档内衬时，优先改用标准选择器。编辑器的取色与写回见 [设计器](html-window-designer.md)。
+
 - **设计器画布双击与代码跳转防误触机制**:
   画布组件双击默认优先进入原地行内文案编辑（`StartInlineRename`，按钮/标签等全量包含），
   严禁将普通双击硬编码为跳转代码；只有在显式按下 `Ctrl+双击` 或属性面板点击“定位代码”

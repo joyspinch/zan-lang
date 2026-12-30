@@ -39,12 +39,16 @@
 | zan-mcp | 驱动 SDK 的 MCP 服务（SDK 使用面） | 是 |
 | zan-sdk-agent | 仓库内配套工具用法：查地图定位、查影响面、算该跑哪组 ctest | 否（仅工作区） |
 
-## 三处同步与验证
+## 同步和验收
 
-1. 先改工作区 `.agents/skills/`。`zan-sdk-agent` 只在源码仓使用，其余技能随 SDK 发布。技能目录、入口、附册和示例应成套维护。跨技能引用不得让 SDK 依赖仅仓库提供的文件。
-2. 在主仓执行 `python3 -B scripts/sync_standards.py --check` 检查差异。确认目标副本没有需要保留的增量，再执行 `python3 -B scripts/sync_standards.py` 同步总纲、发布技能和已存在的全局技能目录。自定义全局位置通过 `--global-dir` 指定。
-3. 再次运行 `--check`。配套检查 `tools/ai_pack/AGENTS.md`、`tools/ai_pack/docs/`，执行 `python3 -B tests/quality_skills_install.py` 验证安装、路径、链接和局部覆盖保护。工作区专属技能不加入发布包。
-4. 用限定路径提交真源、发布副本和相应文档。发布时 SDK 的 `ai/skills/` 由打包流程生成。
+上表的“发布包”列是 `scripts/sync_standards.py` 读取的发布清单。新增、移除、改名时同时修改目录和表格。每个目录一行，取值为“是”或“否（仅工作区）”。`zan-sdk-agent` 保持工作区专用。以下命令均在主仓根目录执行。
+
+1. 在 `.agents/skills/` 修改入口、附册和示例。检查入口名称与目录一致，有触发描述，发布的相对链接不指向工作区专用文件。更新 `tools/ai_pack/AGENTS.md` 和 `tools/ai_pack/docs/` 中受影响的索引。
+2. 执行 `python3 -B scripts/sync_standards.py --check`。`DRIFT` 表示缺少副本或内容不同。先核对同名文件的本地修改，写模式会按真源覆盖。`STALE` 表示 SDK 多出文件，需核查是否应迁移或按路径移除。脚本报告失败，保留文件，不将其分发到全局目录。
+3. 执行 `python3 -B scripts/sync_standards.py`，再运行 `--check`。SDK 和已存在的全局目录各自与真源比较。自定义位置可显式传 `--global-dir`。全局额外文件保留。相邻 ZanAgent 文档目录存在时同步两份总纲。
+4. 执行 `python3 -B tests/test_sync_standards.py` 检查缺失、失配和拒绝发布场景。执行 `python3 -B tests/quality_skills_install.py` 用构建的 `zan-mcp` 验证 SDK 安装、内容、链接、占位符替换及项目自定义文件的升级保护。
+5. 桌面窗口、尺寸表、皮肤或锁有改动时执行 `python3 -B tests/quality_gui_docs.py`。需要配套的 `build/zanc`、`zan-gui-gen` 和包含锁定提交的独立仓，可用 `--repo` 和 `--zanc` 指定位置。见 `docs/guides/QUICKSTART_GUI_5MIN.md`。
+6. 限定路径提交真源、发布副本、回归和相关文档。发布时 SDK 的 `ai/skills/` 由打包流程生成。
 
 ## 维护依据
 

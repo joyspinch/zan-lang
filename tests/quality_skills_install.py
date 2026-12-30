@@ -3,10 +3,14 @@ from pathlib import Path
 import os
 import re
 import subprocess
+import sys
 import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from sync_standards import published_files
+
 PACK = ROOT / 'tools' / 'ai_pack'
 SKILLS = ('product-quality', 'interaction-design', 'performance-engineering', 'quality-assurance')
 
@@ -33,17 +37,19 @@ def check_installed_skills(project, mcp):
     workspace = ROOT / '.agents' / 'skills'
     published = PACK / 'skills'
     installed = project / '.agents' / 'skills'
-    names = check_entries(workspace) - {'zan-sdk-agent'}
+    check_entries(workspace)
+    expected = published_files(workspace)
+    names = {p.parts[0] for p in expected}
     readme = (PACK / 'docs' / 'AI_README.md').read_text(encoding='utf-8')
     for name in names:
         assert f'`{name}`' in readme, name
-    expected = {p for p in skill_files(workspace) if p.parts[0] != 'zan-sdk-agent'}
     assert expected, 'no workspace skills found'
     for root in (published, installed):
         assert check_entries(root) == names, root
         difference = expected ^ skill_files(root)
         assert not difference, (root, sorted(difference))
     for path in sorted(expected):
+        assert (workspace / path).read_bytes() == (published / path).read_bytes(), path
         body = (published / path).read_text(encoding='utf-8')
         for key, value in (('<ZAN_MCP>', mcp), ('<ZAN_SDK>', ROOT), ('<ZAN_PROJECT>', project)):
             body = body.replace(key, str(value))
@@ -61,8 +67,8 @@ def check_installed_skills(project, mcp):
 def main():
     mcp = ROOT / 'build' / ('zan-mcp.exe' if os.name == 'nt' else 'zan-mcp')
     mcp = Path(os.environ.get('ZAN_MCP_TEST', mcp)).resolve()
-    scratch = ROOT / '_scratch'
-    scratch.mkdir(exist_ok=True)
+    scratch = ROOT / 'build/_probe'
+    scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='quality-init-', dir=scratch) as tmp:
         project = Path(tmp)
         command = [str(mcp), '--sdk-root', str(ROOT), '--init-agent', str(project)]
