@@ -1,5 +1,11 @@
 # 组件封装的反哺——配方与逐坑
 
+## 当前独立包的组件改动
+
+按 `NodeKind` 查已有控件和组合节点。先对照 `docs/COMPONENTS.md`，检查 HTML、局部 CSS、节点属性、主题和默认值的实际优先级。不要为每套皮肤复制组件。重复展开、恢复宽度、切换主题后核对显式间距、列数、状态和事件。沿测量、绘制、命中和脏区复用同一份几何。示例有 `AlertLayout`、`TooltipLayout`、`BoxInsets` 和 `ControlMetrics`。
+
+先通过 [组件回归](gui-verification.md)，再按 [材质](skin-materials.md) 补局部关闭、静止和高光验证。以下旧宿主的控件类、工厂和测试名用于历史项目排查，调用前按目标包核对。
+
 > SKILL.md 主干只留原则；可照抄的封装配方与踩坑记录在此，全部真实案例。
 
 ## 组件封装的反哺
@@ -84,7 +90,7 @@
 
 - **模型事件接线不能强持有 binder 或控件**：控件及排队 Action 只持弱端点 token，执行时查当前 handler；重复 Wire 合并同控件/事件，Detach 与更换 root/model 使旧 token 失效并重置首同步及快照。不能仅清 binder 字段而遗留保活闭包，也不能让旧队列调用新模型。判定器：`model_binding_equivalence_test` 完整 HTML/代码实际事件、替换、重复接线、迟到队列及 weak 释放已通过严格 golden/leak/guard。
 - **选项索引、键与标签是不同属性投影**：SelectBox 的 value/selected/data 读写索引，selectedValue/val 读写选项键，text/label/selectedText 表示标签；数字文本键“0”不可被当作索引0。绑定默认投影由 PropSpec 元数据与模型真实类型选择，显式 bindProp 优先，不在 Binder 中列具体控件类型。`model_binding_equivalence_test` 已严格验证 JSON、字符串/数值/bool 字典、POCO、零值及分数写回。
-- **表单校验空值按控件语义局部投影**：SelectBox 未选中的索引投影是“-1”，FormRow 的 Check/Peek 应用 HasValue() 将未选中投影为空校验值，同时保留 FormGroup.Value 的索引契约；不能让通用 FormRule.Required 把普通文本“-1”当空。判定器：`formgroup_test` 覆盖未选中、Clear 后的 Check/Peek、选中后的索引与标签，以及普通文本“-1”仍有效，已通过 strict golden/leak/guard。
+- **表单空值按控件语义映射**。未选索引与用户输入的文本 “-1” 分开处理。校验不能破坏提交值。
 - **虚拟行在布局期维护真实子树，保留可见交集实例**：VirtualList 的行用 Add/Remove 继承宿主，滚动只替换离开/进入视口的行；移除前 ReleaseInputSubtree，SetRows/Refresh 即时退休旧编辑器。HitTest 与焦点查找须兑现重绘前的新滚动位置，不能在 OnPaint 才重建。显式行高是逻辑 px，参与 extent 与实际行高时同样 Scale。判定器：`scroll_widgets_input_lifecycle_test` 验证连续输入、重叠行焦点、跨宿主、1000 行有界实例、150%/200% DPI 及 weak 释放，strict golden/leak/guard 通过。
 - **固定表头复合控件覆写共享 ScrollViewport**：BandGrid 从 border 内侧视口扣除表头，滚轮命中、滚动条拖动与绘制均使用同一正文矩形；不造第二套滚动包装器，不伪造 border 偏移。选区在 routed PointerDown/Move/Up 更新，主键 Up 提交最终坐标、次键 Up 保持主捕获，Cancel 仅终止。判定器：同一严格回归覆盖表头不滚、正文滚轮、滚动条最终 Up、选区通知一次与取消。
 - **复合控件的编辑部件必须进入真实输入子树**：独立保存并 RenderTree 不会自动接入命中与焦点路由；优先让编辑部件成为聚合面板的 children，共享布局、绘制和输入几何。确实不能加入 children（如 TreeView 的行索引契约）时，须覆盖输入归属、焦点查找和命中，并同步继承 App；替换/移除先释放旧子树状态。TreeView filter 与 ColorPicker 通道已用重绘前真实输入、替换、跨宿主及 weak 生命周期回归验证，不能用绘制成功代替输入验收。
@@ -158,7 +164,7 @@
 - **铁律:控件自己负责绘制,使用处只配置**(实例化→配属性→喂数据→摆位置)。
   禁止在使用处用 Canvas 原语重画已有控件——组件修好后示例还在按旧画法显示,
   就会"组件是对的,demo 是错的"。
-- **确认控件的包和命名空间**。根据源码的实际 `namespace` 逐个导入。`using Zan.Gui;` 不会引入 `Zan.Gui.Widget` 等子空间。跨包控件还要检查包依赖，避免根据目录或类型名猜测导入路径。
+- **确认控件的包和命名空间**。根据源码的实际 `namespace` 逐个导入。`using Zan.Gui;` 不会引入 `Zan.Gui.Widgets` 等子空间。跨包控件还要检查包依赖，避免根据目录或类型名猜测导入路径。
 - **宿主面板有专属入口时,不要在通用开关列表里再列一遍**(停靠面板教训):
   同一个面板既出现在功能区的「工作面」大按钮里、又出现在 dock 自动生成的
   「面板」开关列表里,用户会犯迷糊该点哪个。DockHost 给了 `SetNoSwitch`:
@@ -177,7 +183,7 @@
   标志),下一帧才认选择。
 - **提示气泡会盖住弹出的菜单**:菜单开着时撤掉触发按钮的气泡(宿主告知组件
   "菜单开着",如 `SetOverflowMenuOpen`),气泡画在菜单之上,会挡住菜单第一项。
-- 多处控件存在共同样式问题时，在所属独立包检查主题令牌和 `skins/base.css`。添加公共类型前搜索相同名称并核对消费者的实际绑定。
+- 多处控件存在共同样式问题时，在所属独立包检查主题令牌和 `src/Zan/Gui/Themes/theme.css`。添加公共类型前搜索相同名称并核对消费者的实际绑定。
 - **Tabs 交互依托真实子树与路由**：页签、关闭与新增按钮是 `navStrip` 的
   retained Button 子控件，内容页挂在 `contentBox`；通过标准 Click 接线，
   宿主订阅 `TabChanged/TabClosed/TabAdded`。命中由当前树的 HitTest 与路由处理，
@@ -190,7 +196,7 @@
   不能把这一限制扩展成禁止所有自定义属性。实时 target 不持有 owner，
   owner 必须活过 Get/Set；用真实读写与退出 leak/ARC 验证，不能只看 IsLive。
 - **Tabs 导航条与指示线共用 CSS 盒模型**：横向条高由
-  `.tabs-nav-horizontal` 的 `var(--height-medium)` 及 small/large 档决定，
+  对应主题下的标签页高度与尺寸档位决定，
   选中线属于 `.tab-item.active`，底部分隔属于 `.tabs-nav.line`；
   内容页占 Tabs 剩余空间。仅顶栏导航按所选档位定高，不把含内容页的 Tabs
   整体锁成条高，也不使用旧 theme.heightMedium 数值手算指示线位置。
@@ -241,38 +247,6 @@
   `richtext { color: var(--text-primary) }` 兜住默认段;演示文案挑
   #R/#B/#H/#L 这类亮底可见色。
 
-- **设计稿壳色写主题 token,不写字面 hex**(组件画廊暗皮肤翻车):卡片壳
-  写死 `background:#ffffff`,暗色皮肤整面墙留白补丁,内容文字(跟随
-  --text-primary 翻白)在白底上集体隐形——壳和组件用了两个颜色来源。
-  壳的正规画法与 base.css 对 card/panel 同源:
-  `background:var(--surface-bg); color:var(--text-primary);
-  border:1 var(--border-secondary)`,辅助文字 --text-secondary/tertiary;
-  演示数据本身的字面色(ColorPicker 初始值)才保留 hex。
+- 卡片和正文从同一个主题取色，使用 `--surface`、`--text`、`--muted`、`--surface-border`。硬编码白底与深色模式的浅字组合会使内容消失。显式底色还会覆盖默认材质，逐个检查局部覆盖。
 
-- **输入框与按钮密集槽位内边距紧凑化（解耦 slotGap 与 pad，自适应尺寸档位）**：
-  单行/多行输入控件（`Input`、`InputNumber`、`SelectBox`、`TextArea`）及通用盒子/按钮（`Button`、`BoxContent`）
-  的内外边距与内部槽位间距必须严格解耦并紧凑化。
-  1. 输入类控件：边框内衬使用紧凑内边距（`Scale(6)`），槽位之间（图标、前后缀文本、清除按钮、字数统计）统一采用
-     局部紧凑间距 `slotGap = Scale(4)`；严禁将每个槽位都粗暴累加完整的外边距 `pad`（8px），否则会导致
-     带前后缀与图标的小宽度输入框被多重累加扣除 40~50px，极度压缩有效编辑区域，造成正文被过早截断显示不全；
-  2. 按钮与操作盒（`Button`、`BoxContent`）：默认内边距解耦自适应尺寸档位（small/tiny 采用 paddingSmall 8px，
-     常规采用 paddingMedium 12px），严禁无差别粗暴写死 paddingLarge（16px+16px=32px），否则紧凑小按钮内的标签文本
-     会被过早压缩截断为省略号。
-- **组件固有几何约束机制（通栏横幅锁定宽度、单行控件锁定高度、安全防塌陷阈值）**：
-  在设计器和布局引擎中，各类型组件必须遵循固有几何约束，严禁随意拖拽拉伸变形：
-  1. 通栏横幅型（`ToolStrip`、`StatusBar`、`MenuBar`、`Divider`）：在容器中始终 100% 满宽呈现，
-     水平方向坐标 `fx = 0`，宽度锁定为父容器内容宽度；设计器中屏蔽左右（3、7）手柄与角手柄横向调整，
-     拖拽移动时锁定横向只允许纵向位移，属性面板与统一尺寸（SizeSelGroup）中禁止横向拉伸覆盖，杜绝工具条/状态栏被拉断为窄半截；
-  2. 固定单行高度型（`Input`、`SelectBox`、`InputNumber`、`DatePicker`、`Switch`、`Slider`、`Pagination`）：
-     纵向高度由规范档位与字号严格决定，设计器中屏蔽上下（1、5）手柄，角手柄退化为仅横向拉伸宽度，杜绝单行输入框被误拖成超高异形大方块；
-  3. 固定尺寸/固定正方形型（`Switch`、`Avatar`、`Icon`）：锁定宽高比与固定尺寸，禁止自由缩放；
-  4. 自由容器与复合组件（`Panel`、`DataGrid`、`TreeView`、`TextArea`、`Chart`、`Tabs`）：开放 8 向自由伸缩，
-     但必须受最小安全尺寸（`MinSafeWOf / MinSafeHOf`）门控，防止反向或过度拖拽导致组件崩溃塌陷为不可选中的 0/负数。
-- **属性检查器分层过滤与渐进披露机制（Inspector Progressive Disclosure）**：
-  为彻底解决组件属性检查器（PropertyGrid）列表过长、翻找困难的操作痛点：
-  1. 顶部分类标签分流：在检查器顶部提供【全部 (All) / 基础 (Basic) / 布局 (Layout) / 样式 (Style) / 数据 (Data)】五类一级分类标签；
-  2. 属性智能归类：`label/name/placeholder/required/wrap` 归入基础，`position/dock/flexGrow/anchor/x/y/w/h/margin/padding/gap/flexDir/justify/alignItems/flexWrap/span` 归入布局，`color/bg/border/radius/font/opacity` 归入样式，`bind/options/columns` 归入数据；
-  3. 卡片与分区联动过滤：布局快捷卡片、样式编辑器、数据绑定选择器、选项列表分区与分类标签严格联动过滤呈现，大幅收敛首屏高度。
-- **Flex 主轴/交叉轴对称性与行高最小容纳约束（Line Height Minimum Bounding Constraint）**：
-  1. Flex 测量主轴与交叉轴判定：横向流（`row == true`）主轴为宽（width），交叉轴为高（height）；纵向流（`!row`）主轴为高（height），交叉轴为宽（width）。断行主轴累计判定（`m > lineRem`）必须与排布阶段取值同源一致，严禁颠倒导致子项意外提前断行；
-  2. 行高基线保证与防截断：容器声明的 `line-height`（`declaredLineH`）为单行最小基线，不能强行压制比其更高的子元素（如 Button、Input）；行高计算应满足 `maxCross = Math.Max(maxCross, declaredLineH)`，杜绝子控件被压扁截断；
+- 输入框与按钮的留白遵循 [尺寸表](../SKILL.md)。用 `ControlMetrics` 统一尺寸、图标、图文间距和内衬，检查长文字、清除、下拉、加载与只读。用 `ControlSpacingTest.zan` 与 `CssLayoutRegressionTest.zan` 覆盖默认和显式配置。

@@ -42,13 +42,12 @@
 ## 三处同步与验证
 
 1. 先改工作区 `.agents/skills/`。`zan-sdk-agent` 只在源码仓使用，其余技能随 SDK 发布。技能目录、入口、附册和示例应成套维护。跨技能引用不得让 SDK 依赖仅仓库提供的文件。
-2. 人工移植到 `tools/ai_pack/skills/`。共用的语言事实、API 和限制保持一致。源码仓命令、安装路径或仓库流程可按场景调整，SDK 位置用 `<ZAN_SDK>` 等占位符。配套检查 `tools/ai_pack/AGENTS.md` 和 `tools/ai_pack/docs/`。发布时由打包流程生成 SDK 的 `ai/skills/`，不手改构建产物。
-3. `pwsh -File scripts/sync_skills.ps1` 比较工作区与发布包。`WORKSPACE_ONLY` 是仓库专用项，`VARIANT` 需核对语义，缺文件或多文件应查清原因。用 `python -B tests/quality_skills_install.py` 验证 `zan-mcp --init-agent` 能安装全部发布文件、展开路径、解析引用并保留项目已有内容。
-4. 执行 `pwsh -File scripts/sync_skills.ps1 -CheckGlobal` 核对发布版与 `~/.agents/skills/`。先合并需要保留的本地增量，再用 `-SyncGlobal` 覆盖同名发布文件，最后用 `-CheckGlobal` 复核字节。全局独有的技能、附册及其他项目已安装的文件保持原样。
-5. 优先同一提交收口。按 `AGENTS.md` 规则 13 需要拆分时，紧接着提交发布变体并同步全局。提交范围只含本次改动。
+2. 在主仓执行 `python3 -B scripts/sync_standards.py --check` 检查差异。确认目标副本没有需要保留的增量，再执行 `python3 -B scripts/sync_standards.py` 同步总纲、发布技能和已存在的全局技能目录。自定义全局位置通过 `--global-dir` 指定。
+3. 再次运行 `--check`。配套检查 `tools/ai_pack/AGENTS.md`、`tools/ai_pack/docs/`，执行 `python3 -B tests/quality_skills_install.py` 验证安装、路径、链接和局部覆盖保护。工作区专属技能不加入发布包。
+4. 用限定路径提交真源、发布副本和相应文档。发布时 SDK 的 `ai/skills/` 由打包流程生成。
 
 ## 维护依据
 
 - 编译器与运行时查 `docs/BUILD_TOOLCHAIN.md`、`docs/OBJECT_LAYOUT.md`、编译器帮助、实现和用例。主仓测试与独立包回归分开验证，见 `docs/PACKAGE_MIGRATION.md`。业务项目依赖见 `docs/PM_GITHUB.md`。
-- 桌面 HTML 设计稿由 `App.LoadHtmlWith` 在运行期加载，参见 `gui-design/references/html-window.md` 和 `css-dialect.md`。浏览器 DOM 的 `--target web` 另见 `zan-development/references/web-publish.md`。避免混用两种入口。
+- 桌面 Zan.Gui 2.x 的同名 HTML 和 CSS 由 `zan-gui-gen` 编译。入口见 `gui-design/references/html-window.md`，外观和回归分别见 `skin-materials.md` 与 `gui-verification.md`。浏览器 DOM 的 `--target web` 见 `zan-development/references/web-publish.md`。
 - 技能内形如 `<zan-gui>/tests/...` 的路径相对对应独立包仓根目录。根据包清单的 `source` 定位实际仓库。`packages/` 只供主仓恢复和消费。

@@ -1,64 +1,48 @@
-# 5 分钟上手：原生跨平台 GUI 应用（Tier-1 桌面）
+# 5 分钟上手原生桌面窗口
 
-本指南带你用统一 `zan` CLI 在 **Windows / macOS / Linux** 上 5 分钟构建一个原生零依赖、纯 GPU 渲染的桌面窗口应用。
+准备带 `zanc`、`zan-gui-gen` 和 Zan.Gui 2.x 的 SDK。工作目录中创建 `build/` 用于输出。若使用独立源码包，在编译命令中增加 `--pkg-dir` 并传入包根目录。主仓本地工具链可以使用 `build/zanc`。
 
-## 1. 确认工具链就绪
+## 创建窗口
 
-```bash
-zan version
-```
+在同一目录放 `MainWindow.zan`、`MainWindow.html` 和可选的 `styles.css`。窗口类、字段和回调必须与声明一致。
 
-看到 `zanc2 ...` 输出即表示编译器与工具链可用。
-
-## 2. 创建项目
-
-```bash
-zan new gui-app my_desktop_app
-cd my_desktop_app
-```
-
-或新建单文件 `Program.zan`（使用 `[HtmlView]` 声明式界面或 `Zan.Gui` 标准控件）：
-
-```csharp
-using System;
+```zan
 using Zan.Gui;
-
-class MainApp {
-    static int Main() {
-        var win = new Window("Hello Zan GUI", 720, 460);
-        int clicks = 0;
-
-        var label = new Label("点击次数: 0");
-        var btn = new Button("点我 +1");
-        btn.OnClick = () => {
-            clicks = clicks + 1;
-            label.Text = "点击次数: " + clicks;
-        };
-
-        var root = new StackPanel();
-        root.Add(label);
-        root.Add(btn);
-        win.Content = root;
-        return Application.Run(win);
-    }
+namespace Sample;
+public partial class MainWindow : Window {
+    public string Status = "待确认";
+    public void Confirm() { this.Status = "已确认"; }
 }
 ```
 
-## 3. 运行与零泄漏检查
-
-```bash
-# 开发态快速运行
-zan run Program.zan
-
-# 带 ARC 零泄漏检查运行（退出时自动汇报任何未释放对象或循环引用）
-zan test Program.zan
+```html
+<window title="发布记录" width="640" height="400">
+    <div class="column" pad="16" gap="12">
+        <div class="row" gap="8">
+            <p flex="1" bind="Status"></p>
+            <button class="primary" @click="Confirm">确认</button>
+        </div>
+    </div>
+</window>
 ```
 
-## 4. 发布独立单文件（`--publish`）
+## 加入材质
 
-```bash
-zan publish Program.zan -o dist/my_desktop_app
+在同目录创建 `styles.css`。这条规则让主按钮使用金色边缘高光。若需要整套玄漆描金，在窗口类内加入 `protected override void OnLoad() { this.SetTheme("qijin"); }`。两种配置可以分别验证。局部 `--flow-border: none` 关闭流光。
+
+```css
+button.primary { --flow-border: #C38739 #FFF2BF 6200ms; }
 ```
 
-- 默认启用 `-Os`、闭世界单单元优化、资源压缩与符号剥离，无需目标机器安装任何运行时或虚拟机。
-- 若线上发生原生崩溃，配合 `ZAN_CRASH_JSON=crash.json` 与 `zan symbolicate -s <symbols> crash.json` 即可离线反解到 `.zan` 函数与行号。
+## 编译与检查
+
+```bash
+zanc MainWindow.zan --auto-stdlib --strict-null --arc-guard --check-leaks -o build/app
+./build/app
+```
+
+Windows 上可将输出和运行路径改为 `build/app.exe`。编译时输入 Zan 文件，生成器会读取同名 HTML 与视图目录的 CSS。若生成的代码无法访问主题字段，核对编译器目录中实际使用的生成器和包版本。
+
+点击“确认”后应显示“已确认”。改变窗口宽度，检查按钮仍可操作。用 `this.SetAnimatedBackdrop(false)` 固定装饰高光，确认相同密度下换肤不挪动文字和热区。关闭窗口查看泄漏报告。
+
+更多选项见 [命令行文档](../ZANC_CLI.md) 和 [组件手册](https://github.com/joyspinch/zan-gui/blob/main/docs/COMPONENTS.md)。

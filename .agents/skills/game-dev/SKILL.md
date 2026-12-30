@@ -5,8 +5,7 @@ description: Zan 游戏开发规范——Gui 美术风格一致性、帧循环�
 
 # Zan 游戏开发：美术风格、帧循环、HUD 与手感
 
-> 框架侧看 Gui App 帧循环（`github:joyspinch/zan-gui/src/Zan/Gui/Core/App/App.zan`），
-> 范例看 `templates/game/` 各游戏。
+> 先确认游戏宿主与锁定的 GUI 包。采用 Zan.Gui 2.x 的窗口从 `src/Zan/Gui/Window.zan` 与 `WindowRuntime.zan` 核对生命周期。下文 `GuiHost` 专项只适用于提供对应接口的游戏宿主。
 > 用代码生成 3D 道具、模块建筑或排查网格与材质时，同时使用 `zan-modeling`，在游戏镜头下复核模型。
 
 ## 图形游戏的 Gui 组件必须匹配游戏美术风格（硬规则）
@@ -20,7 +19,7 @@ description: Zan 游戏开发规范——Gui 美术风格一致性、帧循环�
   图标语言、面板材质、边框形状及动效节奏。像素游戏的 UI 延续像素语言，
   卡通游戏的 UI 延续插画与圆润造型；只给默认桌面按钮换个颜色不足以验收。
 - **用标准组件实现交互，用游戏专属皮肤实现外观**：布局、命中、焦点与
-  输入继续复用 Gui；外观统一放进游戏的 `skins/<名>/skin.css`、语义类与
+  输入继续复用 Gui。外观统一放进游戏的主题 CSS、语义类与
   UI 素材。图形化不要求每个控件贴图，但需要材质时应配按钮底、面板框、
   图标等游戏素材。使用处不以 Canvas 重画已有控件；样式能力不足先查
   现有 API，确属缺口则补组件/样式层，避免每个游戏各造一套控件。
@@ -35,15 +34,7 @@ description: Zan 游戏开发规范——Gui 美术风格一致性、帧循环�
   信息层级、文字对比度、命中反馈和目标窗口/DPI 下的清晰度；只看孤立
   控件或只通过功能测试不算美术验收。默认桌面外观可作开发占位，交付前
   必须替换并复核发布后的游戏皮肤与素材是否加载。
-- **皮肤基线由编译器内嵌，磁盘上不要再放一份**：编译器对 GUI 程序按包清单自动内嵌
-  皮肤基线（见 `github:joyspinch/zan-gui/zan.pkg` 与 `src/compiler/Driver/Packages/PackageEmbeds.zan`），
-  而 `embedres` 的过滤器只作用于 depth-1 的**皮肤包目录**——`base.css` 是
-  文件，照内嵌。运行时 `Skin.BaseCss()` 是**磁盘优先、内嵌兜底**。所以项目
-  只需把**自己的**皮肤包拷到 exe 同级 `skins/<名>/skin.css`（它被过滤器排
-  除在内嵌之外），**不要**手工拷 `base.css`：磁盘那份会盖住 exe 内嵌的新
-  基线，"内嵌兜底到底生效没有"就永远测不出来。
-  坑出处：任务书写成"Gui 只在磁盘上找皮肤、没有内嵌兜底"，被 11 个项目的
-  worker 继承，7 个项目的 build.ps1 照抄进去，还各带一句错注释。
+- **按宿主加载皮肤**。使用 Zan.Gui 2.x 的 `Window` 时由生成器读取 `theme.css`，命名主题用 `SetTheme`。运行时主题走 `LoadThemeCss` 或 `LoadThemeCssFile`。独立游戏宿主按它自己的资源约定加载。先固定按钮、提示和菜单的热区与留白，再增加金属反光、边缘流光等材料细节。静态时也能区分主要动作、当前选择与危险状态。见 [材质规范](../gui-design/references/skin-materials.md)。
 - **裁源取景只有一条路，源矩形在最后**：`Canvas.BlitImage(key, dx, dy, dw,
   dh, sx, sy, sw, sh)`（`sw=0,sh=0` 是整幅），key 用
   `CDraw.BlitSource(c, path)` 换内存键；`CDraw.BlitImage` 只能贴整幅（自带
@@ -193,11 +184,7 @@ description: Zan 游戏开发规范——Gui 美术风格一致性、帧循环�
   曾全是空心框）——实心用 `FillRect/FillRoundRect/FillCircle`；Canvas 无多边形
   填充，菱形/三角/六边形用逐行 `FillRect` 扫描线；`FillRadial` 的末参是中心不透明度，
   传 0 什么都不画。
-- **皮肤**：`app.UseSkin(...)` 会让 `app.UseCss(...)` 失效——游戏皮肤只用
-  `UseCss(<内嵌 CSS 串>)`。HTML 场景里 `<p>/<h1>` 是 Typography 不是 Element，
-  按 `is Element` 改字会静默失效；皮肤按钮定高，竖向 padding 会把字挤没——写
-  显式 height + 仅横向 padding。GuiHost 标题栏盖住内容顶部约 32px，HUD 从
-  `app.ContentTop()` 起排。
+- **皮肤**。核对实际渲染的字体、图标和边缘。检查窄窗、字幕、输入焦点和可用内容区，避免用固定标题栏高度修正 HUD。检查游戏暂停或装饰停用后菜单仍然响应。
 - **内嵌资源**：`Canvas.ImageWidth(path)` 只认磁盘，发布后返回 0 致整图跳过——
   用 `CDraw.ImageWidth/ImageHeight(c, path)`（与 BlitImage 同一解析）。
 - **GuiHost 只在请求重绘时步进**：动画/提示计时在静止画面会冻结，动画期每帧请求一帧。

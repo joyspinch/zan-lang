@@ -10,7 +10,7 @@ description: 在 zan-lang 源仓定位符号与消费者，选择主仓、SDK �
 | 改动 | 源码和回归位置 | 如何验证 |
 |---|---|---|
 | 编译器、运行时、标准库、包管理行为 | 主仓 `src/`、`stdlib/`、`tests/` | 最小探针与受影响的主仓单例 |
-| 包的实现、皮肤、包内驱动或业务语义 | 对应独立包仓的 `src/`、`tests/` 等目录 | 先看该仓测试说明和用例清单，在该仓验证、提交和推送 |
+| 包的实现、皮肤、包内驱动或业务语义 | 对应独立包仓的 `src/`、`tests/` 等目录 | 先看该仓测试入口。Zan.Gui 2.x 用 `bash build.sh`，核对生成器、主题源和生成表，按 [组件回归](../gui-design/references/gui-verification.md) 记录范围 |
 | SDK 工具、模板或包集成 | 主仓的工具、模板、发行清单及锁文件 | 需要 SDK 时显式启用 SDK 模式，再确认测试已注册 |
 
 主仓 `packages/` 是忽略的构建输入。按 `tools/sdk_packages/zan.pkg` 和 `zan.lock` 查来源与提交，勿在恢复目录开发或强行加入 Git。复现只需恢复，升级才更新锁文件。迁移本地改动、检查锁差异和恢复命令见 `docs/PACKAGE_MIGRATION.md`。应用项目使用自己的清单和锁，见 `docs/PM_GITHUB.md`。

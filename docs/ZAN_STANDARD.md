@@ -73,7 +73,7 @@ AI 工作循环已收敛为：**改代码 → `zan-check` → 应用 fix-it**；
 
 ## 5. GUI 可验证（S20–S24）
 
-编译期 AOT 通道 `[HtmlView]` + `zan-gui-aot` + `.rodata` ZCSS 预索引已落地（见 `docs/UI_AOT_DESIGN.md`），存量模板持续向 AOT 迁移。
+S20–S24 中的 `Gui.Form`、`[HtmlView]` 和 `zan-gui-aot` 属于对应编译器通道的验收记录，见 [设计契约](UI_AOT_DESIGN.md)。独立包 Zan.Gui 2.x 采用 `Window` 与 `zan-gui-gen`，见 [现行架构](GUI_REFACTOR.md)。旧通道的验收不覆盖新包的组件和皮肤。
 
 - **S20 标记参与编译（主干已落地）**：对派生自 `Gui.Form`/`Gui.ChildWindow` 的用户类配对同名 `.html`，编译期校验处理器名（`E2112`）、`bind`/`:属性` 路径（`E2113`）、`z-mount` 字段（`E2114`）及非法非点分绑定（`E2115`），钉 `markup_check_compile`。*剩余缺口*：未生成类型化元素 `id` 字段，未知标签/属性检查需编译期组件注册表，尚未实现。
 - **S21 语义树导出（已落地）**：启用 `UiDriver` 的程序在 `ZAN_UI_DUMP=<文件>` 下首帧后导出语义树（role/name/state/bounds/enabled），见 `docs/ZANC_CLI.md` 环境变量表；统一 `zan` CLI 门面（`src/cli/ZanCli.zan`，含 `zan run`/`build`/`test`/`pkg`/`symbolicate` 等）已落地。

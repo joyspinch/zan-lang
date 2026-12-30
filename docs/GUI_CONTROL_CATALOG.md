@@ -1,5 +1,7 @@
 # 控件目录（ControlCatalog）——编译器生成的控件清单
 
+**适用范围**　本文保留旧控件模型和对应编译器通道的设计记录。Zan.Gui 2.x 的 `Window`、`NodeKind` 和 `zan-gui-gen` 请从 [桌面窗口入门](guides/QUICKSTART_GUI_5MIN.md) 与 [现行架构](GUI_REFACTOR.md) 查起。
+
 > **状态**：已落地并运行于纯 Zan 编译器（`src/compiler/Driver/` 合成与 `src/compiler/Driver/Packages/PackageDiscovery.zan` 按需拉入）；待存量 GUI 全面切齐 `zan-gui-aot` 后退场。取代原 `ControlBootstrap` / `DataTableBootstrap` / `CefControlBootstrap` 手工注册梯子。
 
 ## 现状与问题

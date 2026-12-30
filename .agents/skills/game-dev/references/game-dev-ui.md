@@ -1,5 +1,7 @@
 # Zan 游戏开发——窗口输入与场景 UI
 
+用 Zan.Gui 2.x 承载 HUD 或菜单时，先明确可用视口、交互热区和密度，再按 [皮肤规范](../../gui-design/references/skin-materials.md) 配置材料与动效。独立 `GuiHost` 的事件、导航和缩放按下文对应版本验证，避免把窗口接口直接移植到游戏宿主。
+
 > 从 game-dev SKILL.md 拆出：设计稿界面方案、面板布局缩放、DPI 契约、输入事件、保留树点击排空、登录门、SceneRouter/HtmlScene 迁移。
 
 ## 游戏界面设计方案：菜单/面板走 .html 设计稿 + Nav 出口
@@ -165,4 +167,3 @@ Post 调用核对编码，别信二手注释。
 - **窗口根用 dock 布局**（head/titlerow dock=1 吸顶，status/foot dock=2 
   落底，页区 dock=5 吃剩余）——纯流式排布在窗口根里会把底部行挤到页前面
   （WxChatWindow 同款成熟定式）。
-

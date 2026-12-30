@@ -1,5 +1,7 @@
 # UI AOT 通道设计契约（主干已落地）
 
+**适用范围**　本文保留旧控件模型和对应编译器通道的设计记录。Zan.Gui 2.x 的 `Window`、`NodeKind` 和 `zan-gui-gen` 请从 [桌面窗口入门](guides/QUICKSTART_GUI_5MIN.md) 与 [现行架构](GUI_REFACTOR.md) 查起。
+
 > **状态**：主干已落地（`[HtmlView]` + `zan-gui-aot` 编译期 HTML+CSS 生成器 + `.rodata` ZCSS 预索引 + `Signal<T>` 绑定，AOT 最小多控件发布体达 `1.18 MiB`）。存量模板持续向 AOT 通道迁移，完成后退役运行期 `PropSpec`/`DocWire` 反射。下文保留原架构契约以备对照。
 
 ## 0. 目标与非目标

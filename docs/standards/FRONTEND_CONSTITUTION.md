@@ -61,15 +61,16 @@ build/ (_probe/)           build/ (_probe/)           tests/
 
 ## 5. Zan.Gui 桌面端规范
 
-- **5.1 标准控件与 `[HtmlView]` 分层**：严禁给 GUI 应用或组件添加自绘路径；视觉分区与同名 `.html`/`.css` 资产、同名类型及强类型视图状态一跳同构，优先 `[HtmlView]` 编译期绑定；贯彻非二不抽，禁单窗口多层 `IPresenter / ViewModelAdapter / CommandBus` 空壳套娃。
-- **5.2 令牌与排版防溢出**：颜色与字号走 `Theme` / `var(--*)` 与 `StyleBox`（皮肤覆写 `:root`）；`FormGroup.LabelPlacement("left")` 配 `LabelWidth(0)` 自动测量最长可见文本；`Grid.Of(n)` 与 `grid.MinColumn(168)` 按 DPI 换算一次；用 `Responsive.LogicalWidth` 换算物理宽度；大列表虚拟化滚动零稳态分配。
-- **5.3 交互反馈、DPI 与验收**：区分六态（默认/悬停/按下/选中/焦点/禁用），关闭浮层归还焦点，尊重减少动效。离屏用 `app.SetOffscreenViewport(w, h, dpi)` 覆盖 `100%/125%/150%/200%`；实窗 `UiDriver` 依次 `resize 1280 820` → `resize 800 600` → `resize 1280 820` 接 `dump tree` 与 `dump pixels`；共享样式遍历 `Skin.BuiltInNames()`；运行 `python -B tests/run.py --list` 对应回归用例。
+- **5.1 标准控件与窗口**。Zan.Gui 2.x 应用和组件禁止自绘。标准控件承载交互。`Window` 子类与同名 HTML 对齐，`zan-gui-gen` 在编译期处理视图和 CSS。实例状态与事件直接绑定，避免单窗口空壳中间层。后台任务经 `Window.Dispatch` 回填，逻辑线程持有节点树。
+- **5.2 尺寸与留白**。同一风格先统一外沿、分组和同行。工作台默认依次取 16、12、8 逻辑像素。xs/sm/md/lg 单行高度为 24/28/32/40，默认字号为 12/13/14/16。同行同档，标记保持自身比例。内衬、外边距、行列间距分开配置，显式零值有效。表单共用标签列，窄窗换行或减列，虚拟列表控制稳态分配。测量、绘制与命中共用几何，DPI 只换算一次。
+- **5.3 材质和状态**。先固定同档几何，再扩展各自可识别的表面与光泽。内置主题以 `src/Zan/Gui/Themes/theme.css` 为准，局部覆盖遵守组件配置。描金核对静态内金线、金属反射和沿边流光。纹理避开正文。文字对实际底色至少 4.5∶1，进度和滑块渐变两端对轨道至少 3∶1。区分默认、悬停、按下、选中、焦点与禁用，另测加载与只读。关闭装饰动画仍须能判断任务进度。
+- **5.4 验收**。独立包执行 `bash build.sh`。共享组件用 `BuiltinThemes.Keys()` 遍历可选主题，兼容键和运行时主题另测。覆盖 100%、125%、150%、200% 和宽窄恢复。检查输入、焦点、滚动、浮层隔离、关闭后还焦和静态模式。分别记录实际组件范围、离屏像素、跨时刻变化、原生窗口交互及实测后端。代表场景不作为全量人工验收依据。
 
 ---
 
 ## 6. Game 互动与游戏规范
 
-- **6.1 定制皮肤拒绝桌面质感**：主菜单、对局 HUD、暂停/设置、结算与弹层全部匹配游戏美术风格。外观放 `skins/<名>/skin.css` 并经 `UseCss(<内嵌 CSS 串>)` 加载（`app.UseSkin(...)` 会使 `app.UseCss(...)` 失效）；严禁手工拷 `base.css` 盖住编译器内嵌基线。
+- **6.1 游戏专属皮肤**。主菜单、对局 HUD、暂停与设置、结算和弹层统一美术风格。复用标准组件的几何、命中和焦点，再配游戏主题与素材。使用 Zan.Gui 2.x 时通过 `theme.css` 与 `Window.SetTheme` 选择外观，其他游戏宿主按自身接口核对发布资源。
 - **6.2 定步长帧循环与单调时钟**：逻辑固定步长与呈现节奏分离，分段测量全帧耗时；计时一律取 `Window.GetTickMs` 真实单调钟；隐藏/最小化窗口跳过光栅化，原生等待不叠加帧尾 Sleep。
 - **6.3 HUD、预热与热路径**：HUD 边缘贴靠让位中心（GuiHost 从 `app.ContentTop()` 起排）；`[FrameHot]` 热循环直接读写紧凑定长数组/强类型结构体，零堆分配。启动期预热声卡（0 音量播一声）、纹理/字体图集与着色器；用 `XXX_PROF=1` prof 走廊定位首帧卡顿。实心绘制用 `FillRect/FillRoundRect/FillCircle`（`DrawRect` 为描边）；内嵌图尺寸用 `CDraw.ImageWidth/ImageHeight`。
 - **6.4 失焦、存档与三通道同源验收**：`GuiHost.WindowActive()` 失焦自动暂停（自动化脚本豁免）；`Esc` 暂停不直接退出；`M` 静音入档；存档用 `GameProfile` 落 `ZanGames/<游戏>/`（无头用 `InMemory()`）。验收必走同一代码路径的三通道：① 无头仿真（多种子机器人）→ ② 像素截图复核（Form 用 `dump pixels` ZPX1→PNG，GuiHost 用 Win32 BitBlt 或 macOS `redraw full` 后 `dump pixels`）→ ③ 真机窗口交互。算法抽包另做随机网格 A/B 逐格比对。
@@ -81,11 +82,11 @@ build/ (_probe/)           build/ (_probe/)           tests/
 | 维度 | Web | Zan.Gui | Game |
 | --- | --- | --- | --- |
 | 目录骨架 | `Pages/` `Components/` `Tokens/` `Assets/` | `Views/` `Components/` `Tokens/` `Assets/` | `Scenes/` `Systems/` `Hud/` `Skins/` `Assets/` |
-| 外观真源 | `:root` CSS 变量 | `Theme` / `var(--*)` | 游戏专属 `UseCss` 皮肤 |
-| 对齐与布局 | 4/8px 网格 + `aspect-ratio` | `FormGroup` + `Grid.Of(n)` | HUD 贴边让位 `ContentTop()` |
+| 外观真源 | `:root` CSS 变量 | `Theme` / `var(--*)` | 游戏专属主题和素材 |
+| 对齐与布局 | 4/8px 网格 + `aspect-ratio` | 共享标签列、行列与网格 | HUD 贴边让位 `ContentTop()` |
 | 异步与时钟 | 不闪 loading + 骨架占位 | 工作线程 + `app.Post` | 定步长 + `Window.GetTickMs` |
 | 状态与存档 | URL 查询参数同步 | 焦点保留 + 窗口持久化 | `GameProfile` 用户数据目录 |
-| 验收通道 | `1440×900` & `390×844` 截图 | 多 DPI 离屏 + `UiDriver` | 仿真 + 像素复核 + 真机窗口 |
+| 验收通道 | `1440×900` & `390×844` 截图 | 多 DPI 离屏、实窗与后端 | 仿真 + 像素复核 + 真机窗口 |
 
 ---
 
@@ -100,5 +101,5 @@ build/ (_probe/)           build/ (_probe/)           tests/
 - [ ] 07. **UI 量化标尺与四态**：4/8px 网格、固定字号字重、克制色板、标签/数字对齐，空/加载/错误/溢出四态齐全。
 - [ ] 08. **前后端统一契约**：响应包、错误码、游标分页与字段命名口径一致。
 - [ ] 09. **Web 验收闭环**：四模式分治、无 AI 模板脸、URL 同步、语义无障碍、双视口截图无错。
-- [ ] 10. **Gui 验收闭环**：零自绘、`[HtmlView]` 一跳同构、多 DPI（100%–200%）与 `UiDriver` 往返缩放通过。
-- [ ] 11. **Game 验收闭环**：定制 `UseCss` 皮肤、首帧/音频预热、无头仿真 + 像素复核 + 真机窗口全绿。
+- [ ] 10. **Gui 验收闭环**。零自绘，声明式窗口、共享几何、配置与材质按 §5 复核。记录多 DPI、换肤与实窗验证范围。
+- [ ] 11. **Game 验收闭环**：定制皮肤、首帧/音频预热、无头仿真 + 像素复核 + 真机窗口全绿。

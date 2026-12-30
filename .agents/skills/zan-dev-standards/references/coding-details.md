@@ -3,33 +3,10 @@
 > SKILL.md「三、代码规范」只留通用规则主干；本文件收领域定式（Web/ORM/AI/
 > 游戏/编辑器/原生互操作）与逐包实机踩出的语言事实系列，每条含坑出处。
 
-- **GUI 控件的样式解析与类型身份只有一条路**：
-  ① **样式解析走基类入口**：控件解析自己的外观用 `Control.Box(app)` /
-     `BoxState(app, state)`；借用别的类型的外观用
-     `ResolveStyleAs(app, type, cls, state)`；**部件表面**（列表行、树行、
-     滚动条轨道、弹层、分割线）用 `BareBox(app, type, state)` 取**裸基线**
-     ——裸基线不带本控件的 Class、不带 id、不套行内覆盖：套上会串味
-     （列表写成 `.primary` 就把每一行都染成主色）。控件实例方法里直调
-     `Style.Of` / `Style.Full` 一律算违规（门禁：组件契约审计脚本的
-     R4 规则）；静态 helper 没有 `this`，解析显式的（类型, 类）组合
-     不算违规。
-  ② **内联 style（`SetProp("style", ...)`）分两半**：视觉键（背景/颜色/
-     圆角）在**解析时重放**进样式盒，控件上不留第二份副本——替换原文后
-     旧值不留残影；布局键必须参与实际 Measure/Arrange，不能只改绘制外观。
-     width/height/gap 的既有兼容投影按消费方维护；**padding 读取解析后的
-     StyleBox 四边值，不转成显式 Pad()**，手工 Pad/Padding 保持显式优先级。
-     原因：漏接布局曾使 `style="width:88px"` 无效；将 padding 简写首数
-     写入 Pad 又会丢失四边和单位，并在替换样式后残留 padSet。回归同时检查
-     实际槽位、替换样式和 DPI，不以样式字段正确代替布局正确。
-  ③ **控件 kind 名单由编译器合成，不手写注册梯子**：编译图里继承 `Gui.Control`、
-     public、非抽象、可无参构造的类按类名（= `Kind()` 默认值）进
-     `__ZanControlCatalog`；别名/工厂/泛型闭合写 `[ControlKind(Name=, Factory=, Of=)]`
-     （如 Radio 的 `RadioButton`、`ListView<string>`）。包清单 `catalog = "Ns ..."`
-     声明的命名空间在程序按名构造且 `using` 了它时整体拉入。`ControlFactory.Register`
-     只留给运行期动态组件。见 docs/GUI_CONTROL_CATALOG.md。
-     新增或调整 kind 时验证自然构造、工厂、HTML、Html.Clone 及弱引用
-     释放等价；复合控件通过 CloneContentTo 复制业务内容并重建生成部件。
-     编译期 GenForm 限定名单已删除，不恢复重复清单。
+- **独立包 Zan.Gui 2.x 的样式与类型**。用 `NodeKind` 对照 `docs/COMPONENTS.md`，核对 HTML 生成、组合节点展开、测量、绘制与命中路径。只修改实际负责该能力的层，保持可裁剪。
+  1. `Theme` 提供默认角色和尺寸，`NodeStyle` 表达局部覆盖。`BoxInsets`、`ControlMetrics` 负责共享几何。保留每边显式零值、行列间距和控件配置，重建后复测。
+  2. 材质来自 `src/Zan/Gui/Themes/theme.css`。局部流光覆盖和关闭通过 `tests/CssLayoutRegressionTest.zan` 验证，静态与动态像素看 `tests/PaletteTest.zan`。
+  3. 使用 [GUI 回归清单](../../gui-design/references/gui-verification.md) 分开记录生成、布局、输入、实机呈现。改动官方包后同步 SDK 锁。
 - **Win32 资源所有权必须分开记账，程序默认图标取自身 exe**：
   ① **系统共享图标不能销毁**：`LoadIcon(0, IDI_APPLICATION)` 这类是系统资源，
      `DestroyIcon` 它等于销毁别人的东西；而 `LoadImage`（从 .ico 文件加载）、
@@ -190,7 +167,7 @@
   ④ 同步原语 Mutex 应优先使用用户态轻量化 `SRWLOCK` / `futex`，避免进入内核态
   创建具名或匿名内核互斥体造成的调度与争用开销；
   ⑤ 异步解耦必须彻底独立于 UI/渲染帧：UI 线程专职负责事件分发与绘制，后台任务与 I/O
-  完成后通过 `App.Post` + 线程级 `Wake` 唤醒 UI 消息泵排空回调，严禁后台计算依赖渲染循环推进；
+  Zan.Gui 2.x 经 `Window.Dispatch` 回填结果。后台计算的进度不能依赖渲染循环。
   跨线程/协程结果传递与协作取消统一使用 `TaskCompletionSource<T>` 与 `CancellationToken` 原语。
 - **语言事实第十一则（Coreforge 存档迁移连踩两次）**：
   `JsonValue` 对象上 `Put(key, value)` 对**已存在的键是追加重复键**（序列化

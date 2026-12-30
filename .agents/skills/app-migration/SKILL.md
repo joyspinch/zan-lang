@@ -50,7 +50,7 @@ description: 现有业务程序（特别是 C#/WinForms/WPF/Web 后端等）迁�
    - 事件解绑纪律：长生命周期的全局事件、通知中心、单例若订阅了短生命周期视图的方法，视图销毁时必须显式解绑。Zan 采用引用计数，遗漏解绑会导致委托强持有该视图，引发 ARC 内存泄漏。
 3. **UI 窗体迁移（WinForms/WPF $\rightarrow$ Zan Gui）**：
    - 结构提取前置：先精读原版 `.Designer.cs` 或 XAML，提炼控件树层次与真实事件处理器，禁止盲目看截图抠坐标。
-   - 绝对坐标淘汰：彻底弃用 `Point(x, y)` 绝对排版，改用 `Row`、`Column`、`Flex`、`Grow()` 等弹性容器；组件尺寸统一使用系统标准设计 Token。
+   - 窗体迁移先还原边线、间距、控件档位与热区。用标准行、列、网格和伸缩布局替代绝对坐标。按 [声明式窗口](../gui-design/references/html-window.md) 迁移到同名 HTML 和 `Window`，再恢复原有材质、状态和动效。旧颜色须核对透明度顺序。
    - 数据驱动解耦：严禁为了取业务数据而读取 `txtAge.Text`；控件只做展示和输入交互，所有计算必须依托强类型 `PageState` / `Model` 实体。
 4. **数据访问与服务端基座（EF Core / ASP.NET / PHP $\rightarrow$ Zan 高能效数据与 Web 基座）**：
    - 剥离隐式重型 ORM：移除上下文变更跟踪（ChangeTracker）与惰性导航加载（Lazy Loading），持久层只做索引定位（主键覆盖计数、深页反向、两段式延迟关联），跨集展示字段在内存按键控批量缝合，杜绝跨表慢 `JOIN` 与 N+1 查询。

@@ -1,5 +1,9 @@
 # 窗口布局迭代：从混乱到收口
 
+## 当前独立包
+
+先按 [布局原语](layout-primitives.md) 固定同一视口与数据，逐项记录内容框、文字、热区。一次只改布局或材质的一类变量。恢复窗口并重开抽屉检查状态。以下旧宿主中的 `App`、`Form` 和 `ChildWindow` 方法仅供迁移定位，现行声明式入口见 [窗口](html-window.md)。
+
 > 从一次真实迭代提炼（"把网页版界面重做成原生 GUI"：117 次界面编辑、
 > 20+ 条用户纠偏才收敛）。复杂窗口——标题栏+导航+内容+弹窗+动效——
 > **动手前先通读本文**，能跳过其中绝大部分坑；每条都是踩过并返工过的。
@@ -116,7 +120,7 @@ Zan 的窗口是**无边框 + 库提供的标准标题栏**（chrome），所以
 
 ## 子窗口（ChildWindow）与多窗口时钟
 
-- **子窗口标题栏禁止皮肤选择与固顶操作**：`ChildWindow` 是依附主窗口的对话框/从属窗口，默认调用 `host.SetChildMode(true)`。标题栏严禁出现调色板换肤抽屉与 pin 置顶按钮，且后续调用 `EnableSkins`、`SetThemeMenu` 或 `FormBuilder.ConfigureWindow` 均必须严格锁死禁止开启。
+- **子窗口标题栏**。主从窗口均用 `Window`。根据任务只在需要的窗口提供换肤入口，切换后复核父子窗口的主题、焦点、输入与关闭路径。
 - **多窗口动画时钟与帧泵送**：在保留模式主循环中，子窗口由 `ChildWindows.PumpAll()` 驱动。动画时钟（`animNextMs` / `fxNextMs`）到期判断必须在 `PumpAll()` 开头就地先行兑现 `ChildWindows.TickDue(now)`，且 `ChildWindow.NeedsRedraw()` 必须在动画时钟到期时立即返回 true；同时 `FoldDeadlines` 必须向主循环注册 `RequestWakeFrameAt(dl)`，确保内核定时休眠唤醒后主循环当圈即可将动画帧送达子窗口呈现，杜绝跨圈滞后或空转。
 
 ## 过程纪律（这决定快慢）

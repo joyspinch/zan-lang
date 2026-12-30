@@ -289,5 +289,5 @@ one.
 
 ## GUI 和网络专项
 
-- 窗口能显示却不响应、文字异常、布局跳动或掉帧，查 [GUI 输入与渲染](references/gui-rendering.md)。
+- 窗口无法操作、生成样式缺失、换肤错位、装饰不停或掉帧，查 [GUI 输入与渲染](references/gui-rendering.md)。
 - 联调挂起、HTTP 被重置或控制端口冲突，查 [双端联调](references/network.md)。

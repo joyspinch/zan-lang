@@ -1,5 +1,7 @@
 # Chart 引擎改造与渲染探针——逐坑手册
 
+区分独立图表包与桌面窗口。切换皮肤只更新画布、坐标轴、网格、数据系列与提示的配色和表面。固定数据、范围与缩放复查刻度、图例断行和命中位置。避免在曲线和数据标签下播放纹理或流光。以下历史渲染探针仅适用于对应引擎和后端。
+
 > SKILL.md 主干只留入口；图表渲染改造、探针方法与官方语义对齐的逐坑在此。
 
 ## Chart 引擎改造与渲染探针(硬规则)
@@ -210,10 +212,7 @@
   移出可见集合的编辑器经树操作退休输入；需要拦截冒泡时在路由处理器调用
   `e.Handle()`，不用 `Ui.ClickedIn` 几何轮询，图标继续使用标准 IconView。
 - **HTML+CSS+Zan 设计稿零胶水规范与纯矢量图标体系（从截图还原精美客户端铁律）**:
-- **HTML + CSS + Zan 的装配边界**：窗口子类使用同名文档与 `Show()`；
-  页面使用 `Gui.Html.Load(app, html, handlers, baseDir)` 返回树，再由宿主挂载。
-  HTML 只在运行期解析；发布用 `--embed` 携带设计稿，业务代码管理状态与事件。
-  文档文本、图标与容器的映射以当前解析器和控件属性协议为准。
+- **窗口装配**。2.x 由生成器处理同名 HTML。图表区域尺寸从宿主已分配的内容盒取得。见 [窗口入口](html-window.md)。
   - **无边框窗口右上角系统控制按钮保护区（SetCaptionZone）**:声明 `data-win-chrome="false"` 沉浸式无边框窗口时，若标题栏高度生效，Win32 的 `WM_NCHITTEST` 会将整个窗口顶栏判定为 `HTCAPTION (2)` 导致拖拽吞掉右上角按钮点击；必须在 `OnLoad` 中调用 `form.GetApp().SetCaptionZone(width)`（如 `form.GetApp().Scale(160)`）为右上角功能区（菜单/最小化/最大化/关闭）保留非拖拽客户区。
   - **Tabler SVG 纯矢量图标铁律(杜绝伪 Unicode 字符)**:按钮与图标控件一律声明标准 SVG 矢量名(如 `icon="player-play"`、`icon="player-skip-back"`、`icon="player-skip-forward"`、`icon="heart"`、`icon="volume"`、`icon="reload"`、`icon="playlist"`、`icon="chevron-down"` 等),走内置 997+ Tabler SVG 矢量图标集经 nanosvg 矢量光栅化与 GPU 贴图缓存。严禁使用 `▶`、`⏮`、`❤` 等 Unicode 假字符冒充图标。
   - **Nanosvg 矢量图元约束与动态透明 SVG 规范**:

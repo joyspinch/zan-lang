@@ -54,11 +54,11 @@ build/zanc probe.zan -o probe.exe && probe.exe
 # 带窗口的 GUI 程序：Windows 上自动推断 windows 子系统（无黑框终端，无需手动指定 --subsystem）
 build/zanc src -o app.exe
 
-# 编译期 HTML 入口已移除：.html/.htm 位置参数会被拒绝
-# （"the compile-time HTML channel has been removed"）。界面用 Gui 组件搭骨架，
-# 运行期 Gui.App.LoadHtml 装载标记；要随 exe 发布就用 --embed 烤进去。
-build/zanc src -o app.exe
+# Zan.Gui 2.x 编译同名 HTML 所属的 Zan 窗口类
+build/zanc src --auto-stdlib --strict-null -o build/app.exe
 ```
+
+Zan.Gui 2.x 的 [包清单](https://github.com/joyspinch/zan-gui/blob/main/zan.pkg) 声明 `zan-gui-gen`。让生成器处理同目录的 HTML 与 CSS，输入仍为 Zan 文件或源码目录。`--no-pkg-gen` 会跳过包生成器，只有已经提供生成代码等情况才适用。升级包时确认编译器实际调用的生成器同版。浏览器 DOM 发布另见 `--target web`。
 
 ### 1.3 交叉编译与移动端
 
@@ -83,8 +83,7 @@ Signature Scheme v2（ECDSA P-256，调试密钥见 §8.2 移动端打包表）�
 `androidLabel`/`androidPermissions`（逗号分隔，裸名自动补
 `android.permission.` 前缀）只在缺省时被 CLI 覆盖项顶掉；`skins`/`skinlist`
 控制 GUI 皮肤资源内嵌。`skins = 1` 时按 `skinlist` 选择皮肤包（逗号分隔，`-` 表示不选皮肤包）。
-默认基线由 [`Zan.Gui` 包清单](https://github.com/joyspinch/zan-gui/blob/main/zan.pkg) 声明，`base.css` 随皮肤资源内嵌。
-直接构建和 `--emit-apk` 都使用这套包资源规则。
+这组资源开关只作用于声明对应嵌入资源的包。Zan.Gui 2.x 的内置主题由 `src/Zan/Gui/Themes/theme.css` 生成，可选目录通过 `--theme-listed` 配置。详见 [组件手册](https://github.com/joyspinch/zan-gui/blob/main/docs/COMPONENTS.md)。
 
 ### 1.4 库与工具通道
 
@@ -452,7 +451,7 @@ GUI 或常驻进程用 `--no-run` 只做编译诊断，或用 `--timeout` 给出
 | `--no-build-cache` | 缓存**开** | 关闭 LLVM 后端构建缓存（[`BUILD_CACHE.md`](BUILD_CACHE.md)）：优化前模块与最终模块按内容哈希记忆化优化结果和目标文件，重复构建跳过优化与后端，产物与关缓存逐字节相同。键含 zanc 二进制（路径/大小/mtime）、除 `-o`/`--emit-deps`/`--time` 外的全部参数与全部 `ZAN_*` 环境变量；`ZAN_BUILD_CACHE=0` 等效；`--emit-ir` 不走优化表 |
 | `-D<name>[=v]` | — | 预处理符号 |
 | `@<file>` | — | 响应文件（一行一个或空白分隔，带空格路径用引号，`#` 起注释，最多嵌套 8 层）——**超长命令行/含空格路径用它** |
-| （位置参数，文件/目录） | — | `.zan` 文件，或**目录**（递归展开 `*.zan`，按路径排序）。目录输入跳过 `.` 前缀与 `.git/build/publish/bin/obj/node_modules/_scratch/dist/out/vendor/.zan-packages` 等目录；目录里没有 `.zan` 报 "no .zan source files under '...'"。**只收 `.zan`**：显式给 `.html`/`.htm` 会被 "the compile-time HTML channel has been removed" 拒绝——界面用 Gui 组件搭骨架、运行期 `Gui.App.LoadHtml` 装载标记（内嵌资源走 `--embed`） |
+| （位置参数，文件/目录） | — | `.zan` 文件，或**目录**（递归展开 `*.zan`，按路径排序）。目录输入跳过 `.` 前缀与 `.git/build/publish/bin/obj/node_modules/_scratch/dist/out/vendor/.zan-packages` 等目录；目录里没有 `.zan` 报 "no .zan source files under '...'"。**只收 `.zan`**：显式给 `.html`/`.htm` 会被 "the compile-time HTML channel has been removed" 拒绝——Zan.Gui 2.x 的同名 HTML 由包生成器读取，见 §1.2 |
 | （无旗标，按目标自动） | — | Windows/Linux/macOS 的 x64/arm64 目标自动链入多 worker 协程调度器。工作线程数按调度器启动前的 `System.Threading.AsyncRuntime.SetWorkers` → `ZAN_CO_WORKERS` → 平台默认值的顺序选取。IO 分片与同步完成快路径同理由 `AsyncRuntime` 优先于 `ZAN_IO_SHARDS`/`ZAN_IO_SYNCFAST` |
 | （默认，native） | — | Windows/Linux 原生默认链入小对象分配器（`src/runtime/mem/`：≤2048B 尺寸分级无锁缓存、跨线程 free 分 8 条带，`ld --wrap` 全图接管 malloc/free/calloc/realloc）。Apple 原生与交叉（bundle 有对象时）经发射期改名 `zan_mem_*` 链入（ld64 无 `--wrap`）；Apple 链接一律 `-dead_strip`，未用到异步的程序不再调 `zan_co_sched_init`、不带 M:N 调度器；Android 交叉永不链（bionic TLS bootstrap 崩溃）；linux-musl 交叉 sysroot 有对象即自动链。Windows 链接自动改走捆绑 GNU ld（lld 的 PE `--wrap` 改写导入槽，程序加载即死 exit 127）。实测 win-x64：spawn k=1 -26%~-31%，k=32 分片后不劣。调试：`ZAN_LINK_ECHO=1` 回显链接命令 |
 | `--version, -v` / `--help, -h` / `--help-internal` | — | 版本 / 帮助；`-h/--help` 收敛展示两套默认构建模式（`-g/--debug` 调试档与 `--publish` 发布档）及常用项；细粒度优化/运行期覆写/检视/二分旗标收归 `--help-internal`（所有原有参数 100% 保持兼容）。`--version` 输出 `zanc X.Y.Z (gen0)`——代次标记（B-ID189）由自举差分门盖进报告指纹；自举驱动（gen1）同旗标输出 `(gen1)`，字面量由 `bump_version.ps1` 与 VERSION 同步，漂移即门失败 |
@@ -798,7 +797,7 @@ private async void Save() {
 | `ZAN_UI_DUMP` | GUI 程序**运行期**（仅启用了 UiDriver 自动化的程序认——模板生成的应用在 `OnLoad` 里调用 `Gui.Backend.UiDriver.Enable(app)`，默认已启用；Testing 是旁路层，核心层不依赖它，未启用的程序与发布构建不带 UiDriver）：设为文件路径时，首帧完整呈现后把当前窗口的语义树写成 JSON 并退出（S21）。每个节点：`kind`（角色）、`name`、`text`、`value`、`isChecked`、`enabled`（按祖先链折算）、`visible`、`focused`、`x/y/w/h` 与首选尺寸、`kids`。`ZAN_UI_SCRIPT`（UiDriver 脚本）同样只在启用的程序里生效 |
 | `ZAN_CYCLE_AUDIT` | **编译期**：设为非 `0` 时 S11 类型图强环检查（W2111）连标准库与 packages 里的类一起报，用于库审计；默认只报用户代码 |
 | `ZAN_DISABLE_GENERATORS` | **编译期安全**：设为 `1` / `true` 时禁止执行第三方 `zan.pkg` 声明的编译期代码生成器并报 `D0012`，用于零信任/审计构建 |
-| `ZAN_ALLOWED_GENERATORS` | **编译期安全**：逗号分隔的允许执行的生成器工具名白名单（如 `zan-gui-aot,zan-mvc-gen`；`*` 表示全部允许）；非空时拦截未授权生成器并报 `D0012` |
+| `ZAN_ALLOWED_GENERATORS` | **编译期安全**：逗号分隔的允许执行的生成器工具名白名单（如 `zan-gui-gen,zan-mvc-gen`；`*` 表示全部允许）；非空时拦截未授权生成器并报 `D0012` |
 | `ZAN_GENERATOR_TIMEOUT_MS` | **编译期安全**：单个包代码生成器的执行超时毫秒数（默认 `60000`，`0` 表示不限时），超时主动终止进程防构建挂死 |
 | `ZAN_STACK_PROTECTOR` | **代码生成安全**：macOS/iOS/Linux/Android/OHOS 默认对栈缓冲区函数开启 `sspstrong` 栈金丝雀保护；设为 `0` / `off` 可在基准测试场景关闭 |
 | `ZAN_WINDOWS_DEBUG_FORMAT` | **调试信息格式**：Windows 目标默认发射 `DWARF` 以兼容 `gdb`/`zan-dap`；设为 `codeview` 或 `pdb` 时发射原生 `CodeView`（PDB）以适配 WinDbg / Visual Studio / Crashpad |
@@ -877,10 +876,8 @@ smoke/standard/full 会把 CPU 打满几十分钟，**只在用户明确要求�
 1. **拉入面决定解析结果**。`--auto-stdlib` 按需拉入：单文件/conformance
    用例的依赖闭包可能比模板或完整项目小。跨命名空间同名声明的冲突可能只在
    两个声明都被拉入时暴露。单文件通过而完整项目失败时，先查拉入面差异。
-2. **多文件项目必须显式列全源文件**。只传 main.zan 会报"DbContext
-   undefined"这类缺类型错——zanc 不扫目录。
-3. **编译期 HTML 入口已移除**：`.html`/`.htm` 位置参数会被直接拒绝，
-   不再是"放第一个就能用"；界面用 Gui 组件搭骨架、运行期 `Gui.App.LoadHtml`。
+2. **多文件项目要包含所有依赖源码**。传入源码目录或列出各个 Zan 文件。只传入口文件可能导致同目录的其他类型未定义。
+3. **桌面窗口的 HTML 由生成器读取**。`.html` 和 `.htm` 不能作位置参数。编译所属 Zan 窗口时检查 `zan-gui-gen` 是否实际运行。
 4. **非 publish 链接需要真实导入库**。程序拉了 [DllImport("ssl")] 这类
    原生库时，普通链接要求导入库在搜索路径可达（ZAN_LIB_PATH/-L/驱动目录）；
    只有 `--publish` 静态发布对无主的 DllImport 做 stub 兜底（运行期才报错）。

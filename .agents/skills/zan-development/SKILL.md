@@ -68,8 +68,9 @@ Without MCP, check `knowledge/symbols.json` in the SDK when available, then veri
 * Nullability is enforced: `x.Get("k").Put(...)` is an error when `Get` may
   return null. Store it, check for null, then use it (or use `?.`).
 * `await` also works in synchronous methods, where the caller waits for
-  completion. Keep blocking work off the GUI thread. Import `Zan.Gui.Tasks`
-  and use `UiWorkQueue.Submit(window, work, completed)` for UI delivery.
+  completion. Keep blocking work off GUI threads. In Zan.Gui 2.x use
+  `Window.RunAsync` for background work and `Window.Dispatch` to post results
+  to the owning window. Check cancellation and discard stale results.
 * For one-off HTTPS text requests, `using Zan.Net.Http.Simple;` exposes
   `Http.Get(url)` and `await Http.GetAsync(url)`. When building requests
   from `ExternalTarget`, use `RequestPath()` because `Query()` already
@@ -131,7 +132,7 @@ down: later errors are usually fallout.
 
 Run the actual executable or the project's test entry point. Record the exit status, output and observable behavior. Check stderr for leak diagnostics even after exit code zero. Give each probe a distinct output path and confirm the run used the intended build.
 
-主仓默认用探针和受影响单例收口。包回归在独立仓，SDK 集成需启用 `-Sdk`。详见 [zan-sdk-agent](../zan-sdk-agent/SKILL.md)。
+主仓默认用探针和受影响单例收口。包回归在独立仓，SDK 集成需启用 `-Sdk`。`zan-sdk-agent` 仅供主仓工作区使用。GUI 包的测试选择见 [组件验收](../gui-design/references/gui-verification.md)。
 
 **`System.Threading.Timer` 构造后不自启**（实证）：`new Timer(50, cb)`
 只是注册，必须再调 `t.Start`，否则共享泵根本不投 tick——全程无任何报错，
@@ -140,7 +141,7 @@ Run the actual executable or the project's test entry point. Record the exit sta
 
 ## 7. Choose the UI path
 
-- For desktop `Zan.Gui` forms, load the HTML design at runtime. Compile the Zan entry point and ship the markup with the resources. See [desktop HTML and CSS](references/html-windows.md).
+- For desktop `Zan.Gui` 2.x, compile the Zan window class. The package generator reads matching HTML and CSS. See [desktop HTML and CSS](references/html-windows.md).
 - For a browser DOM page, reusable Web component, embedded control or PWA, use [Web publishing](references/web-publish.md). Verify the published directory over HTTP(S). A `wasm32` build alone does not exercise DOM events.
 
 ## 8. Report

@@ -1,10 +1,12 @@
 # GUI 输入、文字与渲染诊断
 
-下文 GUI 回归路径相对 Zan.Gui 独立源码仓。先核对当前版本的 `tests/cases.json` 和 `tests/run.py --list`。
+## 独立包 2.x 的定位顺序
 
-## GUI 窗口能绘制但无法操作
-
-先用 `ZAN_UI_DUMP` 或 `UiDriver` 的 `dump tree` 核对窗口输入根、控件位置和滚动视口。`RenderInside` 只负责布局和绘制，交互控件应挂到 `Form`，交给 `Form.Run()` 处理输入。虚拟列表要限制视口高度，例如在列布局中配合 `Grow()` 和 `flex-basis: 0`。回归至少检查点击后的选中项或标题、滚动后的行内容以及图表区域像素，系统消息响应本身无法证明控件可点击。
+1. 先确认锁定的包、实际执行的 `zan-gui-gen` 和生成表。用 `bash build.sh` 及 `tests/CssLayoutRegressionTest.zan` 验证局部配置。若默认主题有效而局部周期无效，先检查生成字段和实际命中的选择器。
+2. 输入无效时检查 `FramePacket.Hits`、裁剪、禁用、加载、模态遮挡和逻辑线程收到的事件。对照 `Runtime/InteractionRouter.zan`，确认回调更新实例状态和下一帧。用真实按下、移动、释放和键盘重试。
+3. 换肤错位查 `ControlMetrics`、`BoxInsets` 和显式零值。记录相同逻辑视口，核对 DPI 只换算一次。颜色异常查 CSS 的 `#RRGGBBAA` 与整数 `0xAARRGGBB`、主题解析顺序和显式覆盖。
+4. 流光不动先查 `SetAnimatedBackdrop`、主题周期、局部 `none`、禁用或加载。对照 `tests/PaletteTest.zan` 的边缘与中心采样，再查 `FrameReplayer` 和 `DirtyTracker`。区分功能性进度与装饰刷新。
+5. 按 [验收清单](../../gui-design/references/gui-verification.md) 分开记录帧内容、输入和实机结果。下面其他版本的 API、测试名和后端探针仅用于匹配相应旧工程。
 
 ## GUI 小字号文字发虚
 
