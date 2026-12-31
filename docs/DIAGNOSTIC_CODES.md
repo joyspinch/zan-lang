@@ -579,6 +579,7 @@ N 节点互引，报文为 "mutual strong-reference cycle detected"）；纯 Zan
 | W2252 | W | 循环体内调用 `StringBuilder.Append`/`AppendLine` 并传入字符串 `+` 拼接表达式，每次迭代都会额外分配临时字符串再拷贝入缓冲；建议拆分为多次 `Append` 调用。 |
 | W2253 | W | 循环体内调用 `Substring(...)` 后直接用于 `==`/`!=` 字符串比较，每次迭代都会分配临时子串；建议改为按索引字符比较或无分配切片/前缀匹配。 |
 | W2254 | W | 循环体内调用 `StringBuilder.Append(s.Substring(...))`，每次迭代都会额外分配临时子串再拷贝入缓冲；建议改用 `Append(s, startIndex, length)` 原地切片追加。 |
+| W2255 | W | 循环体内调用 `StartsWith`/`EndsWith`/`IndexOf`/`LastIndexOf`/`StringBuilder.Append` 并传入单字符字符串字面量（如 `"a"`）；建议改用 `char` 重载（如 `'a'`）以走单字节快路径。 |
 | E3107 | E | W2210 在严格模式（默认与 `--publish`/`--release` 启用，`--strictness learn` 或 `--no-strict-sendable` 关闭）下的错误形态：非 Sendable 值跨线程共享 / 被捕获变量交接后仍被写 |
 | E3108 | E | 严格空值检查（默认与 `--publish`/`--release` 启用，`--strictness learn` 或 `--no-strict-null` 关闭）在用户代码中拒绝可能为空的引用流入非空目标或被解引用。局部变量和可空参数在 `if` 合流后须在每条可达路径上均非空。支持 `if (x == null) { x = new T(); }`，分支内重新置空或传给可写 `ref` / `out` 后需再次判空。关闭时分别报 S0203、S0202。`stdlib` 与 `packages` 中未标注的参数、字段、属性按 oblivious 处理。 |
 | E3109 | E | W2211 under strict sendable checking (default on; disable via `--strictness learn` or `--no-strict-sendable`): UI thread ownership violation from a background thread |

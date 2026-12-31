@@ -26,6 +26,7 @@ namespace Zan.Compiler.Sema;
 /// - W2252: `StringBuilder.Append`/`AppendLine` with string `+` concatenation inside a loop
 /// - W2253: Loop `Substring(...)` used directly in `==`/`!=` string comparison
 /// - W2254: `StringBuilder.Append(s.Substring(...))` inside a loop allocating an unnecessary temporary substring
+/// - W2255: Single-character string literal passed to `StartsWith`/`EndsWith`/`IndexOf`/`LastIndexOf`/`StringBuilder.Append` inside a loop
 /// Suppressed automatically under `--strictness learn`.
 /// </summary>
 public class PerfLintChecker {
@@ -540,6 +541,12 @@ public class PerfLintChecker {
         if (meth == "Append" && n.ListLen == 1) {
             this.CheckLoopSbAppendSubstring(nodeId, callee.A);
         }
+        // Single-char string literal in hot string/StringBuilder APIs inside a loop (W2255)
+        if ((meth == "StartsWith" || meth == "EndsWith" || meth == "Append") && n.ListLen == 1) {
+            this.CheckLoopSingleCharStringArg(nodeId, callee.A, meth);
+        } else if ((meth == "IndexOf" || meth == "LastIndexOf") && (n.ListLen == 1 || n.ListLen == 2)) {
+            this.CheckLoopSingleCharStringArg(nodeId, callee.A, meth);
+        }
 
         int recvTid = this.sema.Types.UnwrapNullable(this.sema.Types.UnwrapRef(this.sema.GetNodeType(callee.A)));
         if (recvTid <= 0) { return; }
@@ -916,6 +923,37 @@ public class PerfLintChecker {
             "calling 'StringBuilder.Append(...Substring(...))' inside a loop allocates a temporary substring per iteration",
             arg.Span,
             "use 'Append(s, startIndex, length)' to append the slice without allocating"
+        );
+    }
+
+    // ---- W2255: Single-char string literal in loop string/SB call ----------
+
+    private void CheckLoopSingleCharStringArg(int callNodeId, int recvNodeId, string meth) {
+        int argId = this.arena.GetChild(callNodeId, 0);
+        if (argId < 0 || argId >= this.arena.NodeCount()) { return; }
+        AstNode arg = this.arena.GetNode(argId);
+        if (arg.Kind != AstKind.LitString || arg.NameId <= 0) { return; }
+        string lit = this.interner.Get(arg.NameId);
+        if (lit.Length != 1) { return; }
+        char ch = lit[0];
+        if (ch < (char)32 || ch > (char)126) { return; }
+        if (meth == "Append") {
+            int recvTid = this.sema.GetNodeType(recvNodeId);
+            if (recvTid <= 0) { return; }
+            int u = this.sema.Types.UnwrapNullable(this.sema.Types.UnwrapRef(recvTid));
+            if (u <= 0) { return; }
+            SemaType rt = this.sema.Types.GetType(u);
+            if (rt.SymId <= 0 || this.interner.Get(this.sema.Symbols.GetSymbol(rt.SymId).NameId) != "StringBuilder") {
+                return;
+            }
+        } else {
+            if (!this.IsStringNode(recvNodeId)) { return; }
+        }
+        this.diag.Warning(
+            "W2255",
+            "calling '." + meth + "(\"" + lit + "\")' with a single-character string literal inside a loop misses the faster char overload",
+            arg.Span,
+            "use the char literal overload instead of a 1-character string"
         );
     }
 
