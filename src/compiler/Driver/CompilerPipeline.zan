@@ -935,25 +935,36 @@ public class CompilerPipeline {
             if (profSema) { Console.ErrorWriteLine("[sema-time] SendableChecker " + Convert.ToString(Stopwatch.GetElapsedTimeMilliseconds(tStep)) + " ms"); tStep = Stopwatch.GetTimestamp(); }
         }
         if (!this.diag.HasErrors()) {
-            ParseRiskChecker.Check(this.arena, sema, this.interner, this.diag, this.sourceMap, this.entryFiles,
-                opts.StrictParse, opts.StrictStringThrows, opts.StrictThrows, opts.StrictTasks);
-            if (profSema) { Console.ErrorWriteLine("[sema-time] ParseRiskChecker " + Convert.ToString(Stopwatch.GetElapsedTimeMilliseconds(tStep)) + " ms"); tStep = Stopwatch.GetTimestamp(); }
-        }
-        if (!this.diag.HasErrors()) {
-            // Run the 6 strictly read-only AST/Sema checkers in parallel, then replay
-            // diagnostics in deterministic original order.
+            // Pre-intern ParseRiskChecker's constant strings and precompute delegate signatures
+            // on the main thread so ParseRiskChecker runs strictly read-only alongside the other 6 checkers.
+            int prParseId = 0;
+            int prAddId = 0;
+            int prResultId = 0;
+            int prWaitId = 0;
+            int prIsCompId = 0;
+            int prTaskFullId = 0;
+            int prTaskJoinFullId = 0;
+            int[] prCallbackSigs = ParseRiskChecker.PrepareShared(sema, this.interner,
+                out prParseId, out prAddId, out prResultId, out prWaitId,
+                out prIsCompId, out prTaskFullId, out prTaskJoinFullId);
+            if (profSema) { Console.ErrorWriteLine("[sema-time] ParseRiskPrep " + Convert.ToString(Stopwatch.GetElapsedTimeMilliseconds(tStep)) + " ms"); tStep = Stopwatch.GetTimestamp(); }
             bool runPerfLint = !opts.IsLearnStrictness();
-            int roCount = 6;
-            DiagEngine[] subDiags = new DiagEngine[6];
-            for (int ci = 0; ci < 6; ci = ci + 1) {
+            int roCount = 7;
+            DiagEngine[] subDiags = new DiagEngine[7];
+            for (int ci = 0; ci < 7; ci = ci + 1) {
                 DiagEngine sd = new DiagEngine();
                 sd.SetSourceMap(this.sourceMap);
                 subDiags[ci] = sd;
             }
-            double[] subMs = new double[6];
+            double[] subMs = new double[7];
             AstArena pArena = this.arena;
             StringInterner pInterner = this.interner;
             SourceMap pSourceMap = this.sourceMap;
+            List<string> pEntryFiles = this.entryFiles;
+            bool pStrictParse = opts.StrictParse;
+            bool pStrictStringThrows = opts.StrictStringThrows;
+            bool pStrictThrows = opts.StrictThrows;
+            bool pStrictTasks = opts.StrictTasks;
             bool pProd = opts.IsProductionStrictness();
             bool pLearn = opts.IsLearnStrictness();
             bool pStrictCycles = opts.StrictCycles;
@@ -976,35 +987,40 @@ public class CompilerPipeline {
                     if (idx >= roCount) { break; }
                     long ts = profSema ? Stopwatch.GetTimestamp() : 0L;
                     if (idx == 0) {
-                        SecurityHardeningChecker.Check(pArena, sema, pInterner, subDiags[0], pSourceMap,
-                            pStrictSendable, pStrictSecrets, pStrictDisp, pPublish, pStrictAi, pLearn);
+                        ParseRiskChecker.CheckPrepared(pArena, sema, pInterner, subDiags[0], pSourceMap, pEntryFiles,
+                            pStrictParse, pStrictStringThrows, pStrictThrows, pStrictTasks,
+                            prCallbackSigs, prParseId, prAddId, prResultId, prWaitId, prIsCompId, prTaskFullId, prTaskJoinFullId);
                     } else if (idx == 1) {
-                        if (runPerfLint) {
-                            PerfLintChecker.Check(pArena, sema, pInterner, subDiags[1], pSourceMap);
-                        }
+                        SecurityHardeningChecker.Check(pArena, sema, pInterner, subDiags[1], pSourceMap,
+                            pStrictSendable, pStrictSecrets, pStrictDisp, pPublish, pStrictAi, pLearn);
                     } else if (idx == 2) {
-                        NullFlowChecker.Check(pArena, sema, pInterner, subDiags[2], pSourceMap, pStrictNull);
+                        if (runPerfLint) {
+                            PerfLintChecker.Check(pArena, sema, pInterner, subDiags[2], pSourceMap);
+                        }
                     } else if (idx == 3) {
-                        ArchBoundaryChecker.Check(pArena, sema, pInterner, subDiags[3], pSourceMap, pStrictCatch, pStrictArch, pLearn);
+                        NullFlowChecker.Check(pArena, sema, pInterner, subDiags[3], pSourceMap, pStrictNull);
                     } else if (idx == 4) {
-                        SafetyIronRulesChecker.Check(pArena, sema, pInterner, subDiags[4], pSourceMap,
+                        ArchBoundaryChecker.Check(pArena, sema, pInterner, subDiags[4], pSourceMap, pStrictCatch, pStrictArch, pLearn);
+                    } else if (idx == 5) {
+                        SafetyIronRulesChecker.Check(pArena, sema, pInterner, subDiags[5], pSourceMap,
                             pStrictNumeric, pStrictFloatEq, pStrictSecrets, pStrictReflect, pPublish, pStrictPubDbg, pLearn);
                     } else {
-                        ArcCycleChecker.Check(pArena, sema, pInterner, subDiags[5], pSourceMap, pProd, pStrictCycles);
+                        ArcCycleChecker.Check(pArena, sema, pInterner, subDiags[6], pSourceMap, pProd, pStrictCycles);
                     }
                     if (profSema) { subMs[idx] = Stopwatch.GetElapsedTimeMilliseconds(ts); }
                 }
             });
-            int[] replayOrder = new int[] { 5, 2, 3, 4, 0, 1 };
+            int[] replayOrder = new int[] { 0, 6, 3, 4, 5, 1, 2 };
             for (int ri = 0; ri < replayOrder.Length; ri = ri + 1) {
                 if (this.diag.HasErrors()) { break; }
                 this.diag.ReplayFrom(subDiags[replayOrder[ri]]);
             }
             if (profSema) {
                 Console.ErrorWriteLine("[sema-time] ParallelReadOnlyCheckers " + Convert.ToString(Stopwatch.GetElapsedTimeMilliseconds(tStep)) +
-                    " ms (Sec=" + Convert.ToString(subMs[0]) + " Perf=" + Convert.ToString(subMs[1]) +
-                    " Null=" + Convert.ToString(subMs[2]) + " Arch=" + Convert.ToString(subMs[3]) +
-                    " Safe=" + Convert.ToString(subMs[4]) + " Arc=" + Convert.ToString(subMs[5]) + ")");
+                    " ms (ParseRisk=" + Convert.ToString(subMs[0]) + " Sec=" + Convert.ToString(subMs[1]) +
+                    " Perf=" + Convert.ToString(subMs[2]) + " Null=" + Convert.ToString(subMs[3]) +
+                    " Arch=" + Convert.ToString(subMs[4]) + " Safe=" + Convert.ToString(subMs[5]) +
+                    " Arc=" + Convert.ToString(subMs[6]) + ")");
             }
         }
         this.metrics.SemaMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);

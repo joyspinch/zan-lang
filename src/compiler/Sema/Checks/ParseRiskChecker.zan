@@ -26,6 +26,7 @@ public class ParseRiskChecker {
     private SemaResult sema;
     private StringInterner interner;
     private DiagEngine diag;
+    private int[] callbackSigs;
     private bool[] user;
     private List<int>?[] edges; // (target node, escaping mask) pairs
     // Keep the symbol table compact. A synchronous Task factory has two exits:
@@ -83,24 +84,59 @@ public class ParseRiskChecker {
         this.diag = diag;
         this.dispatch = dispatch;
         this.handlers = new ExceptionHandlers(arena, sema, interner, this.thrownTypes);
+        this.callbackSigs = new int[0];
         this.user = new bool[0];
         this.edges = new List<int>?[0];
         this.sites = new List<int>();
     }
 
+    public static int[] PrepareShared(SemaResult sema, StringInterner interner,
+                                      out int parseId, out int addId, out int resultId, out int waitId,
+                                      out int isCompId, out int taskFullId, out int taskJoinFullId) {
+        parseId = interner.Intern("Parse");
+        addId = interner.Intern("Add");
+        resultId = interner.Intern("Result");
+        waitId = interner.Intern("Wait");
+        isCompId = interner.Intern("IsCompleted");
+        taskFullId = interner.Intern("System.Task");
+        taskJoinFullId = interner.Intern("System.TaskJoin");
+        int tc = sema.Types.TypeCount();
+        int[] sigs = new int[tc];
+        for (int t = 1; t < tc; t = t + 1) {
+            sigs[t] = sema.Types.GetType(t).Kind == TypeKind.Func
+                ? t
+                : sema.Types.ExtractDelegateFuncSig(t, sema.Symbols);
+        }
+        return sigs;
+    }
+
     public static void Check(AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag,
                              SourceMap sourceMap, List<string> entryFiles, bool strict, bool strictStrings, bool strictThrows, bool strictTasks) {
+        int parseId = 0;
+        int addId = 0;
+        int resultId = 0;
+        int waitId = 0;
+        int isCompId = 0;
+        int taskFullId = 0;
+        int taskJoinFullId = 0;
+        int[] sigs = ParseRiskChecker.PrepareShared(sema, interner, out parseId, out addId, out resultId,
+            out waitId, out isCompId, out taskFullId, out taskJoinFullId);
+        ParseRiskChecker.CheckPrepared(arena, sema, interner, diag, sourceMap, entryFiles,
+            strict, strictStrings, strictThrows, strictTasks,
+            sigs, parseId, addId, resultId, waitId, isCompId, taskFullId, taskJoinFullId);
+    }
+
+    public static void CheckPrepared(AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag,
+                                     SourceMap sourceMap, List<string> entryFiles, bool strict, bool strictStrings, bool strictThrows, bool strictTasks,
+                                     int[] callbackSigs, int parseId, int addId, int resultId, int waitId,
+                                     int isCompId, int taskFullId, int taskJoinFullId) {
         ReceiverDispatch dispatch = new ReceiverDispatch(arena, sema);
         ParseRiskChecker c = new ParseRiskChecker(arena, sema, interner, diag, dispatch);
-        List<int> types = c.CollectTypes(sourceMap, entryFiles);
+        List<int> types = c.CollectTypes(sourceMap, entryFiles, taskFullId, taskJoinFullId);
         c.dispatch.CollectFields(c.user);
-        int parseId = interner.Intern("Parse");
-        int addId = interner.Intern("Add");
-        int resultId = interner.Intern("Result");
-        int waitId = interner.Intern("Wait");
-        int isCompId = interner.Intern("IsCompleted");
         for (int start = 0; start == 0 || start < types.Count; start = start + TypesPerPass) {
             ParseRiskChecker pass = new ParseRiskChecker(arena, sema, interner, diag, dispatch);
+            pass.callbackSigs = callbackSigs;
             pass.parseName = parseId;
             pass.addName = addId;
             pass.resultName = resultId;
@@ -119,11 +155,9 @@ public class ParseRiskChecker {
         }
     }
 
-    private List<int> CollectTypes(SourceMap sourceMap, List<string> entryFiles) {
+    private List<int> CollectTypes(SourceMap sourceMap, List<string> entryFiles, int taskFullId, int taskJoinFullId) {
         int count = this.sema.Symbols.SymbolCount();
         this.user = new bool[count];
-        int taskFullId = this.interner.Intern("System.Task");
-        int taskJoinFullId = this.interner.Intern("System.TaskJoin");
         HashSet<string> entries = new HashSet<string>();
         for (int i = 0; i < entryFiles.Count; i = i + 1) {
             entries.Add(Path.GetFullPath(entryFiles[i]).Replace("\\", "/"));
@@ -306,6 +340,7 @@ public class ParseRiskChecker {
 
     private int CallbackSignature(int typeId) {
         if (typeId <= 0) { return 0; }
+        if (typeId < this.callbackSigs.Length) { return this.callbackSigs[typeId]; }
         return this.sema.Types.GetType(typeId).Kind == TypeKind.Func ? typeId :
             this.sema.Types.ExtractDelegateFuncSig(typeId, this.sema.Symbols);
     }
@@ -344,9 +379,9 @@ public class ParseRiskChecker {
         int value = node == property.Id ? 0 : this.dispatch.SetterValue(property.Id);
         // Only the explicit indices are shared. The synthetic value already
         // has its own unique parameter symbol and needs no extra graph node.
-        int count = property.ParamLen + (value > 0 ? 1 : 0);
+        int count = this.sema.Symbols.GetParamCount(property.Id) + (value > 0 ? 1 : 0);
         for (int i = 0; i < count; i++) {
-            bool index = i < property.ParamLen;
+            bool index = i < this.sema.Symbols.GetParamCount(property.Id);
             int id = index ? this.sema.Symbols.GetParam(property.Id, i) : value;
             Symbol param = this.sema.Symbols.GetSymbol(id);
             if ((param.Flags & (AstFlags.Ref() | AstFlags.Out() | AstFlags.Params())) != 0 ||
@@ -396,6 +431,7 @@ public class ParseRiskChecker {
 
     private void BindAccessors(int id, int caller, int mask, int use) {
         int property = this.sema.GetNodeSymbol(id);
+        if (property <= 0) { return; }
         if (use != WriteOnly && this.getters.Contains(property)) {
             this.BindAccessor(property, property, id, caller, mask, use);
             int result = 0;
@@ -474,7 +510,8 @@ public class ParseRiskChecker {
         }
         bool registered = method.Kind == SymbolKind.Method && !method.IsStatic() && this.RegisterFields(method);
         if (registered) { this.consumers.Add(id); }
-        for (int i = 0; i < method.ParamLen; i = i + 1) {
+        int methodParamLen = this.sema.Symbols.GetParamCount(method.Id);
+        for (int i = 0; i < methodParamLen; i = i + 1) {
             int param = this.sema.Symbols.GetParam(id, i);
             Symbol ps = this.sema.Symbols.GetSymbol(param);
             if ((ps.Flags & (AstFlags.Ref() | AstFlags.Out() | AstFlags.Params())) != 0) { continue; }
@@ -1057,7 +1094,7 @@ public class ParseRiskChecker {
         AstNode member = this.arena.GetNode(call.A);
         if (member.Kind != AstKind.MemberAccess || member.A < 0) { return -1; }
         Symbol target = this.sema.Symbols.GetSymbol(method);
-        if (!target.IsStatic() || target.ParamLen == 0) { return -1; }
+        if (!target.IsStatic() || this.sema.Symbols.GetParamCount(target.Id) == 0) { return -1; }
         int param = this.sema.Symbols.GetParam(method, 0);
         if ((this.sema.Symbols.GetSymbol(param).Flags & AstFlags.ThisParam()) == 0) { return -1; }
         int receiver = this.sema.GetNodeSymbol(member.A);
@@ -1402,7 +1439,7 @@ public class ParseRiskChecker {
     private int GuidMask(int id, int dest) {
         if (dest <= 0) { return 0; }
         Symbol ctor = this.sema.Symbols.GetSymbol(dest);
-        if (ctor.Kind != SymbolKind.Ctor || ctor.ParentSymId <= 0 || ctor.ParamLen != 1 ||
+        if (ctor.Kind != SymbolKind.Ctor || ctor.ParentSymId <= 0 || this.sema.Symbols.GetParamCount(ctor.Id) != 1 ||
             this.sema.Symbols.GetSymbol(this.sema.Symbols.GetParam(dest, 0)).TypeId != this.sema.Types.TypeString ||
             this.interner.Get(this.sema.Symbols.GetSymbol(ctor.ParentSymId).FullNameId) != "System.Guid") { return 0; }
         AstNode arg = this.arena.GetNode(this.arena.GetChild(id, 0));
