@@ -439,6 +439,34 @@ public static class CoreStr {
         return BytesEqFast(a, b, la) ? 1 : 0;
     }
 
+    [AlwaysInline]
+    [NoAlloc]
+    static int CmpBytesTail(nint a, nint b, long off, long minLen, long la, long lb) {
+        if (off + 8L <= minLen) {
+            ulong wa8 = NativeMemory.ReadUnaligned<ulong>(a + (nint)off);
+            ulong wb8 = NativeMemory.ReadUnaligned<ulong>(b + (nint)off);
+            if (wa8 != wb8) {
+                return BitOperations.ByteSwap(wa8) < BitOperations.ByteSwap(wb8) ? -1 : 1;
+            }
+            off += 8L;
+        }
+        if (off + 4L <= minLen) {
+            uint wa4 = NativeMemory.ReadUnaligned<uint>(a + (nint)off);
+            uint wb4 = NativeMemory.ReadUnaligned<uint>(b + (nint)off);
+            if (wa4 != wb4) {
+                return BitOperations.ByteSwap(wa4) < BitOperations.ByteSwap(wb4) ? -1 : 1;
+            }
+            off += 4L;
+        }
+        while (off < minLen) {
+            uint ca = (uint)NativeMemory.At<byte>(a, off);
+            uint cb = (uint)NativeMemory.At<byte>(b, off);
+            if (ca != cb) return ca < cb ? -1 : 1;
+            off += 1L;
+        }
+        return la < lb ? -1 : (la > lb ? 1 : 0);
+    }
+
     [Export("zan_str_cmp")]
     [NoAlloc]
     public static int StrCmp(nint a, nint b) {
@@ -458,40 +486,14 @@ public static class CoreStr {
             }
             off += 8L;
         }
-        long rem = minLen - off;
-        if (rem <= 15L) {
-            if (rem >= 8L) {
-                ulong wa8 = NativeMemory.ReadUnaligned<ulong>(a + (nint)off);
-                ulong wb8 = NativeMemory.ReadUnaligned<ulong>(b + (nint)off);
-                if (wa8 != wb8) {
-                    return BitOperations.ByteSwap(wa8) < BitOperations.ByteSwap(wb8) ? -1 : 1;
-                }
-                off += 8L;
-                rem -= 8L;
-            }
-            if (rem >= 4L) {
-                uint wa4 = NativeMemory.ReadUnaligned<uint>(a + (nint)off);
-                uint wb4 = NativeMemory.ReadUnaligned<uint>(b + (nint)off);
-                if (wa4 != wb4) {
-                    return BitOperations.ByteSwap(wa4) < BitOperations.ByteSwap(wb4) ? -1 : 1;
-                }
-                off += 4L;
-            }
-            while (off < minLen) {
-                uint ca = (uint)NativeMemory.At<byte>(a, off);
-                uint cb = (uint)NativeMemory.At<byte>(b, off);
-                if (ca != cb) return ca < cb ? -1 : 1;
-                off += 1L;
-            }
-            return la < lb ? -1 : (la > lb ? 1 : 0);
+        if (minLen - off <= 15L) {
+            return CmpBytesTail(a, b, off, minLen, la, lb);
         }
         if (off < minLen) {
             int c = CoreCrt.CMemcmp(a + (nint)off, b + (nint)off, (ulong)(minLen - off));
             if (c != 0) return (c < 0) ? -1 : 1;
         }
-        if (la < lb) return -1;
-        if (la > lb) return 1;
-        return 0;
+        return la < lb ? -1 : (la > lb ? 1 : 0);
     }
 
     [Export("zan_str_slice")]
@@ -1278,20 +1280,16 @@ public static class CoreStr {
         return true;
     }
 
-    [Export("zan_str_to_f64")]
     [NoAlloc]
-    public static double StrToF64(nint s, nint okOutPtr) {
-        if (okOutPtr != (nint)0) { NativeMemory.Write<int>(okOutPtr, 0); }
-        if (s == (nint)0) { return 0.0; }
-        long len = FastStrLen(s);
-        if (len <= 0L) { return 0.0; }
-        long start = 0L;
-        while (start < len) {
+    static double StrToF64SliceCore(nint s, long sliceStart, long sliceLen, bool forceNulCopy, nint okOutPtr) {
+        long start = sliceStart;
+        long sliceEnd = sliceStart + sliceLen;
+        while (start < sliceEnd) {
             byte b = NativeMemory.At<byte>(s, start);
             if (b != (byte)32 && b != (byte)9 && b != (byte)10 && b != (byte)13) { break; }
             start = start + 1L;
         }
-        long end = len;
+        long end = sliceEnd;
         while (end > start) {
             byte b = NativeMemory.At<byte>(s, end - 1L);
             if (b != (byte)32 && b != (byte)9 && b != (byte)10 && b != (byte)13) { break; }
@@ -1310,7 +1308,7 @@ public static class CoreStr {
         nint parsePtr = srcPtr;
         nint heapTmp = (nint)0;
         InlineArray<8, ulong> stackBuf = new InlineArray<8, ulong>();
-        if (end < len) {
+        if (forceNulCopy || end < sliceEnd) {
             if (trimLen < 64L) {
                 parsePtr = NativeMemory.AddressOf(ref stackBuf);
                 CoreCrt.CMemcpy(parsePtr, srcPtr, (ulong)trimLen);
@@ -1331,6 +1329,26 @@ public static class CoreStr {
         if (!ok) { return 0.0; }
         if (okOutPtr != (nint)0) { NativeMemory.Write<int>(okOutPtr, 1); }
         return val;
+    }
+
+    [Export("zan_str_to_f64")]
+    [NoAlloc]
+    public static double StrToF64(nint s, nint okOutPtr) {
+        if (okOutPtr != (nint)0) { NativeMemory.Write<int>(okOutPtr, 0); }
+        if (s == (nint)0) { return 0.0; }
+        long len = FastStrLen(s);
+        if (len <= 0L) { return 0.0; }
+        return StrToF64SliceCore(s, 0L, len, false, okOutPtr);
+    }
+
+    [Export("zan_str_to_f64_window")]
+    [NoAlloc]
+    public static double StrToF64Window(nint s, long start, long len, nint okOutPtr) {
+        if (okOutPtr != (nint)0) { NativeMemory.Write<int>(okOutPtr, 0); }
+        if (s == (nint)0 || start < 0L || len <= 0L) { return 0.0; }
+        long slen = FastStrLen(s);
+        if (start > slen || len > slen - start) { return 0.0; }
+        return StrToF64SliceCore(s, start, len, (start + len) < slen, okOutPtr);
     }
 
     [Export("zan_str_from_bool")]
@@ -1558,6 +1576,18 @@ public static class CoreStr {
     }
 
     [NoAlloc]
+    static int ParseFmtDigits(nint fmt, long flen, long minLen, long maxLen) {
+        if (flen < minLen || flen > maxLen) return -1;
+        int digits = 0;
+        for (long i = 1L; i < flen; i = i + 1L) {
+            byte ch = NativeMemory.At<byte>(fmt, i);
+            if (ch < (byte)48 || ch > (byte)57) return -1;
+            digits = digits * 10 + (int)(ch - (byte)48);
+        }
+        return digits;
+    }
+
+    [NoAlloc]
     static long TryFastFmtI64Spec(long v, nint fmt, long flen, int isUnsigned, nint buf, long cap) {
         if (fmt == (nint)0 || flen <= 0L || buf == (nint)0 || cap < 32L) return -1L;
         byte code = NativeMemory.At<byte>(fmt, 0L);
@@ -1570,12 +1600,7 @@ public static class CoreStr {
                 }
                 digits = (int)flen;
             } else {
-                if (flen < 2L || flen > 6L) return -1L;
-                for (long i = 1L; i < flen; i = i + 1L) {
-                    byte ch = NativeMemory.At<byte>(fmt, i);
-                    if (ch < (byte)48 || ch > (byte)57) return -1L;
-                    digits = digits * 10 + (int)(ch - (byte)48);
-                }
+                digits = ParseFmtDigits(fmt, flen, 2L, 6L);
             }
             if (digits <= 0 || digits > 48 || (long)digits + 2L > cap) return -1L;
             bool neg = isUnsigned == 0 && v < 0L;
@@ -1602,13 +1627,7 @@ public static class CoreStr {
             return outLen;
         }
         if (code == (byte)88 || code == (byte)120) {
-            if (flen < 2L || flen > 6L) return -1L;
-            int digits = 0;
-            for (long i = 1L; i < flen; i = i + 1L) {
-                byte ch = NativeMemory.At<byte>(fmt, i);
-                if (ch < (byte)48 || ch > (byte)57) return -1L;
-                digits = digits * 10 + (int)(ch - (byte)48);
-            }
+            int digits = ParseFmtDigits(fmt, flen, 2L, 6L);
             if (digits <= 0 || digits > 48 || (long)digits + 2L > cap) return -1L;
             ulong uv = (ulong)v;
             byte hexA = code == (byte)88 ? (byte)55 : (byte)87;
@@ -1626,15 +1645,7 @@ public static class CoreStr {
             return outLen;
         }
         if (code == (byte)70 || code == (byte)102) {
-            int digits = 0;
-            if (flen > 1L) {
-                if (flen > 4L) return -1L;
-                for (long i = 1L; i < flen; i = i + 1L) {
-                    byte ch = NativeMemory.At<byte>(fmt, i);
-                    if (ch < (byte)48 || ch > (byte)57) return -1L;
-                    digits = digits * 10 + (int)(ch - (byte)48);
-                }
-            }
+            int digits = flen > 1L ? ParseFmtDigits(fmt, flen, 2L, 4L) : 0;
             if (digits < 0 || digits > 16 || 24L + (long)digits > cap) return -1L;
             long ilen = isUnsigned != 0 ? CoreMem.FmtU64Direct((ulong)v, buf) : CoreMem.FmtI64Direct(v, buf);
             if (digits > 0) {
@@ -1710,43 +1721,78 @@ public static class CoreStr {
         return pos;
     }
 
+    [NoAlloc]
+    static int InvokeSnprintfNum(nint fnSn, nint dst, ulong cap, nint fp, bool isFloat, bool isUnsigned, bool wantFloat, long iv, double fv) {
+        if (wantFloat) {
+            double dv = isFloat ? fv : (isUnsigned ? (double)(ulong)iv : (double)iv);
+            return NativeMemory.InvokeVariadic<int>(fnSn, 3, dst, cap, fp, dv);
+        }
+        long lv = isFloat ? (fv >= 0.0 ? (long)(fv + 0.5) : (long)(fv - 0.5)) : iv;
+        return NativeMemory.InvokeVariadic<int>(fnSn, 3, dst, cap, fp, lv);
+    }
+
+    [NoAlloc]
+    static long FmtPrintfSpecToBuf(nint fmt, long flen, bool isFloat, bool isUnsigned, long iv, double fv, nint buf, ulong ucap) {
+        InlineArray<8, ulong> fbuf = new InlineArray<8, ulong>();
+        nint fp = NativeMemory.AddressOf(ref fbuf);
+        bool wantFloat = false;
+        int fn = BuildPrintfSpec(fmt, flen, isFloat, isUnsigned, fp, 64UL, out wantFloat);
+        if (fn <= 0) return -1L;
+        byte fmtCode = NativeMemory.At<byte>(fmt, 0L);
+        bool isExpFmt = wantFloat && (fmtCode == (byte)69 || fmtCode == (byte)101);
+        nint fnSn = NativeMemory.FunctionPointer(CoreCrt.CSnprintf);
+        int written = InvokeSnprintfNum(fnSn, buf, ucap, fp, isFloat, isUnsigned, wantFloat, iv, fv);
+        if (written < 0) return -1L;
+        long clamped = (ulong)written >= ucap ? (long)(ucap - 1UL) : (long)written;
+        NativeMemory.At<byte>(buf, clamped) = (byte)0;
+        return isExpFmt ? NormalizeExp3Digits(buf, clamped, ucap) : clamped;
+    }
+
+    [NoAlloc]
+    static nint FmtPrintfSpecAlloc(nint fmt, long flen, bool isFloat, bool isUnsigned, long iv, double fv) {
+        InlineArray<8, ulong> fbuf = new InlineArray<8, ulong>();
+        nint fp = NativeMemory.AddressOf(ref fbuf);
+        bool wantFloat = false;
+        int fn = BuildPrintfSpec(fmt, flen, isFloat, isUnsigned, fp, 64UL, out wantFloat);
+        if (fn <= 0) return (nint)0;
+        byte fmtCode = NativeMemory.At<byte>(fmt, 0L);
+        bool isExpFmt = wantFloat && (fmtCode == (byte)69 || fmtCode == (byte)101);
+        nint fnSn = NativeMemory.FunctionPointer(CoreCrt.CSnprintf);
+        InlineArray<8, ulong> outBuf = new InlineArray<8, ulong>();
+        nint bp = NativeMemory.AddressOf(ref outBuf);
+        int written = InvokeSnprintfNum(fnSn, bp, 64UL, fp, isFloat, isUnsigned, wantFloat, iv, fv);
+        if (written < 0) return (nint)0;
+        if ((ulong)written + (isExpFmt ? 1UL : 0UL) < 64UL) {
+            long outLen = isExpFmt ? NormalizeExp3Digits(bp, (long)written, 64UL) : (long)written;
+            return StrNew(bp, outLen);
+        }
+        ulong need = (ulong)written + (isExpFmt ? 2UL : 1UL);
+        nint heap = CoreMem.AllocRaw(need);
+        written = InvokeSnprintfNum(fnSn, heap, need, fp, isFloat, isUnsigned, wantFloat, iv, fv);
+        if (written < 0) {
+            CoreMem.FreeRaw(heap);
+            return (nint)0;
+        }
+        long clamped = (ulong)written >= need ? (long)(need - 1UL) : (long)written;
+        long heapLen = isExpFmt ? NormalizeExp3Digits(heap, clamped, need) : clamped;
+        nint res = StrNew(heap, heapLen);
+        CoreMem.FreeRaw(heap);
+        return res;
+    }
+
     [Export("zan_str_fmt_i64_spec_buf")]
     [NoAlloc]
     public static long StrFmtI64SpecBuf(long v, nint fmt, int isUnsigned, nint buf, long cap) {
         if (buf == (nint)0 || cap <= 1L) return 0L;
         long flen = StrLen(fmt);
-        if (fmt == (nint)0 || flen <= 0L) {
-            if (cap < 24L) return 0L;
-            return isUnsigned != 0 ? CoreMem.FmtU64Direct((ulong)v, buf) : CoreMem.FmtI64Direct(v, buf);
+        if (fmt != (nint)0 && flen > 0L) {
+            long fastLen = TryFastFmtI64Spec(v, fmt, flen, isUnsigned, buf, cap);
+            if (fastLen >= 0L) return fastLen;
+            long pLen = FmtPrintfSpecToBuf(fmt, flen, false, isUnsigned != 0, v, 0.0, buf, (ulong)cap);
+            if (pLen >= 0L) return pLen;
         }
-        long fastLen = TryFastFmtI64Spec(v, fmt, flen, isUnsigned, buf, cap);
-        if (fastLen >= 0L) return fastLen;
-        InlineArray<8, ulong> fbuf = new InlineArray<8, ulong>();
-        nint fp = NativeMemory.AddressOf(ref fbuf);
-        bool wantFloat = false;
-        int fn = BuildPrintfSpec(fmt, flen, false, isUnsigned != 0, fp, 64UL, out wantFloat);
-        if (fn <= 0) {
-            if (cap < 24L) return 0L;
-            return isUnsigned != 0 ? CoreMem.FmtU64Direct((ulong)v, buf) : CoreMem.FmtI64Direct(v, buf);
-        }
-        byte fmtCode = NativeMemory.At<byte>(fmt, 0L);
-        bool isExpFmt = wantFloat && (fmtCode == (byte)69 || fmtCode == (byte)101);
-        nint fnSn = NativeMemory.FunctionPointer(CoreCrt.CSnprintf);
-        ulong ucap = (ulong)cap;
-        int written = 0;
-        if (wantFloat) {
-            double dv = isUnsigned != 0 ? (double)(ulong)v : (double)v;
-            written = NativeMemory.InvokeVariadic<int>(fnSn, 3, buf, ucap, fp, dv);
-        } else {
-            written = NativeMemory.InvokeVariadic<int>(fnSn, 3, buf, ucap, fp, v);
-        }
-        if (written < 0) {
-            if (cap < 24L) return 0L;
-            return isUnsigned != 0 ? CoreMem.FmtU64Direct((ulong)v, buf) : CoreMem.FmtI64Direct(v, buf);
-        }
-        long clamped = (ulong)written >= ucap ? (long)(ucap - 1UL) : (long)written;
-        NativeMemory.At<byte>(buf, clamped) = (byte)0;
-        return isExpFmt ? NormalizeExp3Digits(buf, clamped, ucap) : clamped;
+        if (cap < 24L) return 0L;
+        return isUnsigned != 0 ? CoreMem.FmtU64Direct((ulong)v, buf) : CoreMem.FmtI64Direct(v, buf);
     }
 
     [Export("zan_str_fmt_f64_spec_buf")]
@@ -1754,145 +1800,43 @@ public static class CoreStr {
     public static long StrFmtF64SpecBuf(double v, nint fmt, nint buf, long cap) {
         if (buf == (nint)0 || cap <= 1L) return 0L;
         long flen = StrLen(fmt);
-        if (fmt == (nint)0 || flen <= 0L) {
-            return (long)FormatF64ToBuf(v, buf, (ulong)cap);
+        if (fmt != (nint)0 && flen > 0L) {
+            long fastLen = TryFastFmtF64Spec(v, fmt, flen, buf, cap);
+            if (fastLen >= 0L) return fastLen;
+            long pLen = FmtPrintfSpecToBuf(fmt, flen, true, false, 0L, v, buf, (ulong)cap);
+            if (pLen >= 0L) return pLen;
         }
-        long fastLen = TryFastFmtF64Spec(v, fmt, flen, buf, cap);
-        if (fastLen >= 0L) return fastLen;
-        InlineArray<8, ulong> fbuf = new InlineArray<8, ulong>();
-        nint fp = NativeMemory.AddressOf(ref fbuf);
-        bool wantFloat = false;
-        int fn = BuildPrintfSpec(fmt, flen, true, false, fp, 64UL, out wantFloat);
-        if (fn <= 0) {
-            return (long)FormatF64ToBuf(v, buf, (ulong)cap);
-        }
-        byte fmtCode = NativeMemory.At<byte>(fmt, 0L);
-        bool isExpFmt = wantFloat && (fmtCode == (byte)69 || fmtCode == (byte)101);
-        nint fnSn = NativeMemory.FunctionPointer(CoreCrt.CSnprintf);
-        ulong ucap = (ulong)cap;
-        int written = 0;
-        if (wantFloat) {
-            written = NativeMemory.InvokeVariadic<int>(fnSn, 3, buf, ucap, fp, v);
-        } else {
-            long rv = v >= 0.0 ? (long)(v + 0.5) : (long)(v - 0.5);
-            written = NativeMemory.InvokeVariadic<int>(fnSn, 3, buf, ucap, fp, rv);
-        }
-        if (written < 0) return (long)FormatF64ToBuf(v, buf, ucap);
-        long clamped = (ulong)written >= ucap ? (long)(ucap - 1UL) : (long)written;
-        NativeMemory.At<byte>(buf, clamped) = (byte)0;
-        return isExpFmt ? NormalizeExp3Digits(buf, clamped, ucap) : clamped;
+        return (long)FormatF64ToBuf(v, buf, (ulong)cap);
     }
 
     [Export("zan_str_fmt_i64")]
     [NoAlloc]
     public static nint StrFmtI64(long v, nint fmt, int isUnsigned) {
         long flen = StrLen(fmt);
-        if (fmt == (nint)0 || flen <= 0L) {
-            return isUnsigned != 0 ? StrFromU64((ulong)v) : StrFromI64(v);
+        if (fmt != (nint)0 && flen > 0L) {
+            InlineArray<8, ulong> fastBuf = new InlineArray<8, ulong>();
+            nint fastPtr = NativeMemory.AddressOf(ref fastBuf);
+            long fastLen = TryFastFmtI64Spec(v, fmt, flen, isUnsigned, fastPtr, 64L);
+            if (fastLen >= 0L) return StrNew(fastPtr, fastLen);
+            nint res = FmtPrintfSpecAlloc(fmt, flen, false, isUnsigned != 0, v, 0.0);
+            if (res != (nint)0) return res;
         }
-        InlineArray<8, ulong> fastBuf = new InlineArray<8, ulong>();
-        nint fastPtr = NativeMemory.AddressOf(ref fastBuf);
-        long fastLen = TryFastFmtI64Spec(v, fmt, flen, isUnsigned, fastPtr, 64L);
-        if (fastLen >= 0L) {
-            return StrNew(fastPtr, fastLen);
-        }
-        InlineArray<8, ulong> fbuf = new InlineArray<8, ulong>();
-        nint fp = NativeMemory.AddressOf(ref fbuf);
-        bool wantFloat = false;
-        int fn = BuildPrintfSpec(fmt, flen, false, isUnsigned != 0, fp, 64UL, out wantFloat);
-        if (fn <= 0) {
-            return isUnsigned != 0 ? StrFromU64((ulong)v) : StrFromI64(v);
-        }
-        byte fmtCode = NativeMemory.At<byte>(fmt, 0L);
-        bool isExpFmt = wantFloat && (fmtCode == (byte)69 || fmtCode == (byte)101);
-        nint fnSn = NativeMemory.FunctionPointer(CoreCrt.CSnprintf);
-        InlineArray<8, ulong> outBuf = new InlineArray<8, ulong>();
-        nint bp = NativeMemory.AddressOf(ref outBuf);
-        int written = 0;
-        if (wantFloat) {
-            double dv = isUnsigned != 0 ? (double)(ulong)v : (double)v;
-            written = NativeMemory.InvokeVariadic<int>(fnSn, 3, bp, 64UL, fp, dv);
-        } else {
-            written = NativeMemory.InvokeVariadic<int>(fnSn, 3, bp, 64UL, fp, v);
-        }
-        if (written < 0) return isUnsigned != 0 ? StrFromU64((ulong)v) : StrFromI64(v);
-        if ((ulong)written + (isExpFmt ? 1UL : 0UL) < 64UL) {
-            long outLen = isExpFmt ? NormalizeExp3Digits(bp, (long)written, 64UL) : (long)written;
-            return StrNew(bp, outLen);
-        }
-        ulong need = (ulong)written + (isExpFmt ? 2UL : 1UL);
-        nint heap = CoreMem.AllocRaw(need);
-        if (wantFloat) {
-            double dv = isUnsigned != 0 ? (double)(ulong)v : (double)v;
-            written = NativeMemory.InvokeVariadic<int>(fnSn, 3, heap, need, fp, dv);
-        } else {
-            written = NativeMemory.InvokeVariadic<int>(fnSn, 3, heap, need, fp, v);
-        }
-        if (written < 0) {
-            CoreMem.FreeRaw(heap);
-            return isUnsigned != 0 ? StrFromU64((ulong)v) : StrFromI64(v);
-        }
-        long clamped = (ulong)written >= need ? (long)(need - 1UL) : (long)written;
-        long heapLen = isExpFmt ? NormalizeExp3Digits(heap, clamped, need) : clamped;
-        nint res = StrNew(heap, heapLen);
-        CoreMem.FreeRaw(heap);
-        return res;
+        return isUnsigned != 0 ? StrFromU64((ulong)v) : StrFromI64(v);
     }
 
     [Export("zan_str_fmt_f64")]
     [NoAlloc]
     public static nint StrFmtF64(double v, nint fmt) {
         long flen = StrLen(fmt);
-        if (fmt == (nint)0 || flen <= 0L) {
-            return StrFromF64(v);
+        if (fmt != (nint)0 && flen > 0L) {
+            InlineArray<8, ulong> fastBuf = new InlineArray<8, ulong>();
+            nint fastPtr = NativeMemory.AddressOf(ref fastBuf);
+            long fastLen = TryFastFmtF64Spec(v, fmt, flen, fastPtr, 64L);
+            if (fastLen >= 0L) return StrNew(fastPtr, fastLen);
+            nint res = FmtPrintfSpecAlloc(fmt, flen, true, false, 0L, v);
+            if (res != (nint)0) return res;
         }
-        InlineArray<8, ulong> fastBuf = new InlineArray<8, ulong>();
-        nint fastPtr = NativeMemory.AddressOf(ref fastBuf);
-        long fastLen = TryFastFmtF64Spec(v, fmt, flen, fastPtr, 64L);
-        if (fastLen >= 0L) {
-            return StrNew(fastPtr, fastLen);
-        }
-        InlineArray<8, ulong> fbuf = new InlineArray<8, ulong>();
-        nint fp = NativeMemory.AddressOf(ref fbuf);
-        bool wantFloat = false;
-        int fn = BuildPrintfSpec(fmt, flen, true, false, fp, 64UL, out wantFloat);
-        if (fn <= 0) {
-            return StrFromF64(v);
-        }
-        byte fmtCode = NativeMemory.At<byte>(fmt, 0L);
-        bool isExpFmt = wantFloat && (fmtCode == (byte)69 || fmtCode == (byte)101);
-        nint fnSn = NativeMemory.FunctionPointer(CoreCrt.CSnprintf);
-        InlineArray<8, ulong> outBuf = new InlineArray<8, ulong>();
-        nint bp = NativeMemory.AddressOf(ref outBuf);
-        int written = 0;
-        if (wantFloat) {
-            written = NativeMemory.InvokeVariadic<int>(fnSn, 3, bp, 64UL, fp, v);
-        } else {
-            long rv = v >= 0.0 ? (long)(v + 0.5) : (long)(v - 0.5);
-            written = NativeMemory.InvokeVariadic<int>(fnSn, 3, bp, 64UL, fp, rv);
-        }
-        if (written < 0) return StrFromF64(v);
-        if ((ulong)written + (isExpFmt ? 1UL : 0UL) < 64UL) {
-            long outLen = isExpFmt ? NormalizeExp3Digits(bp, (long)written, 64UL) : (long)written;
-            return StrNew(bp, outLen);
-        }
-        ulong need = (ulong)written + (isExpFmt ? 2UL : 1UL);
-        nint heap = CoreMem.AllocRaw(need);
-        if (wantFloat) {
-            written = NativeMemory.InvokeVariadic<int>(fnSn, 3, heap, need, fp, v);
-        } else {
-            long rv = v >= 0.0 ? (long)(v + 0.5) : (long)(v - 0.5);
-            written = NativeMemory.InvokeVariadic<int>(fnSn, 3, heap, need, fp, rv);
-        }
-        if (written < 0) {
-            CoreMem.FreeRaw(heap);
-            return StrFromF64(v);
-        }
-        long clamped = (ulong)written >= need ? (long)(need - 1UL) : (long)written;
-        long heapLen = isExpFmt ? NormalizeExp3Digits(heap, clamped, need) : clamped;
-        nint res = StrNew(heap, heapLen);
-        CoreMem.FreeRaw(heap);
-        return res;
+        return StrFromF64(v);
     }
 
     [Export("zan_str_join_ptrs")]
@@ -1975,21 +1919,7 @@ public static class CoreStr {
             }
             off += 8L;
         }
-        if (off + 4L <= minLen) {
-            uint wa4 = NativeMemory.ReadUnaligned<uint>(a + (nint)off);
-            uint wb4 = NativeMemory.ReadUnaligned<uint>(b + (nint)off);
-            if (wa4 != wb4) {
-                return BitOperations.ByteSwap(wa4) < BitOperations.ByteSwap(wb4) ? -1 : 1;
-            }
-            off += 4L;
-        }
-        while (off < minLen) {
-            uint ca = (uint)NativeMemory.At<byte>(a, off);
-            uint cb = (uint)NativeMemory.At<byte>(b, off);
-            if (ca != cb) return ca < cb ? -1 : 1;
-            off += 1L;
-        }
-        return la < lb ? -1 : (la > lb ? 1 : 0);
+        return CmpBytesTail(a, b, off, minLen, la, lb);
     }
 
     [AlwaysInline]

@@ -28,7 +28,25 @@ public class SafetyIronRulesChecker {
     private bool strictPublishDebug;
     private bool isLearn;
     private int curRetTypeId;
+    private int methodDepth;
     private Dictionary<int, int> localOriginTypeSym;
+    private bool[] userFileCache = new bool[0];
+    private bool[] userFileKnown = new bool[0];
+
+    private static readonly string PatTmpExact = "/tm" + "p";
+    private static readonly string PatTmpSlash = "/tm" + "p/";
+    private static readonly string PatUsersSlash = "/Use" + "rs/";
+    private static readonly string PatHomeSlash = "/ho" + "me/";
+    private static readonly string PatWinUsersBs = "C:\\Use" + "rs\\";
+    private static readonly string PatWinUsersFs = "C:/Use" + "rs/";
+    private static readonly string PatSk = "sk" + "-";
+    private static readonly string PatGhp = "ghp" + "_";
+    private static readonly string PatGho = "gho" + "_";
+    private static readonly string PatGhPat = "github_pat" + "_";
+    private static readonly string PatAkia = "AK" + "IA";
+    private static readonly string PatXoxb = "xox" + "b-";
+    private static readonly string PatXoxp = "xox" + "p-";
+    private static readonly string PatAiza = "AIza" + "Sy";
 
     private SafetyIronRulesChecker(
         AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag, SourceMap sourceMap,
@@ -38,7 +56,10 @@ public class SafetyIronRulesChecker {
         this.arena = arena; this.sema = sema; this.interner = interner; this.diag = diag; this.sourceMap = sourceMap;
         this.strictNumeric = strictNumeric; this.strictFloatEq = strictFloatEq; this.strictSecrets = strictSecrets;
         this.strictReflect = strictReflect; this.publishMode = publishMode; this.strictPublishDebug = strictPublishDebug;
-        this.isLearn = isLearn; this.curRetTypeId = 0; this.localOriginTypeSym = new Dictionary<int, int>();
+        this.isLearn = isLearn; this.curRetTypeId = 0; this.methodDepth = 0; this.localOriginTypeSym = new Dictionary<int, int>();
+        int fc = sourceMap.FileCount();
+        this.userFileCache = new bool[fc];
+        this.userFileKnown = new bool[fc];
     }
 
     public static void Check(
@@ -74,7 +95,15 @@ public class SafetyIronRulesChecker {
     }
 
     private void TrackReflectOrigin(int sym, int rhsNodeId) {
-        if (sym <= 0) return;
+        if (sym <= 0 || rhsNodeId < 0) return;
+        AstKind rk = this.arena.GetNode(rhsNodeId).Kind;
+        if (rk != AstKind.TypeOf && rk != AstKind.Call && rk != AstKind.NewObj && rk != AstKind.Ident) return;
+        if (rk == AstKind.Ident && this.localOriginTypeSym.Count == 0) {
+            int symTid = this.UnwrapType(this.sema.Symbols.GetSymbol(sym).TypeId);
+            if (symTid <= 0) return;
+            SemaType st = this.sema.Types.GetType(symTid);
+            if (st.Kind != TypeKind.Object && st.SymId <= 0) return;
+        }
         int origin = this.InferReflectTargetSym(rhsNodeId);
         if (origin > 0) this.localOriginTypeSym[sym] = origin;
     }
@@ -87,7 +116,13 @@ public class SafetyIronRulesChecker {
         if (n.Kind == AstKind.MethodDecl || n.Kind == AstKind.CtorDecl || n.Kind == AstKind.OperatorDecl) {
             int prevRet = this.curRetTypeId;
             Dictionary<int, int> prevOrigins = this.localOriginTypeSym;
-            this.localOriginTypeSym = new Dictionary<int, int>();
+            bool nested = this.methodDepth > 0;
+            this.methodDepth = this.methodDepth + 1;
+            if (nested) {
+                this.localOriginTypeSym = new Dictionary<int, int>();
+            } else if (this.localOriginTypeSym.Count > 0) {
+                this.localOriginTypeSym.Clear();
+            }
             this.curRetTypeId = 0;
             int ms = this.sema.GetNodeSymbol(nodeId);
             if (ms > 0) {
@@ -105,6 +140,7 @@ public class SafetyIronRulesChecker {
             if (n.B >= 0) this.Visit(n.B, false);
             if (n.C >= 0) this.Visit(n.C, false);
             for (int i = 0; i < n.ListLen; i = i + 1) this.Visit(this.arena.GetChild(nodeId, i), false);
+            this.methodDepth = this.methodDepth - 1;
             this.curRetTypeId = prevRet;
             this.localOriginTypeSym = prevOrigins;
             return;
@@ -275,7 +311,7 @@ public class SafetyIronRulesChecker {
         if (nodeId < 0) return false;
         AstNode n = this.arena.GetNode(nodeId);
         if (n.Kind == AstKind.LitInt) return n.IntVal == 0L;
-        if (n.Kind == AstKind.LitFloat) return n.FloatVal == 0.0;
+        if (n.Kind == AstKind.LitFloat) return n.GetFloatVal() == 0.0;
         return n.Kind == AstKind.Unary && n.Op == TokenKind.Minus && n.A >= 0 && this.IsZeroLiteral(n.A);
     }
 
@@ -283,32 +319,29 @@ public class SafetyIronRulesChecker {
 
     private void CheckStringLiteralRisk(string val, SourceSpan span) {
         if (val == null || val.Length < 4) return;
-        // Build pattern fragments dynamically so compiler self-hosting does not flag itself.
-        string pTmpExact = "/tm" + "p";
-        string pTmpSlash = "/tm" + "p/";
-        if (val == pTmpExact || val.StartsWith(pTmpSlash) || val.Contains(pTmpSlash)) {
+        if (val == PatTmpExact || val.StartsWith(PatTmpSlash) || val.Contains(PatTmpSlash)) {
             this.EmitDiag(this.strictSecrets, "E3125", "W2229",
-                "hardcoded temporary path '" + pTmpSlash + "' in source literal",
+                "hardcoded temporary path '" + PatTmpSlash + "' in source literal",
                 "use Path.GetTempPath() or a project-scoped build/cache directory instead", span);
             return;
         }
-        if (val.StartsWith("/Use" + "rs/") || val.StartsWith("/ho" + "me/") ||
-            val.StartsWith("C:\\Use" + "rs\\") || val.StartsWith("C:/Use" + "rs/")) {
-            this.EmitDiag(this.strictSecrets, "E3125", "W2229",
-                "hardcoded machine-specific absolute user path in source literal",
-                "inject paths via configuration, CLI arguments, or environment variables", span);
-            return;
+        int c0 = val[0];
+        if (c0 == '/' || c0 == 'C') {
+            if (val.StartsWith(PatUsersSlash) || val.StartsWith(PatHomeSlash) ||
+                val.StartsWith(PatWinUsersBs) || val.StartsWith(PatWinUsersFs)) {
+                this.EmitDiag(this.strictSecrets, "E3125", "W2229",
+                    "hardcoded machine-specific absolute user path in source literal",
+                    "inject paths via configuration, CLI arguments, or environment variables", span);
+                return;
+            }
         }
 
+        if (val.Length < 20) return;
         bool isSecretToken =
-            (val.StartsWith("sk" + "-") && val.Length >= 20 && IsTokenBody(val, 3)) ||
-            (val.StartsWith("ghp" + "_") && val.Length >= 20) ||
-            (val.StartsWith("gho" + "_") && val.Length >= 20) ||
-            (val.StartsWith("github_pat" + "_") && val.Length >= 24) ||
-            (val.StartsWith("AK" + "IA") && val.Length >= 20 && IsUpperAlnum(val, 4, 16)) ||
-            (val.StartsWith("xox" + "b-") && val.Length >= 20) ||
-            (val.StartsWith("xox" + "p-") && val.Length >= 20) ||
-            (val.StartsWith("AIza" + "Sy") && val.Length >= 30) ||
+            (c0 == 's' && val.StartsWith(PatSk) && IsTokenBody(val, 3)) ||
+            (c0 == 'g' && (val.StartsWith(PatGhp) || val.StartsWith(PatGho) || (val.Length >= 24 && val.StartsWith(PatGhPat)))) ||
+            (c0 == 'A' && ((val.StartsWith(PatAkia) && IsUpperAlnum(val, 4, 16)) || (val.Length >= 30 && val.StartsWith(PatAiza)))) ||
+            (c0 == 'x' && (val.StartsWith(PatXoxb) || val.StartsWith(PatXoxp))) ||
             (val.Contains("-----BEGIN ") && val.Contains("PRIVATE KEY-----"));
 
         if (isSecretToken) {
@@ -322,6 +355,8 @@ public class SafetyIronRulesChecker {
         if (nameId <= 0 || rhsNodeId < 0) return;
         AstNode rhs = this.arena.GetNode(rhsNodeId);
         if (rhs.Kind != AstKind.LitString || rhs.NameId <= 0) return;
+        string val = this.interner.Get(rhs.NameId);
+        if (val.Length < 8) return;
         string name = this.interner.Get(nameId).ToLower();
         bool sensitiveName = name.Contains("api_key") || name.Contains("apikey") ||
             name.Contains("secret_key") || name.Contains("secretkey") ||
@@ -331,8 +366,6 @@ public class SafetyIronRulesChecker {
             name == "password" || name == "passwd" || name.EndsWith("_password") || name.EndsWith("password");
         if (!sensitiveName) return;
 
-        string val = this.interner.Get(rhs.NameId);
-        if (val.Length < 8) return;
         string lowVal = val.ToLower();
         if (lowVal.Contains("example") || lowVal.Contains("dummy") || lowVal.Contains("test") ||
             lowVal.Contains("placeholder") || lowVal.Contains("your_") || lowVal.Contains("changeme") ||
@@ -491,10 +524,18 @@ public class SafetyIronRulesChecker {
     }
 
     private bool IsCheckedUserFile(int fileId) {
-        if (!NullFlowChecker.IsUserFile(this.sourceMap, fileId)) return false;
-        SourceFile? sf = this.sourceMap.GetFile(fileId);
-        if (sf == null || sf.IsRuntimeSource) return false;
-        string p = sf.Path.Replace("\\", "/");
-        return !p.Contains("/src/runtime/") && !p.StartsWith("src/runtime/");
+        if (fileId < 0 || fileId >= this.userFileKnown.Length) return false;
+        if (this.userFileKnown[fileId]) return this.userFileCache[fileId];
+        bool ok = false;
+        if (NullFlowChecker.IsUserFile(this.sourceMap, fileId)) {
+            SourceFile? sf = this.sourceMap.GetFile(fileId);
+            if (sf != null && !sf.IsRuntimeSource) {
+                string p = sf.Path.Replace("\\", "/");
+                ok = !p.Contains("/src/runtime/") && !p.StartsWith("src/runtime/");
+            }
+        }
+        this.userFileKnown[fileId] = true;
+        this.userFileCache[fileId] = ok;
+        return ok;
     }
 }

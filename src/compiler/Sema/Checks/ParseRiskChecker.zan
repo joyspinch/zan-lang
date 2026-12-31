@@ -42,6 +42,12 @@ public class ParseRiskChecker {
     private int resultNode;
     private List<int> sites;   // (caller symbol, call node, escaping mask) triples
     private int parseName;
+    private int addName;
+    private int resultName;
+    private int waitName;
+    private int isCompletedName;
+    private int taskTypeSym;
+    private int taskJoinTypeSym;
     // A positive use is the local, return or argument node receiving a task.
     private const int Waited = -1;
     private const int Polled = -2;
@@ -88,9 +94,20 @@ public class ParseRiskChecker {
         ParseRiskChecker c = new ParseRiskChecker(arena, sema, interner, diag, dispatch);
         List<int> types = c.CollectTypes(sourceMap, entryFiles);
         c.dispatch.CollectFields(c.user);
+        int parseId = interner.Intern("Parse");
+        int addId = interner.Intern("Add");
+        int resultId = interner.Intern("Result");
+        int waitId = interner.Intern("Wait");
+        int isCompId = interner.Intern("IsCompleted");
         for (int start = 0; start == 0 || start < types.Count; start = start + TypesPerPass) {
             ParseRiskChecker pass = new ParseRiskChecker(arena, sema, interner, diag, dispatch);
-            pass.parseName = interner.Intern("Parse");
+            pass.parseName = parseId;
+            pass.addName = addId;
+            pass.resultName = resultId;
+            pass.waitName = waitId;
+            pass.isCompletedName = isCompId;
+            pass.taskTypeSym = c.taskTypeSym;
+            pass.taskJoinTypeSym = c.taskJoinTypeSym;
             pass.user = c.user;
             pass.dispatch.ResetBindings();
             pass.firstPass = start == 0;
@@ -105,13 +122,19 @@ public class ParseRiskChecker {
     private List<int> CollectTypes(SourceMap sourceMap, List<string> entryFiles) {
         int count = this.sema.Symbols.SymbolCount();
         this.user = new bool[count];
+        int taskFullId = this.interner.Intern("System.Task");
+        int taskJoinFullId = this.interner.Intern("System.TaskJoin");
         HashSet<string> entries = new HashSet<string>();
         for (int i = 0; i < entryFiles.Count; i = i + 1) {
             entries.Add(Path.GetFullPath(entryFiles[i]).Replace("\\", "/"));
         }
-        Dictionary<int, bool> files = new Dictionary<int, bool>();
+        int fc = sourceMap.FileCount();
+        bool[] fileKnown = new bool[fc];
+        bool[] fileInc = new bool[fc];
         for (int id = 1; id < count; id = id + 1) {
             Symbol s = this.sema.Symbols.GetSymbol(id);
+            if (s.FullNameId == taskFullId) { this.taskTypeSym = id; }
+            else if (s.FullNameId == taskJoinFullId) { this.taskJoinTypeSym = id; }
             if (s.Kind == SymbolKind.Param && s.AstNodeId < 0 && s.ParentSymId > 0 && this.user[s.ParentSymId]) {
                 this.dispatch.RecordSetterValue(s);
             }
@@ -121,23 +144,29 @@ public class ParseRiskChecker {
             AstNode decl = this.arena.GetNode(s.AstNodeId);
             int fileId = decl.Span.FileId;
             bool include = false;
-            if (!files.TryGetValue(fileId, out include)) {
-                SourceFile? sf = sourceMap.GetFile(fileId);
-                if (sf != null && !sf.Path.StartsWith("<") && !sf.Path.EndsWith(".generated.zan")) {
-                    string p = Path.GetFullPath(sf.Path).Replace("\\", "/");
-                    include = entries.Contains(p) || (!sf.IsPackageDependency && !p.Contains("/stdlib/"));
+            if (fileId >= 0 && fileId < fc) {
+                if (fileKnown[fileId]) {
+                    include = fileInc[fileId];
+                } else {
+                    SourceFile? sf = sourceMap.GetFile(fileId);
+                    if (sf != null && !sf.Path.StartsWith("<") && !sf.Path.EndsWith(".generated.zan")) {
+                        string p = Path.GetFullPath(sf.Path).Replace("\\", "/");
+                        include = entries.Contains(p) || (!sf.IsPackageDependency && !p.Contains("/stdlib/"));
+                    }
+                    fileKnown[fileId] = true;
+                    fileInc[fileId] = include;
                 }
-                files[fileId] = include;
             }
             this.user[id] = include;
         }
         List<int> types = new List<int>();
         HashSet<int> seen = new HashSet<int>();
-        for (int i = 0; i < this.arena.NodeCount(); i = i + 1) {
+        int nodeCount = this.arena.NodeCount();
+        for (int i = 0; i < nodeCount; i = i + 1) {
             AstNode n = this.arena.GetNode(i);
             if ((n.Kind != AstKind.ThrowStmt && n.Kind != AstKind.Assign && n.Kind != AstKind.RefExpr) || n.A < 0) { continue; }
-            bool include = false;
-            if (!files.TryGetValue(n.Span.FileId, out include) || !include) { continue; }
+            int fid = n.Span.FileId;
+            if (fid < 0 || fid >= fc || !fileInc[fid]) { continue; }
             if (n.Kind != AstKind.ThrowStmt) {
                 this.dispatch.RecordWrite(n.A);
                 continue;
@@ -843,7 +872,7 @@ public class ParseRiskChecker {
     // retire at the end of Add, before even a protected WhenAll can bind.
     private void CheckTemporaryHandle(int id, in AstNode n) {
         AstNode member = this.arena.GetNode(n.A);
-        if (member.Kind != AstKind.MemberAccess || member.A < 0 || this.interner.Get(member.NameId) != "Add") { return; }
+        if (member.Kind != AstKind.MemberAccess || member.A < 0 || member.NameId != this.addName) { return; }
         int list = this.sema.Types.UnwrapNullable(this.sema.GetNodeType(member.A));
         if (!this.IsBatch(list) || this.sema.Types.GetType(list).Kind != TypeKind.GenericInst ||
             this.sema.Types.GetTypeArg(list, 0) != this.sema.Types.TypeI64) { return; }
@@ -953,15 +982,15 @@ public class ParseRiskChecker {
     private string TaskOperation(int dest) {
         if (dest <= 0) { return ""; }
         Symbol method = this.sema.Symbols.GetSymbol(dest);
-        if (method.Kind != SymbolKind.Method || method.ParentSymId <= 0) { return ""; }
+        int pid = method.ParentSymId;
+        if (method.Kind != SymbolKind.Method || pid <= 0 || (pid != this.taskTypeSym && pid != this.taskJoinTypeSym)) { return ""; }
         string name = this.interner.Get(method.NameId);
         bool join = name == "WhenAll" || name == "WhenAny";
+        if (pid == this.taskJoinTypeSym) { return join ? name : ""; }
         if (!join && name != "WaitAll" && name != "JoinNew" && name != "JoinBind" && name != "JoinWait" && name != "JoinWaitOwned" &&
             name != "Run" && name != "Spawn" && name != "HandleToTask" &&
             name != "IsDone" && name != "CheckCompleted" && name != "Release" && name != "Cancel") { return ""; }
-        string owner = this.interner.Get(this.sema.Symbols.GetSymbol(method.ParentSymId).FullNameId);
-        if (owner == "System.Task" || (join && owner == "System.TaskJoin")) { return name; }
-        return "";
+        return name;
     }
 
     // A local join observes the handles bound before its wait. Reuse the batch
@@ -1145,7 +1174,7 @@ public class ParseRiskChecker {
             this.Invalidate(this.Version(this.sema.GetNodeSymbol(n.A)));
         }
         // A null check neither invokes a callback nor observes a task.
-        if (n.Kind == AstKind.Binary && (n.Op == TokenKind.EqEq || n.Op == TokenKind.BangEq)) {
+        if (!this.taskLocals.IsEmpty() && n.Kind == AstKind.Binary && (n.Op == TokenKind.EqEq || n.Op == TokenKind.BangEq)) {
             int other = this.arena.GetNode(n.A).Kind == AstKind.LitNull ? n.B :
                 (this.arena.GetNode(n.B).Kind == AstKind.LitNull ? n.A : -1);
             if (other >= 0 && this.arena.GetNode(other).Kind == AstKind.Ident &&
@@ -1188,35 +1217,36 @@ public class ParseRiskChecker {
                 return;
             }
         }
-        if (n.Kind == AstKind.MemberAccess && this.IsTask(this.sema.GetNodeType(n.A))) {
-            string member = this.interner.Get(n.NameId);
-            if (member == "Result" || (callee && member == "Wait")) {
+        if (n.Kind == AstKind.MemberAccess && (n.NameId == this.resultName || (callee && n.NameId == this.waitName) || n.NameId == this.isCompletedName) &&
+            this.IsTask(this.sema.GetNodeType(n.A))) {
+            if (n.NameId == this.resultName || (callee && n.NameId == this.waitName)) {
                 this.Visit(n.A, caller, mask, Waited);
                 return;
             }
-            if (member == "IsCompleted") {
+            if (n.NameId == this.isCompletedName) {
                 this.Visit(n.A, caller, mask, Polled);
                 return;
             }
         }
         int discarded = n.Kind == AstKind.ExprStmt ? n.A : (use == Polled ? id : -1);
-        if (discarded >= 0 && this.IsTask(this.sema.GetNodeType(discarded))) {
-            AstKind kind = this.arena.GetNode(discarded).Kind;
-            if (this.AccessorProducer(discarded, kind)) {
+        if (discarded >= 0) {
+            AstKind dkind = this.arena.GetNode(discarded).Kind;
+            if ((dkind == AstKind.MemberAccess || dkind == AstKind.Ident || dkind == AstKind.IndexAccess) &&
+                this.IsTask(this.sema.GetNodeType(discarded)) && this.AccessorProducer(discarded, dkind)) {
                 this.tasks.Add(0);
                 this.tasks.Add(discarded);
             }
-        }
-        if (discarded >= 0 && this.arena.GetNode(discarded).Kind == AstKind.Call) {
-            // Polling or dropping a second view is not an observation. The
-            // original producer remains responsible for any diagnostic.
-            if (this.AliasSource(discarded) >= 0) { return; }
-            int method = this.sema.GetNodeSymbol(discarded);
-            if (method <= 0) { method = this.sema.GetNodeSymbol(this.arena.GetNode(discarded).A); }
-            if (this.IsTask(this.sema.GetNodeType(discarded)) || this.TaskOperation(method) == "Spawn" ||
-                (method > 0 && (this.sema.Symbols.GetSymbol(method).Flags & AstFlags.Async()) != 0)) {
-                this.tasks.Add(0);
-                this.tasks.Add(discarded);
+            if (dkind == AstKind.Call) {
+                // Polling or dropping a second view is not an observation. The
+                // original producer remains responsible for any diagnostic.
+                if (this.AliasSource(discarded) >= 0) { return; }
+                int method = this.sema.GetNodeSymbol(discarded);
+                if (method <= 0) { method = this.sema.GetNodeSymbol(this.arena.GetNode(discarded).A); }
+                if (this.IsTask(this.sema.GetNodeType(discarded)) || this.TaskOperation(method) == "Spawn" ||
+                    (method > 0 && (this.sema.Symbols.GetSymbol(method).Flags & AstFlags.Async()) != 0)) {
+                    this.tasks.Add(0);
+                    this.tasks.Add(discarded);
+                }
             }
         }
         if ((n.Kind == AstKind.Assign || n.Kind == AstKind.IndexAccess) && this.VisitIndexOperator(id, n, caller, mask, use)) { return; }

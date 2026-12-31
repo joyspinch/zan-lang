@@ -14,7 +14,7 @@
 
 ## 批次 5 · Layer 3 极薄跨平台驱动 + 纯 GPU 2D/3D 图形 + 真 AOT 精美 UI
 
-- [ ] B-ID242 〔跨平台图形底座〕完成 Windows D3D12、iOS Metal 实机视觉回归后切为默认后端；验收 WebGL2、X11、Wayland 的 GPU 零回读呈现；全端默认预乘 Alpha，移除 `WindowsGdiPresenter` 回退。
+- [ ] B-ID242 〔跨平台图形底座〕完成 Windows D3D12、iOS Metal 实机视觉回归后切为默认后端；验收 WebGL2、X11、Wayland 的 GPU 零回读呈现；全端默认预乘 Alpha（`WindowsGdiPresenter` 回退已在 `zan-gui` 移除）。
 
 ---
 

@@ -159,6 +159,34 @@ public static partial class IoReactor {
         KeventSet(kq, fd, IoConst.EVFILT_READ, IoConst.EV_DELETE);
         KeventSet(kq, fd, IoConst.EVFILT_WRITE, IoConst.EV_DELETE);
     }
+
+    static bool OpenMacWakePipe(int pfd, out int rfd, out int wfd) {
+        rfd = -1; wfd = -1;
+        IoBuf16 wpipe = new IoBuf16();
+        nint wp = NativeMemory.AddressOf(ref wpipe);
+        if (IoPlat.PosixPipe(wp) != 0) return false;
+        rfd = NativeMemory.AsRef<int>(wp);
+        wfd = NativeMemory.AsRef<int>(wp + (nint)4);
+        FdNonblockCloexec(rfd);
+        FdNonblockCloexec(wfd);
+        KeventSet(pfd, rfd, IoConst.EVFILT_READ, IoConst.EV_ADD);
+        return true;
+    }
+
+    static void DrainMacWaker(int waker) {
+        IoBuf64 wtmp = new IoBuf64();
+        nint wtp = NativeMemory.AddressOf(ref wtmp);
+        while (IoPlat.PosixRead(waker, wtp, 64UL) > 0L) {}
+    }
+#else
+    static void EpollAddRead(int pfd, int fd) {
+        if (fd < 0) return;
+        IoBuf16 ev = new IoBuf16();
+        nint evp = NativeMemory.AddressOf(ref ev);
+        NativeMemory.AsRef<uint>(evp) = IoConst.EPOLLIN;
+        NativeMemory.AsRef<int>(evp + (nint)IoConst.EPOLL_DATA_OFF) = fd;
+        IoPlat.PosixEpollCtl(pfd, IoConst.EPOLL_CTL_ADD, fd, evp);
+    }
 #endif
 
     static void PrimeShards() {
@@ -194,29 +222,14 @@ public static partial class IoReactor {
         if (pfd < 0) return false;
         FdCloexec(pfd);
         NativeMemory.AsRef<int>((sh) + (nint)(SH_POLLFD)) = pfd;
-        IoBuf16 wpipe = new IoBuf16();
-        nint wp = NativeMemory.AddressOf(ref wpipe);
-        if (IoPlat.PosixPipe(wp) == 0) {
-            int rfd = NativeMemory.AsRef<int>(wp);
-            int wfd = NativeMemory.AsRef<int>(wp + (nint)4);
-            FdNonblockCloexec(rfd);
-            FdNonblockCloexec(wfd);
+        int rfd = -1; int wfd = -1;
+        if (OpenMacWakePipe(pfd, out rfd, out wfd)) {
             NativeMemory.AsRef<int>((sh) + (nint)(SH_WAKER)) = rfd;
             NativeMemory.AsRef<int>((sh) + (nint)(SH_WAKEW)) = wfd;
-            KeventSet(pfd, rfd, IoConst.EVFILT_READ, IoConst.EV_ADD);
         }
-        if (i == 0) {
-            IoBuf16 dpipe = new IoBuf16();
-            nint dp = NativeMemory.AddressOf(ref dpipe);
-            if (IoPlat.PosixPipe(dp) == 0) {
-                int drfd = NativeMemory.AsRef<int>(dp);
-                int dwfd = NativeMemory.AsRef<int>(dp + (nint)4);
-                FdNonblockCloexec(drfd);
-                FdNonblockCloexec(dwfd);
-                IoDns.s_dnsWakeFd = drfd;
-                IoDns.s_dnsWakeWfd = dwfd;
-                KeventSet(pfd, drfd, IoConst.EVFILT_READ, IoConst.EV_ADD);
-            }
+        if (i == 0 && OpenMacWakePipe(pfd, out rfd, out wfd)) {
+            IoDns.s_dnsWakeFd = rfd;
+            IoDns.s_dnsWakeWfd = wfd;
         }
         return true;
 #else
@@ -247,24 +260,12 @@ public static partial class IoReactor {
         FdCloexec(wfd2);
         NativeMemory.AsRef<int>((sh) + (nint)(SH_WAKER)) = wfd2;
         NativeMemory.AsRef<int>((sh) + (nint)(SH_WAKEW)) = wfd2;
-        if (wfd2 >= 0) {
-            IoBuf16 ev = new IoBuf16();
-            nint evp = NativeMemory.AddressOf(ref ev);
-            NativeMemory.AsRef<uint>(evp) = IoConst.EPOLLIN;
-            NativeMemory.AsRef<int>((evp) + (nint)(IoConst.EPOLL_DATA_OFF)) = wfd2;
-            IoPlat.PosixEpollCtl(pfd, IoConst.EPOLL_CTL_ADD, wfd2, evp);
-        }
+        EpollAddRead(pfd, wfd2);
         if (i == 0) {
             int dfd2 = IoPlat.PosixEventfd(0U, IoConst.EFD_NONBLOCK | IoConst.EFD_CLOEXEC);
             FdCloexec(dfd2);
             IoDns.s_dnsWakeFd = dfd2;
-            if (dfd2 >= 0) {
-                IoBuf16 ev = new IoBuf16();
-                nint evp = NativeMemory.AddressOf(ref ev);
-                NativeMemory.AsRef<uint>(evp) = IoConst.EPOLLIN;
-                NativeMemory.AsRef<int>((evp) + (nint)(IoConst.EPOLL_DATA_OFF)) = dfd2;
-                IoPlat.PosixEpollCtl(pfd, IoConst.EPOLL_CTL_ADD, dfd2, evp);
-            }
+            EpollAddRead(pfd, dfd2);
         }
         return true;
 #endif
@@ -1210,10 +1211,7 @@ public static partial class IoReactor {
         return woke;
     }
 
-    internal static int RtoTimeoutScan(nint sh) {
-        if (!RtoHasDue(sh)) return 0;
-        IoBuf1024 failedBuf = new IoBuf1024();
-        nint fbp = NativeMemory.AddressOf(ref failedBuf);
+    static int RtoScanWithBuf(nint sh, nint fbp) {
         int failedCnt = 0;
         nint failedHeap = (nint)0;
         nint freeWaiters = (nint)0;
@@ -1223,8 +1221,21 @@ public static partial class IoReactor {
         ShardUnlock(sh);
         FreeWaiterList(freeWaiters);
         FreeRtoList(freeRto);
-        int wf = WakeFailedWaiters(fbp, failedCnt, failedHeap);
-        return WakeExpiredRtoList(sh, expList) + wf;
+        return WakeExpiredRtoList(sh, expList) + WakeFailedWaiters(fbp, failedCnt, failedHeap);
+    }
+
+    static int DrainDnsOnIdle() {
+        if (Atomic.Load(ref IoDns.s_inflight, MemoryOrder.Acquire) > 0) {
+            int w2 = IoDns.TimeoutScan();
+            return w2 != 0 ? w2 : IoDns.Drain();
+        }
+        return 0;
+    }
+
+    internal static int RtoTimeoutScan(nint sh) {
+        if (!RtoHasDue(sh)) return 0;
+        IoBuf1024 failedBuf = new IoBuf1024();
+        return RtoScanWithBuf(sh, NativeMemory.AddressOf(ref failedBuf));
     }
 
     [Export("zan_io_init")]
@@ -1500,16 +1511,7 @@ public static partial class IoReactor {
                 if (minDue != RTO_DUE_INF) {
                     long now = IoPlat.NowMs();
                     if (minDue <= now) {
-                        ShardLock(sh);
-                        nint preW = (nint)0;
-                        nint preR = (nint)0;
-                        int preFc = 0;
-                        nint preFh = (nint)0;
-                        nint preExp = RtoDetachExpiredLocked(sh, ref preW, ref preR, fbp, 16, ref preFc, ref preFh);
-                        ShardUnlock(sh);
-                        FreeWaiterList(preW);
-                        FreeRtoList(preR);
-                        int wr = WakeExpiredRtoList(sh, preExp) + WakeFailedWaiters(fbp, preFc, preFh);
+                        int wr = RtoScanWithBuf(sh, fbp);
                         if (wr != 0) return wr;
                         minDue = Atomic.LoadAt<long>(sh + (nint)SH_RTO_MIN_DUE, MemoryOrder.Acquire);
                     }
@@ -1535,12 +1537,7 @@ public static partial class IoReactor {
             if (uring != (nint)0) {
                 if (wait == 0L && Atomic.LoadAt<uint>(uring + (nint)UR_PENDING, MemoryOrder.Acquire) == 0U &&
                     UringCqEmpty(uring) && !RtoHasDue(sh)) {
-                    if (Atomic.Load(ref IoDns.s_inflight, MemoryOrder.Acquire) > 0) {
-                        int w2 = IoDns.TimeoutScan();
-                        if (w2 != 0) return w2;
-                        return IoDns.Drain();
-                    }
-                    return 0;
+                    return DrainDnsOnIdle();
                 }
                 IoBuf16 uts = new IoBuf16();
                 nint waitTimeout = (nint)0;
@@ -1569,39 +1566,18 @@ public static partial class IoReactor {
                 n = UringDrainCqes(uring, evp, 256);
                 if (n <= 0 && !RtoHasDue(sh)) {
                     ShardUnlock(sh);
-                    if (Atomic.Load(ref IoDns.s_inflight, MemoryOrder.Acquire) > 0) {
-                        int w2 = IoDns.TimeoutScan();
-                        if (w2 != 0) return w2;
-                        return IoDns.Drain();
-                    }
-                    return 0;
+                    return DrainDnsOnIdle();
                 }
             } else {
                 n = IoPlat.PosixEpollWait(pfd, evp, 256, (int)wait);
-                if (n <= 0 && !RtoHasDue(sh)) {
-                    if (Atomic.Load(ref IoDns.s_inflight, MemoryOrder.Acquire) > 0) {
-                        int w2 = IoDns.TimeoutScan();
-                        if (w2 != 0) return w2;
-                        return IoDns.Drain();
-                    }
-                    return 0;
-                }
+                if (n <= 0 && !RtoHasDue(sh)) return DrainDnsOnIdle();
                 ShardLock(sh);
             }
 #endif
 #if APPLE
-            if (n <= 0 && !RtoHasDue(sh)) {
-                if (Atomic.Load(ref IoDns.s_inflight, MemoryOrder.Acquire) > 0) {
-                    int w2 = IoDns.TimeoutScan();
-                    if (w2 != 0) return w2;
-                    return IoDns.Drain();
-                }
-                return 0;
-            }
+            if (n <= 0 && !RtoHasDue(sh)) return DrainDnsOnIdle();
             if (n == 1 && (int)NativeMemory.AsRef<ulong>(evp) == waker && !RtoHasDue(sh)) {
-                IoBuf64 wtmp = new IoBuf64();
-                nint wtp = NativeMemory.AddressOf(ref wtmp);
-                while (IoPlat.PosixRead(waker, wtp, 64UL) > 0L) {}
+                DrainMacWaker(waker);
                 return 0;
             }
             ShardLock(sh);
@@ -1627,9 +1603,7 @@ public static partial class IoReactor {
                     short kfilt = NativeMemory.AsRef<short>((evp) + (nint)(eoff + 8L));
                     ushort kflg = NativeMemory.AsRef<ushort>((evp) + (nint)(eoff + 10L));
                     if (fd == waker) {
-                        IoBuf64 tmp = new IoBuf64();
-                        nint tp = NativeMemory.AddressOf(ref tmp);
-                        while (IoPlat.PosixRead(waker, tp, 64UL) > 0L) {}
+                        DrainMacWaker(waker);
                         interrupted = true;
                         continue;
                     }

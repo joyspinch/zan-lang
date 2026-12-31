@@ -34,7 +34,7 @@ SKIP_METHOD_NAMES = {'if', 'for', 'foreach', 'while', 'switch', 'return', 'new',
 # Recognized external ABI / platform symbol prefixes allowed outside Zan internals
 ALLOWED_DUNDER_PREFIXES = ('__wasi_', '__NATIVE_XCOMPONENT_OBJ__', '__metadata__')
 # Compiler contract names mirrored from scripts/check_code_standards.py & AiStrictGate.zan
-COMPILER_CONTRACT_NAMES = ('__AttrRoutes', '__ZanControlCatalog', '__Conn')
+COMPILER_CONTRACT_NAMES = ('__ZanControlCatalog', '__Conn')
 
 
 def strip_comments_and_strings(text):

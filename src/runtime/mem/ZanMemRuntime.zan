@@ -289,15 +289,7 @@ public partial class ZanMemRuntime {
         nint page = (nint)((ulong)mPtr + (ulong)pi * ZAN_MEM_PAGE);
 #if WINDOWS
         if (WinVirtualAlloc(page, ZAN_MEM_PAGE, MEM_COMMIT, PAGE_READWRITE) == (nint)0) {
-            MemLock();
-            ref SlabMeta mr = ref NativeMemory.AsRef<SlabMeta>(mPtr);
-            mr.ReclaimedMask |= (1UL << (int)pi);
-            if (mr.InReclaimedList == (byte)0) {
-                mr.ReclaimedNext = s_reclaimedHead;
-                mr.InReclaimedList = (byte)1;
-                Atomic.Store(ref s_reclaimedHead, mPtr, MemoryOrder.Release);
-            }
-            MemUnlock();
+            EnqueueReclaimed(mPtr, 1UL << (int)pi);
             return (nint)0;
         }
 #elif APPLE
@@ -308,13 +300,29 @@ public partial class ZanMemRuntime {
 
     // ---- Allocation fast & slow paths ----
 
+    static void EnqueueReclaimed(nint mPtr, ulong mask) {
+        MemLock();
+        ref SlabMeta m = ref NativeMemory.AsRef<SlabMeta>(mPtr);
+        m.ReclaimedMask |= mask;
+        if (m.InReclaimedList == (byte)0) {
+            m.ReclaimedNext = s_reclaimedHead;
+            m.InReclaimedList = (byte)1;
+            Atomic.Store(ref s_reclaimedHead, mPtr, MemoryOrder.Release);
+        }
+        MemUnlock();
+    }
+
+    static nint FinishAllocBlock(nint cPtr, nint p, int cls) {
+        NativeMemory.AsRef<ulong>(CookieAddr(p, cls)) = 0UL;
+        CountAlloc(cPtr);
+        return p;
+    }
+
     static nint PopFreeListBlock(nint cPtr, nint flAddr, int cls) {
         nint p = NativeMemory.AsRef<nint>(flAddr);
         if (p == (nint)0) return (nint)0;
         NativeMemory.AsRef<nint>(flAddr) = NativeMemory.AsRef<nint>(LinkAddr(p, cls));
-        NativeMemory.AsRef<ulong>(CookieAddr(p, cls)) = 0UL;
-        CountAlloc(cPtr);
-        return p;
+        return FinishAllocBlock(cPtr, p, cls);
     }
 
     [NoInline]
@@ -327,11 +335,7 @@ public partial class ZanMemRuntime {
         p = PopFreeListBlock(cPtr, flAddr, cls);
         if (p != (nint)0) return p;
         p = HarvestFreeBlock(cPtr, cls);
-        if (p != (nint)0) {
-            NativeMemory.AsRef<ulong>(CookieAddr(p, cls)) = 0UL;
-            CountAlloc(cPtr);
-            return p;
-        }
+        if (p != (nint)0) return FinishAllocBlock(cPtr, p, cls);
 
         ulong sz = ClassSize(cls);
         nint pbAddr = CachePageBumpAddr(cPtr, cls);
@@ -382,9 +386,7 @@ public partial class ZanMemRuntime {
         }
         p = NativeMemory.AsRef<nint>(pbAddr);
         NativeMemory.AsRef<nint>(pbAddr) = (nint)((ulong)p + sz);
-        NativeMemory.AsRef<ulong>(CookieAddr(p, cls)) = 0UL;
-        CountAlloc(cPtr);
-        return p;
+        return FinishAllocBlock(cPtr, p, cls);
     }
 
     static nint SmallClsWithCache(nint cPtr, int cls) {
@@ -404,9 +406,7 @@ public partial class ZanMemRuntime {
         ulong sz = ClassSize(cls);
         if (pb != (nint)0 && ((ulong)pe - (ulong)pb) >= sz) {
             NativeMemory.AsRef<nint>(pbAddr) = (nint)((ulong)pb + sz);
-            NativeMemory.AsRef<ulong>(CookieAddr(pb, cls)) = 0UL;
-            CountAlloc(cPtr);
-            return pb;
+            return FinishAllocBlock(cPtr, pb, cls);
         }
         return SmallSlow(cPtr, cls);
     }
@@ -518,16 +518,7 @@ public partial class ZanMemRuntime {
                 }
                 m.TrimTouched = 0UL;
                 m.TrimNext = (nint)0;
-                if (reclaimed != 0UL) {
-                    MemLock();
-                    m.ReclaimedMask |= reclaimed;
-                    if (m.InReclaimedList == (byte)0) {
-                        m.ReclaimedNext = s_reclaimedHead;
-                        m.InReclaimedList = (byte)1;
-                        Atomic.Store(ref s_reclaimedHead, mPtr, MemoryOrder.Release);
-                    }
-                    MemUnlock();
-                }
+                if (reclaimed != 0UL) EnqueueReclaimed(mPtr, reclaimed);
                 mPtr = next;
             }
         }
@@ -761,31 +752,33 @@ public partial class ZanMemRuntime {
         return WrapMallocImpl(n + ZAN_MEM_STR_SKEW);
     }
 
+    static nint TryObjClassAlloc(ulong n) {
+        return (n <= ZAN_MEM_OBJ_MAX && (n & 15UL) == 8UL)
+            ? SmallCls(ZAN_MEM_OBJ_CLS0 + (int)(n >> 4) - 1)
+            : (nint)0;
+    }
+
+    static nint TrySmallZeroedAlloc(ulong n) {
+        nint p = SmallAlloc((n != 0UL) ? n : 1UL);
+        if (p != (nint)0) ZeroSmall(p, n);
+        return p;
+    }
+
     [Export("zan_mem_obj_malloc")]
     [Visibility("hidden")]
     public static nint ExportObjMalloc(ulong n) {
-        if (n <= ZAN_MEM_OBJ_MAX && (n & 15UL) == 8UL) {
-            nint p = SmallCls(ZAN_MEM_OBJ_CLS0 + (int)(n >> 4) - 1);
-            if (p != (nint)0) return p;
-        }
-        return WrapMallocImpl(n);
+        nint p = TryObjClassAlloc(n);
+        return (p != (nint)0) ? p : WrapMallocImpl(n);
     }
 
     [Export("zan_mem_obj_calloc")]
     [Visibility("hidden")]
     public static nint ExportObjCalloc(ulong n) {
-        if (n <= ZAN_MEM_OBJ_MAX && (n & 15UL) == 8UL) {
-            nint p = SmallCls(ZAN_MEM_OBJ_CLS0 + (int)(n >> 4) - 1);
-            if (p != (nint)0) {
-                ZeroSmall(p, n);
-                return p;
-            }
-        } else if (n <= ZAN_MEM_MAX_SMALL) {
-            nint p = SmallAlloc((n != 0UL) ? n : 1UL);
-            if (p != (nint)0) {
-                ZeroSmall(p, n);
-                return p;
-            }
+        nint p = TryObjClassAlloc(n);
+        if (p != (nint)0) { ZeroSmall(p, n); return p; }
+        if (n <= ZAN_MEM_MAX_SMALL) {
+            p = TrySmallZeroedAlloc(n);
+            if (p != (nint)0) return p;
         }
         return RealCalloc(1UL, n);
     }
@@ -865,11 +858,8 @@ public partial class ZanMemRuntime {
         ulong total = n * m;
         if (n != 0UL && total / n != m) return (nint)0;
         if (total <= ZAN_MEM_MAX_SMALL) {
-            nint p = SmallAlloc((total != 0UL) ? total : 1UL);
-            if (p != (nint)0) {
-                ZeroSmall(p, total);
-                return p;
-            }
+            nint p = TrySmallZeroedAlloc(total);
+            if (p != (nint)0) return p;
         }
         return RealCalloc(n, m);
     }

@@ -59,11 +59,18 @@ public class ArchBoundaryChecker {
         checker.Run();
     }
 
+    private bool[] userFileCache = new bool[0];
+    private bool[] userFileKnown = new bool[0];
+
     private void Run() {
-        this.CheckEmptyCatchBlocks();
+        int fc = this.sourceMap.FileCount();
+        this.userFileCache = new bool[fc];
+        this.userFileKnown = new bool[fc];
         if (!this.isLearn) {
-            this.CheckNamespaceDagCycles();
+            this.CheckEmptyCatchesAndNamespaceDag();
             this.CheckMutableStaticFields();
+        } else {
+            this.CheckEmptyCatchBlocks();
         }
     }
 
@@ -79,9 +86,7 @@ public class ArchBoundaryChecker {
         }
     }
 
-    private void VisitEmptyCatches(int nodeId) {
-        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return; }
-        AstNode n = this.arena.GetNode(nodeId);
+    private void CheckEmptyCatchNode(in AstNode n) {
         if (n.Kind == AstKind.CatchClause && n.C >= 0) {
             AstNode body = this.arena.GetNode(n.C);
             if (body.Kind == AstKind.Block && body.ListLen == 0) {
@@ -94,6 +99,12 @@ public class ArchBoundaryChecker {
                 }
             }
         }
+    }
+
+    private void VisitEmptyCatches(int nodeId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return; }
+        AstNode n = this.arena.GetNode(nodeId);
+        this.CheckEmptyCatchNode(n);
         if (n.A >= 0 && n.Kind != AstKind.Unit) { this.VisitEmptyCatches(n.A); }
         if (n.B >= 0) { this.VisitEmptyCatches(n.B); }
         if (n.C >= 0) { this.VisitEmptyCatches(n.C); }
@@ -103,59 +114,75 @@ public class ArchBoundaryChecker {
         }
     }
 
-    // ---- 2. User namespace DAG cycle check (E3118 / W2223) --------------------
+    // ---- 2. Combined empty-catch + user namespace DAG cycle check -------------
 
-    private void CheckNamespaceDagCycles() {
-        if (this.sema.UnitRoots == null || this.interner == null) { return; }
+    private void CheckEmptyCatchesAndNamespaceDag() {
+        if (this.sema.UnitRoots == null || this.interner == null) {
+            this.CheckEmptyCatchBlocks();
+            return;
+        }
         List<string> nsList = new List<string>();
         Dictionary<string, int> nsToIdx = new Dictionary<string, int>();
         List<SourceSpan> nsSpans = new List<SourceSpan>();
+        int unitCount = this.sema.UnitRoots.Count;
+        int[] unitSrcIdx = new int[unitCount];
+        bool[] unitChecked = new bool[unitCount];
 
-        // Pass 1: collect all user namespaces.
-        for (int i = 0; i < this.sema.UnitRoots.Count; i = i + 1) {
+        // Pass 1: collect all user namespaces and map each unit to its namespace index.
+        for (int i = 0; i < unitCount; i = i + 1) {
+            unitSrcIdx[i] = -1;
             int unitId = this.sema.UnitRoots[i];
             AstNode un = this.arena.GetNode(unitId);
             if (!this.IsCheckedUserFile(un.A)) { continue; }
+            unitChecked[i] = true;
             for (int c = 0; c < un.ListLen; c = c + 1) {
                 int cid = this.arena.GetChild(unitId, c);
                 AstNode cn = this.arena.GetNode(cid);
                 if (cn.Kind == AstKind.Namespace && cn.NameId > 0) {
                     string ns = this.interner.Get(cn.NameId);
-                    if (ns.Length > 0 && !nsToIdx.ContainsKey(ns)) {
-                        nsToIdx[ns] = nsList.Count;
-                        nsList.Add(ns);
-                        nsSpans.Add(cn.Span);
+                    if (ns.Length > 0) {
+                        int idx = -1;
+                        if (!nsToIdx.TryGetValue(ns, out idx)) {
+                            idx = nsList.Count;
+                            nsToIdx[ns] = idx;
+                            nsList.Add(ns);
+                            nsSpans.Add(cn.Span);
+                        }
+                        if (unitSrcIdx[i] < 0) { unitSrcIdx[i] = idx; }
                     }
                 }
             }
         }
-        if (nsList.Count < 2) { return; }
+        if (nsList.Count < 2) {
+            for (int i = 0; i < unitCount; i = i + 1) {
+                if (unitChecked[i]) { this.VisitEmptyCatches(this.sema.UnitRoots[i]); }
+            }
+            return;
+        }
 
         int n = nsList.Count;
         List<List<int>> adj = new List<List<int>>();
-        List<HashSet<int>> edgeSeen = new List<HashSet<int>>();
+        bool[] edgeSeen = new bool[n * n];
         Dictionary<long, SourceSpan> edgeSpans = new Dictionary<long, SourceSpan>();
         for (int i = 0; i < n; i = i + 1) {
             adj.Add(new List<int>());
-            edgeSeen.Add(new HashSet<int>());
         }
 
-        // Pass 2: collect directed dependencies between user namespaces.
-        for (int i = 0; i < this.sema.UnitRoots.Count; i = i + 1) {
+        // Memoize symId -> user namespace index (-2 = uncomputed, -1 = non-user-ns, >=0 = nsIdx).
+        int symCount = this.sema.Symbols.SymbolCount();
+        int[] symToNsIdx = new int[symCount];
+        for (int i = 0; i < symCount; i = i + 1) { symToNsIdx[i] = -2; }
+
+        // Pass 2: single combined AST walk for empty catches + namespace deps.
+        for (int i = 0; i < unitCount; i = i + 1) {
+            if (!unitChecked[i]) { continue; }
             int unitId = this.sema.UnitRoots[i];
-            AstNode un = this.arena.GetNode(unitId);
-            if (!this.IsCheckedUserFile(un.A)) { continue; }
-            string unitNs = "";
-            for (int c = 0; c < un.ListLen; c = c + 1) {
-                AstNode cn = this.arena.GetNode(this.arena.GetChild(unitId, c));
-                if (cn.Kind == AstKind.Namespace && cn.NameId > 0) {
-                    unitNs = this.interner.Get(cn.NameId);
-                    break;
-                }
+            int srcIdx = unitSrcIdx[i];
+            if (srcIdx < 0) {
+                this.VisitEmptyCatches(unitId);
+            } else {
+                this.CollectNamespaceDeps(unitId, srcIdx, n, nsToIdx, symToNsIdx, adj, edgeSeen, edgeSpans);
             }
-            int srcIdx = -1;
-            if (unitNs.Length == 0 || !nsToIdx.TryGetValue(unitNs, out srcIdx)) { continue; }
-            this.CollectNamespaceDeps(unitId, srcIdx, nsToIdx, adj, edgeSeen, edgeSpans);
         }
 
         // Pass 3: Tarjan SCC on user namespace graph.
@@ -205,85 +232,101 @@ public class ArchBoundaryChecker {
         }
     }
 
-    private void CollectNamespaceDeps(
-        int nodeId,
-        int srcIdx,
-        Dictionary<string, int> nsToIdx,
-        List<List<int>> adj,
-        List<HashSet<int>> edgeSeen,
-        Dictionary<long, SourceSpan> edgeSpans
-    ) {
-        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return; }
-        AstNode n = this.arena.GetNode(nodeId);
-        if (n.Kind != AstKind.Using && n.Kind != AstKind.Namespace) {
-            int symId = this.sema.GetNodeSymbol(nodeId);
-            if (symId > 0) {
-                this.RecordSymNamespaceEdge(symId, srcIdx, n.Span, nsToIdx, adj, edgeSeen, edgeSpans);
-            }
-            int typeId = this.sema.GetNodeType(nodeId);
-            if (typeId > 0) {
-                this.RecordTypeNamespaceEdge(typeId, srcIdx, n.Span, nsToIdx, adj, edgeSeen, edgeSpans, 0);
-            }
-        }
-        if (n.A >= 0 && n.Kind != AstKind.Unit) { this.CollectNamespaceDeps(n.A, srcIdx, nsToIdx, adj, edgeSeen, edgeSpans); }
-        if (n.B >= 0) { this.CollectNamespaceDeps(n.B, srcIdx, nsToIdx, adj, edgeSeen, edgeSpans); }
-        if (n.C >= 0) { this.CollectNamespaceDeps(n.C, srcIdx, nsToIdx, adj, edgeSeen, edgeSpans); }
-        if (n.D >= 0) { this.CollectNamespaceDeps(n.D, srcIdx, nsToIdx, adj, edgeSeen, edgeSpans); }
-        for (int i = 0; i < n.ListLen; i = i + 1) {
-            this.CollectNamespaceDeps(this.arena.GetChild(nodeId, i), srcIdx, nsToIdx, adj, edgeSeen, edgeSpans);
-        }
-    }
-
-    private void RecordSymNamespaceEdge(
-        int symId,
-        int srcIdx,
-        SourceSpan span,
-        Dictionary<string, int> nsToIdx,
-        List<List<int>> adj,
-        List<HashSet<int>> edgeSeen,
-        Dictionary<long, SourceSpan> edgeSpans
-    ) {
+    private int ResolveSymNsIdx(int symId, Dictionary<string, int> nsToIdx, int[] symToNsIdx) {
+        if (symId <= 0 || symId >= symToNsIdx.Length) { return -1; }
+        int cached = symToNsIdx[symId];
+        if (cached != -2) { return cached; }
         int cur = symId;
         int guard = 0;
-        while (cur > 0 && guard < 32) {
+        int found = -1;
+        while (cur > 0 && cur < symToNsIdx.Length && guard < 32) {
+            int c2 = symToNsIdx[cur];
+            if (c2 != -2) { found = c2; break; }
             guard = guard + 1;
             Symbol s = this.sema.Symbols.GetSymbol(cur);
             if (s.Kind == SymbolKind.Namespace && s.FullNameId > 0) {
                 string ns = this.interner.Get(s.FullNameId);
                 int dstIdx = -1;
-                if (nsToIdx.TryGetValue(ns, out dstIdx) && dstIdx != srcIdx) {
-                    if (edgeSeen[srcIdx].Add(dstIdx)) {
-                        adj[srcIdx].Add(dstIdx);
-                        long key = ((long)srcIdx << 32) | (long)dstIdx;
-                        edgeSpans[key] = span;
-                    }
-                }
-                return;
+                if (nsToIdx.TryGetValue(ns, out dstIdx)) { found = dstIdx; }
+                symToNsIdx[cur] = found;
+                break;
             }
             cur = s.ParentSymId;
+        }
+        symToNsIdx[symId] = found;
+        return found;
+    }
+
+    private void CollectNamespaceDeps(
+        int nodeId,
+        int srcIdx,
+        int nsCount,
+        Dictionary<string, int> nsToIdx,
+        int[] symToNsIdx,
+        List<List<int>> adj,
+        bool[] edgeSeen,
+        Dictionary<long, SourceSpan> edgeSpans
+    ) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.CatchClause) { this.CheckEmptyCatchNode(n); }
+        if (n.Kind != AstKind.Using && n.Kind != AstKind.Namespace) {
+            int symId = this.sema.GetNodeSymbol(nodeId);
+            if (symId > 0) {
+                int dstIdx = this.ResolveSymNsIdx(symId, nsToIdx, symToNsIdx);
+                if (dstIdx >= 0 && dstIdx != srcIdx) {
+                    int flat = srcIdx * nsCount + dstIdx;
+                    if (!edgeSeen[flat]) {
+                        edgeSeen[flat] = true;
+                        adj[srcIdx].Add(dstIdx);
+                        edgeSpans[((long)srcIdx << 32) | (long)dstIdx] = n.Span;
+                    }
+                }
+            }
+            int typeId = this.sema.GetNodeType(nodeId);
+            if (typeId > 0) {
+                this.RecordTypeNamespaceEdge(typeId, srcIdx, nsCount, n.Span, nsToIdx, symToNsIdx, adj, edgeSeen, edgeSpans, 0);
+            }
+        }
+        if (n.A >= 0 && n.Kind != AstKind.Unit) { this.CollectNamespaceDeps(n.A, srcIdx, nsCount, nsToIdx, symToNsIdx, adj, edgeSeen, edgeSpans); }
+        if (n.B >= 0) { this.CollectNamespaceDeps(n.B, srcIdx, nsCount, nsToIdx, symToNsIdx, adj, edgeSeen, edgeSpans); }
+        if (n.C >= 0) { this.CollectNamespaceDeps(n.C, srcIdx, nsCount, nsToIdx, symToNsIdx, adj, edgeSeen, edgeSpans); }
+        if (n.D >= 0) { this.CollectNamespaceDeps(n.D, srcIdx, nsCount, nsToIdx, symToNsIdx, adj, edgeSeen, edgeSpans); }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            this.CollectNamespaceDeps(this.arena.GetChild(nodeId, i), srcIdx, nsCount, nsToIdx, symToNsIdx, adj, edgeSeen, edgeSpans);
         }
     }
 
     private void RecordTypeNamespaceEdge(
         int typeId,
         int srcIdx,
+        int nsCount,
         SourceSpan span,
         Dictionary<string, int> nsToIdx,
+        int[] symToNsIdx,
         List<List<int>> adj,
-        List<HashSet<int>> edgeSeen,
+        bool[] edgeSeen,
         Dictionary<long, SourceSpan> edgeSpans,
         int depth
     ) {
         if (typeId <= 0 || depth > 6) { return; }
         SemaType ti = this.sema.Types.GetType(typeId);
         if (ti.SymId > 0) {
-            this.RecordSymNamespaceEdge(ti.SymId, srcIdx, span, nsToIdx, adj, edgeSeen, edgeSpans);
+            int dstIdx = this.ResolveSymNsIdx(ti.SymId, nsToIdx, symToNsIdx);
+            if (dstIdx >= 0 && dstIdx != srcIdx) {
+                int flat = srcIdx * nsCount + dstIdx;
+                if (!edgeSeen[flat]) {
+                    edgeSeen[flat] = true;
+                    adj[srcIdx].Add(dstIdx);
+                    edgeSpans[((long)srcIdx << 32) | (long)dstIdx] = span;
+                }
+            }
         }
         if (ti.ElemTypeId > 0) {
-            this.RecordTypeNamespaceEdge(ti.ElemTypeId, srcIdx, span, nsToIdx, adj, edgeSeen, edgeSpans, depth + 1);
+            this.RecordTypeNamespaceEdge(ti.ElemTypeId, srcIdx, nsCount, span, nsToIdx, symToNsIdx, adj, edgeSeen, edgeSpans, depth + 1);
         }
         for (int i = 0; i < ti.ArgLen; i = i + 1) {
-            this.RecordTypeNamespaceEdge(this.sema.Types.GetTypeArg(typeId, i), srcIdx, span, nsToIdx, adj, edgeSeen, edgeSpans, depth + 1);
+            this.RecordTypeNamespaceEdge(this.sema.Types.GetTypeArg(typeId, i), srcIdx, nsCount, span, nsToIdx, symToNsIdx, adj, edgeSeen, edgeSpans, depth + 1);
         }
     }
 
@@ -377,11 +420,18 @@ public class ArchBoundaryChecker {
     }
 
     private bool IsCheckedUserFile(int fileId) {
-        if (!NullFlowChecker.IsUserFile(this.sourceMap, fileId)) { return false; }
-        SourceFile? sf = this.sourceMap.GetFile(fileId);
-        if (sf == null || sf.IsRuntimeSource) { return false; }
-        string p = sf.Path.Replace("\\", "/");
-        if (p.Contains("/src/runtime/") || p.StartsWith("src/runtime/")) { return false; }
-        return true;
+        if (fileId < 0 || fileId >= this.userFileKnown.Length) { return false; }
+        if (this.userFileKnown[fileId]) { return this.userFileCache[fileId]; }
+        bool ok = false;
+        if (NullFlowChecker.IsUserFile(this.sourceMap, fileId)) {
+            SourceFile? sf = this.sourceMap.GetFile(fileId);
+            if (sf != null && !sf.IsRuntimeSource) {
+                string p = sf.Path.Replace("\\", "/");
+                ok = !p.Contains("/src/runtime/") && !p.StartsWith("src/runtime/");
+            }
+        }
+        this.userFileKnown[fileId] = true;
+        this.userFileCache[fileId] = ok;
+        return ok;
     }
 }

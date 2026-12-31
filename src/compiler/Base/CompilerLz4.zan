@@ -1,0 +1,273 @@
+using System;
+using System.Interop;
+
+namespace Zan.Compiler.Base;
+
+/// <summary>
+/// Pure-Zan LZ4 block codec for compiler intermediate caches (unit objects and ZAST).
+/// Wire format: 4-byte magic "ZLZ4" + uint32 little-endian raw length + standard LZ4 block stream.
+/// Zero external C library dependencies across macOS, Linux, Windows, and WASI.
+/// </summary>
+public class CompilerLz4 {
+    private const int Magic0 = 90; // 'Z'
+    private const int Magic1 = 76; // 'L'
+    private const int Magic2 = 90; // 'Z'
+    private const int Magic3 = 52; // '4'
+    private const int HeaderSize = 8;
+    private const int HashLog = 14;
+    private const int HashSize = 16384;
+    private const int MinMatch = 4;
+    private const int MaxDistance = 65535;
+    private const int MfLimit = 12;
+    private const int LastLiterals = 5;
+    private const int MaxRawBytes = 134217728; // 128 MiB safety cap
+
+    public static bool IsCompressedHeader(byte[]? data) {
+        if (data == null || data.Length < 4) { return false; }
+        return (data[0] & 255) == Magic0 && (data[1] & 255) == Magic1 &&
+            (data[2] & 255) == Magic2 && (data[3] & 255) == Magic3;
+    }
+
+    public static bool IsCompressed(byte[]? data) {
+        return data != null && data.Length >= HeaderSize && CompilerLz4.IsCompressedHeader(data);
+    }
+
+    /// <summary>
+    /// Compresses <paramref name="raw"/> into a "ZLZ4"-framed LZ4 block.
+    /// Returns false if the input is too small or does not shrink by at least 16 bytes.
+    /// </summary>
+    public static bool TryCompress(byte[]? raw, out byte[] compressed) {
+        compressed = new byte[0];
+        if (raw == null || raw.Length < 64 || raw.Length > MaxRawBytes) { return false; }
+        int srcLen = raw.Length;
+        int maxOut = srcLen - 16;
+        if (maxOut <= HeaderSize) { return false; }
+
+        byte[] outBuf = new byte[maxOut];
+        nint srcPtr = (nint)raw;
+        nint dstPtr = (nint)outBuf;
+        outBuf[0] = (byte)Magic0;
+        outBuf[1] = (byte)Magic1;
+        outBuf[2] = (byte)Magic2;
+        outBuf[3] = (byte)Magic3;
+        NativeMemory.WriteUnaligned<int>(dstPtr + (nint)4, srcLen);
+
+        int[] table = new int[HashSize];
+        for (int i = 0; i < HashSize; i = i + 1) { table[i] = -1; }
+
+        int op = HeaderSize;
+        int anchor = 0;
+        int ip = 0;
+        int mflimit = srcLen - MfLimit;
+        int matchLimit = srcLen - LastLiterals;
+
+        while (ip <= mflimit) {
+            uint seq = NativeMemory.ReadUnaligned<uint>(srcPtr + (nint)ip);
+            int h = (int)((seq * 2654435761U) >> (32 - HashLog));
+            int refIdx = table[h];
+            table[h] = ip;
+
+            if (refIdx < 0 || ip - refIdx > MaxDistance ||
+                NativeMemory.ReadUnaligned<uint>(srcPtr + (nint)refIdx) != seq) {
+                ip = ip + 1;
+                continue;
+            }
+
+            // Found a >= 4-byte match at (refIdx, ip). Extend forward.
+            int matchEnd = ip + MinMatch;
+            int refEnd = refIdx + MinMatch;
+            while (matchEnd + 8 <= matchLimit &&
+                NativeMemory.ReadUnaligned<ulong>(srcPtr + (nint)matchEnd) ==
+                NativeMemory.ReadUnaligned<ulong>(srcPtr + (nint)refEnd)) {
+                matchEnd = matchEnd + 8;
+                refEnd = refEnd + 8;
+            }
+            while (matchEnd < matchLimit && raw[matchEnd] == raw[refEnd]) {
+                matchEnd = matchEnd + 1;
+                refEnd = refEnd + 1;
+            }
+
+            // 1-byte lazy match: peek ip + 1 and take it if strictly better by >= 2 bytes
+            // (100% wire-compatible ZLZ4, zero decompression cost).
+            int nextIp = ip + 1;
+            if (nextIp <= mflimit) {
+                uint seq2 = NativeMemory.ReadUnaligned<uint>(srcPtr + (nint)nextIp);
+                int h2 = (int)((seq2 * 2654435761U) >> (32 - HashLog));
+                int refIdx2 = table[h2];
+                table[h2] = nextIp;
+                if (refIdx2 >= 0 && nextIp - refIdx2 <= MaxDistance &&
+                    NativeMemory.ReadUnaligned<uint>(srcPtr + (nint)refIdx2) == seq2) {
+                    int matchEnd2 = nextIp + MinMatch;
+                    int refEnd2 = refIdx2 + MinMatch;
+                    while (matchEnd2 + 8 <= matchLimit &&
+                        NativeMemory.ReadUnaligned<ulong>(srcPtr + (nint)matchEnd2) ==
+                        NativeMemory.ReadUnaligned<ulong>(srcPtr + (nint)refEnd2)) {
+                        matchEnd2 = matchEnd2 + 8;
+                        refEnd2 = refEnd2 + 8;
+                    }
+                    while (matchEnd2 < matchLimit && raw[matchEnd2] == raw[refEnd2]) {
+                        matchEnd2 = matchEnd2 + 1;
+                        refEnd2 = refEnd2 + 1;
+                    }
+                    if ((matchEnd2 - nextIp) >= (matchEnd - ip) + 2) {
+                        ip = nextIp;
+                        refIdx = refIdx2;
+                        matchEnd = matchEnd2;
+                    }
+                }
+            }
+
+            int litLen = ip - anchor;
+            int matchLen = (matchEnd - ip) - MinMatch;
+            int offset = ip - refIdx;
+
+            // Reserve space for token + literal length + literals + 2-byte offset + match length.
+            int need = 1 + (litLen >= 15 ? ((litLen - 15) / 255 + 1) : 0) + litLen + 2 +
+                (matchLen >= 15 ? ((matchLen - 15) / 255 + 1) : 0);
+            if (op + need >= maxOut) { return false; }
+
+            int tokPos = op;
+            op = op + 1;
+            int tok = (litLen >= 15 ? 15 : litLen) << 4;
+            if (litLen >= 15) {
+                int rem = litLen - 15;
+                while (rem >= 255) {
+                    outBuf[op] = (byte)255;
+                    op = op + 1;
+                    rem = rem - 255;
+                }
+                outBuf[op] = (byte)rem;
+                op = op + 1;
+            }
+            if (litLen > 0) {
+                NativeMemory.Copy(dstPtr + (nint)op, srcPtr + (nint)anchor, litLen);
+                op = op + litLen;
+            }
+
+            outBuf[op] = (byte)(offset & 255);
+            outBuf[op + 1] = (byte)((offset >> 8) & 255);
+            op = op + 2;
+
+            if (matchLen >= 15) {
+                tok = tok | 15;
+                int rem = matchLen - 15;
+                while (rem >= 255) {
+                    outBuf[op] = (byte)255;
+                    op = op + 1;
+                    rem = rem - 255;
+                }
+                outBuf[op] = (byte)rem;
+                op = op + 1;
+            } else {
+                tok = tok | matchLen;
+            }
+            outBuf[tokPos] = (byte)tok;
+
+            ip = matchEnd;
+            anchor = ip;
+            if (ip <= mflimit) {
+                uint prevSeq = NativeMemory.ReadUnaligned<uint>(srcPtr + (nint)(ip - 2));
+                table[(int)((prevSeq * 2654435761U) >> (32 - HashLog))] = ip - 2;
+            }
+        }
+
+        // Emit trailing literals.
+        int lastLit = srcLen - anchor;
+        int tailNeed = 1 + (lastLit >= 15 ? ((lastLit - 15) / 255 + 1) : 0) + lastLit;
+        if (op + tailNeed >= maxOut) { return false; }
+        outBuf[op] = (byte)((lastLit >= 15 ? 15 : lastLit) << 4);
+        op = op + 1;
+        if (lastLit >= 15) {
+            int rem = lastLit - 15;
+            while (rem >= 255) {
+                outBuf[op] = (byte)255;
+                op = op + 1;
+                rem = rem - 255;
+            }
+            outBuf[op] = (byte)rem;
+            op = op + 1;
+        }
+        if (lastLit > 0) {
+            NativeMemory.Copy(dstPtr + (nint)op, srcPtr + (nint)anchor, lastLit);
+            op = op + lastLit;
+        }
+
+        byte[] result = new byte[op];
+        NativeMemory.Copy((nint)result, dstPtr, op);
+        compressed = result;
+        return true;
+    }
+
+    /// <summary>Decompresses a "ZLZ4"-framed LZ4 block with strict bounds checking.</summary>
+    public static bool TryDecompress(byte[]? data, out byte[] raw) {
+        raw = new byte[0];
+        if (data == null || !CompilerLz4.IsCompressed(data)) { return false; }
+        int srcLen = data.Length;
+        nint srcPtr = (nint)data;
+        int rawLen = NativeMemory.ReadUnaligned<int>(srcPtr + (nint)4);
+        if (rawLen < 0 || rawLen > MaxRawBytes) { return false; }
+        if (rawLen == 0) { return srcLen == HeaderSize; }
+
+        byte[] outBuf = new byte[rawLen];
+        nint dstPtr = (nint)outBuf;
+        int ip = HeaderSize;
+        int op = 0;
+
+        while (ip < srcLen) {
+            int token = data[ip] & 255;
+            ip = ip + 1;
+
+            int litLen = token >> 4;
+            if (litLen == 15) {
+                while (true) {
+                    if (ip >= srcLen) { return false; }
+                    int s = data[ip] & 255;
+                    ip = ip + 1;
+                    litLen = litLen + s;
+                    if (litLen > rawLen - op) { return false; }
+                    if (s != 255) { break; }
+                }
+            }
+            if (ip + litLen > srcLen || op + litLen > rawLen) { return false; }
+            if (litLen > 0) {
+                NativeMemory.Copy(dstPtr + (nint)op, srcPtr + (nint)ip, litLen);
+                ip = ip + litLen;
+                op = op + litLen;
+            }
+            if (ip >= srcLen) { break; }
+
+            if (ip + 2 > srcLen) { return false; }
+            int offset = (data[ip] & 255) | ((data[ip + 1] & 255) << 8);
+            ip = ip + 2;
+            if (offset <= 0 || offset > op) { return false; }
+
+            int matchLen = (token & 15) + MinMatch;
+            if ((token & 15) == 15) {
+                while (true) {
+                    if (ip >= srcLen) { return false; }
+                    int s = data[ip] & 255;
+                    ip = ip + 1;
+                    matchLen = matchLen + s;
+                    if (matchLen > rawLen - op) { return false; }
+                    if (s != 255) { break; }
+                }
+            }
+            if (op + matchLen > rawLen) { return false; }
+
+            int matchSrc = op - offset;
+            if (offset >= matchLen) {
+                NativeMemory.Copy(dstPtr + (nint)op, dstPtr + (nint)matchSrc, matchLen);
+                op = op + matchLen;
+            } else {
+                for (int k = 0; k < matchLen; k = k + 1) {
+                    outBuf[op + k] = outBuf[matchSrc + k];
+                }
+                op = op + matchLen;
+            }
+        }
+
+        if (op != rawLen) { return false; }
+        raw = outBuf;
+        return true;
+    }
+}

@@ -100,16 +100,22 @@ export function keyToVk(code, keyCode) {
 export class ZanGuiHost {
   constructor(opts) {
     this.canvas = opts.canvas;
-    this.ctx = opts.context || this.canvas.getContext('2d', { alpha: false });
+    this.ctx = opts.context || null;
+    this.pendingHtmlMsg = null;
+    this.htmlRafPending = false;
+    this.lastHtmlBuf = null;
     this.raf = opts.requestAnimationFrame || ((cb) => requestAnimationFrame(cb));
     this.log = opts.log || ((stream, text) => (stream === 'stderr' ? console.error : console.log)(text));
     this.onExit = opts.onExit || (() => {});
     this.onPresent = opts.onPresent || null;
     this.dpr = opts.devicePixelRatio || (typeof devicePixelRatio === 'number' ? devicePixelRatio : 1);
     this.isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || '');
-    this.shared = typeof SharedArrayBuffer !== 'undefined' && (typeof crossOriginIsolated === 'undefined' || crossOriginIsolated);
+    this.shared = opts.shared !== undefined
+      ? Boolean(opts.shared)
+      : (typeof SharedArrayBuffer !== 'undefined' && (typeof crossOriginIsolated === 'undefined' || crossOriginIsolated));
+    this.pushSink = typeof opts.pushSink === 'function' ? opts.pushSink : null;
     const cap = opts.ringBytes || (1 << 20);
-    if (this.shared) {
+    if (this.shared && !this.pushSink) {
       this.ringBuf = new SharedArrayBuffer(RING_DATA + cap);
       this.ring = new Int32Array(this.ringBuf);
       this.ringBytes = new Uint8Array(this.ringBuf);
@@ -130,6 +136,10 @@ export class ZanGuiHost {
   // ---- records into the program ----
 
   push(kind, x = 0, y = 0, button = 0, code = 0, mods = 0, flag = 0, text = '') {
+    if (this.pushSink) {
+      this.pushSink(kind, x, y, button, code, mods, flag, text);
+      return true;
+    }
     const payload = text ? capRecordPayload(this.encoder.encode(text)) : null;
     const plen = payload ? payload.length : 0;
     const rec = new Uint8Array(HEADER + ((plen + 3) & ~3));
@@ -202,9 +212,17 @@ export class ZanGuiHost {
 
   // ---- messages from the worker ----
 
+  ensureCtx() {
+    if (!this.ctx && this.canvas && typeof this.canvas.getContext === 'function') {
+      this.ctx = this.canvas.getContext('2d', { alpha: false });
+    }
+    return this.ctx;
+  }
+
   handleMessage(msg) {
     if (msg.t === 'present') this.present(msg);
     else if (msg.t === 'present_bitmap') this.presentBitmap(msg); // zan-webgl
+    else if (msg.t === 'draw_batch') this.queueHtml(msg); // HostVectorBackend HTML/SVG DOM (rAF coalesced)
     else if (msg.t === 'op') this.handleOp(msg);
     else if (msg.t === 'stdout' || msg.t === 'stderr') this.log(msg.t, msg.text);
     else if (msg.t === 'audio') this.audioMessage(msg); // zan-audio
@@ -216,14 +234,27 @@ export class ZanGuiHost {
     }
   }
 
+  queueHtml(msg) {
+    this.pendingHtmlMsg = msg;
+    if (this.htmlRafPending) return;
+    this.htmlRafPending = true;
+    this.raf(() => {
+      this.htmlRafPending = false;
+      const latest = this.pendingHtmlMsg;
+      this.pendingHtmlMsg = null;
+      if (latest) this.presentHtml(latest);
+    });
+  }
+
   present(msg) {
     if (this.canvas.width !== msg.width || this.canvas.height !== msg.height) {
       this.canvas.width = msg.width;
       this.canvas.height = msg.height;
     }
+    const ctx = this.ensureCtx();
     for (const r of msg.rects) {
       const img = typeof ImageData !== 'undefined' ? new ImageData(r.pixels, r.w, r.h) : { data: r.pixels, width: r.w, height: r.h };
-      this.ctx.putImageData(img, r.x, r.y);
+      ctx.putImageData(img, r.x, r.y);
     }
     if (this.onPresent) this.onPresent(msg);
   }
@@ -235,9 +266,350 @@ export class ZanGuiHost {
       this.canvas.height = msg.height;
     }
     this.gpu = true;
-    this.ctx.drawImage(msg.bitmap, 0, 0);
+    this.ensureCtx().drawImage(msg.bitmap, 0, 0);
     if (typeof msg.bitmap.close === 'function') msg.bitmap.close();
     if (this.onPresent) this.onPresent(Object.assign({ rects: [], gpu: true }, msg));
+  }
+
+  // HostVectorBackend: decode packed 2D command stream into real HTML/SVG DOM elements
+  // rendered with native OS system fonts (zero font downloads, zero FreeType).
+  ensureHtmlRoot() {
+    if (this.domRoot || typeof document === 'undefined') return this.domRoot;
+    const parent = this.canvas.parentElement || document.body;
+    if (parent && parent.style && typeof getComputedStyle === 'function') {
+      if (getComputedStyle(parent).position === 'static') parent.style.position = 'relative';
+    }
+    const root = document.createElement('div');
+    root.className = 'zan-html-root';
+    Object.assign(root.style, {
+      position: 'absolute', inset: '0', width: '100%', height: '100%', overflow: 'hidden', pointerEvents: 'none', zIndex: '2',
+      userSelect: 'none', WebkitUserSelect: 'none',
+      fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif',
+      WebkitFontSmoothing: 'antialiased', MozOsxFontSmoothing: 'grayscale',
+    });
+    parent.appendChild(root);
+    // Release unused full-screen canvas backing texture in HTML/SVG mode (CSS still handles pointer hits).
+    if (this.canvas && (this.canvas.width > 1 || this.canvas.height > 1)) {
+      this.canvas.width = 1;
+      this.canvas.height = 1;
+    }
+    this.domRoot = root;
+    this.textDecoder = this.textDecoder || new TextDecoder();
+    return root;
+  }
+
+  presentHtml(msg) {
+    const root = this.ensureHtmlRoot();
+    if (!root) {
+      if (this.onPresent) this.onPresent(Object.assign({ rects: [], html: true }, msg));
+      return;
+    }
+    const bytes = msg.buf instanceof Uint8Array ? msg.buf : new Uint8Array(msg.buf);
+    const prev = this.lastHtmlBuf;
+    if (prev && prev.byteLength === bytes.byteLength) {
+      let same = true;
+      for (let i = 0; i < bytes.byteLength; i++) {
+        if (prev[i] !== bytes[i]) { same = false; break; }
+      }
+      if (same) {
+        if (this.onPresent) this.onPresent(Object.assign({ rects: [], html: true, skipped: true }, msg));
+        return;
+      }
+    }
+    this.lastHtmlBuf = bytes;
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const inv = 100 / (msg.scale || Math.round(this.dpr * 100) || 100);
+    const px = (v) => (v * inv).toFixed(3) + 'px';
+    const clampR = (r, w, h) => Math.min(Math.max(0, r), Math.min(w, h) * 0.5);
+    const rgba = (c) => {
+      const a = (c >>> 24) & 255;
+      const r = (c >>> 16) & 255;
+      const g = (c >>> 8) & 255;
+      const b = c & 255;
+      return a === 255 ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},${(a / 255).toFixed(3)})`;
+    };
+    const SVG_NS = 'http://www.w3.org/2000/svg';
+    const frag = document.createDocumentFragment();
+    let parent = frag;
+    let offX = 0;
+    let offY = 0;
+    let pos = 0;
+    let gradSeq = 0;
+    let lineBatch = null;
+    const flushLines = () => {
+      if (!lineBatch) return;
+      const b = lineBatch;
+      lineBatch = null;
+      const pad = Math.max(2, b.thick);
+      const minX = b.minX - pad, minY = b.minY - pad;
+      const bw = Math.max(1, b.maxX - b.minX + pad * 2);
+      const bh = Math.max(1, b.maxY - b.minY + pad * 2);
+      const svg = document.createElementNS(SVG_NS, 'svg');
+      svg.setAttribute('viewBox', `0 0 ${bw} ${bh}`);
+      svg.setAttribute('shape-rendering', 'geometricPrecision');
+      svg.style.cssText = `position:absolute;left:${px(minX - b.offX)};top:${px(minY - b.offY)};width:${px(bw)};height:${px(bh)};overflow:visible;`;
+      let d = '';
+      let prevX = NaN, prevY = NaN;
+      const segs = b.segs;
+      for (let i = 0; i < segs.length; i += 4) {
+        const x0 = segs[i] - minX, y0 = segs[i + 1] - minY;
+        const x1 = segs[i + 2] - minX, y1 = segs[i + 3] - minY;
+        if (x0 === prevX && y0 === prevY) {
+          d += ` L ${x1} ${y1}`;
+        } else {
+          d += (d ? ' ' : '') + `M ${x0} ${y0} L ${x1} ${y1}`;
+        }
+        prevX = x1; prevY = y1;
+      }
+      const p = document.createElementNS(SVG_NS, 'path');
+      p.setAttribute('d', d);
+      p.setAttribute('fill', 'none');
+      p.setAttribute('stroke', rgba(b.argb));
+      p.setAttribute('stroke-width', String(Math.max(1, b.thick)));
+      p.setAttribute('stroke-linecap', 'round');
+      p.setAttribute('stroke-linejoin', 'round');
+      svg.appendChild(p);
+      b.parent.appendChild(svg);
+    };
+    const end = bytes.byteLength;
+    const i32 = () => { const v = dv.getInt32(pos, true); pos += 4; return v; };
+    const readStr = () => {
+      const len = i32();
+      if (len <= 0 || pos + len > end) return '';
+      const s = this.textDecoder.decode(bytes.subarray(pos, pos + len));
+      pos += len;
+      return s;
+    };
+    while (pos < end) {
+      const cmd = bytes[pos++];
+      if (cmd !== 17 && lineBatch) flushLines();
+      if (cmd === 1) { // Clear
+        root.style.background = rgba(i32());
+      } else if (cmd === 2) { // SetClip
+        const x = i32(), y = i32(), w = i32(), h = i32();
+        const clip = document.createElement('div');
+        clip.style.cssText = `position:absolute;left:${px(x)};top:${px(y)};width:${px(Math.max(0, w))};height:${px(Math.max(0, h))};overflow:hidden;`;
+        frag.appendChild(clip);
+        parent = clip;
+        offX = x;
+        offY = y;
+      } else if (cmd === 3) { // ResetClip
+        parent = frag;
+        offX = 0;
+        offY = 0;
+      } else if (cmd === 4) { // FillRect
+        const x = i32(), y = i32(), w = i32(), h = i32(), argb = i32();
+        if (w <= 0 || h <= 0) continue;
+        const el = document.createElement('div');
+        el.style.cssText = `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};background:${rgba(argb)};`;
+        parent.appendChild(el);
+      } else if (cmd === 5) { // FillRoundRect
+        const x = i32(), y = i32(), w = i32(), h = i32(), r = i32(), argb = i32();
+        if (w <= 0 || h <= 0) continue;
+        const el = document.createElement('div');
+        el.style.cssText = `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};border-radius:${px(clampR(r, w, h))};background:${rgba(argb)};`;
+        parent.appendChild(el);
+      } else if (cmd === 6) { // FillLinearGradient
+        const x = i32(), y = i32(), w = i32(), h = i32(), r = i32(), ca = i32(), cb = i32(), horiz = i32();
+        if (w <= 0 || h <= 0) continue;
+        const el = document.createElement('div');
+        el.style.cssText = `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};border-radius:${px(clampR(r, w, h))};background:linear-gradient(${horiz ? '90deg' : '180deg'},${rgba(ca)},${rgba(cb)});`;
+        parent.appendChild(el);
+      } else if (cmd === 7) { // DrawDropShadow
+        const x = i32(), y = i32(), w = i32(), h = i32(), r = i32(), blur = i32(), oy = i32(), argb = i32();
+        if (w <= 0 || h <= 0) continue;
+        const el = document.createElement('div');
+        el.style.cssText = `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};border-radius:${px(clampR(r, w, h))};box-shadow:0 ${px(oy)} ${px(Math.max(0, blur))} ${rgba(argb)};`;
+        parent.appendChild(el);
+      } else if (cmd === 8) { // DrawRoundRectBorder (subpixel-exact inset stroke, no Retina 2x bloat or corner fringe)
+        const x = i32(), y = i32(), w = i32(), h = i32(), r = i32(), argb = i32();
+        if (w <= 0 || h <= 0) continue;
+        const el = document.createElement('div');
+        el.style.cssText = `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};border-radius:${px(clampR(r, w, h))};box-shadow:inset 0 0 0 ${inv.toFixed(3)}px ${rgba(argb)};`;
+        parent.appendChild(el);
+      } else if (cmd === 9) { // DrawFlowBorder (SVG linearGradient stroke, no mask-composite corner fringe)
+        const x = i32(), y = i32(), w = i32(), h = i32(), r = i32(), ca = i32(), cb = i32(), phaseMilli = i32();
+        if (w <= 0 || h <= 0) continue;
+        const rad = phaseMilli / 1000;
+        const sw = Math.max(1.5, 1.5 / inv);
+        const half = sw * 0.5;
+        const rw = Math.max(0, w - sw), rh = Math.max(0, h - sw);
+        const cr = Math.max(0, clampR(r, w, h) - half);
+        const gid = 'zfg' + (++gradSeq);
+        const svg = document.createElementNS(SVG_NS, 'svg');
+        svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+        svg.setAttribute('shape-rendering', 'geometricPrecision');
+        svg.style.cssText = `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};overflow:visible;`;
+        const defs = document.createElementNS(SVG_NS, 'defs');
+        const lg = document.createElementNS(SVG_NS, 'linearGradient');
+        lg.setAttribute('id', gid);
+        const dx = Math.cos(rad) * 0.5, dy = Math.sin(rad) * 0.5;
+        lg.setAttribute('x1', (0.5 - dx).toFixed(3));
+        lg.setAttribute('y1', (0.5 - dy).toFixed(3));
+        lg.setAttribute('x2', (0.5 + dx).toFixed(3));
+        lg.setAttribute('y2', (0.5 + dy).toFixed(3));
+        const s1 = document.createElementNS(SVG_NS, 'stop');
+        s1.setAttribute('offset', '0%'); s1.setAttribute('stop-color', rgba(ca));
+        const s2 = document.createElementNS(SVG_NS, 'stop');
+        s2.setAttribute('offset', '100%'); s2.setAttribute('stop-color', rgba(cb));
+        lg.appendChild(s1); lg.appendChild(s2); defs.appendChild(lg); svg.appendChild(defs);
+        const rect = document.createElementNS(SVG_NS, 'rect');
+        rect.setAttribute('x', half.toFixed(2));
+        rect.setAttribute('y', half.toFixed(2));
+        rect.setAttribute('width', rw.toFixed(2));
+        rect.setAttribute('height', rh.toFixed(2));
+        rect.setAttribute('rx', cr.toFixed(2));
+        rect.setAttribute('ry', cr.toFixed(2));
+        rect.setAttribute('fill', 'none');
+        rect.setAttribute('stroke', `url(#${gid})`);
+        rect.setAttribute('stroke-width', sw.toFixed(2));
+        svg.appendChild(rect);
+        parent.appendChild(svg);
+      } else if (cmd === 10) { // BlurRoundRect
+        const x = i32(), y = i32(), w = i32(), h = i32(), r = i32(), blur = i32();
+        if (w <= 0 || h <= 0) continue;
+        const el = document.createElement('div');
+        const bpx = px(Math.max(1, blur));
+        el.style.cssText = `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};border-radius:${px(clampR(r, w, h))};backdrop-filter:blur(${bpx});-webkit-backdrop-filter:blur(${bpx});`;
+        parent.appendChild(el);
+      } else if (cmd === 11) { // DrawSpotlight
+        const x = i32(), y = i32(), w = i32(), h = i32(), r = i32(), mx = i32(), my = i32(), sr = i32(), argb = i32();
+        if (w <= 0 || h <= 0) continue;
+        const el = document.createElement('div');
+        el.style.cssText = `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};border-radius:${px(clampR(r, w, h))};background:radial-gradient(circle ${px(Math.max(1, sr))} at ${px(mx - x)} ${px(my - y)},${rgba(argb)},transparent);`;
+        parent.appendChild(el);
+      } else if (cmd === 12) { // DrawRadialOrb
+        const cx = i32(), cy = i32(), r = i32(), argb = i32(), maxA = i32();
+        if (r <= 0) continue;
+        const cr = (argb >>> 16) & 255, cg = (argb >>> 8) & 255, cb = argb & 255;
+        const alpha = (Math.max(0, Math.min(255, maxA)) / 255).toFixed(3);
+        const el = document.createElement('div');
+        el.style.cssText = `position:absolute;left:${px(cx - r - offX)};top:${px(cy - r - offY)};width:${px(r * 2)};height:${px(r * 2)};border-radius:50%;background:radial-gradient(circle,rgba(${cr},${cg},${cb},${alpha}) 0%,rgba(${cr},${cg},${cb},0) 70%);`;
+        parent.appendChild(el);
+      } else if (cmd === 13) { // FillCircle (SVG geometricPrecision, no CSS box-snap flat sides)
+        const cx = i32(), cy = i32(), r = i32(), argb = i32();
+        if (r <= 0) continue;
+        const d = r * 2;
+        const svg = document.createElementNS(SVG_NS, 'svg');
+        svg.setAttribute('viewBox', `0 0 ${d} ${d}`);
+        svg.setAttribute('shape-rendering', 'geometricPrecision');
+        svg.style.cssText = `position:absolute;left:${px(cx - r - offX)};top:${px(cy - r - offY)};width:${px(d)};height:${px(d)};overflow:visible;`;
+        const circ = document.createElementNS(SVG_NS, 'circle');
+        circ.setAttribute('cx', String(r));
+        circ.setAttribute('cy', String(r));
+        circ.setAttribute('r', String(r));
+        circ.setAttribute('fill', rgba(argb));
+        svg.appendChild(circ);
+        parent.appendChild(svg);
+      } else if (cmd === 14) { // DrawSpinner (SVG round-capped arc, no 45-deg CSS border miter notch)
+        const cx = i32(), cy = i32(), r = i32(), thick = i32(), argb = i32(), phaseMilli = i32();
+        if (r <= 0) continue;
+        const sw = Math.max(1.5, thick);
+        const pad = Math.ceil(sw * 0.5) + 1;
+        const d = (r + pad) * 2;
+        const c = r + pad;
+        const innerR = Math.max(1, r - sw * 0.5);
+        const circLen = 2 * Math.PI * innerR;
+        const arcLen = circLen * 0.68;
+        const svg = document.createElementNS(SVG_NS, 'svg');
+        svg.setAttribute('viewBox', `0 0 ${d} ${d}`);
+        svg.setAttribute('shape-rendering', 'geometricPrecision');
+        svg.style.cssText = `position:absolute;left:${px(cx - c - offX)};top:${px(cy - c - offY)};width:${px(d)};height:${px(d)};overflow:visible;transform:rotate(${(phaseMilli / 1000).toFixed(3)}rad);`;
+        const circ = document.createElementNS(SVG_NS, 'circle');
+        circ.setAttribute('cx', String(c));
+        circ.setAttribute('cy', String(c));
+        circ.setAttribute('r', innerR.toFixed(2));
+        circ.setAttribute('fill', 'none');
+        circ.setAttribute('stroke', rgba(argb));
+        circ.setAttribute('stroke-width', sw.toFixed(2));
+        circ.setAttribute('stroke-linecap', 'round');
+        circ.setAttribute('stroke-dasharray', `${arcLen.toFixed(2)} ${circLen.toFixed(2)}`);
+        svg.appendChild(circ);
+        parent.appendChild(svg);
+      } else if (cmd === 15) { // DrawText
+        const x = i32(), y = i32(), maxW = i32(), maxH = i32(), argb = i32(), fontSize = i32(), flags = i32();
+        const text = readStr();
+        if (!text) continue;
+        const bold = (flags & 1) !== 0;
+        const centered = (flags & 2) !== 0;
+        const el = document.createElement('span');
+        el.textContent = text;
+        const wCss = maxW > 0 ? `width:${px(maxW)};` : '';
+        const hCss = maxH > 0 ? `height:${px(maxH)};` : '';
+        el.style.cssText = `position:absolute;left:${px(x - offX)};top:${px(y - offY)};${wCss}${hCss}display:flex;align-items:center;justify-content:${centered ? 'center' : 'flex-start'};color:${rgba(argb)};font-size:${px(fontSize)};font-weight:${bold ? 600 : 400};line-height:1;white-space:pre;overflow:hidden;text-overflow:ellipsis;`;
+        parent.appendChild(el);
+      } else if (cmd === 16) { // DrawImage
+        const x = i32(), y = i32(), w = i32(), h = i32(), iw = i32(), ih = i32();
+        const byteLen = iw * ih * 4;
+        if (iw > 0 && ih > 0 && pos + byteLen <= end) {
+          const cv = document.createElement('canvas');
+          cv.width = iw;
+          cv.height = ih;
+          const c2d = cv.getContext('2d');
+          if (c2d) {
+            const cp = new Uint8ClampedArray(byteLen);
+            cp.set(bytes.subarray(pos, pos + byteLen));
+            c2d.putImageData(new ImageData(cp, iw, ih), 0, 0);
+          }
+          cv.style.cssText = `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};`;
+          parent.appendChild(cv);
+        }
+        pos += Math.max(0, byteLen);
+      } else if (cmd === 17) { // DrawLine (batch consecutive matching segments into one smooth SVG <path>)
+        const x0 = i32(), y0 = i32(), x1 = i32(), y1 = i32(), thick = i32(), argb = i32();
+        if (lineBatch && (lineBatch.thick !== thick || lineBatch.argb !== argb || lineBatch.parent !== parent)) {
+          flushLines();
+        }
+        if (!lineBatch) {
+          lineBatch = {
+            thick, argb, parent, offX, offY,
+            minX: Math.min(x0, x1), maxX: Math.max(x0, x1),
+            minY: Math.min(y0, y1), maxY: Math.max(y0, y1),
+            segs: [x0, y0, x1, y1],
+          };
+        } else {
+          if (x0 < lineBatch.minX) lineBatch.minX = x0;
+          if (x1 < lineBatch.minX) lineBatch.minX = x1;
+          if (x0 > lineBatch.maxX) lineBatch.maxX = x0;
+          if (x1 > lineBatch.maxX) lineBatch.maxX = x1;
+          if (y0 < lineBatch.minY) lineBatch.minY = y0;
+          if (y1 < lineBatch.minY) lineBatch.minY = y1;
+          if (y0 > lineBatch.maxY) lineBatch.maxY = y0;
+          if (y1 > lineBatch.maxY) lineBatch.maxY = y1;
+          lineBatch.segs.push(x0, y0, x1, y1);
+        }
+      } else if (cmd === 18) { // DrawPath (24x24 vector space, geometricPrecision)
+        const x = i32(), y = i32(), w = i32(), h = i32(), argb = i32(), fill = i32(), sw = i32();
+        const d = readStr();
+        if (!d || w <= 0 || h <= 0) continue;
+        const svg = document.createElementNS(SVG_NS, 'svg');
+        svg.setAttribute('viewBox', '0 0 24 24');
+        svg.setAttribute('preserveAspectRatio', 'none');
+        svg.setAttribute('shape-rendering', 'geometricPrecision');
+        svg.style.cssText = `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};overflow:visible;`;
+        const p = document.createElementNS(SVG_NS, 'path');
+        p.setAttribute('d', d);
+        const col = rgba(argb);
+        if (fill) {
+          p.setAttribute('fill', col);
+          p.setAttribute('stroke', 'none');
+        } else {
+          p.setAttribute('fill', 'none');
+          p.setAttribute('stroke', col);
+          p.setAttribute('stroke-width', (Math.max(1, sw) * inv).toFixed(2));
+          p.setAttribute('vector-effect', 'non-scaling-stroke');
+          p.setAttribute('stroke-linecap', 'round');
+          p.setAttribute('stroke-linejoin', 'round');
+        }
+        svg.appendChild(p);
+        parent.appendChild(svg);
+      } else {
+        break;
+      }
+    }
+    if (lineBatch) flushLines();
+    root.replaceChildren(frag);
+    if (this.onPresent) this.onPresent(Object.assign({ rects: [], html: true }, msg));
   }
 
   // Gui.Dialogs (WasmFileDialog): a=0 open / 2 folder, b=1 multiple, text=accept list. Reply REC.FILE_DIALOG,

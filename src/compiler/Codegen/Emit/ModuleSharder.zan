@@ -45,14 +45,14 @@ public class ModuleSharder {
     private const long AutoMinMirInsts = 16000L;
     private const long AutoMidMirInsts = 40000L;
     private const long AutoHighMirInsts = 160000L;
-    private const int AutoMaxUnits = 16;
+    private const int AutoMaxUnits = 12;
     /// Classes with more than this many methods shard per-method to avoid single-unit bottlenecks.
-    private const int LargeGroupSplitThreshold = 32;
+    private const int LargeGroupSplitThreshold = 12;
     /// Non-owned functions at or below this LLVM instruction count keep an inlinable copy.
-    private const int InlineCopyMaxInsts = 24;
+    private const int InlineCopyMaxInsts = 12;
     /// Non-owned MIR functions strictly above this non-Nop MIR instruction count are
     /// guaranteed to exceed InlineCopyMaxInsts in LLVM IR and can skip lowering outright.
-    private const int SkipLowerMirInsts = 28;
+    private const int SkipLowerMirInsts = 16;
     /// Dropped bodies are reclaimed in batches of this many functions.
     private const int DropBatch = 1024;
 
@@ -62,9 +62,11 @@ public class ModuleSharder {
     private bool skipNonOwned;
     private LlvmModule? unitMod;
     private LlvmTargetMachine? unitTm;
+    private MirModule? plannedMir;
 
     // MIR-function partition (index = MIR function index; -1 = no body).
     private int[] mirOwner = new int[0];
+    private bool[]? unitNeededMir;
     private Dictionary<long, int> ownerByFn = new Dictionary<long, int>();
     private List<nint> smallCopies = new List<nint>();
     private int pendingDrops;
@@ -88,6 +90,10 @@ public class ModuleSharder {
 
     public int UnitCount {
         get { return this.units; }
+    }
+
+    public bool SkipNonOwned {
+        get { return this.skipNonOwned; }
     }
 
     public void EnableSkipNonOwned(bool enabled) {
@@ -115,9 +121,15 @@ public class ModuleSharder {
         if (!this.keepCopies) {
             return true;
         }
-        if (fn == null || fn.Blocks == null) {
-            return false;
+        bool[]? needed = this.unitNeededMir;
+        if (needed != null && f < needed.Length && !needed[f]) {
+            return true;
         }
+        return !ModuleSharder.IsSmallMirFunc(fn);
+    }
+
+    private static bool IsSmallMirFunc(MirFunc? fn) {
+        if (fn == null || fn.Blocks == null) { return false; }
         int count = 0;
         for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
             List<MirInst> insts = fn.Blocks[b].Insts;
@@ -125,11 +137,69 @@ public class ModuleSharder {
             for (int k = 0; k < insts.Count; k = k + 1) {
                 if (insts[k].Op != MirOp.Nop) {
                     count = count + 1;
-                    if (count > SkipLowerMirInsts) { return true; }
+                    if (count > SkipLowerMirInsts) { return false; }
                 }
             }
         }
-        return false;
+        return true;
+    }
+
+    private static void MarkMirCallee(MirModule mir, int symOrFid, bool isDirectFid, bool[] needed, List<int>? nextHop) {
+        int cf = isDirectFid ? symOrFid : (symOrFid > 0 ? mir.LookupFuncBySym(symOrFid) : -1);
+        if (cf < 0 || cf >= needed.Length || needed[cf]) { return; }
+        needed[cf] = true;
+        if (nextHop != null) { nextHop.Add(cf); }
+    }
+
+    private static void ScanMirCallees(MirModule mir, MirFunc fn, bool[] needed, List<int>? nextHop) {
+        if (fn == null || fn.Blocks == null) { return; }
+        int directMask = MirInstFlags.DirectFuncId();
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+            MirBlock blk = fn.Blocks[b];
+            List<MirInst> insts = blk.Insts;
+            if (insts != null) {
+                for (int k = 0; k < insts.Count; k = k + 1) {
+                    MirInst inst = insts[k];
+                    if (inst.Op == MirOp.Call) {
+                        ModuleSharder.MarkMirCallee(mir, inst.SymId, (inst.Flags & directMask) != 0, needed, nextHop);
+                    } else if (inst.Op == MirOp.MakeClosure) {
+                        MirClosureInfo? ci = mir.GetClosure(inst.FieldIdx);
+                        if (ci != null) {
+                            if (ci.DirectFuncId >= 0) { ModuleSharder.MarkMirCallee(mir, ci.DirectFuncId, true, needed, nextHop); }
+                            if (ci.WrapperFuncId >= 0) { ModuleSharder.MarkMirCallee(mir, ci.WrapperFuncId, true, needed, nextHop); }
+                        }
+                    }
+                }
+            }
+            if (blk.Term.Kind == MirTermKind.Invoke) {
+                ModuleSharder.MarkMirCallee(mir, blk.Term.CallSymId, (blk.Term.Flags & directMask) != 0, needed, nextHop);
+            }
+        }
+    }
+
+    /// Computes the subset of MIR functions that this unit owns or directly calls
+    /// (plus 1 transitive hop through small non-owned callees), avoiding lowering
+    /// unreferenced available_externally inline copies.
+    private void PrepareUnitNeededMir() {
+        this.unitNeededMir = null;
+        MirModule? mir = this.plannedMir;
+        if (!this.skipNonOwned || !this.keepCopies || this.unit < 0 || mir == null || this.mirOwner == null) {
+            return;
+        }
+        int nf = this.mirOwner.Length;
+        if (nf <= 0 || mir.Funcs == null || mir.Funcs.Count < nf) { return; }
+        bool[] needed = new bool[nf];
+        for (int f = 0; f < nf; f = f + 1) {
+            if (this.mirOwner[f] == this.unit) {
+                needed[f] = true;
+            }
+        }
+        for (int f = 0; f < nf; f = f + 1) {
+            if (this.mirOwner[f] == this.unit) {
+                ModuleSharder.ScanMirCallees(mir, mir.Funcs[f], needed, null);
+            }
+        }
+        this.unitNeededMir = needed;
     }
 
     /// <summary>
@@ -151,9 +221,9 @@ public class ModuleSharder {
             long n = 1L;
             long w = 1L;
             for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
-                long bi = (long)fn.Blocks[b].Insts.Count;
-                n = n + bi + 1L;
-                w = w + bi + 3L;
+                int bi = fn.Blocks[b].Insts.Count;
+                n = n + (long)bi + 1L;
+                w = w + (long)bi + 3L;
             }
             idx.Add(f);
             keys.Add(ModuleSharder.GroupKey(fnNames[f]));
@@ -169,12 +239,24 @@ public class ModuleSharder {
             else { u = AutoMaxUnits; }
             if (!useStableHash) {
                 int cpus = Parallel.ProcessorCount;
-                if (cpus >= 2 && u > cpus) { u = cpus; }
+                if (cpus >= 2) {
+                    int maxCold = cpus;
+                    if (maxCold > 24) { maxCold = 24; }
+                    if (totalMir >= AutoHighMirInsts) {
+                        u = maxCold;
+                    } else if (totalMir >= AutoMidMirInsts) {
+                        int midCold = maxCold < AutoMaxUnits ? maxCold : AutoMaxUnits;
+                        if (u < midCold) { u = midCold; }
+                    } else if (u > cpus) {
+                        u = cpus;
+                    }
+                }
             }
         }
         if (u > idx.Count) { u = idx.Count; }
         if (u < 2) { return 1; }
         this.units = u;
+        this.plannedMir = mir;
         int[] owner = useStableHash
             ? ModuleSharder.PartitionStable(keys, stableNames, u)
             : ModuleSharder.PartitionBalanced(keys, stableNames, weights, u);
@@ -210,22 +292,38 @@ public class ModuleSharder {
         this.unitMod = mod;
         this.unitTm = tm;
         this.keepCopies = keepInlineCopies;
-        List<int> pids = new List<int>();
+        int cpus = Parallel.ProcessorCount;
+        if (cpus < 1) { cpus = 1; }
+        int maxWorkers = (this.units <= cpus + (cpus / 2)) ? this.units : cpus;
+        if (maxWorkers < 1) { maxWorkers = 1; }
+        if (maxWorkers > this.units) { maxWorkers = this.units; }
+        int inFlight = 0;
         for (int k = 0; k < this.units; k = k + 1) {
+            while (inFlight >= maxWorkers) {
+                int wrc = 0;
+                int wp = ShardProcess.WaitAny(out wrc);
+                if (wp <= 0) { break; }
+                inFlight = inFlight - 1;
+                if (wrc != 0 && rc == 0) { rc = wrc; }
+            }
             int pid = ShardProcess.Fork();
             if (pid == 0) {
                 this.unit = k;
+                this.PrepareUnitNeededMir();
                 return k;
             }
             if (pid < 0) {
                 rc = 125;
                 break;
             }
-            pids.Add(pid);
+            inFlight = inFlight + 1;
         }
-        for (int k = 0; k < pids.Count; k = k + 1) {
-            int r = ShardProcess.Wait(pids[k]);
-            if (r != 0 && rc == 0) { rc = r; }
+        while (inFlight > 0) {
+            int wrc = 0;
+            int wp = ShardProcess.WaitAny(out wrc);
+            if (wp <= 0) { break; }
+            inFlight = inFlight - 1;
+            if (wrc != 0 && rc == 0) { rc = wrc; }
         }
         return -1;
     }
@@ -236,6 +334,7 @@ public class ModuleSharder {
         this.unitTm = tm;
         this.keepCopies = keepInlineCopies;
         this.unit = unitIdx;
+        this.PrepareUnitNeededMir();
     }
 
     /// <summary>Object path of unit <paramref name="k"/> for base object <paramref name="objPath"/>.</summary>
@@ -363,7 +462,6 @@ public class ModuleSharder {
         double msStrip = prof ? Stopwatch.GetElapsedTimeMilliseconds(t0) : 0.0;
         string unitCacheKey = "";
         if (this.cacheDir.Length > 0) {
-            string irText = mod.PrintToString();
             string envFlags = Environment.GetEnvironmentVariable("ZAN_LLVM_FLAGS");
             string cachePipeline = (envFlags != null && envFlags.Length > 0) ? (pipeline + "|flags:" + envFlags) : pipeline;
             if (emitBitcode) {
@@ -372,15 +470,35 @@ public class ModuleSharder {
                 bool cacheOptSize = pipeline.IndexOf("<Os>") >= 0 || pipeline.IndexOf("<Oz>") >= 0 || pipeline.IndexOf("mergefunc") >= 0;
                 cachePipeline = cachePipeline + ClosureInliner.CacheKeyTag(cacheOptSize);
             }
-            unitCacheKey = ZmodArtifact.ComputeUnitKey(
-                this.cacheSchema,
-                this.cacheTriple,
-                this.cacheCpu,
-                this.cacheFeatures,
-                cachePipeline,
-                irText
-            );
+            nint bcBuf = 0;
+            nint bcPtr = 0;
+            long bcLen = 0L;
+            if (mod.TryWriteBitcodeToMemoryBuffer(out bcBuf, out bcPtr, out bcLen)) {
+                try {
+                    unitCacheKey = ZmodArtifact.ComputeUnitKeyFromBytes(
+                        this.cacheSchema,
+                        this.cacheTriple,
+                        this.cacheCpu,
+                        this.cacheFeatures,
+                        cachePipeline,
+                        bcPtr,
+                        bcLen
+                    );
+                } finally {
+                    LlvmModule.DisposeMemoryBuffer(bcBuf);
+                }
+            } else {
+                unitCacheKey = ZmodArtifact.ComputeUnitKey(
+                    this.cacheSchema,
+                    this.cacheTriple,
+                    this.cacheCpu,
+                    this.cacheFeatures,
+                    cachePipeline,
+                    mod.PrintToString()
+                );
+            }
             if (ZmodArtifact.TryRestoreUnitObject(this.cacheDir, unitCacheKey, objPath)) {
+                ModuleSharder.WriteUnitKeySidecar(objPath, unitCacheKey);
                 return 0;
             }
         }
@@ -415,12 +533,26 @@ public class ModuleSharder {
         double msEmit = prof ? Stopwatch.GetElapsedTimeMilliseconds(tEmit) : 0.0;
         if (unitCacheKey.Length > 0) {
             ZmodArtifact.StoreUnitObject(this.cacheDir, unitCacheKey, objPath);
+            ModuleSharder.WriteUnitKeySidecar(objPath, unitCacheKey);
         }
         if (prof) {
             double msTot = msBodies + Stopwatch.GetElapsedTimeMilliseconds(t0);
-            Console.ErrorWriteLine("[codegen-unit " + this.unit.ToString() + "] total=" + msTot.ToString("F1") + "ms bodies=" + msBodies.ToString("F1") + "ms strip=" + msStrip.ToString("F1") + "ms passes=" + msPasses.ToString("F1") + "ms closure=" + msClosure.ToString("F1") + "ms emit=" + msEmit.ToString("F1") + "ms");
+            Console.ErrorWriteLine("[codegen-unit " + this.unit.ToString() + "] total=" + msTot.ToString("F1") + "ms bodies=" + msBodies.ToString("F1") + "ms strip=" + msStrip.ToString("F1") + "ms passes=" + msPasses.ToString("F1") + "ms closure=" + msClosure.ToString("F1") + "ms emit=" + msEmit.ToString("F1") + "ms copies=" + this.smallCopies.Count.ToString() + " helpers=" + helperIdx.ToString());
         }
         return 0;
+    }
+
+    private static void WriteUnitKeySidecar(string objPath, string unitCacheKey) {
+        if (objPath == null || objPath.Length == 0 || objPath.Contains("..")) { return; }
+        string ukPath = Path.GetFullPath(objPath + ".ukey");
+        bool ok = false;
+        try {
+            File.WriteAllText(ukPath, unitCacheKey);
+            ok = true;
+        } catch (Exception) {
+            ok = false;
+        }
+        if (!ok) { return; }
     }
 
     /// Units other than 0 see globals as available_externally and drop llvm.* globals.
@@ -626,10 +758,9 @@ public class ModuleSharder {
         }
 
         long[] unitLoad = new long[units];
-        // Unit 0 owns all module globals and non-local LinkExternal codegen helpers;
-        // pre-seed its load by ~12.5% of an average unit so all units finish together.
+        // Unit 0 owns module globals and the class destructor table (~6% of an average unit).
         if (units > 1 && totalWeight > 0L) {
-            unitLoad[0] = totalWeight / (long)(units * 8);
+            unitLoad[0] = totalWeight / (long)(units * 16);
         }
         for (int p = 0; p < ni; p = p + 1) {
             int it = order[p];

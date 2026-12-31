@@ -30,7 +30,8 @@ public class PerfLintChecker {
     private StringInterner interner;
     private DiagEngine diag;
     private SourceMap sourceMap;
-    private Dictionary<int, bool> userFileCache;
+    private bool[] userFileCache;
+    private bool[] userFileKnown;
     private Dictionary<int, int> localDeclDepth;
 
     // Cross-unit tracking for W2242 and W2244
@@ -54,7 +55,9 @@ public class PerfLintChecker {
         this.interner = interner;
         this.diag = diag;
         this.sourceMap = sourceMap;
-        this.userFileCache = new Dictionary<int, bool>();
+        int fc = sourceMap.FileCount();
+        this.userFileCache = new bool[fc];
+        this.userFileKnown = new bool[fc];
         this.localDeclDepth = new Dictionary<int, int>();
         this.warnedHashKeyStructs = new HashSet<int>();
         this.staticCollectionFields = new Dictionary<int, SourceSpan>();
@@ -79,9 +82,10 @@ public class PerfLintChecker {
 
     private bool IsUserNode(int nodeId) {
         int fileId = this.arena.GetNode(nodeId).Span.FileId;
-        bool cached = false;
-        if (this.userFileCache.TryGetValue(fileId, out cached)) { return cached; }
+        if (fileId < 0 || fileId >= this.userFileKnown.Length) { return false; }
+        if (this.userFileKnown[fileId]) { return this.userFileCache[fileId]; }
         bool user = NullFlowChecker.IsUserFile(this.sourceMap, fileId);
+        this.userFileKnown[fileId] = true;
         this.userFileCache[fileId] = user;
         return user;
     }
@@ -173,6 +177,7 @@ public class PerfLintChecker {
     // ---- W2220: Oversized method --------------------------------------------
 
     private void CheckMethodLength(in Symbol s, in AstNode decl) {
+        if (decl.Span.Length < MaxMethodLines) { return; }
         SourceFile? sf = this.sourceMap.GetFile(decl.Span.FileId);
         if (sf == null) { return; }
         int sLine = sf.ResolveLineCol(decl.Span.Start).Line;
@@ -339,7 +344,7 @@ public class PerfLintChecker {
                 this.WalkChildren(nodeId, n, 0);
                 return;
             case AstKind.VarDecl: {
-                int vSym = this.sema.GetNodeSymbol(nodeId);
+                int vSym = loopDepth > 0 ? this.sema.GetNodeSymbol(nodeId) : 0;
                 if (vSym > 0) {
                     this.localDeclDepth[vSym] = loopDepth;
                 }
@@ -384,7 +389,7 @@ public class PerfLintChecker {
                 this.WalkChildren(nodeId, n, loopDepth);
                 return;
             case AstKind.ReturnStmt:
-                if (n.A >= 0) { this.MarkEscapedLocal(n.A); }
+                if (n.A >= 0 && this.loopTempAllocLocals.Count > 0) { this.MarkEscapedLocal(n.A); }
                 this.WalkChildren(nodeId, n, loopDepth);
                 return;
             case AstKind.Assign:
@@ -395,31 +400,41 @@ public class PerfLintChecker {
                     }
                 }
                 if (n.A >= 0 && n.B >= 0) {
-                    this.TrackStaticCollectionAssign(n.A, n.B);
+                    if (this.staticCollectionFields.Count > 0) {
+                        this.TrackStaticCollectionAssign(n.A, n.B);
+                    }
                     if (this.curOwnerClassSym > 0) {
                         this.TrackEventAssign(n);
                     }
-                    AstNode lhs = this.arena.GetNode(n.A);
-                    if (lhs.Kind == AstKind.MemberAccess || lhs.Kind == AstKind.IndexAccess) {
-                        this.MarkEscapedLocal(n.B);
+                    if (this.loopTempAllocLocals.Count > 0) {
+                        AstNode lhs = this.arena.GetNode(n.A);
+                        if (lhs.Kind == AstKind.MemberAccess || lhs.Kind == AstKind.IndexAccess) {
+                            this.MarkEscapedLocal(n.B);
+                        }
                     }
                 }
                 this.WalkChildren(nodeId, n, loopDepth);
                 return;
             case AstKind.NewObj:
                 this.CheckHashKeyType(this.sema.GetNodeType(nodeId), n.Span);
-                this.TrackEscapedCallArgs(nodeId, n);
+                if (this.loopTempAllocLocals.Count > 0) {
+                    this.TrackEscapedCallArgs(nodeId, n);
+                }
                 if (loopDepth > 0) {
                     this.CheckLoopNewRegex(nodeId, n);
                 }
                 this.WalkChildren(nodeId, n, loopDepth);
                 return;
             case AstKind.Call:
-                this.TrackStaticCollectionCall(nodeId, n);
+                if (this.staticCollectionFields.Count > 0) {
+                    this.TrackStaticCollectionCall(nodeId, n);
+                }
                 if (this.curOwnerClassSym > 0) {
                     this.TrackEventUnsubCall(n);
                 }
-                this.TrackEscapedCallArgs(nodeId, n);
+                if (this.loopTempAllocLocals.Count > 0) {
+                    this.TrackEscapedCallArgs(nodeId, n);
+                }
                 if (loopDepth > 0) {
                     this.CheckLoopCallPerf(nodeId, n);
                     this.CheckLoopCallBoxing(nodeId, n);
@@ -814,23 +829,18 @@ public class PerfLintChecker {
     // ---- W2247: External/static event '+=' capturing 'this' without '-=' ----
 
     private void TrackEventAssign(in AstNode n) {
+        if (n.Op != TokenKind.PlusEq && n.Op != TokenKind.MinusEq) {
+            if (n.Op != TokenKind.Eq || this.arena.GetNode(n.B).Kind != AstKind.LitNull) { return; }
+        }
         int evtSym = 0;
         string evtName = "";
         if (!this.TryGetEventTarget(n.A, out evtSym, out evtName)) { return; }
         long key = ((long)this.curOwnerClassSym << 32) | ((long)evtSym & 0xFFFFFFFFL);
 
-        if (n.Op == TokenKind.MinusEq) {
+        if (n.Op == TokenKind.MinusEq || n.Op == TokenKind.Eq) {
             this.eventUnsubKeys.Add(key);
             return;
         }
-        if (n.Op == TokenKind.Eq) {
-            AstNode rhs = this.arena.GetNode(n.B);
-            if (rhs.Kind == AstKind.LitNull) {
-                this.eventUnsubKeys.Add(key);
-            }
-            return;
-        }
-        if (n.Op != TokenKind.PlusEq) { return; }
 
         // Only flag static or external-object events (self-owned events are checked by ArcCycleChecker).
         Symbol es = this.sema.Symbols.GetSymbol(evtSym);

@@ -557,7 +557,7 @@ public partial class MirCodegen {
             if (knownCi != null && knownCi.DirectFuncId < 0 &&
                 knownCi.WrapperFuncId >= 0 && knownCi.WrapperFuncId < this.funcDecls.Count) {
                 FuncDeclInfo wDecl = this.EnsureFuncDeclSignature(knownCi.WrapperFuncId);
-                if (wDecl != null && wDecl.FnVal != 0 && !wDecl.UsesErrOut && wDecl.FnTy == clsFnTy) {
+                if (wDecl != null && wDecl.FnVal != 0 && !wDecl.UsesErrOut && !wDecl.UsesSret && !wDecl.AllowIndirectParams && wDecl.FnTy == clsFnTy) {
                     nint directEnv = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), delVal, this.ctx.ConstInt(i64Ty, unchecked((ulong)(-1L)), true), "ic.senv");
                     clsArgVals[0] = directEnv;
                     nint dRes = this.builder.BuildCall2(clsFnTy, wDecl.FnVal, clsArgVals, isVoid ? "" : "ic.dres");
@@ -1089,27 +1089,46 @@ public partial class MirCodegen {
         }
 
         nint elemTy2 = this.mapper.MapType(inst.TypeId);
+        bool isDirectSsaDst = inst.DstLocal >= 0 && this.curLocalDirectSsa != null &&
+            inst.DstLocal < this.curLocalDirectSsa.Length && this.curLocalDirectSsa[inst.DstLocal];
+        nint dstSlot = (!isDirectSsaDst && inst.DstLocal >= 0 && inst.DstLocal < this.curLocalPtrs.Length) ? this.curLocalPtrs[inst.DstLocal] : 0;
+        int dstTid = (inst.DstLocal >= 0 && inst.DstLocal < this.curFunc.Locals.Count) ? this.curFunc.Locals[inst.DstLocal].TypeId : 0;
+        long copyBytes = (!isDirectSsaDst && dstSlot != 0 && dstTid == inst.TypeId) ? this.LargeAggregateBytes(inst.TypeId) : 0L;
         if ((inst.Flags & MirInstFlags.MultiDimArray()) != 0 &&
             (inst.Flags & MirInstFlags.SoftBoundsCheck()) == 0 && inst.ArgLen > 0) {
-            nint loadedMd = this.builder.BuildLoad2(elemTy2, this.EmitUncheckedMultiDimElemPtr(inst, elemTy2), "md.ld");
+            nint mdPtr = this.EmitUncheckedMultiDimElemPtr(inst, elemTy2);
+            if (copyBytes > 0L) {
+                this.builder.BuildMemCpy(dstSlot, 1U, mdPtr, 1U, this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)copyBytes, false));
+                return;
+            }
+            nint loadedMd = this.builder.BuildLoad2(elemTy2, mdPtr, "md.ld");
             if (this.tbaa != null) { this.tbaa.AttachArrayElem(this.builder, loadedMd, inst.TypeId); }
             this.StoreLocalRaw(inst.DstLocal, loadedMd, inst.TypeId);
             return;
         }
-        bool isDirectSsaDst = inst.DstLocal >= 0 && this.curLocalDirectSsa != null &&
-            inst.DstLocal < this.curLocalDirectSsa.Length && this.curLocalDirectSsa[inst.DstLocal];
         if (!isDirectSsaDst) {
-            this.StoreLocalRaw(inst.DstLocal, this.ctx.ConstNull(elemTy2), inst.TypeId);
+            if (dstSlot != 0 && dstTid == inst.TypeId) {
+                this.ZeroLocalSlot(dstSlot, inst.TypeId, elemTy2);
+            } else {
+                this.StoreLocalRaw(inst.DstLocal, this.ctx.ConstNull(elemTy2), inst.TypeId);
+            }
         }
         nint tailDoneBb = !isDirectSsaDst ? this.curTailGotoBb : 0;
         nint doneBb = 0;
         nint oobEndBb = 0;
         nint ePtr2 = this.EmitArrayGuardAndComputePtrTo(inst, elemTy2, "arr.r", tailDoneBb, out doneBb, out oobEndBb);
-        nint loaded = this.builder.BuildLoad2(elemTy2, ePtr2, "arr.ld");
-        if (this.tbaa != null) { this.tbaa.AttachArrayElem(this.builder, loaded, inst.TypeId); }
-        nint okEndBb = this.builder.GetInsertBlock();
-        if (!isDirectSsaDst) {
-            this.StoreLocalRaw(inst.DstLocal, loaded, inst.TypeId);
+        nint loaded = 0;
+        nint okEndBb = 0;
+        if (copyBytes > 0L) {
+            this.builder.BuildMemCpy(dstSlot, 1U, ePtr2, 1U, this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)copyBytes, false));
+            okEndBb = this.builder.GetInsertBlock();
+        } else {
+            loaded = this.builder.BuildLoad2(elemTy2, ePtr2, "arr.ld");
+            if (this.tbaa != null) { this.tbaa.AttachArrayElem(this.builder, loaded, inst.TypeId); }
+            okEndBb = this.builder.GetInsertBlock();
+            if (!isDirectSsaDst) {
+                this.StoreLocalRaw(inst.DstLocal, loaded, inst.TypeId);
+            }
         }
         this.builder.BuildBr(doneBb);
 

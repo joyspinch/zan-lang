@@ -13,6 +13,8 @@ namespace Zan.Compiler.Codegen;
 public partial class MirCodegen {
     private bool[] funcCanThrow = new bool[0];
     private bool[] funcUsesErrOut = new bool[0];
+    private bool[] funcUsesSret = new bool[0];
+    private bool[] funcAllowIndirectParams = new bool[0];
     private bool[] funcAlwaysThrows = new bool[0];
     private bool[] funcMayRunInTry = new bool[0];
     private int[] ehRuntimeSelfCache = new int[0];
@@ -31,6 +33,8 @@ public partial class MirCodegen {
     private bool curUsesErrOut;
     private bool curErrSlotIsOutParam;
     private int curErrOutParamIdx;
+    private bool curUsesSret;
+    private int curSretParamIdx;
     private nint curEhPropBb;
     private int curBlockIdx;
     private bool[] curBlockIsTryTarget = new bool[0];
@@ -51,6 +55,8 @@ public partial class MirCodegen {
     private void ResetEhCodegenState() {
         this.funcCanThrow = new bool[0];
         this.funcUsesErrOut = new bool[0];
+        this.funcUsesSret = new bool[0];
+        this.funcAllowIndirectParams = new bool[0];
         this.funcAlwaysThrows = new bool[0];
         this.funcMayRunInTry = new bool[0];
         this.ehRuntimeSelfCache = new int[0];
@@ -67,6 +73,7 @@ public partial class MirCodegen {
         this.funcParamNonNull = new bool[0][];
         this.funcParamElemNonNull = new bool[0][];
         this.funcRefParamState = new int[0];
+        this.nonNullRefTypeCache = new bool[0];
         this.curFuncIdx = -1;
         this.curRetTypeId = 0;
         this.curEhTlsPtr = 0;
@@ -74,6 +81,8 @@ public partial class MirCodegen {
         this.curUsesErrOut = false;
         this.curErrSlotIsOutParam = false;
         this.curErrOutParamIdx = -1;
+        this.curUsesSret = false;
+        this.curSretParamIdx = -1;
         this.curEhPropBb = 0;
         this.curBlockIdx = -1;
         this.curBlockIsTryTarget = new bool[0];
@@ -107,6 +116,27 @@ public partial class MirCodegen {
             return false;
         }
         return this.funcUsesErrOut[fid];
+    }
+
+    private bool FuncUsesSret(int fid) {
+        if (this.funcUsesSret == null || fid < 0 || fid >= this.funcUsesSret.Length) {
+            return false;
+        }
+        return this.funcUsesSret[fid];
+    }
+
+    private bool FuncAllowIndirectParams(int fid) {
+        if (this.funcAllowIndirectParams == null || fid < 0 || fid >= this.funcAllowIndirectParams.Length) {
+            return false;
+        }
+        return this.funcAllowIndirectParams[fid];
+    }
+
+    internal bool IsStructIndirectParam(int typeId) {
+        if (typeId <= 0 || this.mapper.IsRefType(typeId)) {
+            return false;
+        }
+        return this.mapper.IsStructValueType(typeId) && this.LargeAggregateBytes(typeId) > 0L;
     }
 
     private bool FuncAlwaysThrows(int fid) {
@@ -420,6 +450,137 @@ public partial class MirCodegen {
             en == "round" || en == "trunc" || en == "fabs" || en == "fmod";
     }
 
+    // Reachability for ComputeFuncCanThrow that mirrors ComputeNullDomFacts's proven-non-null
+    // branch folding so dead null-guard trampoline blocks do not poison funcCanThrow.
+    private bool[] ComputeEhReachability(int fid, MirFunc fn) {
+        int nBlocks = fn.Blocks.Count;
+        int nLocals = fn.Locals.Count;
+        if ((this.debugInfo != null && this.debugInfo.IsEnabled) ||
+            nBlocks <= 1 || nLocals <= 0 ||
+            this.nullFactsNonNull == null || fid < 0 || fid >= this.nullFactsNonNull.Length) {
+            return MirCfgUtil.ComputeReachability(fn);
+        }
+        bool[] nonNull = this.nullFactsNonNull[fid];
+        if (nonNull == null || nonNull.Length != nLocals) {
+            return MirCfgUtil.ComputeReachability(fn);
+        }
+        bool hasConstNull = false;
+        for (int b = 0; b < nBlocks && !hasConstNull; b = b + 1) {
+            List<MirInst> insts = fn.Blocks[b].Insts;
+            for (int k = 0; k < insts.Count; k = k + 1) {
+                if (insts[k].Op == MirOp.ConstNull) {
+                    hasConstNull = true;
+                    break;
+                }
+            }
+        }
+        if (!hasConstNull) {
+            return MirCfgUtil.ComputeReachability(fn);
+        }
+        int[] defs = MirCfgUtil.CountDefs(fn);
+        bool[] addrTaken = this.nullFactsAddrTaken != null && fid < this.nullFactsAddrTaken.Length
+            ? this.nullFactsAddrTaken[fid] : new bool[0];
+        int[] copySrc = this.nullFactsCopySrc != null && fid < this.nullFactsCopySrc.Length
+            ? this.nullFactsCopySrc[fid] : new int[0];
+        bool[] singleDef = new bool[nLocals];
+        bool[] isConstNull = new bool[nLocals];
+        for (int i = 0; i < nLocals; i = i + 1) {
+            singleDef[i] = defs[i] == 1 && (addrTaken == null || i >= addrTaken.Length || !addrTaken[i]);
+        }
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            List<MirInst> insts = fn.Blocks[b].Insts;
+            for (int k = 0; k < insts.Count; k = k + 1) {
+                MirInst inst = insts[k];
+                if (inst.Op == MirOp.ConstNull && inst.DstLocal >= 0 && inst.DstLocal < nLocals && singleDef[inst.DstLocal]) {
+                    isConstNull[inst.DstLocal] = true;
+                }
+            }
+        }
+        int[] canon = new int[nLocals];
+        for (int i = 0; i < nLocals; i = i + 1) {
+            canon[i] = MirCodegen.CanonSingleCopyLocal(i, copySrc, singleDef);
+        }
+        int[] foldedBranch = new int[0];
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            int tested = -1;
+            bool nonNullOnTrue = false;
+            if (!MirCodegen.TryFindNullCmpBranch(fn, b, nLocals, isConstNull, out tested, out nonNullOnTrue)) { continue; }
+            int cLoc = canon[tested];
+            bool proven = (tested < nonNull.Length && nonNull[tested]) ||
+                (singleDef[cLoc] && cLoc < nonNull.Length && nonNull[cLoc]);
+            if (proven && this.mapper.IsPointerLikeType(fn.Locals[tested].TypeId)) {
+                int tgt = nonNullOnTrue ? fn.Blocks[b].Term.TargetA : fn.Blocks[b].Term.TargetB;
+                if (tgt >= 0 && tgt < nBlocks) {
+                    if (foldedBranch.Length == 0) {
+                        foldedBranch = new int[nBlocks];
+                        for (int j = 0; j < nBlocks; j = j + 1) { foldedBranch[j] = -1; }
+                    }
+                    foldedBranch[b] = tgt;
+                }
+            }
+        }
+        if (foldedBranch.Length == 0) {
+            return MirCfgUtil.ComputeReachability(fn);
+        }
+        bool[] reach = new bool[nBlocks];
+        int[] queue = new int[nBlocks];
+        int head = 0;
+        int tail = 0;
+        reach[0] = true;
+        queue[tail] = 0;
+        tail = tail + 1;
+        while (head < tail) {
+            int b = queue[head];
+            head = head + 1;
+            MirTerm t = fn.Blocks[b].Term;
+            switch (t.Kind) {
+                case MirTermKind.Goto:
+                    if (t.TargetA >= 0 && t.TargetA < nBlocks && !reach[t.TargetA]) {
+                        reach[t.TargetA] = true; queue[tail] = t.TargetA; tail = tail + 1;
+                    }
+                    break;
+                case MirTermKind.Branch:
+                    if (foldedBranch[b] >= 0) {
+                        int ft = foldedBranch[b];
+                        if (!reach[ft]) { reach[ft] = true; queue[tail] = ft; tail = tail + 1; }
+                    } else {
+                        if (t.TargetA >= 0 && t.TargetA < nBlocks && !reach[t.TargetA]) {
+                            reach[t.TargetA] = true; queue[tail] = t.TargetA; tail = tail + 1;
+                        }
+                        if (t.TargetB >= 0 && t.TargetB < nBlocks && !reach[t.TargetB]) {
+                            reach[t.TargetB] = true; queue[tail] = t.TargetB; tail = tail + 1;
+                        }
+                    }
+                    break;
+                case MirTermKind.Invoke:
+                case MirTermKind.TryEnter:
+                    if (t.TargetA >= 0 && t.TargetA < nBlocks && !reach[t.TargetA]) {
+                        reach[t.TargetA] = true; queue[tail] = t.TargetA; tail = tail + 1;
+                    }
+                    if (t.TargetB >= 0 && t.TargetB < nBlocks && !reach[t.TargetB]) {
+                        reach[t.TargetB] = true; queue[tail] = t.TargetB; tail = tail + 1;
+                    }
+                    break;
+                case MirTermKind.Switch:
+                    if (t.TargetA >= 0 && t.TargetA < nBlocks && !reach[t.TargetA]) {
+                        reach[t.TargetA] = true; queue[tail] = t.TargetA; tail = tail + 1;
+                    }
+                    for (int c = 0; c < t.CaseLen; c = c + 1) {
+                        if (t.CaseStart + c < fn.SwitchCases.Count) {
+                            int tb = fn.SwitchCases[t.CaseStart + c].TargetBlock;
+                            if (tb >= 0 && tb < nBlocks && !reach[tb]) {
+                                reach[tb] = true; queue[tail] = tb; tail = tail + 1;
+                            }
+                        }
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+        return reach;
+    }
+
     // Fixed-point propagation: marks every MirFunc that can directly or transitively set PendingExc.
     private void ComputeFuncCanThrow() {
         int n = this.mir != null && this.mir.Funcs != null ? this.mir.Funcs.Count : 0;
@@ -444,69 +605,263 @@ public partial class MirCodegen {
         long tE4 = profEh ? Stopwatch.GetTimestamp() : 0L;
 
         bool[][] funcReach = new bool[n][];
+        bool nativeEh = this.NativeEhEnabled();
         for (int f = 0; f < n; f = f + 1) {
-            MirFunc fn = this.mir.Funcs[f];
-            if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 || this.IsEhRuntimeSelfFunc(f)) {
-                continue;
-            }
-            bool[] reach = fn.Blocks.Count > 1 ? MirCfgUtil.ComputeReachability(fn) : null;
-            if (reach != null) { funcReach[f] = reach; }
-            bool mayInTry = this.FuncMayRunInTry(f);
-            bool direct = false;
-            for (int b = 0; b < fn.Blocks.Count && !direct; b = b + 1) {
-                if (reach != null && !reach[b]) { continue; }
-                MirBlock blk = fn.Blocks[b];
-                if (blk.Term.Kind == MirTermKind.Throw || blk.Term.Kind == MirTermKind.Invoke) {
-                    direct = true;
-                    break;
+            this.IsEhRuntimeSelfFunc(f);
+        }
+        if (this.mir != null && this.mir.Symbols != null) {
+            int symCount = this.mir.Symbols.SymbolCount();
+            for (int s = 1; s < symCount; s = s + 1) {
+                Symbol sym = this.mir.Symbols.GetSymbol(s);
+                if (sym.IsValid() && sym.Kind == SymbolKind.Method && sym.IntrinsicId == 0 &&
+                    (sym.ExtraFlags & SymExtraFlags.IsIntrinsic()) != 0) {
+                    IntrinsicCatalog.ResolveSymbol(this.mir.Symbols, this.mir.Interner, s);
                 }
-                for (int k = 0; k < blk.Insts.Count; k = k + 1) {
-                    MirInst inst = blk.Insts[k];
-                    MirOp op = inst.Op;
-                    if (op == MirOp.CallVirtual) {
-                        List<int> dummyV;
-                        if (!this.TryResolveClosedWorldVirtualTargets(inst, out dummyV)) {
-                            direct = true;
-                            break;
+            }
+        }
+        bool[] needsVirtOrInd = new bool[n];
+        bool[] needsDomNullGuard = new bool[n];
+        if (n >= 32) {
+            int nWorkers = MirCfgUtil.ParallelWorkerCount();
+            int chunk = 16;
+            int nTasks = (n + chunk - 1) / chunk;
+            if (nWorkers > nTasks) { nWorkers = nTasks; }
+            int[] ehCursor = new int[1];
+            Parallel.ForRange(0, nWorkers, (int ws, int we) => {
+                while (true) {
+                    int baseIdx = Atomic.FetchAdd<int>(ref ehCursor[0], chunk, MemoryOrder.Relaxed);
+                    if (baseIdx >= n) { break; }
+                    int lim = baseIdx + chunk;
+                    if (lim > n) { lim = n; }
+                    for (int f = baseIdx; f < lim; f = f + 1) {
+                        MirFunc fn = this.mir.Funcs[f];
+                        if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 || this.IsEhRuntimeSelfFunc(f)) {
+                            continue;
                         }
-                        continue;
-                    }
-                    if (op == MirOp.CallIndirect) {
-                        List<int> dummyC;
-                        if (!this.TryResolveClosedWorldIndirectTargets(inst, out dummyC)) {
-                            direct = true;
-                            break;
+                        bool[] reach = fn.Blocks.Count > 1 ? this.ComputeEhReachability(f, fn) : null;
+                        if (reach != null) { funcReach[f] = reach; }
+                        bool mayInTry = this.FuncMayRunInTry(f);
+                        bool direct = false;
+                        bool hasVirtOrInd = false;
+                        for (int b = 0; b < fn.Blocks.Count && !direct; b = b + 1) {
+                            if (reach != null && !reach[b]) { continue; }
+                            MirBlock blk = fn.Blocks[b];
+                            if (blk.Term.Kind == MirTermKind.Throw || blk.Term.Kind == MirTermKind.Invoke) {
+                                direct = true;
+                                break;
+                            }
+                            for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                                MirInst inst = blk.Insts[k];
+                                MirOp op = inst.Op;
+                                if (op == MirOp.CallVirtual || op == MirOp.CallIndirect) {
+                                    hasVirtOrInd = true;
+                                    continue;
+                                }
+                                if (op == MirOp.BoundsCheck ||
+                                    op == MirOp.Await || op == MirOp.AsyncWait ||
+                                    (op == MirOp.NewObj && (inst.Flags & MirInstFlags.GctxSlot()) != 0) ||
+                                    (inst.Flags & MirInstFlags.Checked()) != 0 ||
+                                    (mayInTry && (inst.Flags & MirInstFlags.SoftBoundsCheck()) != 0) ||
+                                    (op == MirOp.Cast && this.CastInstMayThrow(fn, inst, mayInTry)) ||
+                                    (op == MirOp.Binary && (inst.TokenOp == TokenKind.Slash || inst.TokenOp == TokenKind.Percent) &&
+                                     this.DivisionMayThrow(inst, mayInTry))) {
+                                    direct = true;
+                                    break;
+                                }
+                                if (op == MirOp.Call && (inst.Flags & MirInstFlags.DirectFuncId()) == 0 && inst.SymId > 0) {
+                                    IntrinsicKind ik = IntrinsicCatalog.ResolveSymbol(this.mir.Symbols, this.mir.Interner, inst.SymId);
+                                    if (IntrinsicCatalog.IsReflect(ik)) {
+                                        direct = true;
+                                        break;
+                                    }
+                                }
+                            }
                         }
-                        continue;
+                        if (!direct && nativeEh && MirNativeEh.FuncUsesInterop(this.mir, fn)) {
+                            direct = true;
+                        }
+                        if (!direct && !hasVirtOrInd && mayInTry) {
+                            if (this.nullFactsNonNull != null && f < this.nullFactsNonNull.Length &&
+                                this.nullFactsNonNull[f] != null && this.nullFactsNonNull[f].Length == fn.Locals.Count && fn.Locals.Count > 0) {
+                                bool[] nonNull = this.nullFactsNonNull[f];
+                                bool[] addrTaken = this.nullFactsAddrTaken[f];
+                                int[] copySrc = this.nullFactsCopySrc[f];
+                                bool hasCs = this.csIdom != null && f < this.csIdom.Length && this.csIdom[f] != null;
+                                int[] csIdomF = hasCs ? this.csIdom[f] : new int[0];
+                                int[] csBnnF = hasCs ? this.csBlockNonNull[f] : new int[0];
+                                int[] csBnn2F = hasCs ? this.csBlockNonNull2[f] : new int[0];
+                                bool[] csSingleF = hasCs ? this.csSingleDef[f] : new bool[0];
+                                bool hasCand = false;
+                                bool hasUnprovenCand = false;
+                                bool hasConstNull = false;
+                                bool hasNarrowSource = false;
+                                bool hasAddrTakenCand = false;
+                                bool hasUnreachBlock = false;
+                                for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                                    if (reach != null && !reach[b]) { hasUnreachBlock = true; continue; }
+                                    MirBlock blk = fn.Blocks[b];
+                                    for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                                        MirInst inst = blk.Insts[k];
+                                        MirOp op = inst.Op;
+                                        if (op == MirOp.ConstNull) { hasConstNull = true; hasNarrowSource = true; }
+                                        else if (op == MirOp.IsInst) { hasNarrowSource = true; }
+                                        else if (op == MirOp.GetField &&
+                                                 (inst.Flags & (MirInstFlags.ArrayLength() | MirInstFlags.StringLength())) != 0) {
+                                            hasNarrowSource = true;
+                                        }
+                                        int candRecv = -1;
+                                        if ((op == MirOp.GetField || op == MirOp.SetField || op == MirOp.FieldAddr) &&
+                                            MirCodegen.IsNullGuardFieldFlags(inst.Flags) &&
+                                            this.NullGuardNeeded(fn, inst.SrcA, nonNull)) {
+                                            candRecv = inst.SrcA;
+                                        } else if (op == MirOp.Call) {
+                                            bool dfid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0;
+                                            if (this.NullGuardInstanceCallee(inst.SymId, dfid, inst.ArgLen) >= 0 &&
+                                                this.NullGuardNeeded(fn, fn.ArgPool[inst.ArgStart], nonNull)) {
+                                                candRecv = fn.ArgPool[inst.ArgStart];
+                                            } else if (!dfid && inst.SymId > 0 && inst.ArgLen > 0) {
+                                                IntrinsicKind rk = IntrinsicCatalog.ResolveSymbol(this.mir.Symbols, this.mir.Interner, inst.SymId);
+                                                if (rk > IntrinsicKind.ReflectObjHasMethod && IntrinsicCatalog.IsReflect(rk) &&
+                                                    this.NullGuardNeeded(fn, fn.ArgPool[inst.ArgStart], nonNull)) {
+                                                    candRecv = fn.ArgPool[inst.ArgStart];
+                                                }
+                                            }
+                                        } else if (op == MirOp.MakeClosure && inst.ArgLen > 0) {
+                                            MirClosureInfo? ci = this.mir.GetClosure(inst.FieldIdx);
+                                            if (ci != null && ci.IsMethodGroup && ci.CaptureNames.Count > 0 && ci.CaptureNames[0] == "this" &&
+                                                this.NullGuardNeeded(fn, fn.ArgPool[inst.ArgStart], nonNull)) {
+                                                candRecv = fn.ArgPool[inst.ArgStart];
+                                            }
+                                        }
+                                        if (candRecv >= 0) {
+                                            hasCand = true;
+                                            if (addrTaken != null && candRecv < addrTaken.Length && addrTaken[candRecv]) {
+                                                hasAddrTakenCand = true;
+                                            }
+                                            if (!hasUnprovenCand) {
+                                                if (!hasCs || !this.IsLocalNonNullAtBlock(candRecv, nonNull, copySrc, csSingleF, csIdomF, csBnnF, csBnn2F, b)) {
+                                                    hasUnprovenCand = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if (hasCand && hasUnprovenCand) {
+                                    if (fn.Blocks.Count == 1 || (!hasNarrowSource && !hasUnreachBlock) || (hasAddrTakenCand && !hasConstNull)) {
+                                        direct = true;
+                                    } else {
+                                        needsDomNullGuard[f] = true;
+                                    }
+                                }
+                            } else {
+                                needsDomNullGuard[f] = true;
+                            }
+                        }
+                        this.funcCanThrow[f] = direct;
+                        if (!direct && hasVirtOrInd) {
+                            needsVirtOrInd[f] = true;
+                        }
                     }
-                    if (op == MirOp.BoundsCheck ||
-                        op == MirOp.Await || op == MirOp.AsyncWait ||
-                        (op == MirOp.NewObj && (inst.Flags & MirInstFlags.GctxSlot()) != 0) ||
-                        (inst.Flags & MirInstFlags.Checked()) != 0 ||
-                        (mayInTry && (inst.Flags & MirInstFlags.SoftBoundsCheck()) != 0) ||
-                        (op == MirOp.Cast && this.CastInstMayThrow(fn, inst, mayInTry)) ||
-                        (op == MirOp.Binary && (inst.TokenOp == TokenKind.Slash || inst.TokenOp == TokenKind.Percent) &&
-                         this.DivisionMayThrow(inst, mayInTry))) {
+                }
+            });
+            for (int f = 0; f < n; f = f + 1) {
+                if (this.funcCanThrow[f] || (!needsVirtOrInd[f] && !needsDomNullGuard[f])) { continue; }
+                MirFunc fn = this.mir.Funcs[f];
+                bool direct = false;
+                if (needsVirtOrInd[f]) {
+                    bool[] reach = funcReach[f];
+                    for (int b = 0; b < fn.Blocks.Count && !direct; b = b + 1) {
+                        if (reach != null && !reach[b]) { continue; }
+                        MirBlock blk = fn.Blocks[b];
+                        for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                            MirInst inst = blk.Insts[k];
+                            if (inst.Op == MirOp.CallVirtual) {
+                                List<int> dummyV;
+                                if (!this.TryResolveClosedWorldVirtualTargets(inst, out dummyV)) {
+                                    direct = true;
+                                    break;
+                                }
+                            } else if (inst.Op == MirOp.CallIndirect) {
+                                List<int> dummyC;
+                                if (!this.TryResolveClosedWorldIndirectTargets(inst, out dummyC)) {
+                                    direct = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!direct && this.FuncMayRunInTry(f) && this.FuncHasNullGuardSite(f, fn)) {
+                    direct = true;
+                }
+                this.funcCanThrow[f] = direct;
+            }
+        } else {
+            for (int f = 0; f < n; f = f + 1) {
+                MirFunc fn = this.mir.Funcs[f];
+                if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 || this.IsEhRuntimeSelfFunc(f)) {
+                    continue;
+                }
+                bool[] reach = fn.Blocks.Count > 1 ? this.ComputeEhReachability(f, fn) : null;
+                if (reach != null) { funcReach[f] = reach; }
+                bool mayInTry = this.FuncMayRunInTry(f);
+                bool direct = false;
+                for (int b = 0; b < fn.Blocks.Count && !direct; b = b + 1) {
+                    if (reach != null && !reach[b]) { continue; }
+                    MirBlock blk = fn.Blocks[b];
+                    if (blk.Term.Kind == MirTermKind.Throw || blk.Term.Kind == MirTermKind.Invoke) {
                         direct = true;
                         break;
                     }
-                    if (op == MirOp.Call && (inst.Flags & MirInstFlags.DirectFuncId()) == 0 && inst.SymId > 0) {
-                        IntrinsicKind ik = IntrinsicCatalog.ResolveSymbol(this.mir.Symbols, this.mir.Interner, inst.SymId);
-                        if (IntrinsicCatalog.IsReflect(ik)) {
+                    for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                        MirInst inst = blk.Insts[k];
+                        MirOp op = inst.Op;
+                        if (op == MirOp.CallVirtual) {
+                            List<int> dummyV;
+                            if (!this.TryResolveClosedWorldVirtualTargets(inst, out dummyV)) {
+                                direct = true;
+                                break;
+                            }
+                            continue;
+                        }
+                        if (op == MirOp.CallIndirect) {
+                            List<int> dummyC;
+                            if (!this.TryResolveClosedWorldIndirectTargets(inst, out dummyC)) {
+                                direct = true;
+                                break;
+                            }
+                            continue;
+                        }
+                        if (op == MirOp.BoundsCheck ||
+                            op == MirOp.Await || op == MirOp.AsyncWait ||
+                            (op == MirOp.NewObj && (inst.Flags & MirInstFlags.GctxSlot()) != 0) ||
+                            (inst.Flags & MirInstFlags.Checked()) != 0 ||
+                            (mayInTry && (inst.Flags & MirInstFlags.SoftBoundsCheck()) != 0) ||
+                            (op == MirOp.Cast && this.CastInstMayThrow(fn, inst, mayInTry)) ||
+                            (op == MirOp.Binary && (inst.TokenOp == TokenKind.Slash || inst.TokenOp == TokenKind.Percent) &&
+                             this.DivisionMayThrow(inst, mayInTry))) {
                             direct = true;
                             break;
                         }
+                        if (op == MirOp.Call && (inst.Flags & MirInstFlags.DirectFuncId()) == 0 && inst.SymId > 0) {
+                            IntrinsicKind ik = IntrinsicCatalog.ResolveSymbol(this.mir.Symbols, this.mir.Interner, inst.SymId);
+                            if (IntrinsicCatalog.IsReflect(ik)) {
+                                direct = true;
+                                break;
+                            }
+                        }
                     }
                 }
+                if (!direct && nativeEh && MirNativeEh.FuncUsesInterop(this.mir, fn)) {
+                    direct = true;
+                }
+                if (!direct && mayInTry && this.FuncHasNullGuardSite(f, fn)) {
+                    direct = true;
+                }
+                this.funcCanThrow[f] = direct;
             }
-            if (!direct && this.NativeEhEnabled() && MirNativeEh.FuncUsesInterop(this.mir, fn)) {
-                direct = true;
-            }
-            if (!direct && mayInTry && this.FuncHasNullGuardSite(f, fn)) {
-                direct = true;
-            }
-            this.funcCanThrow[f] = direct;
         }
+        this.ClearCallSiteSummaryCache();
         double msDirect = profEh ? Stopwatch.GetElapsedTimeMilliseconds(tE4) : 0.0;
         long tE5 = profEh ? Stopwatch.GetTimestamp() : 0L;
 
@@ -993,25 +1348,31 @@ public partial class MirCodegen {
                         blocked[f] = true;
                     }
                 }
-                AstArena? arena = this.mir.Arena;
-                if (fs.IsValid() && fs.AstNodeId >= 0 && arena != null && this.mir.Interner != null) {
-                    AstNode dn = arena.GetNode(fs.AstNodeId);
-                    int attrSlot = (dn.Kind == AstKind.MethodDecl || dn.Kind == AstKind.CtorDecl || dn.Kind == AstKind.DtorDecl) ? dn.D : dn.C;
-                    if (attrSlot >= 0) {
-                        AstNode attrList = arena.GetNode(attrSlot);
-                        for (int ai = 0; ai < attrList.ListLen; ai = ai + 1) {
-                            AstNode an = arena.GetNode(arena.GetChild(attrSlot, ai));
-                            if (an.Kind != AstKind.AttrNode || an.NameId <= 0) { continue; }
-                            string aname = this.mir.Interner.Get(an.NameId);
-                            if (aname == "Init" || aname.EndsWith(".Init") ||
-                                aname == "Fini" || aname.EndsWith(".Fini") ||
-                                aname == "Weak" || aname.EndsWith(".Weak")) {
-                                blocked[f] = true;
-                            } else if ((aname == "Alias" || aname.EndsWith(".Alias")) && an.ListLen > 0) {
-                                blocked[f] = true;
-                                AstNode arg = arena.GetNode(arena.GetChild(arena.GetChild(attrSlot, ai), 0));
-                                if (arg.Kind == AstKind.LitString && arg.NameId > 0) {
-                                    aliasTargetNames.Add(this.mir.Interner.Get(arg.NameId));
+                if (this.mir.AstMetadataFrozen) {
+                    if (fs.IsValid() && this.mir.FrozenBlockingAttrSyms.Contains(fn.SymId)) {
+                        blocked[f] = true;
+                    }
+                } else {
+                    AstArena? arena = this.mir.Arena;
+                    if (fs.IsValid() && fs.AstNodeId >= 0 && arena != null && this.mir.Interner != null) {
+                        AstNode dn = arena.GetNode(fs.AstNodeId);
+                        int attrSlot = (dn.Kind == AstKind.MethodDecl || dn.Kind == AstKind.CtorDecl || dn.Kind == AstKind.DtorDecl) ? dn.D : dn.C;
+                        if (attrSlot >= 0) {
+                            AstNode attrList = arena.GetNode(attrSlot);
+                            for (int ai = 0; ai < attrList.ListLen; ai = ai + 1) {
+                                AstNode an = arena.GetNode(arena.GetChild(attrSlot, ai));
+                                if (an.Kind != AstKind.AttrNode || an.NameId <= 0) { continue; }
+                                string aname = this.mir.Interner.Get(an.NameId);
+                                if (aname == "Init" || aname.EndsWith(".Init") ||
+                                    aname == "Fini" || aname.EndsWith(".Fini") ||
+                                    aname == "Weak" || aname.EndsWith(".Weak")) {
+                                    blocked[f] = true;
+                                } else if ((aname == "Alias" || aname.EndsWith(".Alias")) && an.ListLen > 0) {
+                                    blocked[f] = true;
+                                    AstNode arg = arena.GetNode(arena.GetChild(arena.GetChild(attrSlot, ai), 0));
+                                    if (arg.Kind == AstKind.LitString && arg.NameId > 0) {
+                                        aliasTargetNames.Add(this.mir.Interner.Get(arg.NameId));
+                                    }
                                 }
                             }
                         }
@@ -1020,11 +1381,12 @@ public partial class MirCodegen {
             }
         }
 
-        if (!aliasTargetNames.IsEmpty()) {
+        HashSet<string> effAliasTargets = this.mir.AstMetadataFrozen ? this.mir.FrozenAliasTargetNames : aliasTargetNames;
+        if (!effAliasTargets.IsEmpty()) {
             for (int f = 0; f < n; f = f + 1) {
                 if (blocked[f] || this.mir.Funcs[f] == null) { continue; }
                 string m = this.ComputeMangledName(this.mir.Funcs[f]);
-                if (m != null && aliasTargetNames.Contains(m)) { blocked[f] = true; }
+                if (m != null && effAliasTargets.Contains(m)) { blocked[f] = true; }
             }
         }
 
@@ -1139,6 +1501,41 @@ public partial class MirCodegen {
                             break;
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // Marks internal direct-call functions returning value structs > 16 bytes to use an explicit
+    // leading sret pointer parameter, and functions taking value structs > 16 bytes to receive
+    // them indirectly by pointer instead of giant LLVM aggregate SSA values.
+    private void ComputeFuncUsesSret() {
+        int n = this.mir != null && this.mir.Funcs != null ? this.mir.Funcs.Count : 0;
+        this.funcUsesSret = new bool[n];
+        this.funcAllowIndirectParams = new bool[n];
+        if (n == 0) { return; }
+        bool[] internalDirect = (this.cachedInternalDirect != null && this.cachedInternalDirect.Length == n)
+            ? this.cachedInternalDirect
+            : this.ComputeInternalDirectOnly();
+        for (int f = 0; f < n; f = f + 1) {
+            if (!internalDirect[f]) { continue; }
+            MirFunc fn = this.mir.Funcs[f];
+            if (fn == null || fn.IsPruned || fn.IsExtern || fn.IsAsync || fn.Blocks.Count == 0) {
+                continue;
+            }
+            if (this.IsBuiltinConsoleFunc(fn) || this.IsBuiltinIntrinsicFunc(fn) || this.IsStubbedExternFunc(fn)) {
+                continue;
+            }
+            bool isVariadic = fn.SymId > 0 && this.mir.Symbols != null &&
+                (this.mir.Symbols.GetSymbol(fn.SymId).ExtraFlags & SymExtraFlags.Variadic()) != 0;
+            if (isVariadic) { continue; }
+            if (fn.ReturnTypeId > 0 && this.mapper.IsStructValueType(fn.ReturnTypeId) && this.mapper.GetTypeSizeBytes(fn.ReturnTypeId) > 16) {
+                this.funcUsesSret[f] = true;
+            }
+            for (int i = 0; i < fn.Locals.Count; i = i + 1) {
+                if (fn.Locals[i].IsParam && this.IsStructIndirectParam(fn.Locals[i].TypeId)) {
+                    this.funcAllowIndirectParams[f] = true;
+                    break;
                 }
             }
         }
@@ -1411,8 +1808,10 @@ public partial class MirCodegen {
         }
 
         nint retTy = this.curRetTypeId > 0 ? this.mapper.MapType(this.curRetTypeId) : this.ctx.VoidType();
-        if (this.curRetTypeId == this.mir.Types.TypeVoid || retTy == this.ctx.VoidType()) {
+        if (this.curUsesSret || this.curRetTypeId == this.mir.Types.TypeVoid || retTy == this.ctx.VoidType()) {
             this.builder.BuildRetVoid();
+        } else if (!this.mir.Types.NeedsArc(this.curRetTypeId) && !this.mapper.StructNeedsArc(this.curRetTypeId)) {
+            this.builder.BuildRet(this.ctx.Undef(retTy));
         } else {
             this.builder.BuildRet(this.ctx.ConstNull(retTy));
         }

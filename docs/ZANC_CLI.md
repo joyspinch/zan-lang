@@ -83,7 +83,7 @@ Signature Scheme v2（ECDSA P-256，调试密钥见 §8.2 移动端打包表）�
 `androidLabel`/`androidPermissions`（逗号分隔，裸名自动补
 `android.permission.` 前缀）只在缺省时被 CLI 覆盖项顶掉；`skins`/`skinlist`
 控制 GUI 皮肤资源内嵌。`skins = 1` 时按 `skinlist` 选择皮肤包（逗号分隔，`-` 表示不选皮肤包）。
-这组资源开关只作用于声明对应嵌入资源的包。Zan.Gui 2.x 的内置主题由 `src/Zan/Gui/Themes/theme.css` 生成，可选目录通过 `--theme-listed` 配置。详见 [组件手册](https://github.com/joyspinch/zan-gui/blob/main/docs/COMPONENTS.md)。
+这组资源开关只作用于声明对应嵌入资源的包。Zan.Gui 2.x 的内置主题由 `zan-gui/src/Zan/Gui/Themes/theme.css` 生成，可选目录通过 `--theme-listed` 配置。详见 [组件手册](https://github.com/joyspinch/zan-gui/blob/main/docs/COMPONENTS.md)。
 
 ### 1.4 库与工具通道
 
@@ -531,6 +531,8 @@ C 宿主的 `-ferror-limit` 与单行限额仍生效。
 | `--ipa-name <name>` | 由 `.ipa` 路径推导 | IPA 内 App 名 |
 | `--emit-hap <f>` | — | 仅 zanc2：HarmonyOS/OpenHarmony HAP 打包；**要求** `--target ohos-arm64` 或 `ohos-x64`；`-o <name>.hap` 也会自动开启；详见 §8.2 |
 | `--hap-bundle-name <id>` / `--hap-label <name>` / `--ohos-permission <p>` | 见 §8.2 | HAP bundleName / 显示名 / 权限 |
+| `--wasm-platform <p>` | — | WASM 多平台与小游戏/小程序打包（`web` / `wx-minigame` / `wx-miniprogram` / `tt-minigame` / `tt-miniprogram`）；**要求** `--target wasm32` 或 `wasm32-wasi` 可执行模式；`-o` 指定平台独立输出目录（缺省 `dist/<platform>`）；详见 §8.2 |
+| `--remote-asset <src[=alias]>` / `--cdn-base <url>` / `--cdn-out <dir>` | 见 §8.2 | 配合 `--wasm-platform` 将大资源从主包分离到 CDN 目录并生成带 SHA-256 的 `manifest.json`，运行期经 `zan-platform-bridge.js` 按需下载缓存并挂载进 WASI MemFs |
 
 ### 2.5 内部（未稳定）
 | 参数 | 取值 / 默认 | 说明 |
@@ -563,7 +565,7 @@ GUI 窗口 HTML 与片段在发布时逐项声明，每项传入 `--embed <文�
 | riscv32（别名 esp32c3） | bare-metal | ESP32-C3/C6；仅 .o 输出 |
 | macos-x64 / macos-arm64 | Apple | macOS |
 | web | wasm32-wasi | 浏览器原生 DOM，`-o` 指定静态站点目录。下节给出完整发布命令。 |
-| wasm32 | WASI | 浏览器/Node；EH 已支持；socket 不支持（清晰报错）；用法：`zanc app.zan --auto-stdlib --target wasm32 -o app.wasm`（别名即 `wasm32-wasi`，运行时自动从源码编入）。浏览器 GUI：`node toolchain/wasm32/web/serve.mjs <含 app.wasm 的目录>` 后打开 `http://localhost:8080/index.html?wasm=app.wasm`（可加 `&fonts=ui.ttf,cjk.otf`）；Worker 支持 OffscreenCanvas + WebGL2 时 2D GUI 与 3D（Render3D / Game / CAD）走 WebGL2（GL 调用编成命令流经 `/dev/zan-gui` 成批交给 Worker，上屏 `transferToImageBitmap`），否则或加 `&webgl=0` 走 CPU；页面必须跨源隔离（`Cross-Origin-Opener-Policy: same-origin` + `Cross-Origin-Embedder-Policy: require-corp`，serve.mjs 已带），否则启动后的输入无法经 SharedArrayBuffer 送达程序 |
+| wasm32 | WASI | 浏览器/Node/小游戏/小程序；EH 已支持；socket 不支持（清晰报错）；用法：`zanc app.zan --auto-stdlib --target wasm32 -o app.wasm`（别名即 `wasm32-wasi`，运行时自动从源码编入）。配 `--wasm-platform <web\|wx-minigame\|wx-miniprogram\|tt-minigame\|tt-miniprogram>` 与 `--remote-asset` 可一条命令生成平台独立发布包与远程 CDN 资源清单（详见 §8.2）。裸 wasm 浏览器 GUI：`node toolchain/wasm32/web/serve.mjs <含 app.wasm 的目录>` 后打开 `http://localhost:8080/index.html?wasm=app.wasm`（可加 `&fonts=ui.ttf,cjk.otf`）；Worker 支持 OffscreenCanvas + WebGL2 时 2D GUI 与 3D（Render3D / Game / CAD）走 WebGL2（GL 调用编成命令流经 `/dev/zan-gui` 成批交给 Worker，上屏 `transferToImageBitmap`），否则或加 `&webgl=0` 走 CPU；页面必须跨源隔离（`Cross-Origin-Opener-Policy: same-origin` + `Cross-Origin-Embedder-Policy: require-corp`，serve.mjs 已带），否则启动后的输入无法经 SharedArrayBuffer 送达程序 |
 | android-x64 / android-arm64 | bionic API 28+ | 配 --emit-apk 出 APK |
 | ios-arm64 | Apple iOS | iPhone/iPad；配 --emit-ipa 或 -o <app.ipa> 出免证书 Ad-hoc 签名 IPA |
 | ohos-x64 / ohos-arm64 | musl 静态 | OpenHarmony；zanc2 配 --emit-hap 或 -o <app.hap> 出 HAP（libentry.so 为 NAPI 共享库） |
@@ -1025,6 +1027,31 @@ Windows、Linux 和 macOS 的 `--publish` 或 `--release` 可执行文件默认�
 | `--hap-label <name>` | `zan.proj` `ohosLabel`，否则入口名 | 应用 / EntryAbility 显示名 |
 | `--ohos-permission <p>` | 可重复；并入 `zan.proj` `ohosPermissions` | `module.requestPermissions`（裸名自动补 `ohos.permission.`） |
 | `zan.proj` `ohosVersionCode` / `ohosVersionName` | `1000000` / `1.0.0` | `app.versionCode` / `versionName` |
+
+#### WASM 多平台与小游戏/小程序打包（`--wasm-platform`，纯 Zan 实现于 `src/compiler/Driver/WasmPostLink.zan`）
+| 参数 | 取值 / 默认 | 说明 |
+|---|---|---|
+| `--wasm-platform <p>` | — | 要求 `--target wasm32` 或 `wasm32-wasi` 可执行模式；支持 `web`、`wx-minigame`、`wx-miniprogram`、`tt-minigame`、`tt-miniprogram`。自动注入编译期宏 `ZAN_WASM_PLATFORM`、`ZAN_PLATFORM_<UPPER>` 及 `ZAN_MINIGAME` / `ZAN_MINIPROGRAM`。`-o` 为平台独立输出目录（若以 `.wasm` 结尾则取其父目录，缺省 `dist/<platform>`）。按平台生成壳配置、页面/入口文件（微信 `.wxml`/`.wxss`、抖音 `.ttml`/`.ttss`、小游戏 `game.js`/`game.json`、浏览器 `index.html`）并打包运行时桥 `zan-platform-bridge.js`。小游戏/小程序优先调用 `PATH` 上的 `brotli -q 11` 压缩为 `app.wasm.br` 并删除未压缩 `app.wasm`（缺 `brotli` 时保留 `app.wasm` 并发 `K0003`）；打包后自动校验主包体积，小程序超 **2 MB** 或小游戏超 **4 MB** 时发 `K0003`，打包失败报 `K0002` |
+| `--remote-asset <src[=alias]>` | 可重复；并入 `zan.proj` `wasmRemoteAssets`（逗号分隔） | 将大资源文件或目录从主包分离到 CDN 暂存目录，不内嵌进 `.wasm`，并生成 `manifest.json`（含 `version`、`platform`、`assets: [{ name, mount, size, sha256 }]`）。小游戏/小程序传了远程资源但未配 `--cdn-base` 时发 `K0003` |
+| `--cdn-base <url>` | `zan.proj` `wasmCdnBase`；`web` 有远程资源时默认 `./cdn` | 远程资源根 URL；运行时桥按此地址拉取 `manifest.json` 与资源文件，经 SHA-256 校验后缓存在本地（小游戏/小程序写 `USER_DATA_PATH/zan_cache`）并透明挂载进 WASI MemFs |
+| `--cdn-out <dir>` | `web` 默认 `<out>/cdn`；小游戏/小程序默认 `<out>/../cdn` | CDN 暂存输出目录（小游戏/小程序默认落在主包目录之外，便于单独上传 CDN） |
+| `--wasm-appid <id>` | `zan.proj` `wxMiniGameAppId` / `wxMiniProgramAppId` / `ttMiniGameAppId` / `ttMiniProgramAppId` / `wasmAppId` | 平台 AppID，写入 `project.config.json` 与运行时配置 |
+| `--wasm-auth-url <url>` | `zan.proj` `wasmAuthUrl` | 业务后端登录凭证换取接口；小游戏/小程序启动时由 `zan-platform-bridge.js` 调用 `wx.login` / `tt.login`（并在配置了该地址时换取 `token`/`openid`），将 `ZAN_PLATFORM`、`ZAN_APPID`、`ZAN_VERSION`、`ZAN_CDN_BASE`、`ZAN_AUTH_CODE`、`ZAN_AUTH_TOKEN`、`ZAN_OPENID` 注入 WASI `env` 供 `Environment.GetEnvironmentVariable(...)` 读取 |
+| `--wasm-title <name>` | `zan.proj` `wasmTitle`，否则入口文件名 | 页面/小程序显示标题 |
+| `--wasm-orientation <dir>` | `zan.proj` `wasmOrientation`，默认 `landscape` | 小游戏屏幕方向：`landscape` \| `portrait` |
+| `--wasm-version <ver>` | `zan.proj` `wasmVersion`，默认 `1.0.0` | 发布与资源清单版本号 |
+
+```bash
+# 微信小游戏（主包仅含代码 + 壳；大资源自动分离到 build/cdn 并生成 manifest.json）
+build/zanc src --auto-stdlib --target wasm32 --publish \
+  --wasm-platform wx-minigame --wasm-appid <wx_appid> \
+  --cdn-base <https_cdn_url> --wasm-auth-url <https_auth_url> \
+  --remote-asset assets.pak -o build/wx-minigame
+
+# 浏览器独立发布包（远程资源默认落在 build/web/cdn，--cdn-base 默认 ./cdn）
+build/zanc src --auto-stdlib --target wasm32 --publish \
+  --wasm-platform web --remote-asset assets.pak -o build/web
+```
 
 #### AI 原生开发体验与诊断工具
 | 参数 | 取值 / 默认 | 说明 |

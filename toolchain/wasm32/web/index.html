@@ -18,27 +18,66 @@
   // Zan wasm32 GUI shell.
   //   build:  build/zanc2 app.zan --auto-stdlib --target wasm32 -o <dir>/app.wasm
   //   serve:  node toolchain/wasm32/web/serve.mjs <dir> 8080
-  //   open:   http://localhost:8080/index.html?wasm=app.wasm[&fonts=ui.ttf,cjk.otf][&webgl=0]
-  // webgl=0 forces the CPU backend (putImageData); by default the worker renders with WebGL2 on its
-  // own OffscreenCanvas when the browser has it and falls back to the CPU otherwise.
-  // The page must be cross-origin isolated (COOP: same-origin + COEP: require-corp, which
-  // serve.mjs sends): input reaches the program through a SharedArrayBuffer. A plain static
-  // server or file:// still shows the first frames but drops all input after start.
-  import { startZanGui } from './zan-gui-page.js';
+  //   open:   http://localhost:8080/index.html?wasm=app.wasm[&mode=html|canvas2d][&worker=1][&webgl=0]
+  // Default runs in single-thread Host-Driven mode (zero Web Worker, zero SharedArrayBuffer)
+  // while reusing ZanGuiHost's full DOM/IME/Keyboard/Clipboard/Focus/FileDialog plumbing.
+  // Pass ?worker=1 (or ?webgl=0) to use the legacy Worker + SharedArrayBuffer path.
+  import { startZanGui, ZanGuiHost } from './zan-gui-page.js';
+  import { startZanMiniProgram } from './zan-gui-miniprogram.js';
   const status = document.getElementById('status');
   const params = new URLSearchParams(location.search);
   const wasm = params.get('wasm') || 'app.wasm';
-  // fonts=ui.ttf,cjk.otf,emoji.ttf → fetched into the program's /fonts before start (ui.* = primary).
-  const fonts = (params.get('fonts') || '').split(',').filter((f) => f.length > 0);
-  if (!crossOriginIsolated) status.textContent = 'not cross-origin isolated: input after start will not reach the program';
-  startZanGui({
-    canvas: document.getElementById('screen'),
-    wasm,
-    args: [wasm],
-    fonts,
-    webgl: params.get('webgl') !== '0',
-    onExit: (code, error) => { status.textContent = error ? 'crashed: ' + error : 'exited with code ' + code; },
-  }).catch((e) => { status.textContent = String(e); });
+  const mode = params.get('mode') || 'html';
+  const useWorker = params.get('worker') === '1' || params.get('webgl') === '0';
+  const canvas = document.getElementById('screen');
+  if (useWorker) {
+    // Legacy Worker + SharedArrayBuffer mode (opt-in via ?worker=1 or ?webgl=0).
+    const fonts = (params.get('fonts') || '').split(',').filter((f) => f.length > 0);
+    startZanGui({
+      canvas,
+      wasm,
+      args: [wasm],
+      fonts,
+      webgl: params.get('webgl') !== '0',
+      onExit: (code, error) => { status.textContent = error ? 'crashed: ' + error : 'exited with code ' + code; },
+    }).catch((e) => { status.textContent = String(e); });
+  } else {
+    // Default single-thread Host-Driven mode (zero Web Worker V8 Isolate, zero SharedArrayBuffer).
+    // Supports both ?mode=html (native OS fonts + HTML/SVG DOM) and ?mode=canvas2d (zero DOM churn).
+    const dpr = window.devicePixelRatio || 1;
+    let appRef = null;
+    const earlyRecords = [];
+    const host = new ZanGuiHost({
+      canvas,
+      shared: false,
+      devicePixelRatio: dpr,
+      pushSink: (kind, x, y, button, code, mods, flag, text) => {
+        if (appRef) appRef.pushRecord(kind, x, y, button, code, mods, flag, text);
+        else earlyRecords.push([kind, x, y, button, code, mods, flag, text]);
+      },
+      onExit: (code, error) => { status.textContent = error ? 'crashed: ' + error : 'exited with code ' + code; },
+    });
+    host.attachDom();
+    startZanMiniProgram({
+      canvas,
+      wasmPath: wasm,
+      width: window.innerWidth,
+      height: window.innerHeight,
+      dpr,
+      renderDrawBatch: mode === 'html' ? (msg) => host.queueHtml(msg) : undefined,
+      onOp: (msg) => host.handleOp(msg),
+      onDownload: (msg) => host.download(msg),
+      onTitle: (t) => { document.title = t; },
+      onExit: (code) => { status.textContent = 'exited with code ' + code; },
+    }).then((app) => {
+      appRef = app;
+      while (earlyRecords.length > 0) {
+        const rec = earlyRecords.shift();
+        app.pushRecord(rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6], rec[7]);
+      }
+      host.measureCanvas();
+    }).catch((e) => { status.textContent = String(e); });
+  }
 </script>
 </body>
 </html>

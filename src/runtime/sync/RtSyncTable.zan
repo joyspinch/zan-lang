@@ -116,9 +116,7 @@ public static partial class RtSyncTable {
 
     [Export("__zan_sync_shared_str_dtor")]
     [Visibility("hidden")]
-    static void SharedStringDtor(nint buf) {
-        if (buf != (nint)0) SyncPlat.CFree(buf);
-    }
+    static void SharedStringDtor(nint buf) { if (buf != (nint)0) SyncPlat.CFree(buf); }
 
     static void EnsureSharedStringKey() {
         int st = Atomic.Load(ref s_strKeyState, MemoryOrder.Acquire);
@@ -129,18 +127,13 @@ public static partial class RtSyncTable {
             s_strFls = SyncPlat.WinFlsAlloc(NativeMemory.FunctionPointer(SharedStringDtor));
             bool ok = s_strFls != SyncPlat.FLS_OUT_OF_INDEXES;
 #else
-            bool ok = SyncPlat.PosixKeyCreate(NativeMemory.AddressOf(ref s_strKey),
-                                              NativeMemory.FunctionPointer(SharedStringDtor)) == 0;
+            bool ok = SyncPlat.PosixKeyCreate(NativeMemory.AddressOf(ref s_strKey), NativeMemory.FunctionPointer(SharedStringDtor)) == 0;
 #endif
             Atomic.Store(ref s_strKeyState, ok ? 2 : 3, MemoryOrder.Release);
             if (!ok) SyncPlat.RtFatal((nint)"oom", (nint)"sync: shared-string TLS init failed");
         } else {
-            while (Atomic.Load(ref s_strKeyState, MemoryOrder.Acquire) == 1) {
-                SyncPlat.OsYield();
-            }
-            if (Atomic.Load(ref s_strKeyState, MemoryOrder.Acquire) != 2) {
-                SyncPlat.RtFatal((nint)"oom", (nint)"sync: shared-string TLS init failed");
-            }
+            while (Atomic.Load(ref s_strKeyState, MemoryOrder.Acquire) == 1) SyncPlat.OsYield();
+            if (Atomic.Load(ref s_strKeyState, MemoryOrder.Acquire) != 2) SyncPlat.RtFatal((nint)"oom", (nint)"sync: shared-string TLS init failed");
         }
     }
 
@@ -148,27 +141,20 @@ public static partial class RtSyncTable {
         EnsureSharedStringKey();
 #if WINDOWS
         nint buf = SyncPlat.WinFlsGetValue(s_strFls);
-        if (buf == (nint)0) {
-            buf = SyncPlat.CCalloc(ShmTblOff.SHARED_STRING_PAD + (ulong)ShmTblOff.MAX_STRING + 1UL, 1UL);
-            if (buf == (nint)0) SyncPlat.RtFatal((nint)"oom", (nint)"sync: shared-string buffer");
-            if (SyncPlat.WinFlsSetValue(s_strFls, buf) == 0) {
-                SyncPlat.CFree(buf);
-                SyncPlat.RtFatal((nint)"oom", (nint)"sync: shared-string TLS set failed");
-            }
-        }
-        return buf + (nint)ShmTblOff.SHARED_STRING_PAD;
 #else
         nint buf = SyncPlat.PosixGetSpecific(s_strKey);
+#endif
         if (buf == (nint)0) {
             buf = SyncPlat.CCalloc(ShmTblOff.SHARED_STRING_PAD + (ulong)ShmTblOff.MAX_STRING + 1UL, 1UL);
             if (buf == (nint)0) SyncPlat.RtFatal((nint)"oom", (nint)"sync: shared-string buffer");
-            if (SyncPlat.PosixSetSpecific(s_strKey, buf) != 0) {
-                SyncPlat.CFree(buf);
-                SyncPlat.RtFatal((nint)"oom", (nint)"sync: shared-string TLS set failed");
-            }
+#if WINDOWS
+            bool setOk = SyncPlat.WinFlsSetValue(s_strFls, buf) != 0;
+#else
+            bool setOk = SyncPlat.PosixSetSpecific(s_strKey, buf) == 0;
+#endif
+            if (!setOk) { SyncPlat.CFree(buf); SyncPlat.RtFatal((nint)"oom", (nint)"sync: shared-string TLS set failed"); }
         }
         return buf + (nint)ShmTblOff.SHARED_STRING_PAD;
-#endif
     }
 
     // ---- Helpers ----
@@ -268,33 +254,19 @@ public static partial class RtSyncTable {
             byte tag = NativeMemory.Read<byte>(p);
             uint colType = 0U;
             uint colSize = 0U;
-            if (tag == (byte)105) { // 'i'
-                colType = ShmTblOff.COL_INT;
-                colSize = 8U;
-                p = p + (nint)1;
-                if (NativeMemory.Read<byte>(p) != (byte)58) return false; // ':'
-                p = p + (nint)1;
-            } else if (tag == (byte)102) { // 'f'
-                colType = ShmTblOff.COL_FLOAT;
-                colSize = 8U;
-                p = p + (nint)1;
-                if (NativeMemory.Read<byte>(p) != (byte)58) return false;
-                p = p + (nint)1;
-            } else if (tag == (byte)115) { // 's'
+            if (tag != (byte)105 && tag != (byte)102 && tag != (byte)115) return false;
+            if (NativeMemory.Read<byte>(p + (nint)1) != (byte)58) return false; // ':'
+            p = p + (nint)2;
+            if (tag == (byte)115) { // 's'
                 colType = ShmTblOff.COL_STRING;
-                p = p + (nint)1;
-                if (NativeMemory.Read<byte>(p) != (byte)58) return false;
-                p = p + (nint)1;
                 nint endPtr = (nint)0;
                 ulong parsed = SyncPlat.CStrToUL(p, NativeMemory.AddressOf(ref endPtr), 10);
-                if (endPtr == p || endPtr == (nint)0 || NativeMemory.Read<byte>(endPtr) != (byte)58 ||
-                    parsed == 0UL || parsed > (ulong)ShmTblOff.MAX_STRING) {
-                    return false;
-                }
+                if (endPtr == p || endPtr == (nint)0 || NativeMemory.Read<byte>(endPtr) != (byte)58 || parsed == 0UL || parsed > (ulong)ShmTblOff.MAX_STRING) return false;
                 colSize = (uint)parsed + 1U;
                 p = endPtr + (nint)1;
             } else {
-                return false;
+                colType = tag == (byte)105 ? ShmTblOff.COL_INT : ShmTblOff.COL_FLOAT;
+                colSize = 8U;
             }
 
             nint nameStart = p;
@@ -481,10 +453,12 @@ public static partial class RtSyncTable {
 
     // ---- Min-expiry heap ----
 
+    static long SlotExpires(nint header, ulong slot) => NativeMemory.Read<long>(RowAt(header, slot) + (nint)ShmTblOff.R_EXPIRES);
+    static long HeapExpires(nint header, nint heap, ulong idx) => SlotExpires(header, NativeMemory.At<ulong>(heap, (long)idx));
+
     static void ExpirySwap(nint header, ulong a, ulong b) {
         nint heap = ExpiryHeap(header);
-        ulong slotA = NativeMemory.At<ulong>(heap, (long)a);
-        ulong slotB = NativeMemory.At<ulong>(heap, (long)b);
+        ulong slotA = NativeMemory.At<ulong>(heap, (long)a), slotB = NativeMemory.At<ulong>(heap, (long)b);
         NativeMemory.At<ulong>(heap, (long)a) = slotB;
         NativeMemory.At<ulong>(heap, (long)b) = slotA;
         NativeMemory.Write<ulong>(RowAt(header, slotB) + (nint)ShmTblOff.R_HEAP_IDX, a + 1UL);
@@ -495,9 +469,7 @@ public static partial class RtSyncTable {
         nint heap = ExpiryHeap(header);
         while (index > 0UL) {
             ulong parent = (index - 1UL) / 2UL;
-            long exp = NativeMemory.Read<long>(RowAt(header, NativeMemory.At<ulong>(heap, (long)index)) + (nint)ShmTblOff.R_EXPIRES);
-            long pexp = NativeMemory.Read<long>(RowAt(header, NativeMemory.At<ulong>(heap, (long)parent)) + (nint)ShmTblOff.R_EXPIRES);
-            if (exp >= pexp) break;
+            if (HeapExpires(header, heap, index) >= HeapExpires(header, heap, parent)) break;
             ExpirySwap(header, index, parent);
             index = parent;
         }
@@ -509,19 +481,13 @@ public static partial class RtSyncTable {
         while (true) {
             ulong left = index * 2UL + 1UL;
             if (left >= expCnt) break;
-            ulong right = left + 1UL;
-            ulong smallest = left;
-            long leftExp = NativeMemory.Read<long>(RowAt(header, NativeMemory.At<ulong>(heap, (long)left)) + (nint)ShmTblOff.R_EXPIRES);
-            long smallExp = leftExp;
+            ulong right = left + 1UL, smallest = left;
+            long smallExp = HeapExpires(header, heap, left);
             if (right < expCnt) {
-                long rightExp = NativeMemory.Read<long>(RowAt(header, NativeMemory.At<ulong>(heap, (long)right)) + (nint)ShmTblOff.R_EXPIRES);
-                if (rightExp < leftExp) {
-                    smallest = right;
-                    smallExp = rightExp;
-                }
+                long rightExp = HeapExpires(header, heap, right);
+                if (rightExp < smallExp) { smallest = right; smallExp = rightExp; }
             }
-            long curExp = NativeMemory.Read<long>(RowAt(header, NativeMemory.At<ulong>(heap, (long)index)) + (nint)ShmTblOff.R_EXPIRES);
-            if (curExp <= smallExp) break;
+            if (HeapExpires(header, heap, index) <= smallExp) break;
             ExpirySwap(header, index, smallest);
             index = smallest;
         }
@@ -531,9 +497,8 @@ public static partial class RtSyncTable {
         ulong encoded = NativeMemory.Read<ulong>(row + (nint)ShmTblOff.R_HEAP_IDX);
         ulong expCnt = NativeMemory.Read<ulong>(header + (nint)ShmTblOff.H_EXPIRY_COUNT);
         if (encoded == 0UL || encoded > expCnt) return;
-        ulong index = encoded - 1UL;
+        ulong index = encoded - 1UL, last = expCnt - 1UL;
         nint heap = ExpiryHeap(header);
-        ulong last = expCnt - 1UL;
         NativeMemory.Write<ulong>(header + (nint)ShmTblOff.H_EXPIRY_COUNT, last);
         NativeMemory.Write<ulong>(row + (nint)ShmTblOff.R_HEAP_IDX, 0UL);
         NativeMemory.Write<long>(row + (nint)ShmTblOff.R_EXPIRES, 0L);
@@ -541,13 +506,8 @@ public static partial class RtSyncTable {
         ulong movedSlot = NativeMemory.At<ulong>(heap, (long)last);
         NativeMemory.At<ulong>(heap, (long)index) = movedSlot;
         NativeMemory.Write<ulong>(RowAt(header, movedSlot) + (nint)ShmTblOff.R_HEAP_IDX, index + 1UL);
-        if (index > 0UL &&
-            NativeMemory.Read<long>(RowAt(header, movedSlot) + (nint)ShmTblOff.R_EXPIRES) <
-            NativeMemory.Read<long>(RowAt(header, NativeMemory.At<ulong>(heap, (long)((index - 1UL) / 2UL))) + (nint)ShmTblOff.R_EXPIRES)) {
-            ExpiryUp(header, index);
-        } else {
-            ExpiryDown(header, index);
-        }
+        if (index > 0UL && SlotExpires(header, movedSlot) < HeapExpires(header, heap, (index - 1UL) / 2UL)) ExpiryUp(header, index);
+        else ExpiryDown(header, index);
     }
 
     static void ExpirySet(nint header, ulong slot, nint row, long expiresAt) {
@@ -701,34 +661,22 @@ public static partial class RtSyncTable {
         ulong cnt = NativeMemory.Read<ulong>(header + (nint)ShmTblOff.H_COUNT);
         if (create && cnt >= cap - cap / 8UL) return (nint)0;
         if (hash == 0UL) hash = 1UL;
-        ulong firstTomb = 0xFFFFFFFFFFFFFFFFUL;
+        nint target = (nint)0, firstTomb = (nint)0;
         for (ulong probe = 0UL; probe < cap; probe++) {
-            ulong index = (hash + probe) & (cap - 1UL);
-            nint row = RowAt(header, index);
+            nint row = RowAt(header, (hash + probe) & (cap - 1UL));
             uint st = LoadState(row);
-            if (st == ShmTblOff.SLOT_USED) {
-                if (NativeMemory.Read<ulong>(row + (nint)ShmTblOff.R_HASH) == hash) return row;
-                continue;
-            }
-            if (st == ShmTblOff.SLOT_TOMBSTONE) {
-                if (firstTomb == 0xFFFFFFFFFFFFFFFFUL) firstTomb = index;
-                continue;
-            }
+            if (st == ShmTblOff.SLOT_USED) { if (NativeMemory.Read<ulong>(row + (nint)ShmTblOff.R_HASH) == hash) return row; continue; }
+            if (st == ShmTblOff.SLOT_TOMBSTONE) { if (firstTomb == (nint)0) firstTomb = row; continue; }
             if (!create) return (nint)0;
-            if (firstTomb != 0xFFFFFFFFFFFFFFFFUL) row = RowAt(header, firstTomb);
-            NativeMemory.Write<ulong>(row + (nint)ShmTblOff.R_HASH, hash);
-            PublishState(row, ShmTblOff.SLOT_USED);
-            NativeMemory.Write<ulong>(header + (nint)ShmTblOff.H_COUNT, cnt + 1UL);
-            return row;
+            target = firstTomb != (nint)0 ? firstTomb : row;
+            break;
         }
-        if (create && firstTomb != 0xFFFFFFFFFFFFFFFFUL) {
-            nint row = RowAt(header, firstTomb);
-            NativeMemory.Write<ulong>(row + (nint)ShmTblOff.R_HASH, hash);
-            PublishState(row, ShmTblOff.SLOT_USED);
-            NativeMemory.Write<ulong>(header + (nint)ShmTblOff.H_COUNT, cnt + 1UL);
-            return row;
-        }
-        return (nint)0;
+        if (target == (nint)0) target = create ? firstTomb : (nint)0;
+        if (target == (nint)0) return (nint)0;
+        NativeMemory.Write<ulong>(target + (nint)ShmTblOff.R_HASH, hash);
+        PublishState(target, ShmTblOff.SLOT_USED);
+        NativeMemory.Write<ulong>(header + (nint)ShmTblOff.H_COUNT, cnt + 1UL);
+        return target;
     }
 
     internal static nint RowForHash(nint header, ulong hash, bool create) {

@@ -22,7 +22,7 @@
 |---|---|---|---|
 | **Phase 0** | 范围收敛、资产分层与语义定界 | `ZAN_STANDARD` S8/S9 + 资产清点 | Tier-1 平台、Core 20 包白名单、默认安全契约全部落文档并冻结 |
 | **Phase 1** | 干净三端 CI、无 Stage0 发行链与崩溃符号反解 | `B-ID238` / `B-ID247` 前置 / S14 | Win/macOS/Linux 三端干净 Runner 无 Stage0 自举 100% 全绿 + 分离符号反解可用 |
-| **Phase 2** | Tier-1 跨平台图形与桌面底座真机闭环 | `B-ID242` / `DRIVER_PLATFORM_AUDIT` | D3D12 / Metal / Linux 实机视觉回归全绿，彻底移除 `WindowsGdiPresenter` 回退 |
+| **Phase 2** | Tier-1 跨平台图形与桌面底座真机闭环 | `B-ID242` / `DRIVER_PLATFORM_AUDIT` | D3D12 / Metal / Linux 实机视觉回归全绿 |
 | **Phase 3** | Core 20 包生产加固、Fuzzing 与 M:N 并发深水区 | `ZAN_STANDARD` S8/S16/S17 + 安全 | Core 20 包 24h 稳态零泄漏 + 解析器 Fuzz 门禁 + 协程取消/阻塞隔离全绿 |
 | **Phase 4** | 开发态秒级增量、统一 `zan` CLI、供应链与可观测 | `BUILD_CACHE` 阶段 3 / `zan-pm` / S20/S21/S27 | 万行工程二次构建 1–3s；统一 `zan` CLI 与固定 Tag 包源就绪；在线 ARC 环快照可用 |
 | **Phase 5** | 1.0 契约冻结、安装包签名与公开基准定标 | `B-ID247` 收官 / `app-installers.yml` | 语言/Stdlib/Core 20 冻结；三端签名安装包 + 对标 .NET NativeAOT 公开报告归档 |
@@ -74,7 +74,7 @@
 **解决的本质问题**：确保 Windows / macOS / Linux 三大桌面主力平台具备一致的纯 GPU 渲染与原生桌面体验。
 
 - **2.1 Windows 桌面切纯 GPU 默认后端**
-  - 在物理机完成 Windows D3D12 视觉回归（文字清晰度、预乘 Alpha 合成、窗口缩放、多屏不同 DPI 热插拔、长时间挂机显存稳定），切为默认后端并**彻底移除 `WindowsGdiPresenter` 回退**。
+  - 在物理机完成 Windows D3D12 视觉回归（文字清晰度、预乘 Alpha 合成、窗口缩放、多屏不同 DPI 热插拔、长时间挂机显存稳定）并切为默认后端（`WindowsGdiPresenter` / `GdiPresenter` 已不在 `zan-gui/src/` 中）。
 - **2.2 Linux 桌面可用性补齐（X11 + Wayland）**
   - 验收 X11 与 Wayland GPU 零回读呈现；补齐 Wayland 上影响真实桌面办公的核心缺口：`text-input-v3`（中文 IME）、系统剪贴板（替换进程内槽）、多窗口与分数缩放。
 - **2.3 三端原生桌面交互一致性**

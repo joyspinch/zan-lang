@@ -132,30 +132,53 @@ public static partial class RtSyncTable {
         SyncPlat.CMemcpy(table + (nint)ShmTblOff.T_SNAP, hdr, ShmTblOff.HDR_SIZE);
     }
 
+    static long FailCreate(nint layout, nint table, nint unlinkOnFail) {
+#if !WINDOWS
+        if (unlinkOnFail != (nint)0) SyncPlat.PosixUnlink(unlinkOnFail);
+#endif
+        SyncPlat.CFree(layout);
+        TableFree(table);
+        return 0L;
+    }
+
+    static nint AllocLayoutAndTable(int capVal, int keySizeVal, nint schema, out nint layout, out ulong totalSz) {
+        totalSz = 0UL;
+        layout = SyncPlat.CMalloc(ShmTblOff.HDR_SIZE);
+        if (layout == (nint)0) return (nint)0;
+        if (!LayoutCompute(capVal, keySizeVal, schema, layout)) {
+            SyncPlat.CFree(layout);
+            layout = (nint)0;
+            return (nint)0;
+        }
+        totalSz = NativeMemory.Read<ulong>(layout + (nint)ShmTblOff.H_TOTAL_SIZE);
+        nint table = TableAlloc();
+        if (table == (nint)0) {
+            SyncPlat.CFree(layout);
+            layout = (nint)0;
+        }
+        return table;
+    }
+
+#if !WINDOWS
+    static ulong AppendPidTimeSeq(nint buf, ulong cap, ulong pos, uint seq) {
+        pos = SyncPlat.BufAppendI64(buf, cap, pos, (long)SyncPlat.PosixGetpid());
+        pos = SyncPlat.BufAppendChar(buf, cap, pos, (byte)95);
+        pos = SyncPlat.BufAppendU64(buf, cap, pos, (ulong)(uint)SyncPlat.PosixTime((nint)0));
+        pos = SyncPlat.BufAppendChar(buf, cap, pos, (byte)95);
+        return SyncPlat.BufAppendU64(buf, cap, pos, (ulong)seq);
+    }
+#endif
+
     static long FinishCreateMap(nint table, nint layout, ulong totalSz, nint unlinkOnFail) {
 #if WINDOWS
         nint mapping = NativeMemory.Read<nint>(table + (nint)ShmTblOff.T_MAPPING);
         nint hdr = SyncPlat.WinMapViewOfFile(mapping, SyncPlat.FILE_MAP_ALL_ACCESS, 0U, 0U, totalSz);
-        if (hdr == (nint)0) {
-            SyncPlat.CFree(layout);
-            TableFree(table);
-            return 0L;
-        }
+        if (hdr == (nint)0) return FailCreate(layout, table, (nint)0);
 #else
         int fd = NativeMemory.Read<int>(table + (nint)ShmTblOff.T_FD);
-        if (SyncPlat.PosixFtruncate(fd, (long)totalSz) != 0) {
-            if (unlinkOnFail != (nint)0) SyncPlat.PosixUnlink(unlinkOnFail);
-            SyncPlat.CFree(layout);
-            TableFree(table);
-            return 0L;
-        }
+        if (SyncPlat.PosixFtruncate(fd, (long)totalSz) != 0) return FailCreate(layout, table, unlinkOnFail);
         nint hdr = SyncPlat.PosixMmap((nint)0, totalSz, SyncPlat.PROT_RW, SyncPlat.MAP_SHARED, fd, 0L);
-        if (hdr == (nint)(-1)) {
-            if (unlinkOnFail != (nint)0) SyncPlat.PosixUnlink(unlinkOnFail);
-            SyncPlat.CFree(layout);
-            TableFree(table);
-            return 0L;
-        }
+        if (hdr == (nint)(-1)) return FailCreate(layout, table, unlinkOnFail);
 #endif
         NativeMemory.Write<nint>(table + (nint)ShmTblOff.T_HEADER, hdr);
         TableInitHeader(table, layout);
@@ -202,18 +225,9 @@ public static partial class RtSyncTable {
 
     [Export("zan_shared_table_create_anon")]
     public static long CreateAnon(int capVal, int keySizeVal, nint schema) {
-        nint layout = SyncPlat.CMalloc(ShmTblOff.HDR_SIZE);
-        if (layout == (nint)0) return 0L;
-        if (!LayoutCompute(capVal, keySizeVal, schema, layout)) {
-            SyncPlat.CFree(layout);
-            return 0L;
-        }
-        ulong totalSz = NativeMemory.Read<ulong>(layout + (nint)ShmTblOff.H_TOTAL_SIZE);
-        nint table = TableAlloc();
-        if (table == (nint)0) {
-            SyncPlat.CFree(layout);
-            return 0L;
-        }
+        nint layout = (nint)0; ulong totalSz = 0UL;
+        nint table = AllocLayoutAndTable(capVal, keySizeVal, schema, out layout, out totalSz);
+        if (table == (nint)0) return 0L;
         NativeMemory.Write<int>(table + (nint)ShmTblOff.T_ANONYMOUS, 1);
 
 #if WINDOWS
@@ -222,14 +236,8 @@ public static partial class RtSyncTable {
         SyncPlat.CMemset(sap, 0, 24UL);
         NativeMemory.Write<uint>(sap, 24U);
         NativeMemory.Write<int>(sap + (nint)16, 1); // bInheritHandle = TRUE
-        uint szHi = (uint)(totalSz >> 32);
-        uint szLo = (uint)(totalSz & 0xFFFFFFFFUL);
-        nint mapping = SyncPlat.WinCreateFileMappingA((nint)(-1), sap, SyncPlat.PAGE_READWRITE, szHi, szLo, (nint)0);
-        if (mapping == (nint)0) {
-            SyncPlat.CFree(layout);
-            TableFree(table);
-            return 0L;
-        }
+        nint mapping = SyncPlat.WinCreateFileMappingA((nint)(-1), sap, SyncPlat.PAGE_READWRITE, (uint)(totalSz >> 32), (uint)(totalSz & 0xFFFFFFFFUL), (nint)0);
+        if (mapping == (nint)0) return FailCreate(layout, table, (nint)0);
         NativeMemory.Write<nint>(table + (nint)ShmTblOff.T_MAPPING, mapping);
 #else
         uint seq = Atomic.FetchAdd(ref s_anonSeq, 1U, MemoryOrder.Relaxed);
@@ -240,11 +248,7 @@ public static partial class RtSyncTable {
 #else
         ulong pos = SyncPlat.BufAppendCStr(np, 64UL, 0UL, (nint)"/zan_table_");
 #endif
-        pos = SyncPlat.BufAppendI64(np, 64UL, pos, (long)SyncPlat.PosixGetpid());
-        pos = SyncPlat.BufAppendChar(np, 64UL, pos, (byte)95);
-        pos = SyncPlat.BufAppendU64(np, 64UL, pos, (ulong)(uint)SyncPlat.PosixTime((nint)0));
-        pos = SyncPlat.BufAppendChar(np, 64UL, pos, (byte)95);
-        SyncPlat.BufAppendU64(np, 64UL, pos, (ulong)seq);
+        AppendPidTimeSeq(np, 64UL, pos, seq);
 
 #if ANDROID || OHOS
         SyncBuf256 pathBuf = new SyncBuf256();
@@ -253,11 +257,7 @@ public static partial class RtSyncTable {
         if (RtSyncShm.FormatShmPath(np, pp, 256UL)) {
             fd = SyncPlat.PosixOpen3(pp, SyncPlat.O_RDWR | SyncPlat.O_CREAT | SyncPlat.O_EXCL | SyncPlat.O_NOFOLLOW, 0x180U);
         }
-        if (fd < 0) {
-            SyncPlat.CFree(layout);
-            TableFree(table);
-            return 0L;
-        }
+        if (fd < 0) return FailCreate(layout, table, (nint)0);
         SyncPlat.PosixUnlink(pp);
 #else
         int fd = SyncPlat.PosixShmOpen(np, SyncPlat.O_RDWR | SyncPlat.O_CREAT | SyncPlat.O_EXCL, 0x180U);
@@ -266,28 +266,17 @@ public static partial class RtSyncTable {
         } else {
             SyncBuf256 pathBuf = new SyncBuf256();
             nint pp = NativeMemory.AddressOf(ref pathBuf);
-            ulong ppos = AppendTempDirPrefix(pp, 256UL);
-            ppos = SyncPlat.BufAppendCStr(pp, 256UL, ppos, (nint)"zan_table_anon_");
-            ppos = SyncPlat.BufAppendI64(pp, 256UL, ppos, (long)SyncPlat.PosixGetpid());
-            ppos = SyncPlat.BufAppendChar(pp, 256UL, ppos, (byte)95);
-            ppos = SyncPlat.BufAppendU64(pp, 256UL, ppos, (ulong)(uint)SyncPlat.PosixTime((nint)0));
-            ppos = SyncPlat.BufAppendChar(pp, 256UL, ppos, (byte)95);
-            ppos = SyncPlat.BufAppendU64(pp, 256UL, ppos, (ulong)seq);
+            ulong ppos = SyncPlat.BufAppendCStr(pp, 256UL, AppendTempDirPrefix(pp, 256UL), (nint)"zan_table_anon_");
+            ppos = AppendPidTimeSeq(pp, 256UL, ppos, seq);
             SyncPlat.BufAppendCStr(pp, 256UL, ppos, (nint)".shm");
             fd = SyncPlat.PosixOpen3(pp, SyncPlat.O_RDWR | SyncPlat.O_CREAT | SyncPlat.O_EXCL | SyncPlat.O_NOFOLLOW, 0x180U);
-            if (fd < 0) {
-                SyncPlat.CFree(layout);
-                TableFree(table);
-                return 0L;
-            }
+            if (fd < 0) return FailCreate(layout, table, (nint)0);
             SyncPlat.PosixUnlink(pp);
         }
 #endif
         if (SyncPlat.PosixFcntl(fd, SyncPlat.F_SETFD, 0) != 0) {
             SyncPlat.PosixClose(fd);
-            SyncPlat.CFree(layout);
-            TableFree(table);
-            return 0L;
+            return FailCreate(layout, table, (nint)0);
         }
         NativeMemory.Write<int>(table + (nint)ShmTblOff.T_FD, fd);
 #endif
@@ -327,39 +316,22 @@ public static partial class RtSyncTable {
     [Export("zan_shared_table_create")]
     public static long TableCreate(nint name, int capVal, int keySizeVal, nint schema) {
         if (name == (nint)0 || NativeMemory.Read<byte>(name) == (byte)0) return 0L;
-        nint layout = SyncPlat.CMalloc(ShmTblOff.HDR_SIZE);
-        if (layout == (nint)0) return 0L;
-        if (!LayoutCompute(capVal, keySizeVal, schema, layout)) {
-            SyncPlat.CFree(layout);
-            return 0L;
-        }
-        ulong totalSz = NativeMemory.Read<ulong>(layout + (nint)ShmTblOff.H_TOTAL_SIZE);
-        nint table = TableAlloc();
-        if (table == (nint)0) {
-            SyncPlat.CFree(layout);
-            return 0L;
-        }
+        nint layout = (nint)0; ulong totalSz = 0UL;
+        nint table = AllocLayoutAndTable(capVal, keySizeVal, schema, out layout, out totalSz);
+        if (table == (nint)0) return 0L;
         nint mapName = table + (nint)ShmTblOff.T_MAP_NAME;
         MakeNames(name, mapName);
 
 #if WINDOWS
-        uint szHi = (uint)(totalSz >> 32);
-        uint szLo = (uint)(totalSz & 0xFFFFFFFFUL);
-        nint mapping = SyncPlat.WinCreateFileMappingA((nint)(-1), (nint)0, SyncPlat.PAGE_READWRITE, szHi, szLo, mapName);
+        nint mapping = SyncPlat.WinCreateFileMappingA((nint)(-1), (nint)0, SyncPlat.PAGE_READWRITE, (uint)(totalSz >> 32), (uint)(totalSz & 0xFFFFFFFFUL), mapName);
         if (mapping == (nint)0 || SyncPlat.WinGetLastError() == SyncPlat.ERROR_ALREADY_EXISTS) {
             if (mapping != (nint)0) NativeMemory.Write<nint>(table + (nint)ShmTblOff.T_MAPPING, mapping);
-            SyncPlat.CFree(layout);
-            TableFree(table);
-            return 0L;
+            return FailCreate(layout, table, (nint)0);
         }
         NativeMemory.Write<nint>(table + (nint)ShmTblOff.T_MAPPING, mapping);
 #else
         int fd = SyncPlat.PosixOpen3(mapName, SyncPlat.O_RDWR | SyncPlat.O_CREAT | SyncPlat.O_EXCL | SyncPlat.O_NOFOLLOW, 0x180U);
-        if (fd < 0) {
-            SyncPlat.CFree(layout);
-            TableFree(table);
-            return 0L;
-        }
+        if (fd < 0) return FailCreate(layout, table, (nint)0);
         NativeMemory.Write<int>(table + (nint)ShmTblOff.T_FD, fd);
 #endif
         return FinishCreateMap(table, layout, totalSz, mapName);

@@ -16,7 +16,7 @@ Validates code changes against core quality baselines:
   8. Newly added package .zan files must align declared namespace with src/ directory path.
   9. Production filenames follow their main type. Check additions, renames and changed declarations.
  10. MVC/ORM anti-bloat ratchet: no new pure-shell BaseRepository<T> DAO subclasses, no redundant
-     [Route("<convention>/[action]")] matching __AttrRoutes.ConventionPath, and no hardcoded
+     [Route("<convention>/[action]")] matching Routes.ConventionPath, and no hardcoded
      self-route prefixes in ListPage/FormPage helpers.
 
 Usage:
@@ -57,10 +57,10 @@ UNDERSCORE_EXEMPT_DIRS = (
 
 # Names the compiler itself recognises or synthesises. They keep their '__'
 # spelling on purpose and are exempt from the '__' and PascalCase rules:
-# __AttrRoutes (route registration, attr_routes.h), __ZanControlCatalog
+# __ZanControlCatalog
 # (control catalog, main_synth.c), __Conn (ORM entity-accessor connection hook
 # looked up on the base chain, checker_decl.c).
-COMPILER_CONTRACT_NAMES = ("__AttrRoutes", "__ZanControlCatalog", "__Conn")
+COMPILER_CONTRACT_NAMES = ("__ZanControlCatalog", "__Conn")
 
 MAX_NEW_FILE_LINES = 3000
 MAX_FUNCTION_LINES = 400

@@ -17,26 +17,14 @@ public static partial class IoSched {
                 }
                 s_coInited = 1;
             }
-            int nw = ComputeWorkerCount();
-            if (nw > s_wkCap || s_wk == (nint)0) {
-                if (s_wk != (nint)0) {
-                    FoldWorkersLiveToExt();
-                    IoPlat.CFree(s_wk);
-                }
-                s_wk = IoPlat.CCalloc((ulong)nw, WK_SIZE);
-                if (s_wk == (nint)0) IoPlat.RtFatal((nint)"oom", (nint)"co_sched: worker table alloc failed");
-                s_wkCap = nw;
-            }
-            s_coWorkers = nw;
+            EnsureWorkerTable(ComputeWorkerCount());
             for (int i = 0; i < s_coWorkers; i++) {
                 nint w = WorkerAt(i);
                 NativeMemory.AsRef<int>(w + (nint)WK_INDEX) = i;
                 NativeMemory.AsRef<int>(w + (nint)WK_LIFO_BUD) = ZAN_LIFO_BUDGET;
                 NativeMemory.AsRef<uint>(w + (nint)WK_RNG) = 0x9E3779B9U ^ ((uint)i * 2654435761U);
             }
-            IoPlat.TimerSetReadyHook(NativeMemory.FunctionPointer(CoReady));
-            IoPlat.TimerSetLiveCountHook(NativeMemory.FunctionPointer(CoLiveZcofCount));
-            Atomic.Store(ref s_liveHookInstalled, 1, MemoryOrder.Release);
+            InstallTimerHooks();
             Atomic.Store(ref s_coInitState, 2, MemoryOrder.Release);
             return;
         }
@@ -51,11 +39,8 @@ public static partial class IoSched {
         }
     }
 
-    [Export("zan_co_sched_init")]
-    public static void CoSchedInit() {
-        EnsureSchedInited();
-        int nw = ComputeWorkerCount();
-        if (nw > s_wkCap) {
+    static void EnsureWorkerTable(int nw) {
+        if (nw > s_wkCap || s_wk == (nint)0) {
             if (s_wk != (nint)0) {
                 FoldWorkersLiveToExt();
                 IoPlat.CFree(s_wk);
@@ -65,10 +50,36 @@ public static partial class IoSched {
             s_wkCap = nw;
         }
         s_coWorkers = nw;
-        IoPlat.TimerRuntimeReset();
+    }
+
+    static void InstallTimerHooks() {
         IoPlat.TimerSetReadyHook(NativeMemory.FunctionPointer(CoReady));
         IoPlat.TimerSetLiveCountHook(NativeMemory.FunctionPointer(CoLiveZcofCount));
         Atomic.Store(ref s_liveHookInstalled, 1, MemoryOrder.Release);
+    }
+
+    static bool IsPoolActive() {
+        return Atomic.Load(ref s_poolLive, MemoryOrder.SeqCst) != 0 ||
+            Atomic.Load(ref s_poolFg, MemoryOrder.SeqCst) != 0;
+    }
+
+    static void WakeAllWorkers() {
+        for (int i = 0; i < s_coWorkers; i++) WakeShard(WorkerShard(i));
+    }
+
+    static void EnsureReactorShards(int count) {
+        if (IoReactor.s_shardsLive == 0) {
+            IoReactor.ShardsStart(count);
+            IoReactor.s_shardsLive = 1;
+        }
+    }
+
+    [Export("zan_co_sched_init")]
+    public static void CoSchedInit() {
+        EnsureSchedInited();
+        EnsureWorkerTable(ComputeWorkerCount());
+        IoPlat.TimerRuntimeReset();
+        InstallTimerHooks();
         Atomic.Store(ref s_coRunning, 0, MemoryOrder.Release);
         Atomic.Store(ref s_coParked, 0, MemoryOrder.Release);
         Atomic.Store(ref s_coSearching, 0, MemoryOrder.Release);
@@ -514,6 +525,12 @@ public static partial class IoSched {
         IoPlat.MutexUnlock(NativeMemory.AddressOf(ref s_coLock));
     }
 
+    static void RunFoundTask(nint w, ref int idleSeen, nint frame, nint step) {
+        SearchEnd(w, true);
+        idleSeen = -1;
+        CoRun(w, frame, step);
+    }
+
     static void WorkerMain(int workerIdx) {
         RaiseTimerPeriod();
         nint w = WorkerAt(workerIdx);
@@ -526,37 +543,17 @@ public static partial class IoSched {
             if (IoPlat.TimerPending() > 0) PumpTimers();
             nint frame = (nint)0;
             nint step = (nint)0;
-            if (CoNextLocalOrInj(w, ref frame, ref step)) {
-                SearchEnd(w, true);
-                idleSeen = -1;
-                CoRun(w, frame, step);
-                continue;
-            }
+            if (CoNextLocalOrInj(w, ref frame, ref step)) { RunFoundTask(w, ref idleSeen, frame, step); continue; }
             // Shard-affine fast path: drain this worker's own IO shard BEFORE stealing from other
             // shards, preventing orphaned kqueue/epoll polling and cross-shard ShardLock contention.
             int selfShard = WorkerShardOf(w);
             if (IoReactor.HasPendingShard(selfShard)) {
                 CoPollIo(w, 0L, false);
-                if (CoNextLocalOrInj(w, ref frame, ref step)) {
-                    SearchEnd(w, true);
-                    idleSeen = -1;
-                    CoRun(w, frame, step);
-                    continue;
-                }
+                if (CoNextLocalOrInj(w, ref frame, ref step)) { RunFoundTask(w, ref idleSeen, frame, step); continue; }
             }
-            if (CoSteal(w, ref frame, ref step)) {
-                SearchEnd(w, true);
-                idleSeen = -1;
-                CoRun(w, frame, step);
-                continue;
-            }
+            if (CoSteal(w, ref frame, ref step)) { RunFoundTask(w, ref idleSeen, frame, step); continue; }
             long tnext = IoPlat.TimerPending() > 0 ? PumpTimersNow() : -1L;
-            if (CoNextTask(w, ref frame, ref step)) {
-                SearchEnd(w, true);
-                idleSeen = -1;
-                CoRun(w, frame, step);
-                continue;
-            }
+            if (CoNextTask(w, ref frame, ref step)) { RunFoundTask(w, ref idleSeen, frame, step); continue; }
             if (idleSeen == -1 && s_coWorkers > 1) {
                 bool gotWork = false;
                 bool hasIo = IoReactor.HasPendingShard(selfShard);
@@ -589,12 +586,7 @@ public static partial class IoSched {
                         gotWork = true;
                     }
                 }
-                if (gotWork) {
-                    SearchEnd(w, true);
-                    idleSeen = -1;
-                    CoRun(w, frame, step);
-                    continue;
-                }
+                if (gotWork) { RunFoundTask(w, ref idleSeen, frame, step); continue; }
             }
             SearchEnd(w, false);
             if (AllIdle()) {
@@ -613,7 +605,7 @@ public static partial class IoSched {
                 long retireUs = isFg ? 1000L : 30000000L;
                 if (idleSeen == seq && idleUs >= retireUs) {
                     Atomic.Store(ref s_coStop, 1, MemoryOrder.Release);
-                    for (int i = 0; i < s_coWorkers; i++) WakeShard(WorkerShard(i));
+                    WakeAllWorkers();
                     break;
                 }
                 long pollMs = 1L;
@@ -677,10 +669,7 @@ public static partial class IoSched {
         int w = ComputeWorkerCount();
         if (w > s_wkCap) w = s_wkCap;
         s_coWorkers = w;
-        if (IoReactor.s_shardsLive == 0) {
-            IoReactor.ShardsStart(w);
-            IoReactor.s_shardsLive = 1;
-        }
+        EnsureReactorShards(w);
         int nextGen = Atomic.Load(ref s_poolGen, MemoryOrder.Acquire) + 1;
         Atomic.Store(ref s_poolGen, nextGen, MemoryOrder.Release);
         Atomic.Store(ref s_poolOut, w, MemoryOrder.Release);
@@ -718,9 +707,7 @@ public static partial class IoSched {
             // 确定性驱动模式：后台池由测试驱动函数取而代之。
             return;
         }
-        if (Atomic.Load(ref s_poolLive, MemoryOrder.SeqCst) != 0 ||
-            Atomic.Load(ref s_poolFg, MemoryOrder.SeqCst) != 0)
-            return;
+        if (IsPoolActive()) return;
         if (Atomic.CompareExchange(ref s_poolLive, 0, 1, MemoryOrder.AcqRel, MemoryOrder.Acquire) == 0) {
             PoolStartBackground();
         }
@@ -732,20 +719,14 @@ public static partial class IoSched {
     // 驱动方的调用序列决定（配合虚拟时钟可重放）。返回 1 = 已进入。
     [Export("zan_co_drive_init")]
     public static int CoDriveInit() {
-        if (Atomic.Load(ref s_poolLive, MemoryOrder.SeqCst) != 0 ||
-            Atomic.Load(ref s_poolFg, MemoryOrder.SeqCst) != 0) {
-            return 0; // 已有活跃池，拒绝切换（避免与真实 worker 竞争）
-        }
+        if (IsPoolActive()) return 0; // 已有活跃池，拒绝切换（避免与真实 worker 竞争）
         if (Atomic.CompareExchange(ref s_driveMode, 0, 1, MemoryOrder.AcqRel, MemoryOrder.Acquire) != 0) {
             return 1;
         }
         CoSchedInit();
         s_coWorkers = 1;
         IoReactor.IoInit();
-        if (IoReactor.s_shardsLive == 0) {
-            IoReactor.ShardsStart(1);
-            IoReactor.s_shardsLive = 1;
-        }
+        EnsureReactorShards(1);
         return 1;
     }
 
@@ -778,7 +759,7 @@ public static partial class IoSched {
     public static void CoDriveFini() {
         Atomic.Store(ref s_driveMode, 0, MemoryOrder.Release);
         Atomic.Store(ref s_coStop, 1, MemoryOrder.Release);
-        for (int i = 0; i < s_coWorkers; i++) WakeShard(WorkerShard(i));
+        WakeAllWorkers();
         SetCoSelf((nint)0);
     }
 
@@ -865,8 +846,7 @@ public static partial class IoSched {
 
     [Export("zan_co_sched_run_until")]
     public static void CoSchedRunUntil(nint donePtr) {
-        if ((Atomic.Load(ref s_poolLive, MemoryOrder.SeqCst) != 0 ||
-             Atomic.Load(ref s_poolFg, MemoryOrder.SeqCst) != 0) && donePtr != (nint)0) {
+        if (IsPoolActive() && donePtr != (nint)0) {
             nint w = CoSelf();
             if (w != (nint)0) {
                 while (Atomic.LoadAt<int>(donePtr, MemoryOrder.Acquire) == 0) {
@@ -876,13 +856,9 @@ public static partial class IoSched {
                     nint step = (nint)0;
                     bool found = CoNextTask(w, ref frame, ref step);
                     SearchEnd(w, found);
-                    if (found) {
-                        CoRun(w, frame, step);
-                    } else if (IoReactor.HasPending() != 0) {
-                        CoPollIo(w, 1L, false);
-                    } else {
-                        IoPlat.SleepMs(1L);
-                    }
+                    if (found) CoRun(w, frame, step);
+                    else if (IoReactor.HasPending() != 0) CoPollIo(w, 1L, false);
+                    else IoPlat.SleepMs(1L);
                 }
                 return;
             }
@@ -897,8 +873,7 @@ public static partial class IoSched {
         // keeps the foreground drain: it calls zan_co_sched_run directly.)
         if (donePtr != (nint)0 && Atomic.Load(ref s_driveMode, MemoryOrder.Acquire) == 0) {
             PoolEnsure();
-            if (Atomic.Load(ref s_poolLive, MemoryOrder.SeqCst) != 0 ||
-                Atomic.Load(ref s_poolFg, MemoryOrder.SeqCst) != 0) {
+            if (IsPoolActive()) {
                 ExtWait(donePtr);
                 return;
             }

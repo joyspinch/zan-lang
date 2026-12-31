@@ -10,9 +10,11 @@ public partial class MirCodegen {
     private void InitCallSiteSummaryCache(int n) {
         if (n < 0 || n > 1048576) { n = 0; }
         this.csIdom = new int[n][];
+        this.csRpo = new int[n][];
         this.csBlockNonNull = new int[n][];
         this.csBlockNonNull2 = new int[n][];
         this.csSingleDef = new bool[n][];
+        this.csConstNull = new bool[n][];
         this.csPredHead = new int[n][];
         this.csPredFrom = new List<int>[n];
         this.csPredNext = new List<int>[n];
@@ -20,9 +22,11 @@ public partial class MirCodegen {
 
     private void ClearCallSiteSummaryCache() {
         this.csIdom = new int[0][];
+        this.csRpo = new int[0][];
         this.csBlockNonNull = new int[0][];
         this.csBlockNonNull2 = new int[0][];
         this.csSingleDef = new bool[0][];
+        this.csConstNull = new bool[0][];
         this.csPredHead = new int[0][];
         this.csPredFrom = new List<int>[0];
         this.csPredNext = new List<int>[0];
@@ -34,20 +38,46 @@ public partial class MirCodegen {
         int nl = fn.Locals.Count;
         int[] defs = MirCfgUtil.CountDefs(fn);
         bool[] singleDef = new bool[nl];
+        for (int i = 0; i < nl; i = i + 1) {
+            singleDef[i] = defs[i] == 1 && (cAddrTaken == null || !cAddrTaken[i]);
+        }
+        if (nb <= 1) {
+            int[] idom1 = new int[nb];
+            int[] rpo1 = new int[nb];
+            int[] bnn1 = new int[nb];
+            int[] ph1 = new int[nb];
+            if (nb == 1) {
+                idom1[0] = -1;
+                rpo1[0] = 0;
+                bnn1[0] = -1;
+                ph1[0] = -1;
+            }
+            this.csSingleDef[cFid] = singleDef;
+            this.csConstNull[cFid] = null;
+            this.csIdom[cFid] = idom1;
+            this.csRpo[cFid] = rpo1;
+            this.csBlockNonNull[cFid] = bnn1;
+            this.csBlockNonNull2[cFid] = new int[0];
+            this.csPredHead[cFid] = ph1;
+            this.csPredFrom[cFid] = new List<int>();
+            this.csPredNext[cFid] = new List<int>();
+            return;
+        }
         int[] defBlock = new int[nl];
         bool[] isConstNull = new bool[nl];
         bool hasAnyConstNull = false;
+        bool hasAnyIsInst = false;
         bool[] isConstInt = new bool[0];
         long[] constIntVal = new long[0];
         int[] lenOf = new int[0];
         for (int i = 0; i < nl; i = i + 1) {
-            singleDef[i] = defs[i] == 1 && (cAddrTaken == null || !cAddrTaken[i]);
             defBlock[i] = -1;
         }
         for (int b = 0; b < nb; b = b + 1) {
             MirBlock blk = fn.Blocks[b];
             for (int k = 0; k < blk.Insts.Count; k = k + 1) {
                 MirInst inst = blk.Insts[k];
+                if (inst.Op == MirOp.IsInst) { hasAnyIsInst = true; }
                 int d = inst.DstLocal;
                 if (d >= 0 && d < nl) {
                     defBlock[d] = b;
@@ -140,8 +170,6 @@ public partial class MirCodegen {
         int[] idom = new int[nb];
         int[] blockNonNull = new int[nb];
         int[] blockNonNull2 = new int[0];
-        int[] canon = new int[nl];
-        for (int i = 0; i < nl; i = i + 1) { canon[i] = MirCodegen.CanonSingleCopyLocal(i, cCopySrc, singleDef); }
         for (int b = 0; b < nb; b = b + 1) { rpoPos[b] = -1; idom[b] = -1; blockNonNull[b] = -1; }
         for (int i = 0; i < postCount; i = i + 1) {
             int b = postOrder[postCount - 1 - i];
@@ -168,58 +196,66 @@ public partial class MirCodegen {
             }
         }
         idom[0] = -1;
-        for (int i = 0; i < postCount; i = i + 1) {
-            int b = rpo[i];
-            MirBlock blk = fn.Blocks[b];
-            bool invert = false;
-            int kCond = MirCodegen.ResolveBranchCondInst(blk, nl, out invert);
-            if (kCond < 0) { continue; }
-            MirInst inst = blk.Insts[kCond];
-            if ((inst.Op == MirOp.Binary || inst.Op == MirOp.Cmp) &&
-                (inst.Flags & MirInstFlags.StrValueEq()) == 0) {
-                int tested = -1;
-                bool nonNullOnTrue = false;
-                MirCodegen.TryExtractNullEqTest(inst, invert, nl, isConstNull, out tested, out nonNullOnTrue);
-                if (tested < 0 && lenOf.Length > 0) {
-                    this.TryExtractLenNonNullFromCmp(fn, inst, invert, nl, canon, lenOf, isConstInt, constIntVal, out tested, out nonNullOnTrue);
-                }
-                if (tested >= 0) {
-                    int cLoc = canon[tested];
-                    if (singleDef[cLoc] && this.IsNonNullRefType(fn.Locals[cLoc].TypeId) &&
-                        (fn.Locals[cLoc].IsParam || defBlock[cLoc] == b || MirCodegen.BlockDominatesInIdom(idom, defBlock[cLoc], b))) {
-                        int target = nonNullOnTrue ? blk.Term.TargetA : blk.Term.TargetB;
-                        if (target > 0 && target < nb && target != b && predEdgeCount[target] == 1) {
-                            MirCodegen.RecordBlockNonNull(target, cLoc, blockNonNull, ref blockNonNull2, nb);
+        if (hasAnyConstNull || hasAnyIsInst || lenOf.Length > 0) {
+            int[] canon = new int[nl];
+            for (int i = 0; i < nl; i = i + 1) { canon[i] = MirCodegen.CanonSingleCopyLocal(i, cCopySrc, singleDef); }
+            for (int i = 0; i < postCount; i = i + 1) {
+                int b = rpo[i];
+                MirBlock blk = fn.Blocks[b];
+                bool invert = false;
+                int kCond = MirCodegen.ResolveBranchCondInst(blk, nl, out invert);
+                if (kCond < 0) { continue; }
+                MirInst inst = blk.Insts[kCond];
+                if ((inst.Op == MirOp.Binary || inst.Op == MirOp.Cmp) &&
+                    (inst.Flags & MirInstFlags.StrValueEq()) == 0) {
+                    int tested = -1;
+                    bool nonNullOnTrue = false;
+                    if (hasAnyConstNull) {
+                        MirCodegen.TryExtractNullEqTest(inst, invert, nl, isConstNull, out tested, out nonNullOnTrue);
+                    }
+                    if (tested < 0 && lenOf.Length > 0) {
+                        this.TryExtractLenNonNullFromCmp(fn, inst, invert, nl, canon, lenOf, isConstInt, constIntVal, out tested, out nonNullOnTrue);
+                    }
+                    if (tested >= 0) {
+                        int cLoc = canon[tested];
+                        if (singleDef[cLoc] && this.IsNonNullRefType(fn.Locals[cLoc].TypeId) &&
+                            (fn.Locals[cLoc].IsParam || defBlock[cLoc] == b || MirCodegen.BlockDominatesInIdom(idom, defBlock[cLoc], b))) {
+                            int target = nonNullOnTrue ? blk.Term.TargetA : blk.Term.TargetB;
+                            if (target > 0 && target < nb && target != b && predEdgeCount[target] == 1) {
+                                MirCodegen.RecordBlockNonNull(target, cLoc, blockNonNull, ref blockNonNull2, nb);
+                            }
                         }
                     }
-                }
-            } else if (inst.Op == MirOp.IsInst && (inst.Flags & MirInstFlags.GctxSlot()) == 0 && inst.FieldIdx > 0) {
-                int tested = inst.SrcA;
-                if (tested >= 0 && tested < nl) {
-                    int cLoc = canon[tested];
-                    if (singleDef[cLoc] && this.IsNonNullRefType(fn.Locals[cLoc].TypeId) &&
-                        (fn.Locals[cLoc].IsParam || defBlock[cLoc] == b || MirCodegen.BlockDominatesInIdom(idom, defBlock[cLoc], b))) {
-                        int target = !invert ? blk.Term.TargetA : blk.Term.TargetB;
-                        if (target > 0 && target < nb && target != b && predEdgeCount[target] == 1) {
-                            MirCodegen.RecordBlockNonNull(target, cLoc, blockNonNull, ref blockNonNull2, nb);
+                } else if (inst.Op == MirOp.IsInst && (inst.Flags & MirInstFlags.GctxSlot()) == 0 && inst.FieldIdx > 0) {
+                    int tested = inst.SrcA;
+                    if (tested >= 0 && tested < nl) {
+                        int cLoc = canon[tested];
+                        if (singleDef[cLoc] && this.IsNonNullRefType(fn.Locals[cLoc].TypeId) &&
+                            (fn.Locals[cLoc].IsParam || defBlock[cLoc] == b || MirCodegen.BlockDominatesInIdom(idom, defBlock[cLoc], b))) {
+                            int target = !invert ? blk.Term.TargetA : blk.Term.TargetB;
+                            if (target > 0 && target < nb && target != b && predEdgeCount[target] == 1) {
+                                MirCodegen.RecordBlockNonNull(target, cLoc, blockNonNull, ref blockNonNull2, nb);
+                            }
                         }
                     }
+                } else if (inst.Op == MirOp.Phi && inst.ArgLen >= 2) {
+                    this.PropagateShortCircuitPhiBranch(
+                        fn, b, inst, invert, nl, nb, isConstNull, lenOf, isConstInt, constIntVal,
+                        singleDef, defBlock, canon, rpoPos, idom, predEdgeCount, blockNonNull, ref blockNonNull2, new int[0], new int[0]);
                 }
-            } else if (inst.Op == MirOp.Phi && inst.ArgLen >= 2) {
-                this.PropagateShortCircuitPhiBranch(
-                    fn, b, inst, invert, nl, nb, isConstNull, lenOf, isConstInt, constIntVal,
-                    singleDef, defBlock, canon, rpoPos, idom, predEdgeCount, blockNonNull, ref blockNonNull2, new int[0], new int[0]);
+            }
+            if (isConstInt.Length > 0 || hasAnyConstNull) {
+                this.CollectSoftNullZeroPhiLenOf(fn, rpo, rpoPos, idom, singleDef, defBlock, canon, hasAnyConstNull, isConstNull, isConstInt, constIntVal, blockNonNull, blockNonNull2, ref lenOf);
+            }
+            if (lenOf.Length > 0) {
+                this.PropagateLenNonNullBranches(fn, rpo, new int[0], idom, predEdgeCount, defs, singleDef, defBlock, canon, cCopySrc, lenOf, new bool[0], isConstInt, constIntVal, new int[0], false, blockNonNull, ref blockNonNull2);
+                this.PropagateShortCircuitPhiBranchesPass(fn, rpo, rpoPos, new int[0], nl, nb, isConstNull, lenOf, isConstInt, constIntVal, singleDef, defBlock, canon, idom, predEdgeCount, blockNonNull, ref blockNonNull2, new int[0], new int[0]);
             }
         }
-        if (isConstInt.Length > 0 || hasAnyConstNull) {
-            this.CollectSoftNullZeroPhiLenOf(fn, rpo, rpoPos, idom, singleDef, defBlock, canon, hasAnyConstNull, isConstNull, isConstInt, constIntVal, blockNonNull, blockNonNull2, ref lenOf);
-        }
-        if (lenOf.Length > 0) {
-            this.PropagateLenNonNullBranches(fn, rpo, new int[0], idom, predEdgeCount, defs, singleDef, defBlock, canon, cCopySrc, lenOf, new bool[0], isConstInt, constIntVal, new int[0], false, blockNonNull, ref blockNonNull2);
-            this.PropagateShortCircuitPhiBranchesPass(fn, rpo, rpoPos, new int[0], nl, nb, isConstNull, lenOf, isConstInt, constIntVal, singleDef, defBlock, canon, idom, predEdgeCount, blockNonNull, ref blockNonNull2, new int[0], new int[0]);
-        }
         this.csSingleDef[cFid] = singleDef;
+        this.csConstNull[cFid] = hasAnyConstNull ? isConstNull : null;
         this.csIdom[cFid] = idom;
+        this.csRpo[cFid] = rpo;
         this.csBlockNonNull[cFid] = blockNonNull;
         this.csBlockNonNull2[cFid] = blockNonNull2;
         this.csPredHead[cFid] = predHead;
@@ -372,6 +408,43 @@ public partial class MirCodegen {
                         continue;
                     }
                     return false;
+                }
+                if (pt.Kind == MirTermKind.Branch && pt.TargetA != pt.TargetB &&
+                    this.csConstNull != null && cFid < this.csConstNull.Length && this.csConstNull[cFid] != null) {
+                    bool brInvert = false;
+                    int kCond = MirCodegen.ResolveBranchCondInst(pBlk, lc, out brInvert);
+                    if (kCond >= 0) {
+                        MirInst cInst = pBlk.Insts[kCond];
+                        int tested = -1;
+                        bool nonNullOnTrue = false;
+                        if ((cInst.Op == MirOp.Binary || cInst.Op == MirOp.Cmp) &&
+                            (cInst.Flags & MirInstFlags.StrValueEq()) == 0) {
+                            MirCodegen.TryExtractNullEqTest(cInst, brInvert, lc, this.csConstNull[cFid], out tested, out nonNullOnTrue);
+                        } else if (cInst.Op == MirOp.IsInst && (cInst.Flags & MirInstFlags.GctxSlot()) == 0 && cInst.FieldIdx > 0) {
+                            tested = cInst.SrcA;
+                            nonNullOnTrue = !brInvert;
+                        }
+                        int checkFrom = kCond + 1;
+                        if (tested >= 0 && tested != pCur) {
+                            for (int rk = kCond - 1; rk >= 0; rk = rk - 1) {
+                                MirInst rInst = pBlk.Insts[rk];
+                                if (rInst.DstLocal == tested) {
+                                    if ((rInst.Op == MirOp.Copy || rInst.Op == MirOp.Move) && rInst.SrcA >= 0 && rInst.SrcA < lc) {
+                                        tested = rInst.SrcA;
+                                        checkFrom = rk + 1;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        if (tested == pCur && ((nonNullOnTrue && pt.TargetA == b) || (!nonNullOnTrue && pt.TargetB == b))) {
+                            bool redefAfter = false;
+                            for (int rk = checkFrom; rk < pBlk.Insts.Count; rk = rk + 1) {
+                                if (pBlk.Insts[rk].DstLocal == pCur) { redefAfter = true; break; }
+                            }
+                            if (!redefAfter) { continue; }
+                        }
+                    }
                 }
                 bool resolved = false;
                 for (int k = pBlk.Insts.Count - 1; k >= 0; k = k - 1) {

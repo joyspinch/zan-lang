@@ -23,7 +23,8 @@ internal class ReceiverBinding {
 internal class ReceiverDispatch {
     private AstArena arena;
     private SemaResult sema;
-    private Dictionary<int, int> writes = new Dictionary<int, int>();
+    private int[] writeCounts;
+    private bool hasWrites;
     private Dictionary<int, int> sources = new Dictionary<int, int>();
     private Dictionary<int, int> mutableScope = new Dictionary<int, int>();
     private Dictionary<int, int> fixedFields = new Dictionary<int, int>();
@@ -47,6 +48,8 @@ internal class ReceiverDispatch {
     public ReceiverDispatch(AstArena arena, SemaResult sema) {
         this.arena = arena;
         this.sema = sema;
+        this.writeCounts = new int[sema.Symbols.SymbolCount()];
+        this.hasWrites = false;
     }
 
     public void ResetBindings() {
@@ -70,12 +73,11 @@ internal class ReceiverDispatch {
         }
         if (n.Kind != AstKind.Ident && n.Kind != AstKind.MemberAccess) { return; }
         int local = this.sema.GetNodeSymbol(id);
-        if (local <= 0) { return; }
+        if (local <= 0 || local >= this.writeCounts.Length) { return; }
         SymbolKind kind = this.sema.Symbols.GetSymbol(local).Kind;
         if (kind != SymbolKind.Local && kind != SymbolKind.Param && kind != SymbolKind.Field) { return; }
-        int count = 0;
-        this.writes.TryGetValue(local, out count);
-        this.writes[local] = count + 1;
+        this.writeCounts[local] = this.writeCounts[local] + 1;
+        this.hasWrites = true;
     }
 
     private bool CanDispatch(int typeId) {
@@ -110,7 +112,7 @@ internal class ReceiverDispatch {
             if (rhs == AstKind.NewObj) { source = -this.Receiver(write.B); }
             else if (rhs == AstKind.Ident) {
                 int param = this.sema.GetNodeSymbol(write.B);
-                if (this.writes.ContainsKey(param)) { continue; }
+                if (param > 0 && param < this.writeCounts.Length && this.writeCounts[param] > 0) { continue; }
                 for (int j = 0; j < ctor.ParamLen; j = j + 1) {
                     if (this.sema.Symbols.GetParam(ctor.Id, j) != param) { continue; }
                     if ((this.sema.Symbols.GetSymbol(param).Flags & (AstFlags.Ref() | AstFlags.Out() | AstFlags.Params())) == 0) {
@@ -155,7 +157,7 @@ internal class ReceiverDispatch {
                 AstNode stmt = this.arena.GetNode(id);
                 if (stmt.Kind != AstKind.VarDecl || stmt.B < 0) { return; }
                 int local = this.sema.GetNodeSymbol(id);
-                if (local > 0 && !this.writes.ContainsKey(local)) { this.initializers[local] = stmt.B; }
+                if (local > 0 && local < this.writeCounts.Length && this.writeCounts[local] == 0) { this.initializers[local] = stmt.B; }
             }
             body = last.A;
         }
@@ -163,7 +165,7 @@ internal class ReceiverDispatch {
             int param = this.sema.Symbols.GetParam(member.Id, i);
             int flags = this.sema.Symbols.GetSymbol(param).Flags;
             if ((flags & AstFlags.ThisParam()) != 0) { return; }
-            if ((flags & (AstFlags.Ref() | AstFlags.Out() | AstFlags.Params())) == 0 && !this.writes.ContainsKey(param)) {
+            if ((flags & (AstFlags.Ref() | AstFlags.Out() | AstFlags.Params())) == 0 && (param <= 0 || param >= this.writeCounts.Length || this.writeCounts[param] == 0)) {
                 this.arguments[param] = i;
             }
         }
@@ -177,7 +179,7 @@ internal class ReceiverDispatch {
             Symbol member = this.sema.Symbols.GetSymbol(i);
             if (member.Kind == SymbolKind.Method || member.Kind == SymbolKind.Property) { this.CollectReturn(member); }
             if (member.Kind == SymbolKind.Ctor) { this.CollectConstructor(member, recognized); }
-            if (member.Kind != SymbolKind.Field || this.writes.ContainsKey(i) || !this.CanDispatch(member.TypeId) ||
+            if (member.Kind != SymbolKind.Field || (i < this.writeCounts.Length && this.writeCounts[i] > 0) || !this.CanDispatch(member.TypeId) ||
                 (member.Flags & (AstFlags.Private() | AstFlags.Readonly())) == 0) { continue; }
             int init = this.arena.GetNode(member.AstNodeId).B;
             if (init < 0 || this.arena.GetNode(init).Kind != AstKind.NewObj) { continue; }
@@ -186,8 +188,8 @@ internal class ReceiverDispatch {
         }
         foreach (int field in recognized) {
             int recCount = 0;
-            int count = 0;
-            if (!user[field] || !recognized.TryGetValue(field, out recCount) || !this.writes.TryGetValue(field, out count) || count != recCount) { continue; }
+            int count = (field > 0 && field < this.writeCounts.Length) ? this.writeCounts[field] : 0;
+            if (!user[field] || !recognized.TryGetValue(field, out recCount) || count == 0 || count != recCount) { continue; }
             Symbol fs = this.sema.Symbols.GetSymbol(field);
             if ((fs.Flags & (AstFlags.Private() | AstFlags.Readonly())) == 0 || this.arena.GetNode(fs.AstNodeId).B >= 0) { continue; }
             List<int> fields;
@@ -201,7 +203,7 @@ internal class ReceiverDispatch {
     }
 
     public List<int>? InjectedFields(in Symbol target) {
-        if (this.injected.Count == 0 || this.writes.ContainsKey(target.Id)) { return null; }
+        if (this.injected.Count == 0 || (target.Id > 0 && target.Id < this.writeCounts.Length && this.writeCounts[target.Id] > 0)) { return null; }
         int owner = target.ParentSymId;
         if (target.Kind == SymbolKind.Param) {
             SemaType type = this.sema.Types.GetType(target.TypeId);
@@ -315,7 +317,7 @@ internal class ReceiverDispatch {
     // in its declaring block. ref/out, deconstruction and nested writes fail
     // the count check. A label can also bypass an assignment.
     public void EnterBlock(int block, int length) {
-        if (this.writes.Count == 0) { return; }
+        if (!this.hasWrites) { return; }
         Dictionary<int, int>? remaining = null;
         for (int i = 0; i < length; i = i + 1) {
             int id = this.arena.GetChild(block, i);
@@ -324,7 +326,9 @@ internal class ReceiverDispatch {
             int count = 0;
             if (stmt.Kind == AstKind.VarDecl) {
                 int local = this.sema.GetNodeSymbol(id);
-                if (!this.writes.TryGetValue(local, out count)) { continue; }
+                if (local <= 0 || local >= this.writeCounts.Length) { continue; }
+                count = this.writeCounts[local];
+                if (count == 0) { continue; }
                 TypeKind k = this.sema.Types.GetType(this.sema.Symbols.GetSymbol(local).TypeId).Kind;
                 if (k != TypeKind.Interface && k != TypeKind.Class) { continue; }
                 if (remaining == null) { remaining = new Dictionary<int, int>(); }
@@ -363,7 +367,7 @@ internal class ReceiverDispatch {
     }
 
     public bool CanRegisterParameter(in Symbol param) {
-        return !this.writes.ContainsKey(param.Id) && this.CanDispatch(param.TypeId);
+        return (param.Id <= 0 || param.Id >= this.writeCounts.Length || this.writeCounts[param.Id] == 0) && this.CanDispatch(param.TypeId);
     }
 
     public void RegisterParameter(in Symbol param, int accessor = 0, int slot = 0) {
@@ -412,7 +416,10 @@ internal class ReceiverDispatch {
         AstNode stmt = this.arena.GetNode(id);
         if (stmt.Kind == AstKind.VarDecl && stmt.B >= 0) {
             int local = this.sema.GetNodeSymbol(id);
-            if (local <= 0 || (this.writes.ContainsKey(local) && !this.mutableScope.ContainsKey(local))) { return; }
+            if (local <= 0) { return; }
+            TypeKind lk = this.sema.Types.GetType(this.sema.Symbols.GetSymbol(local).TypeId).Kind;
+            if (lk != TypeKind.Class && lk != TypeKind.Interface) { return; }
+            if (local < this.writeCounts.Length && this.writeCounts[local] > 0 && !this.mutableScope.ContainsKey(local)) { return; }
             int source = this.Receiver(stmt.B);
             if (source > 0) { this.sources[local] = source; }
             if (this.injected.Count > 0) {

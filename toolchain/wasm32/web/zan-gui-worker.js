@@ -19,6 +19,8 @@ const OP = { HELLO: 1, PRESENT_RECT: 2, PRESENT_COMMIT: 3, REQUEST_FRAME: 4, SET
   SET_CURSOR: 7, CURSOR_VISIBLE: 8, POINTER_LOCK: 9, IME_OPEN: 10, IME_CARET: 11, WINDOW_SIZE: 12, CLOSE: 13,
   GL_INIT: 14, GL_BATCH: 15, GL_DESTROY: 16 };
 OP.FILE_DIALOG = 20; OP.FILE_IMPORT = 21; // Gui.Dialogs (WasmFileDialog)
+OP.DRAW_BATCH = 30; // HostVectorBackend (HTML/SVG DOM)
+OP.HOST_YIELD = 31; // Host-driven mode: unwind _start() keeping static state alive
 const OP_NAMES = Object.fromEntries(Object.entries(OP).map(([k, v]) => [v, k.toLowerCase()]));
 // Shared ring layout (Int32 slots): [0] wake sequence, [1] tail (write), [2] head (read), [3] capacity.
 const RING_DATA = 64;
@@ -491,6 +493,17 @@ export class ZanGuiWorkerRuntime {
       this.post({ t: 'present', width: a, height: b, rects }, rects.map((r) => r.pixels.buffer));
       return;
     }
+    if (op === OP.DRAW_BATCH) {
+      const copy = new Uint8Array(payload ? payload.length : 0);
+      if (payload && payload.length) copy.set(payload);
+      this.post({ t: 'draw_batch', width: a, height: b, count: c, scale: d || 100, buf: copy }, [copy.buffer]);
+      return;
+    }
+    if (op === OP.HOST_YIELD) {
+      const err = new Error('zan_host_yield');
+      err.isZanHostYield = true;
+      throw err;
+    }
     if (op === OP.FILE_IMPORT) { this.importPicked(payload, a >>> 0); return; }
     const text = payload && payload.length ? this.decoder.decode(payload.slice()) : '';
     this.post({ t: 'op', op: OP_NAMES[op] || String(op), a, b, c, d, e, f, text });
@@ -525,6 +538,43 @@ export class ZanGuiWorkerRuntime {
   }
 
   // ---- GUI device: records (host -> program) ----
+
+  pushRecord(kind, x = 0, y = 0, button = 0, code = 0, mods = 0, flag = 0, text = '') {
+    let payload = null;
+    if (text) {
+      if (typeof TextEncoder !== 'undefined') {
+        payload = new TextEncoder().encode(text);
+      } else {
+        const bytes = [];
+        for (let i = 0; i < text.length; i++) {
+          let cp = text.charCodeAt(i);
+          if (cp < 0x80) bytes.push(cp);
+          else if (cp < 0x800) bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+          else if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < text.length) {
+            const lo = text.charCodeAt(++i);
+            cp = 0x10000 + (((cp - 0xd800) << 10) | (lo - 0xdc00));
+            bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+          } else {
+            bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+          }
+        }
+        payload = new Uint8Array(bytes);
+      }
+    }
+    const plen = payload ? payload.length : 0;
+    const rec = new Uint8Array(HEADER + ((plen + 3) & ~3));
+    const dv = new DataView(rec.buffer);
+    dv.setInt32(0, kind | 0, true);
+    dv.setInt32(4, x | 0, true);
+    dv.setInt32(8, y | 0, true);
+    dv.setInt32(12, button | 0, true);
+    dv.setInt32(16, code | 0, true);
+    dv.setInt32(20, mods | 0, true);
+    dv.setInt32(24, flag | 0, true);
+    dv.setInt32(28, plen | 0, true);
+    if (payload) rec.set(payload, HEADER);
+    this.seedQueue.push(rec);
+  }
 
   ringAvailable() {
     if (this.ring) return Atomics.load(this.ring, 1) !== Atomics.load(this.ring, 2);

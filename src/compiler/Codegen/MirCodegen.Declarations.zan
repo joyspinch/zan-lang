@@ -347,10 +347,41 @@ public partial class MirCodegen {
     }
 
     private nint TryEvalStaticGlobalConstInit(int fieldSymId, int typeId, nint llTy) {
-        AstArena? arena = this.mir.Arena;
-        if (arena == null || this.mir.Symbols == null || fieldSymId <= 0) { return 0; }
+        if (this.mir.Symbols == null || fieldSymId <= 0) { return 0; }
         Symbol fs = this.mir.Symbols.GetSymbol(fieldSymId);
-        if (!fs.IsValid() || fs.AstNodeId < 0) { return 0; }
+        if (!fs.IsValid()) { return 0; }
+        if ((fs.ExtraFlags & SymExtraFlags.HasConstString()) != 0 && fs.ConstValue > 0L) {
+            if (this.opts != null && this.opts.ObfuscateStrings) { return 0; }
+            return this.mapper.ConstStringLiteralPtr(this.mir.Interner.Get((int)fs.ConstValue));
+        }
+        if (this.mir.AstMetadataFrozen) {
+            if (this.mapper.IsFloatType(typeId)) {
+                double fv = 0.0;
+                if (this.mir.FrozenStaticConstFloatInits.TryGetValue(fieldSymId, out fv)) {
+                    return this.ctx.ConstReal(llTy, fv);
+                }
+                return 0;
+            }
+            if (this.mapper.IsDecimalType(typeId) || this.mapper.IsStructValueType(typeId) ||
+                this.mapper.IsPointerLikeType(typeId)) {
+                return 0;
+            }
+            SemaType fti = this.mir.Types.GetType(typeId);
+            if (fti.Kind == TypeKind.Nullable || fti.Kind == TypeKind.InlineArray || fti.Kind == TypeKind.SimdVec ||
+                fti.Kind == TypeKind.Array || fti.Kind == TypeKind.String || fti.Kind == TypeKind.Class ||
+                fti.Kind == TypeKind.Interface || fti.Kind == TypeKind.Object || fti.Kind == TypeKind.Delegate ||
+                fti.Kind == TypeKind.Func || fti.Kind == TypeKind.Task || fti.Kind == TypeKind.GenericInst) {
+                return 0;
+            }
+            long fcv = 0L;
+            if (!this.mir.FrozenStaticConstIntInits.TryGetValue(fieldSymId, out fcv)) { return 0; }
+            if (fti.Kind == TypeKind.Bool) {
+                return this.ctx.ConstInt(llTy, fcv != 0L ? 1UL : 0UL, false);
+            }
+            return this.ctx.ConstInt(llTy, (ulong)fcv, this.mapper.IsSignedIntType(typeId));
+        }
+        AstArena? arena = this.mir.Arena;
+        if (arena == null || fs.AstNodeId < 0) { return 0; }
         AstNode fn = arena.GetNode(fs.AstNodeId);
         if (fn.Kind != AstKind.FieldDecl || fn.B < 0) { return 0; }
 
@@ -361,10 +392,6 @@ public partial class MirCodegen {
                 return this.ctx.ConstReal(llTy, fv);
             }
             return 0;
-        }
-        if ((fs.ExtraFlags & SymExtraFlags.HasConstString()) != 0 && fs.ConstValue > 0L) {
-            if (this.opts != null && this.opts.ObfuscateStrings) { return 0; }
-            return this.mapper.ConstStringLiteralPtr(this.mir.Interner.Get((int)fs.ConstValue));
         }
         if (this.mapper.IsDecimalType(typeId) || this.mapper.IsStructValueType(typeId) ||
             this.mapper.IsPointerLikeType(typeId)) {
@@ -413,13 +440,21 @@ public partial class MirCodegen {
             }
 
             bool usesErrOut = this.FuncUsesErrOut(f);
-            nint retTy = this.mapper.MapType(fn.ReturnTypeId);
-            nint[] paramTys = new nint[paramTypeIds.Count + (usesErrOut ? 1 : 0)];
+            bool usesSret = this.FuncUsesSret(f);
+            bool allowIndParams = this.FuncAllowIndirectParams(f);
+            nint origRetTy = this.mapper.MapType(fn.ReturnTypeId);
+            nint retTy = usesSret ? this.ctx.VoidType() : origRetTy;
+            int paramBase = usesSret ? 1 : 0;
+            nint[] paramTys = new nint[paramBase + paramTypeIds.Count + (usesErrOut ? 1 : 0)];
+            if (usesSret) {
+                paramTys[0] = this.ctx.PtrType();
+            }
             for (int i = 0; i < paramTypeIds.Count; i = i + 1) {
-                paramTys[i] = this.mapper.MapType(paramTypeIds[i]);
+                bool indP = allowIndParams && this.IsStructIndirectParam(paramTypeIds[i]);
+                paramTys[paramBase + i] = indP ? this.ctx.PtrType() : this.mapper.MapType(paramTypeIds[i]);
             }
             if (usesErrOut) {
-                paramTys[paramTypeIds.Count] = this.ctx.PtrType();
+                paramTys[paramBase + paramTypeIds.Count] = this.ctx.PtrType();
             }
 
             bool isVariadic = fn.SymId > 0 && this.mir.Symbols != null &&
@@ -471,6 +506,12 @@ public partial class MirCodegen {
                         NativeMemory.InvokeVoid(LlvmLib.Sym.FnSetVisibility, fnVal, 1);
                     }
                     if (this.isWindowsTarget && this.opts.EmitLib && this.IsLibExport(fn)) { this.mod.SetDllExport(fnVal); }
+                    if (isDefinition && !isInternalDef && this.mir.Target != null && this.mir.Target.IsWasm &&
+                        fn.SymId > 0 && this.mir.Symbols != null &&
+                        (this.mir.Symbols.GetSymbol(fn.SymId).ExtraFlags & SymExtraFlags.Export()) != 0 &&
+                        LlvmLib.Sym.FnCreateStringAttribute != 0 && LlvmLib.Sym.FnAddAttributeAtIndex != 0) {
+                        this.AddFnStringAttr(fnVal, "wasm-export-name", mangled);
+                    }
                     if (isStubbedExtern) {
                         nint stubBb = this.mod.AppendBasicBlock(fnVal, "stub.entry");
                         this.builder.PositionAtEnd(stubBb);
@@ -551,8 +592,28 @@ public partial class MirCodegen {
                 }
             }
 
+            if (usesSret && fnVal != 0) {
+                this.mod.AddTypeAttr(fnVal, 1U, "sret", origRetTy, false);
+                this.mod.AddEnumAttr(fnVal, 1U, "noalias", false);
+                this.mod.AddEnumAttr(fnVal, 1U, "nocapture", false);
+                this.mod.AddEnumAttr(fnVal, 1U, "nonnull", false);
+            }
+            if (allowIndParams && fnVal != 0) {
+                for (int i = 0; i < paramTypeIds.Count; i = i + 1) {
+                    if (this.IsStructIndirectParam(paramTypeIds[i])) {
+                        uint pAttrIdx = (uint)(paramBase + i + 1);
+                        this.mod.AddEnumAttr(fnVal, pAttrIdx, "readonly", false);
+                        this.mod.AddEnumAttr(fnVal, pAttrIdx, "nocapture", false);
+                        this.mod.AddEnumAttr(fnVal, pAttrIdx, "nonnull", false);
+                        long pBytes = this.LargeAggregateBytes(paramTypeIds[i]);
+                        if (pBytes > 0L) {
+                            this.mod.AddValueAttr(fnVal, pAttrIdx, "dereferenceable", (ulong)pBytes, false);
+                        }
+                    }
+                }
+            }
             if (usesErrOut && fnVal != 0) {
-                uint errIdx = (uint)(paramTypeIds.Count + 1);
+                uint errIdx = (uint)(paramBase + paramTypeIds.Count + 1);
                 this.mod.AddEnumAttr(fnVal, errIdx, "noalias", false);
                 this.mod.AddEnumAttr(fnVal, errIdx, "nocapture", false);
                 this.mod.AddEnumAttr(fnVal, errIdx, "nonnull", false);
@@ -560,6 +621,8 @@ public partial class MirCodegen {
 
             FuncDeclInfo fdi = new FuncDeclInfo(f, fn.SymId, mangled, fnVal, declFnTy, fn.ReturnTypeId, paramTypeIds, fn.IsExtern);
             fdi.UsesErrOut = usesErrOut;
+            fdi.UsesSret = usesSret;
+            fdi.AllowIndirectParams = allowIndParams;
             fdi.CAbiSig = abiSig;
             this.funcDecls.Add(fdi);
         }

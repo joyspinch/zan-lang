@@ -282,6 +282,16 @@ public partial class MirCodegen {
             return;
         }
         nint ePtr = this.ComputeElemPtr(inst.SrcA, inst.SrcB, inst.TypeId);
+        if (inst.DstLocal >= 0 && inst.DstLocal < this.curLocalPtrs.Length &&
+            !this.curLocalDirectSsa[inst.DstLocal] && this.curLocalPtrs[inst.DstLocal] != 0 &&
+            this.curFunc.Locals[inst.DstLocal].TypeId == inst.TypeId) {
+            long copyBytes = this.LargeAggregateBytes(inst.TypeId);
+            if (copyBytes > 0L) {
+                this.builder.BuildMemCpy(this.curLocalPtrs[inst.DstLocal], 1U, ePtr, 1U,
+                    this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)copyBytes, false));
+                return;
+            }
+        }
         nint elemTy = this.mapper.MapType(inst.TypeId);
         nint val = this.builder.BuildLoad2(elemTy, ePtr, "elem.ld");
         if (this.tbaa != null) {
@@ -785,6 +795,8 @@ public partial class MirCodegen {
             this.cgIsSpanLocal = new bool[cap];
             this.curLocalSingleClosureId = new int[cap];
             this.cgAddrTaken = new bool[cap];
+            this.cgAddrEscaped = new bool[cap];
+            this.cgAddrSrc = new int[cap];
             this.cgNonNullDefCount = new int[cap];
             this.cgCopySrc = new int[cap];
         }
@@ -792,12 +804,16 @@ public partial class MirCodegen {
         bool[] isSpanLocal = this.cgIsSpanLocal;
         int[] singleClosure = this.curLocalSingleClosureId;
         bool[] addrTaken = this.cgAddrTaken;
+        bool[] addrEscaped = this.cgAddrEscaped;
+        int[] addrSrc = this.cgAddrSrc;
         int[] nonNullDefCount = this.cgNonNullDefCount;
         int[] copySrc = this.cgCopySrc;
         for (int l = 0; l < n; l = l + 1) {
             singleClosure[l] = -1;
             copySrc[l] = -1;
             addrTaken[l] = false;
+            addrEscaped[l] = false;
+            addrSrc[l] = -1;
             nonNullDefCount[l] = 0;
             MirLocal loc = fn.Locals[l];
             bool spanOk = this.IsPlainLocalSpanStruct(loc);
@@ -805,17 +821,29 @@ public partial class MirCodegen {
             stackOnly[l] = spanOk || this.IsPlainManagedPtrLocal(loc);
         }
 
+        bool anyAddrTaken = false;
         for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
             MirBlock blk = fn.Blocks[b];
             List<MirInst> insts = blk.Insts;
             for (int i = 0; i < insts.Count; i = i + 1) {
                 MirInst inst = insts[i];
                 if ((inst.Op == MirOp.AddrOfLocal || inst.Op == MirOp.FieldAddr) && inst.SrcA >= 0 && inst.SrcA < n) {
-                    addrTaken[inst.SrcA] = true;
-                    stackOnly[inst.SrcA] = false;
+                    int srcLoc = inst.SrcA;
+                    addrTaken[srcLoc] = true;
+                    anyAddrTaken = true;
+                    stackOnly[srcLoc] = false;
+                    int ad = inst.DstLocal;
+                    if (ad >= 0 && ad < n && this.mir.Types.GetType(fn.Locals[ad].TypeId).Kind == TypeKind.Ref && addrSrc[ad] == -1) {
+                        addrSrc[ad] = srcLoc;
+                    } else {
+                        addrEscaped[srcLoc] = true;
+                    }
                 }
                 int d = inst.DstLocal;
                 if (d < 0 || d >= n) { continue; }
+                if (addrSrc[d] >= 0 && inst.Op != MirOp.AddrOfLocal && inst.Op != MirOp.FieldAddr) {
+                    addrEscaped[addrSrc[d]] = true;
+                }
                 if (inst.Op != MirOp.ConstNull) {
                     nonNullDefCount[d] = nonNullDefCount[d] + 1;
                     if (inst.Op == MirOp.MakeClosure) {
@@ -941,6 +969,85 @@ public partial class MirCodegen {
             }
         }
         this.curLocalIsNoDtorStackOnly = stackOnly;
+        if (anyAddrTaken) {
+            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                MirBlock blk = fn.Blocks[b];
+                List<MirInst> insts = blk.Insts;
+                for (int i = 0; i < insts.Count; i = i + 1) {
+                    MirInst inst = insts[i];
+                    MirOp op = inst.Op;
+                    if (op == MirOp.Nop) { continue; }
+                    if (inst.SrcA >= 0 && inst.SrcA < n && addrSrc[inst.SrcA] >= 0) {
+                        if (op != MirOp.Load && op != MirOp.Store &&
+                            op != MirOp.GetField && op != MirOp.SetField &&
+                            op != MirOp.GetElem && op != MirOp.SetElem) {
+                            addrEscaped[addrSrc[inst.SrcA]] = true;
+                        }
+                    }
+                    if (inst.SrcB >= 0 && inst.SrcB < n && addrSrc[inst.SrcB] >= 0) {
+                        addrEscaped[addrSrc[inst.SrcB]] = true;
+                    }
+                    if (inst.SrcC >= 0 && inst.SrcC < n && addrSrc[inst.SrcC] >= 0) {
+                        addrEscaped[addrSrc[inst.SrcC]] = true;
+                    }
+                    if (inst.ArgLen > 0) {
+                        if (op == MirOp.Phi) {
+                            for (int a = 1; a < inst.ArgLen; a = a + 2) {
+                                int al = fn.ArgPool[inst.ArgStart + a];
+                                if (al >= 0 && al < n && addrSrc[al] >= 0) {
+                                    addrEscaped[addrSrc[al]] = true;
+                                }
+                            }
+                        } else if (op == MirOp.Call || op == MirOp.CallVirtual) {
+                            bool isDirectFid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0;
+                            int actualSymId = (op == MirOp.Call && isDirectFid)
+                                ? (inst.SymId >= 0 && inst.SymId < this.mir.Funcs.Count ? this.mir.Funcs[inst.SymId].SymId : 0)
+                                : inst.SymId;
+                            int fid = op == MirOp.Call
+                                ? (isDirectFid ? inst.SymId : this.mir.LookupFuncBySym(inst.SymId))
+                                : ((isDirectFid && inst.FieldIdx >= 0) ? inst.FieldIdx : this.mir.LookupFuncBySym(inst.SymId));
+                            FuncDeclInfo? cdecl = (fid >= 0 && fid < this.funcDecls.Count) ? this.funcDecls[fid] : null;
+                            bool calleeSafe = cdecl != null && !cdecl.IsExtern && cdecl.ParamTypeIds != null &&
+                                (op != MirOp.Call || (!this.IsBuiltinIntrinsicSym(actualSymId) && (isDirectFid || inst.SymId >= 0))) &&
+                                !this.mapper.IsRefType(cdecl.RetTypeId) &&
+                                this.mir.Types.GetType(cdecl.RetTypeId).Kind != TypeKind.Ptr;
+                            for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                                int al = fn.ArgPool[inst.ArgStart + a];
+                                if (al < 0 || al >= n || addrSrc[al] < 0) { continue; }
+                                bool safeRefParam = calleeSafe && cdecl != null && cdecl.ParamTypeIds != null &&
+                                    a < cdecl.ParamTypeIds.Count && this.mapper.IsRefType(cdecl.ParamTypeIds[a]);
+                                if (!safeRefParam) {
+                                    addrEscaped[addrSrc[al]] = true;
+                                }
+                            }
+                        } else if (op == MirOp.CallIndirect || op == MirOp.MakeClosure || op == MirOp.BlockingStart ||
+                                   op == MirOp.StrConcat || op == MirOp.NewObj || op == MirOp.NewArray) {
+                            for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                                int al = fn.ArgPool[inst.ArgStart + a];
+                                if (al >= 0 && al < n && addrSrc[al] >= 0) {
+                                    addrEscaped[addrSrc[al]] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                MirTerm t = blk.Term;
+                if (t.RetLocal >= 0 && t.RetLocal < n && addrSrc[t.RetLocal] >= 0) {
+                    addrEscaped[addrSrc[t.RetLocal]] = true;
+                }
+                if (t.CondLocal >= 0 && t.CondLocal < n && addrSrc[t.CondLocal] >= 0) {
+                    addrEscaped[addrSrc[t.CondLocal]] = true;
+                }
+                if (t.Kind == MirTermKind.Invoke && t.ArgLen > 0) {
+                    for (int a = 0; a < t.ArgLen; a = a + 1) {
+                        int al = fn.ArgPool[t.ArgStart + a];
+                        if (al >= 0 && al < n && addrSrc[al] >= 0) {
+                            addrEscaped[addrSrc[al]] = true;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private static bool InstReadsLocal(MirFunc fn, in MirInst inst, int loc) {
@@ -1546,7 +1653,7 @@ public partial class MirCodegen {
             }
             if (inst.Op == MirOp.ConstFloat) {
                 if (!retIsFloat) { return false; }
-                outVal = this.ctx.ConstReal(retLlTy, inst.FloatVal);
+                outVal = this.ctx.ConstReal(retLlTy, inst.GetFloatVal());
                 return true;
             }
             if (inst.Op == MirOp.ConstInt) {
@@ -1728,6 +1835,28 @@ public partial class MirCodegen {
 
             case MirTermKind.Return: {
                 nint retTy = this.mapper.MapType(this.curFunc.ReturnTypeId);
+                if (this.curUsesSret && this.curSretParamIdx >= 0) {
+                    nint sretPtr = this.mod.GetParam(this.curLlvmFn, (uint)this.curSretParamIdx);
+                    if (term.RetLocal >= 0 && term.RetLocal < this.curFunc.Locals.Count) {
+                        int srcTid = this.curFunc.Locals[term.RetLocal].TypeId;
+                        if (srcTid == this.curFunc.ReturnTypeId && !this.curLocalDirectSsa[term.RetLocal] && this.curLocalPtrs[term.RetLocal] != 0) {
+                            long copyBytes = this.LargeAggregateBytes(this.curFunc.ReturnTypeId);
+                            if (copyBytes > 0L) {
+                                this.builder.BuildMemCpy(sretPtr, 1U, this.curLocalPtrs[term.RetLocal], 1U,
+                                    this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)copyBytes, false));
+                            } else {
+                                this.builder.BuildStore(this.LoadLocal(term.RetLocal), sretPtr);
+                            }
+                        } else {
+                            nint retVal = this.CoerceValue(this.LoadLocal(term.RetLocal), srcTid, this.curFunc.ReturnTypeId);
+                            this.builder.BuildStore(retVal, sretPtr);
+                        }
+                    } else {
+                        this.ZeroLocalSlot(sretPtr, this.curFunc.ReturnTypeId, retTy);
+                    }
+                    this.builder.BuildRetVoid();
+                    return;
+                }
                 if (retTy == this.ctx.VoidType()) {
                     this.builder.BuildRetVoid();
                     return;
@@ -2070,9 +2199,9 @@ public partial class MirCodegen {
     private long LargeAggregateBytes(int typeId) {
         TypeKind kind = this.mir.Types.GetType(typeId).Kind;
         if (kind != TypeKind.InlineArray && kind != TypeKind.Struct && kind != TypeKind.GenericInst) { return 0L; }
-        if (this.mapper.GetTypeSizeBytes(typeId) <= 64) { return 0L; }
+        if (this.mapper.GetTypeSizeBytes(typeId) <= 16) { return 0L; }
         long size = this.tm.AbiSizeOf(this.mapper.MapType(typeId));
-        return size > 64L ? size : 0L;
+        return size > 16L ? size : 0L;
     }
 
     private bool TryZeroLargeAggregate(nint slot, int typeId) {

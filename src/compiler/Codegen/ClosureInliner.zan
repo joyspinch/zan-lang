@@ -23,6 +23,8 @@ public static class ClosureInliner {
     private const int MaxDelegateInsts = 16;
     private const int MaxDelegateSites = 16;
     private const int MaxProbeSitesPerFunction = 64;
+    private const int MaxStrProbeCallerInsts = 200;
+    private const int MaxStrProbeSitesPerFunction = 8;
     private const int MaxLitEqSitesPerFunction = 16;
     private const int MaxArcInlineCallerInsts = 120;
     private const int MaxArcInlineSitesPerFunction = 4;
@@ -37,7 +39,8 @@ public static class ClosureInliner {
 
     public static string CacheKeyTag(bool optSize) {
         if (optSize) { return "|ci:sz"; }
-        return "|ci:" + MaxArcInlineCallerInsts.ToString() + ":" + MaxArcInlineSitesPerFunction.ToString();
+        return "|ci:" + MaxArcInlineCallerInsts.ToString() + ":" + MaxArcInlineSitesPerFunction.ToString() +
+            ":sp" + MaxStrProbeCallerInsts.ToString() + ":" + MaxStrProbeSitesPerFunction.ToString();
     }
 
     public static int Run(LlvmModule mod, LlvmTargetMachine tm) {
@@ -156,7 +159,8 @@ public static class ClosureInliner {
         List<nint> heavyCallers = new List<nint>();
         List<nint> lightCallers = new List<nint>();
         List<nint> erasedCallers = new List<nint>();
-        List<nint> probeSites = new List<nint>();
+        List<nint> tlsProbeSites = new List<nint>();
+        List<nint> strProbeSites = new List<nint>();
         List<nint> litEqSites = new List<nint>();
         List<nint> arcSites = new List<nint>();
         int skipped1Bb = 0;
@@ -173,7 +177,8 @@ public static class ClosureInliner {
                 bool coldSynthetic = fnName.StartsWith("zan_dtor_") || fnName.StartsWith("zan_sdrop_") ||
                     fnName.StartsWith("zan_arr_rel") || fnName.StartsWith("zan_refl_") ||
                     fnName.IndexOf("_zan_type_cctor_") >= 0;
-                probeSites.Clear();
+                tlsProbeSites.Clear();
+                strProbeSites.Clear();
                 litEqSites.Clear();
                 arcSites.Clear();
                 int fnInsts = 0;
@@ -212,8 +217,10 @@ public static class ClosureInliner {
                                 mod.AddValueAttr(ins, FunctionIndex, "alwaysinline", 0UL, true)) {
                                 sites = sites + 1;
                                 heavyHit = true;
-                            } else if (!isColdEhBb && callee != 0 && (callee == lenProbe || callee == clenProbe || callee == idxProbe || callee == ehTls)) {
-                                probeSites.Add(ins);
+                            } else if (!isColdEhBb && callee != 0 && callee == ehTls) {
+                                tlsProbeSites.Add(ins);
+                            } else if (!isColdEhBb && callee != 0 && (callee == lenProbe || callee == clenProbe || callee == idxProbe)) {
+                                strProbeSites.Add(ins);
                             } else if (!isColdEhBb && callee != 0 && callee == eqProbe) {
                                 if (ClosureInliner.IsConstLitStrEqCall(ins)) { litEqSites.Add(ins); }
                             } else if (!isColdEhBb && !coldSynthetic && callee != 0 && (callee == arcRet || callee == arcRel ||
@@ -235,12 +242,21 @@ public static class ClosureInliner {
                     }
                     bb = NativeMemory.Invoke<nint>(LlvmLib.Sym.FnGetNextBasicBlock, bb);
                 }
-                // Tiny probes (4-6 insns) stay cheap up to MaxProbeSitesPerFunction; under -Os only
-                // inline them in compact functions.
+                // Tiny EH TLS probe (1 BB / ~4 insns) stays cheap up to MaxProbeSitesPerFunction.
                 int probeCap = optSize ? 8 : MaxProbeSitesPerFunction;
-                if (!coldSynthetic && probeSites.Count > 0 && probeSites.Count <= probeCap) {
-                    for (int h = 0; h < probeSites.Count; h = h + 1) {
-                        if (mod.AddValueAttr(probeSites[h], FunctionIndex, "alwaysinline", 0UL, true)) {
+                if (!coldSynthetic && tlsProbeSites.Count > 0 && tlsProbeSites.Count <= probeCap) {
+                    for (int h = 0; h < tlsProbeSites.Count; h = h + 1) {
+                        if (mod.AddValueAttr(tlsProbeSites[h], FunctionIndex, "alwaysinline", 0UL, true)) {
+                            sites = sites + 1;
+                        }
+                    }
+                }
+                // Multi-block string probes (5-12 BBs, 33-109 insns) only inline into compact hot
+                // functions under -O2/-O3 so large functions do not bloat post-O2 IR before llc.
+                if (!optSize && !coldSynthetic && strProbeSites.Count > 0 &&
+                    strProbeSites.Count <= MaxStrProbeSitesPerFunction && fnInsts <= MaxStrProbeCallerInsts) {
+                    for (int h = 0; h < strProbeSites.Count; h = h + 1) {
+                        if (mod.AddValueAttr(strProbeSites[h], FunctionIndex, "alwaysinline", 0UL, true)) {
                             sites = sites + 1;
                         }
                     }

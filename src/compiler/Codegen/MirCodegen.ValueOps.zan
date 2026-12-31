@@ -987,24 +987,31 @@ public partial class MirCodegen {
 
     private void ApplyFieldStaticAlignment(nint glob, int fieldSymId, int typeId) {
         int align = MirGenericBuilder.ComputeTypeAlign(this.mir, typeId, this.mir.Types.PointerSize);
-        AstArena? arena = this.mir.Arena;
-        if (arena != null && this.mir.Symbols != null && this.mir.Interner != null && fieldSymId > 0) {
-            Symbol fs = this.mir.Symbols.GetSymbol(fieldSymId);
-            if (fs.IsValid() && fs.AstNodeId >= 0) {
-                AstNode fn = arena.GetNode(fs.AstNodeId);
-                int attrListId = fn.Kind == AstKind.FieldDecl ? fn.C : (fn.Kind == AstKind.PropertyDecl ? fn.D : -1);
-                if (attrListId >= 0) {
-                    AstNode attrList = arena.GetNode(attrListId);
-                    for (int i = 0; i < attrList.ListLen; i = i + 1) {
-                        int aId = arena.GetChild(attrListId, i);
-                        AstNode an = arena.GetNode(aId);
-                        if (an.Kind != AstKind.AttrNode || an.ListLen <= 0) { continue; }
-                        string aname = this.mir.Interner.Get(an.NameId);
-                        if (aname == "Align" || aname.EndsWith(".Align")) {
-                            AstNode arg = arena.GetNode(arena.GetChild(aId, 0));
-                            if (arg.Kind == AstKind.LitInt && arg.IntVal > 0L) {
-                                int v = (int)arg.IntVal;
-                                if (v > align) { align = v; }
+        if (this.mir.AstMetadataFrozen) {
+            int fv = 0;
+            if (fieldSymId > 0 && this.mir.FrozenStaticFieldAligns.TryGetValue(fieldSymId, out fv) && fv > align) {
+                align = fv;
+            }
+        } else {
+            AstArena? arena = this.mir.Arena;
+            if (arena != null && this.mir.Symbols != null && this.mir.Interner != null && fieldSymId > 0) {
+                Symbol fs = this.mir.Symbols.GetSymbol(fieldSymId);
+                if (fs.IsValid() && fs.AstNodeId >= 0) {
+                    AstNode fn = arena.GetNode(fs.AstNodeId);
+                    int attrListId = fn.Kind == AstKind.FieldDecl ? fn.C : (fn.Kind == AstKind.PropertyDecl ? fn.D : -1);
+                    if (attrListId >= 0) {
+                        AstNode attrList = arena.GetNode(attrListId);
+                        for (int i = 0; i < attrList.ListLen; i = i + 1) {
+                            int aId = arena.GetChild(attrListId, i);
+                            AstNode an = arena.GetNode(aId);
+                            if (an.Kind != AstKind.AttrNode || an.ListLen <= 0) { continue; }
+                            string aname = this.mir.Interner.Get(an.NameId);
+                            if (aname == "Align" || aname.EndsWith(".Align")) {
+                                AstNode arg = arena.GetNode(arena.GetChild(aId, 0));
+                                if (arg.Kind == AstKind.LitInt && arg.IntVal > 0L) {
+                                    int v = (int)arg.IntVal;
+                                    if (v > align) { align = v; }
+                                }
                             }
                         }
                     }
@@ -1018,19 +1025,22 @@ public partial class MirCodegen {
 
     // ---- [Init(prio)], [Fini(prio)], and [Alias("target")] Module Emission ----
 
-    private void EmitLifecycleAndAliasAttrs() {
+    private bool lifecycleAttrsPrecollected = false;
+    private List<int> preInitPrios = new List<int>();
+    private List<nint> preInitFns = new List<nint>();
+    private List<int> preFiniPrios = new List<int>();
+    private List<nint> preFiniFns = new List<nint>();
+
+    private void PrecollectLifecycleAttrs() {
+        this.lifecycleAttrsPrecollected = true;
+        this.preInitPrios.Clear();
+        this.preInitFns.Clear();
+        this.preFiniPrios.Clear();
+        this.preFiniFns.Clear();
         AstArena? arena = this.mir != null ? this.mir.Arena : null;
         if (this.mir == null || arena == null || this.mir.Symbols == null || this.mir.Interner == null) {
             return;
         }
-        List<int> initPrios = new List<int>();
-        List<nint> initFns = new List<nint>();
-        List<int> finiPrios = new List<int>();
-        List<nint> finiFns = new List<nint>();
-        List<int> aliasDeclIdxs = new List<int>();
-        List<string> aliasTargets = new List<string>();
-        List<bool> aliasIsWeak = new List<bool>();
-
         for (int f = 0; f < this.mir.Funcs.Count && f < this.funcDecls.Count; f = f + 1) {
             MirFunc fn = this.mir.Funcs[f];
             FuncDeclInfo decl = this.funcDecls[f];
@@ -1041,39 +1051,125 @@ public partial class MirCodegen {
             int attrSlot = dn.Kind == AstKind.MethodDecl || dn.Kind == AstKind.CtorDecl || dn.Kind == AstKind.DtorDecl ? dn.D : dn.C;
             if (attrSlot < 0) { continue; }
             AstNode attrList = arena.GetNode(attrSlot);
-            bool hasWeak = (fs.ExtraFlags & SymExtraFlags.WeakExport()) != 0;
             for (int i = 0; i < attrList.ListLen; i = i + 1) {
                 int aId = arena.GetChild(attrSlot, i);
                 AstNode an = arena.GetNode(aId);
                 if (an.Kind != AstKind.AttrNode || an.NameId <= 0) { continue; }
                 string aname = this.mir.Interner.Get(an.NameId);
-                if (aname == "Weak" || aname.EndsWith(".Weak")) {
-                    hasWeak = true;
-                } else if (aname == "Init" || aname.EndsWith(".Init")) {
+                if (aname == "Init" || aname.EndsWith(".Init")) {
                     int prio = 65535;
                     if (an.ListLen > 0) {
                         AstNode arg = arena.GetNode(arena.GetChild(aId, 0));
                         if (arg.Kind == AstKind.LitInt && arg.IntVal >= 0L) { prio = (int)arg.IntVal; }
                     }
-                    initPrios.Add(prio);
-                    initFns.Add(decl.FnVal);
+                    this.preInitPrios.Add(prio);
+                    this.preInitFns.Add(decl.FnVal);
                 } else if (aname == "Fini" || aname.EndsWith(".Fini")) {
                     int prio = 65535;
                     if (an.ListLen > 0) {
                         AstNode arg = arena.GetNode(arena.GetChild(aId, 0));
                         if (arg.Kind == AstKind.LitInt && arg.IntVal >= 0L) { prio = (int)arg.IntVal; }
                     }
-                    finiPrios.Add(prio);
-                    finiFns.Add(decl.FnVal);
-                } else if (aname == "Alias" || aname.EndsWith(".Alias")) {
-                    if (an.ListLen > 0) {
-                        AstNode arg = arena.GetNode(arena.GetChild(aId, 0));
-                        if (arg.Kind == AstKind.LitString && arg.NameId > 0) {
-                            string targetName = this.mir.Interner.Get(arg.NameId);
-                            if (targetName.Length > 0) {
-                                aliasDeclIdxs.Add(f);
-                                aliasTargets.Add(targetName);
-                                aliasIsWeak.Add(hasWeak);
+                    this.preFiniPrios.Add(prio);
+                    this.preFiniFns.Add(decl.FnVal);
+                }
+            }
+        }
+    }
+
+    private void EmitLifecycleAndAliasAttrs() {
+        if (this.mir == null) {
+            return;
+        }
+        List<int> initPrios = new List<int>();
+        List<nint> initFns = new List<nint>();
+        List<int> finiPrios = new List<int>();
+        List<nint> finiFns = new List<nint>();
+        List<int> aliasDeclIdxs = new List<int>();
+        List<string> aliasTargets = new List<string>();
+        List<bool> aliasIsWeak = new List<bool>();
+
+        if (this.lifecycleAttrsPrecollected) {
+            for (int i = 0; i < this.preInitPrios.Count; i = i + 1) {
+                initPrios.Add(this.preInitPrios[i]);
+                initFns.Add(this.preInitFns[i]);
+            }
+            for (int i = 0; i < this.preFiniPrios.Count; i = i + 1) {
+                finiPrios.Add(this.preFiniPrios[i]);
+                finiFns.Add(this.preFiniFns[i]);
+            }
+        } else if (this.mir.AstMetadataFrozen) {
+            for (int i = 0; i < this.mir.FrozenInitFids.Count; i = i + 1) {
+                int fid = this.mir.FrozenInitFids[i];
+                if (fid >= 0 && fid < this.funcDecls.Count && this.funcDecls[fid].FnVal != 0) {
+                    initPrios.Add(this.mir.FrozenInitPrios[i]);
+                    initFns.Add(this.funcDecls[fid].FnVal);
+                }
+            }
+            for (int i = 0; i < this.mir.FrozenFiniFids.Count; i = i + 1) {
+                int fid = this.mir.FrozenFiniFids[i];
+                if (fid >= 0 && fid < this.funcDecls.Count && this.funcDecls[fid].FnVal != 0) {
+                    finiPrios.Add(this.mir.FrozenFiniPrios[i]);
+                    finiFns.Add(this.funcDecls[fid].FnVal);
+                }
+            }
+            for (int i = 0; i < this.mir.FrozenAliasFids.Count; i = i + 1) {
+                int fid = this.mir.FrozenAliasFids[i];
+                if (fid >= 0 && fid < this.funcDecls.Count && this.funcDecls[fid].FnVal != 0) {
+                    aliasDeclIdxs.Add(fid);
+                    aliasTargets.Add(this.mir.FrozenAliasTargets[i]);
+                    aliasIsWeak.Add(this.mir.FrozenAliasIsWeak[i]);
+                }
+            }
+        } else {
+            AstArena? arena = this.mir.Arena;
+            if (arena == null || this.mir.Symbols == null || this.mir.Interner == null) {
+                return;
+            }
+            for (int f = 0; f < this.mir.Funcs.Count && f < this.funcDecls.Count; f = f + 1) {
+                MirFunc fn = this.mir.Funcs[f];
+                FuncDeclInfo decl = this.funcDecls[f];
+                if (fn == null || fn.IsPruned || decl.FnVal == 0 || fn.SymId <= 0) { continue; }
+                Symbol fs = this.mir.Symbols.GetSymbol(fn.SymId);
+                if (!fs.IsValid() || fs.AstNodeId < 0) { continue; }
+                AstNode dn = arena.GetNode(fs.AstNodeId);
+                int attrSlot = dn.Kind == AstKind.MethodDecl || dn.Kind == AstKind.CtorDecl || dn.Kind == AstKind.DtorDecl ? dn.D : dn.C;
+                if (attrSlot < 0) { continue; }
+                AstNode attrList = arena.GetNode(attrSlot);
+                bool hasWeak = (fs.ExtraFlags & SymExtraFlags.WeakExport()) != 0;
+                for (int i = 0; i < attrList.ListLen; i = i + 1) {
+                    int aId = arena.GetChild(attrSlot, i);
+                    AstNode an = arena.GetNode(aId);
+                    if (an.Kind != AstKind.AttrNode || an.NameId <= 0) { continue; }
+                    string aname = this.mir.Interner.Get(an.NameId);
+                    if (aname == "Weak" || aname.EndsWith(".Weak")) {
+                        hasWeak = true;
+                    } else if (aname == "Init" || aname.EndsWith(".Init")) {
+                        int prio = 65535;
+                        if (an.ListLen > 0) {
+                            AstNode arg = arena.GetNode(arena.GetChild(aId, 0));
+                            if (arg.Kind == AstKind.LitInt && arg.IntVal >= 0L) { prio = (int)arg.IntVal; }
+                        }
+                        initPrios.Add(prio);
+                        initFns.Add(decl.FnVal);
+                    } else if (aname == "Fini" || aname.EndsWith(".Fini")) {
+                        int prio = 65535;
+                        if (an.ListLen > 0) {
+                            AstNode arg = arena.GetNode(arena.GetChild(aId, 0));
+                            if (arg.Kind == AstKind.LitInt && arg.IntVal >= 0L) { prio = (int)arg.IntVal; }
+                        }
+                        finiPrios.Add(prio);
+                        finiFns.Add(decl.FnVal);
+                    } else if (aname == "Alias" || aname.EndsWith(".Alias")) {
+                        if (an.ListLen > 0) {
+                            AstNode arg = arena.GetNode(arena.GetChild(aId, 0));
+                            if (arg.Kind == AstKind.LitString && arg.NameId > 0) {
+                                string targetName = this.mir.Interner.Get(arg.NameId);
+                                if (targetName.Length > 0) {
+                                    aliasDeclIdxs.Add(f);
+                                    aliasTargets.Add(targetName);
+                                    aliasIsWeak.Add(hasWeak);
+                                }
                             }
                         }
                     }

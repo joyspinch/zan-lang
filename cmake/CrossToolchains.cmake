@@ -77,6 +77,20 @@ foreach(_linux_sub linux-musl linux-arm64 linux-riscv64)
     endif()
 endforeach()
 
+# ---- Linux glibc dynamic PIE cross-compilation sysroots ----
+# Copy the bundled ELF64 glibc stub DSOs + Scrt1.o (committed at
+# toolchain/linux-glibc-x64/ and toolchain/linux-glibc-arm64/) next to zanc so
+# that --target linux-x64 / linux-arm64 link dynamically against host glibc and
+# support dlopen() (X11, Wayland, GTK, FreeType, Vulkan, etc.).
+foreach(_glibc_sub linux-glibc-x64 linux-glibc-arm64)
+    set(_glibc_sys "${CMAKE_SOURCE_DIR}/toolchain/${_glibc_sub}")
+    if(EXISTS "${_glibc_sys}/libc.so.6")
+        list(APPEND _cross_sysroot_cmds
+            COMMAND ${CMAKE_COMMAND} -E copy_directory
+                    "${_glibc_sys}" ${CMAKE_BINARY_DIR}/${_glibc_sub})
+    endif()
+endforeach()
+
 # ---- Windows cross-compilation runtimes ----
 # Copy the bundled mingw-w64 runtimes (committed at toolchain/win-x64/ and
 # toolchain/win-arm64/) next to zanc so that --target win-x64 / win-arm64 can

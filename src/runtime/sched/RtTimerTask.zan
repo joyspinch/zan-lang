@@ -752,6 +752,12 @@ static public class RtTimerTask {
         ProfileResume(slice);
     }
 
+    static bool CanRecordProfileWaitLocked(nint profile, nint entry) =>
+        NativeMemory.Read<int>(profile + (nint)TaskOff.P_CLOSED) == 0 &&
+        entry != (nint)0 &&
+        NativeMemory.Read<nint>(entry + (nint)TaskOff.E_PROFILE) == profile &&
+        NativeMemory.Read<int>(entry + (nint)TaskOff.E_PENDING_WAIT) == 0;
+
     [Export("zan_task_profile_wait")]
     public static void ProfileWait(nint frame, nint file, int line, int column, nint kind) {
         if (Atomic.Load(ref s_profileEnabled, MemoryOrder.Relaxed) == 0) return;
@@ -771,10 +777,7 @@ static public class RtTimerTask {
             TaskLock(sh);
             nint entry = TaskFrame(sh, frame);
             ProfileLock();
-            if (NativeMemory.Read<int>(profile + (nint)TaskOff.P_CLOSED) == 0 &&
-                entry != (nint)0 &&
-                NativeMemory.Read<nint>(entry + (nint)TaskOff.E_PROFILE) == profile &&
-                NativeMemory.Read<int>(entry + (nint)TaskOff.E_PENDING_WAIT) == 0) {
+            if (CanRecordProfileWaitLocked(profile, entry)) {
                 nint waits = NativeMemory.Read<nint>(profile + (nint)TaskOff.P_WAITS);
                 if (waits == (nint)0) {
                     if (newWaits == (nint)0) {
@@ -785,10 +788,7 @@ static public class RtTimerTask {
                             TaskLock(sh);
                             entry = TaskFrame(sh, frame);
                             ProfileLock();
-                            if (NativeMemory.Read<int>(profile + (nint)TaskOff.P_CLOSED) == 0 &&
-                                entry != (nint)0 &&
-                                NativeMemory.Read<nint>(entry + (nint)TaskOff.E_PROFILE) == profile &&
-                                NativeMemory.Read<int>(entry + (nint)TaskOff.E_PENDING_WAIT) == 0) {
+                            if (CanRecordProfileWaitLocked(profile, entry)) {
                                 NativeMemory.Write<long>(profile + (nint)TaskOff.P_OMITTED_WAITS,
                                     NativeMemory.Read<long>(profile + (nint)TaskOff.P_OMITTED_WAITS) + 1L);
                             }
@@ -1104,34 +1104,39 @@ static public class RtTimerTask {
             TaskUnlock(sh);
             return existing;
         }
-        ulong token = MakeTokenLocked(sh, entry);
-        NativeMemory.Write<ulong>(entry + (nint)TaskOff.E_GEN, token);
-        NativeMemory.Write<nint>(entry + (nint)TaskOff.E_DONE, done);
+        ulong token = AssignTokenLocked(sh, entry, done);
         TaskUnlock(sh);
         return token;
     }
 
+    static ulong AssignTokenLocked(nint sh, nint entry, nint done) {
+        ulong token = MakeTokenLocked(sh, entry);
+        NativeMemory.Write<ulong>(entry + (nint)TaskOff.E_GEN, token);
+        NativeMemory.Write<nint>(entry + (nint)TaskOff.E_DONE, done);
+        return token;
+    }
+
+    static bool IsUntrackedPrefixed(nint frame) => FrameHasPrefix(frame) && !FrameIsTracked(frame);
+
+    static void FrameEnsureCoTracked(nint frame) =>
+        FrameEnsureTracked(frame, frame + (nint)CO_HDR_DONE, frame + (nint)CO_HDR_CANCEL);
+
     [Export("zan_co_task_inherit")]
     public static void CoTaskInherit(nint parent, nint child) {
-        if (parent == (nint)0 || child == (nint)0) return;
-        if (FrameHasPrefix(parent) && !FrameIsTracked(parent)) return;
-        FrameEnsureTracked(child, child + (nint)CO_HDR_DONE, child + (nint)CO_HDR_CANCEL);
+        if (parent == (nint)0 || child == (nint)0 || IsUntrackedPrefixed(parent)) return;
+        FrameEnsureCoTracked(child);
     }
 
     [Export("zan_co_task_child")]
     public static void CoTaskChild(nint parent, nint child) {
-        if (parent == (nint)0) return;
-        if (FrameHasPrefix(parent) && !FrameIsTracked(parent)) return;
-        if (child != (nint)0) {
-            FrameEnsureTracked(child, child + (nint)CO_HDR_DONE, child + (nint)CO_HDR_CANCEL);
-        }
+        if (parent == (nint)0 || IsUntrackedPrefixed(parent)) return;
+        if (child != (nint)0) FrameEnsureCoTracked(child);
         TaskChild(parent, child);
     }
 
     [Export("zan_co_task_clear_child")]
     public static void CoTaskClearChild(nint parent) {
-        if (parent == (nint)0) return;
-        if (FrameHasPrefix(parent) && !FrameIsTracked(parent)) return;
+        if (parent == (nint)0 || IsUntrackedPrefixed(parent)) return;
         TaskChild(parent, (nint)0);
     }
 
@@ -1193,9 +1198,7 @@ static public class RtTimerTask {
             TaskUnlock(sh);
             RtPlat.CAbort();
         }
-        ulong token = MakeTokenLocked(sh, entry);
-        NativeMemory.Write<ulong>(entry + (nint)TaskOff.E_GEN, token);
-        NativeMemory.Write<nint>(entry + (nint)TaskOff.E_DONE, done);
+        ulong token = AssignTokenLocked(sh, entry, done);
         TaskUnlock(sh);
         return token;
     }
@@ -1363,12 +1366,21 @@ static public class RtTimerTask {
 
     // 取消一棵子树：调用方持 entry 所在分片的 TaskLock；返回前释放。
     // 覆盖 await 单边（E_CHILD）与 1-to-N 子链表（E_LIST_HEAD）两条边。
-    static void CancelTreeLocked(nint sh, nint entry) {
-        if (entry == (nint)0) {
-            TaskUnlock(sh);
-            return;
+    static void ReadChildrenLocked(nint entry, bool clear, out nint edgeChild, out ulong edgeInc, out nint head, out ulong headInc) {
+        edgeChild = NativeMemory.Read<nint>(entry + (nint)TaskOff.E_CHILD);
+        edgeInc = NativeMemory.Read<ulong>(entry + (nint)TaskOff.E_CHILD_INC);
+        head = NativeMemory.Read<nint>(entry + (nint)TaskOff.E_LIST_HEAD);
+        headInc = NativeMemory.Read<ulong>(entry + (nint)TaskOff.E_LIST_INC);
+        if (clear) {
+            NativeMemory.Write<nint>(entry + (nint)TaskOff.E_CHILD, (nint)0);
+            NativeMemory.Write<ulong>(entry + (nint)TaskOff.E_CHILD_INC, 0UL);
+            NativeMemory.Write<nint>(entry + (nint)TaskOff.E_LIST_HEAD, (nint)0);
+            NativeMemory.Write<ulong>(entry + (nint)TaskOff.E_LIST_INC, 0UL);
         }
-        if (NativeMemory.Read<nint>(entry + (nint)TaskOff.E_RETIRE) != (nint)0) {
+    }
+
+    static void CancelTreeLocked(nint sh, nint entry) {
+        if (entry == (nint)0 || NativeMemory.Read<nint>(entry + (nint)TaskOff.E_RETIRE) != (nint)0) {
             TaskUnlock(sh);
             return;
         }
@@ -1376,10 +1388,8 @@ static public class RtTimerTask {
         if (cancelPtr != (nint)0) {
             Atomic.StoreAt<int>(cancelPtr, 1, MemoryOrder.Release);
         }
-        nint edgeChild = NativeMemory.Read<nint>(entry + (nint)TaskOff.E_CHILD);
-        ulong edgeInc = NativeMemory.Read<ulong>(entry + (nint)TaskOff.E_CHILD_INC);
-        nint head = NativeMemory.Read<nint>(entry + (nint)TaskOff.E_LIST_HEAD);
-        ulong headInc = NativeMemory.Read<ulong>(entry + (nint)TaskOff.E_LIST_INC);
+        nint edgeChild = (nint)0; ulong edgeInc = 0UL; nint head = (nint)0; ulong headInc = 0UL;
+        ReadChildrenLocked(entry, false, out edgeChild, out edgeInc, out head, out headInc);
         TaskUnlock(sh);
         CancelIterative(edgeChild, edgeInc, head, headInc);
     }
@@ -1642,22 +1652,12 @@ static public class RtTimerTask {
     // 父任务收尾策略（docs/ZAN_STANDARD.md §4.2 S17“无孤儿任务”）：
     // 父任务完成时取消全部尚未完成的后代，帧退役时兜底。
     static void TaskRetireChildren(nint frame) {
-        nint edgeChild = (nint)0;
-        ulong edgeInc = 0UL;
-        nint head = (nint)0;
-        ulong headInc = 0UL;
+        nint edgeChild = (nint)0; ulong edgeInc = 0UL; nint head = (nint)0; ulong headInc = 0UL;
         nint sh = ShardOf(frame);
         TaskLock(sh);
         nint entry = TaskFrame(sh, frame);
         if (entry != (nint)0) {
-            edgeChild = NativeMemory.Read<nint>(entry + (nint)TaskOff.E_CHILD);
-            edgeInc = NativeMemory.Read<ulong>(entry + (nint)TaskOff.E_CHILD_INC);
-            head = NativeMemory.Read<nint>(entry + (nint)TaskOff.E_LIST_HEAD);
-            headInc = NativeMemory.Read<ulong>(entry + (nint)TaskOff.E_LIST_INC);
-            NativeMemory.Write<nint>(entry + (nint)TaskOff.E_CHILD, (nint)0);
-            NativeMemory.Write<ulong>(entry + (nint)TaskOff.E_CHILD_INC, 0UL);
-            NativeMemory.Write<nint>(entry + (nint)TaskOff.E_LIST_HEAD, (nint)0);
-            NativeMemory.Write<ulong>(entry + (nint)TaskOff.E_LIST_INC, 0UL);
+            ReadChildrenLocked(entry, true, out edgeChild, out edgeInc, out head, out headInc);
         }
         TaskUnlock(sh);
         CancelIterative(edgeChild, edgeInc, head, headInc);

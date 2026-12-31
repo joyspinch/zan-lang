@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using System.Threading;
 using Zan.Compiler.Base;
 using Zan.Compiler.Frontend;
 using Zan.Compiler.Sema;
@@ -31,6 +32,7 @@ public class CompilerPipeline {
     private bool logVerbose;
     private bool quietStdout;
     private bool mobilePackage;
+    private bool wasmPackage;
     private WebPublisher? web;
     private List<string> entryFiles;
     private List<string> sourceFiles;
@@ -44,6 +46,7 @@ public class CompilerPipeline {
     private List<int> unitRoots;
     private string zmodContractsJson = "";
     private bool wholeBuildManifestEligible = false;
+    private bool manifestShortCircuit = false;
     private string wholeBuildCacheDir = "";
     private string wholeBuildManifestKey = "";
     private string frontendCacheDir = "";
@@ -52,6 +55,8 @@ public class CompilerPipeline {
     private int headerCacheMisses = 0;
     private int astCacheHits = 0;
     private int astCacheMisses = 0;
+    private bool skippedMirOptForCacheHit = false;
+    private string precomputedCacheKey = "";
 
     private CompilerPipeline() {
         this.opts = new CompileOptions();
@@ -93,22 +98,8 @@ public class CompilerPipeline {
         return CompileResult.Fail(exitCode, errors > 0 ? errors : 1, this.diag.WarningCount(), this.metrics);
     }
 
-    private CompileResult Compile() {
+    private CompileResult? ConfigureTargetAndOptions() {
         CompileOptions opts = this.opts;
-        if (opts == null) {
-            Console.ErrorWriteLine("error: compile options are null");
-            return CompileResult.Fail(1, 1, 0, this.metrics);
-        }
-
-        if (opts.PackageProject != null && opts.PackageProject.Length > 0) {
-            string lockPath = Path.Combine(Path.GetFullPath(opts.PackageProject), "zan.lock");
-            if (File.Exists(lockPath) || Directory.Exists(lockPath) || File.IsReparsePoint(lockPath)) {
-                Console.ErrorWriteLine("error: package lock '" + lockPath + "' is not supported by this compiler");
-                this.metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(this.totalStart);
-                return CompileResult.Fail(1, 1, 0, this.metrics);
-            }
-        }
-
         this.diag = new DiagEngine();
         TargetSpec? parsedTarget = (opts.TargetTriple != null && opts.TargetTriple.Length > 0)
             ? TargetSpec.Parse(opts.TargetTriple)
@@ -131,6 +122,7 @@ public class CompilerPipeline {
             return this.Fail(1);
         }
         this.mobilePackage = MobilePostLink.Wanted(opts);
+        this.wasmPackage = WasmPostLink.Wanted(opts);
         if ((opts.WebComponent != "" || opts.WebModules.Count > 0) && !this.target.IsWeb) {
             this.diag.Error("D0005", "--web-component and --web-module require --target web", SourceSpan.Invalid());
             return this.Fail(1);
@@ -172,6 +164,35 @@ public class CompilerPipeline {
                 return this.Fail(1);
             }
         }
+        if (this.wasmPackage) {
+            string wasmErr = "";
+            if (!WasmPostLink.Validate(opts, this.target, out wasmErr)) {
+                this.diag.Error("D0005", wasmErr, SourceSpan.Invalid());
+                return this.Fail(1);
+            }
+            WasmPostLink.ApplyDefines(opts);
+        }
+        return null;
+    }
+
+    private CompileResult Compile() {
+        CompileOptions opts = this.opts;
+        if (opts == null) {
+            Console.ErrorWriteLine("error: compile options are null");
+            return CompileResult.Fail(1, 1, 0, this.metrics);
+        }
+
+        if (opts.PackageProject != null && opts.PackageProject.Length > 0) {
+            string lockPath = Path.Combine(Path.GetFullPath(opts.PackageProject), "zan.lock");
+            if (File.Exists(lockPath) || Directory.Exists(lockPath) || File.IsReparsePoint(lockPath)) {
+                Console.ErrorWriteLine("error: package lock '" + lockPath + "' is not supported by this compiler");
+                this.metrics.TotalMs = Stopwatch.GetElapsedTimeMilliseconds(this.totalStart);
+                return CompileResult.Fail(1, 1, 0, this.metrics);
+            }
+        }
+
+        CompileResult? targetErr = this.ConfigureTargetAndOptions();
+        if (targetErr != null) { return targetErr; }
 
         this.quietStdout = opts.Quiet || opts.IsStructuredDiag() || opts.EmitApiJsonPath == "-" ||
             opts.SemanticRefs || opts.Summary || (opts.QuerySymbol != null && opts.QuerySymbol.Length > 0) ||
@@ -250,7 +271,7 @@ public class CompilerPipeline {
             (opts.GenMetaPath == null || opts.GenMetaPath.Length == 0) &&
             !opts.EmitMir && !opts.EmitIrStdout &&
             (opts.EmitIrPath == null || opts.EmitIrPath.Length == 0) &&
-            !this.target.IsWeb && !this.mobilePackage && !opts.SplitDebug &&
+            !this.target.IsWeb && !this.mobilePackage && !this.wasmPackage && !opts.SplitDebug &&
             (opts.EmbedSpecs == null || opts.EmbedSpecs.Count == 0) &&
             (opts.ZmodInputs == null || opts.ZmodInputs.Count == 0) &&
             (opts.LinkObjects == null || opts.LinkObjects.Count == 0) &&
@@ -269,6 +290,7 @@ public class CompilerPipeline {
                 }
                 this.metrics.CacheKey = mKey;
                 this.metrics.CacheHit = true;
+                this.manifestShortCircuit = true;
                 this.metrics.LoadedFileCount = cachedDeps.Count;
                 if (opts.ShowTimings) {
                     Console.ErrorWriteLine("build cache: object 1 hit/0 miss (manifest short-circuit)");
@@ -409,6 +431,10 @@ public class CompilerPipeline {
             }
             mir.ResolveWeakExportDefinitions(cgStrong);
         }
+        if (opts.EmitKind != "zmod") {
+            sema.ReleaseAstSideTables();
+            sema = null;
+        }
         this.metrics.MirLowerMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
 
         phaseStart = Stopwatch.GetTimestamp();
@@ -416,6 +442,10 @@ public class CompilerPipeline {
         bool strictFlow = opts.IsProductionStrictness();
         if (opts.CheckOnly) {
             MirPrunePass.Run(mir);
+            mir.FreezeAstMetadataAndReleaseArena();
+            this.arena = new AstArena();
+            this.unitRoots.Clear();
+            sema = null;
             MirVerifier.Verify(mir, this.diag);
             if (!this.diag.HasErrors()) {
                 stats = FlowSafetyPass.Run(mir, this.diag, strictFlow);
@@ -424,8 +454,48 @@ public class CompilerPipeline {
                 stats = MirOptStats.Add(stats, StaticBoundsPass.Run(mir, this.diag, opts.StrictBounds));
             }
         } else {
-            stats = MirPassRunner.RunAll(mir, this.diag, opts.StrictBounds, opts.OptimizeForSize,
-                opts.MinSize, opts.OptLevel, opts.StrictArithmetic, opts.EmitDebugInfo, strictFlow, opts.StrictDisposable);
+            bool profMir = Environment.GetEnvironmentVariable("ZAN_MIR_TIME") == "1";
+            long tPrune = profMir ? Stopwatch.GetTimestamp() : 0L;
+            MirPrunePass.Run(mir);
+            if (profMir) {
+                double pruneMs = Stopwatch.GetElapsedTimeMilliseconds(tPrune);
+                Console.ErrorWriteLine("[mir-time] MirPrunePass " + Convert.ToString(pruneMs) + " ms");
+            }
+            if (opts.EmitKind != "zmod" && opts.EmitKind != "dll" && opts.EmitKind != "lib" &&
+                !mir.KeepUserDeclarations && !mir.UsesAnyReflection) {
+                mir.FreezeAstMetadataAndReleaseArena();
+                this.arena = new AstArena();
+                this.unitRoots.Clear();
+            }
+            bool earlyCacheHit = false;
+            bool isWorkerEarly = opts.InternalUnitIndex >= 0 && opts.InternalUnitCount >= 2;
+            if (!opts.EmitMir && !isWorkerEarly &&
+                opts.EmitKind != "zmod" && opts.EmitKind != "ll" && opts.EmitKind != "bc" &&
+                (opts.EmitIrPath == null || opts.EmitIrPath.Length == 0) &&
+                this.genEmbedSpecs.Count == 0 && !CompilerPipeline.ModuleHasFrameHot(mir)) {
+                bool earlyCacheDisabled = false;
+                string earlyCacheDir = CompilerPipeline.ResolveCacheDir(opts, this.entryFiles, out earlyCacheDisabled);
+                if (earlyCacheDir != null && earlyCacheDir.Length > 0 && !earlyCacheDisabled) {
+                    string earlyKey = BuildCache.ComputeKey(CacheSchemaVersion, this.target, opts, this.sourceMap);
+                    this.precomputedCacheKey = earlyKey;
+                    if (BuildCache.HasCachedSharded(earlyCacheDir, earlyKey, this.target.ObjectExt)) {
+                        earlyCacheHit = true;
+                    }
+                }
+            }
+            if (earlyCacheHit) {
+                MirVerifier.Verify(mir, this.diag);
+                if (!this.diag.HasErrors()) {
+                    stats = FlowSafetyPass.Run(mir, this.diag, strictFlow);
+                    DisposableLeakPass.Run(mir, this.diag, opts.StrictDisposable || strictFlow);
+                    StaticArithmeticPass.Run(mir, this.diag, opts.StrictArithmetic);
+                    stats = MirOptStats.Add(stats, StaticBoundsPass.Run(mir, this.diag, opts.StrictBounds));
+                }
+                this.skippedMirOptForCacheHit = true;
+            } else {
+                stats = MirPassRunner.RunPostPrune(mir, this.diag, opts.StrictBounds, opts.OptimizeForSize,
+                    opts.MinSize, opts.OptLevel, opts.StrictArithmetic, opts.EmitDebugInfo, strictFlow, opts.StrictDisposable);
+            }
             if (opts.RuntimeFromSourceActive && !RuntimeLocator.ProgramNeedsIoRuntime(mir)) {
                 // Archive-pull parity: the crash reporter only installs itself when the
                 // prebuilt link would have pulled it (via the IO reactor).
@@ -458,7 +528,7 @@ public class CompilerPipeline {
         if (opts.CheckOnly) {
             return this.Finish("", "", "", false, mirDump, stats);
         }
-        if (opts.EmitKind == "zmod") {
+        if (opts.EmitKind == "zmod" && sema != null) {
             this.zmodContractsJson = SurfaceSummaryEmitter.ExportZmodContractsJson(
                 this.arena, this.interner, sema, this.sourceMap, this.unitRoots, this.entryFiles.Count
             );
@@ -556,6 +626,13 @@ public class CompilerPipeline {
 
         // 2. Read, lex, and parse all resolved .zan files.
         long phaseStart = Stopwatch.GetTimestamp();
+        List<string> pendingAstKeys = new List<string>();
+        List<int> pendingAstFileIds = new List<int>();
+        List<int> pendingAstUnitIds = new List<int>();
+        List<int> pendingAstNodeBases = new List<int>();
+        List<int> pendingAstNodeEnds = new List<int>();
+        List<int> pendingAstChildBases = new List<int>();
+        List<int> pendingAstChildEnds = new List<int>();
         for (int i = 0; i < programFileCount; i = i + 1) {
             string path = this.sourceFiles[i];
             if (!File.Exists(path)) {
@@ -589,7 +666,7 @@ public class CompilerPipeline {
                     }
                 }
             }
-            bool useAstCache = this.frontendCacheDir.Length > 0 && !opts.DumpTokens;
+            bool useAstCache = this.frontendCacheDir.Length > 0 && !opts.DumpTokens && AstCache.ShouldCache(text);
             string astKey = useAstCache
                 ? AstCache.ComputeKey(this.frontendCompilerSig, this.target.Triple, opts.Defines, "", text)
                 : "";
@@ -621,10 +698,27 @@ public class CompilerPipeline {
             if (useAstCache) {
                 this.astCacheMisses = this.astCacheMisses + 1;
                 if (this.diag.ErrorCount() == errBefore && this.diag.WarningCount() == warnBefore) {
-                    AstCache.TryStoreUnit(this.frontendCacheDir, astKey, fileId, unitId, nodeBase, childBase, this.arena, this.interner, tokens);
+                    pendingAstKeys.Add(astKey);
+                    pendingAstFileIds.Add(fileId);
+                    pendingAstUnitIds.Add(unitId);
+                    pendingAstNodeBases.Add(nodeBase);
+                    pendingAstNodeEnds.Add(this.arena.Nodes.Count);
+                    pendingAstChildBases.Add(childBase);
+                    pendingAstChildEnds.Add(this.arena.ChildPool.Count);
                 }
             }
             this.unitRoots.Add(unitId);
+        }
+        if (pendingAstKeys.Count > 0) {
+            AstCache.StorePendingUnits(this.frontendCacheDir, pendingAstKeys, pendingAstFileIds, pendingAstUnitIds,
+                pendingAstNodeBases, pendingAstNodeEnds, pendingAstChildBases, pendingAstChildEnds, this.arena, this.interner);
+            pendingAstKeys.Clear();
+            pendingAstFileIds.Clear();
+            pendingAstUnitIds.Clear();
+            pendingAstNodeBases.Clear();
+            pendingAstNodeEnds.Clear();
+            pendingAstChildBases.Clear();
+            pendingAstChildEnds.Clear();
         }
 
         if (this.diag.HasErrors() || opts.DumpTokens || opts.DumpAst) {
@@ -753,7 +847,7 @@ public class CompilerPipeline {
                 rtFileFlags[fileId] = rf;
                 if ((rf & RuntimeSourceFlags.NoChecks) != 0) { noCheckFileIds.Add(fileId); }
                 string rd = rtDefines[i - programFileCount];
-                bool useAstCache = this.frontendCacheDir.Length > 0;
+                bool useAstCache = this.frontendCacheDir.Length > 0 && AstCache.ShouldCache(text);
                 string astKey = useAstCache
                     ? AstCache.ComputeKey(this.frontendCompilerSig, this.target.Triple, opts.Defines, rd, text)
                     : "";
@@ -779,10 +873,27 @@ public class CompilerPipeline {
                 if (useAstCache) {
                     this.astCacheMisses = this.astCacheMisses + 1;
                     if (this.diag.ErrorCount() == errBefore && this.diag.WarningCount() == warnBefore) {
-                        AstCache.TryStoreUnit(this.frontendCacheDir, astKey, fileId, rtUnitId, nodeBase, childBase, this.arena, this.interner, tokens);
+                        pendingAstKeys.Add(astKey);
+                        pendingAstFileIds.Add(fileId);
+                        pendingAstUnitIds.Add(rtUnitId);
+                        pendingAstNodeBases.Add(nodeBase);
+                        pendingAstNodeEnds.Add(this.arena.Nodes.Count);
+                        pendingAstChildBases.Add(childBase);
+                        pendingAstChildEnds.Add(this.arena.ChildPool.Count);
                     }
                 }
                 rtUnits.Add(rtUnitId);
+            }
+            if (pendingAstKeys.Count > 0) {
+                AstCache.StorePendingUnits(this.frontendCacheDir, pendingAstKeys, pendingAstFileIds, pendingAstUnitIds,
+                    pendingAstNodeBases, pendingAstNodeEnds, pendingAstChildBases, pendingAstChildEnds, this.arena, this.interner);
+                pendingAstKeys.Clear();
+                pendingAstFileIds.Clear();
+                pendingAstUnitIds.Clear();
+                pendingAstNodeBases.Clear();
+                pendingAstNodeEnds.Clear();
+                pendingAstChildBases.Clear();
+                pendingAstChildEnds.Clear();
             }
             MacroExpander.ExpandAll(this.arena, this.interner, this.diag, this.target, this.sourceMap, parser, rtUnits);
             for (int i = 0; i < rtUnits.Count; i = i + 1) {
@@ -803,48 +914,95 @@ public class CompilerPipeline {
         if (this.logVerbose) {
             Console.WriteLine("[sema] analyzing " + Convert.ToString(this.unitRoots.Count) + " compilation unit(s)");
         }
+        bool profSema = Environment.GetEnvironmentVariable("ZAN_SEMA_TIME") == "1";
         long phaseStart = Stopwatch.GetTimestamp();
+        long tStep = profSema ? phaseStart : 0L;
         SemaResult sema = TypeChecker.Analyze(this.arena, this.interner, this.diag, this.target, this.unitRoots, this.sourceMap, opts.IsProductionStrictness(), opts.StrictNull, opts.StrictSwitch);
+        if (profSema) { Console.ErrorWriteLine("[sema-time] TypeChecker " + Convert.ToString(Stopwatch.GetElapsedTimeMilliseconds(tStep)) + " ms"); tStep = Stopwatch.GetTimestamp(); }
         if (!this.diag.HasErrors()) {
             NoAllocChecker.Check(this.arena, sema, this.interner, this.diag, this.sourceMap, this.entryFiles);
+            if (profSema) { Console.ErrorWriteLine("[sema-time] NoAllocChecker " + Convert.ToString(Stopwatch.GetElapsedTimeMilliseconds(tStep)) + " ms"); tStep = Stopwatch.GetTimestamp(); }
         }
         if (!this.diag.HasErrors()) {
             DeterministicChecker.Check(this.arena, sema, this.interner, this.diag, this.sourceMap, this.entryFiles);
-        }
-        if (!this.diag.HasErrors()) {
-            ArcCycleChecker.Check(this.arena, sema, this.interner, this.diag, this.sourceMap, opts.IsProductionStrictness(), opts.StrictCycles);
-        }
-        if (!this.diag.HasErrors()) {
-            NullFlowChecker.Check(this.arena, sema, this.interner, this.diag, this.sourceMap, opts.StrictNull);
+            if (profSema) { Console.ErrorWriteLine("[sema-time] DeterministicChecker " + Convert.ToString(Stopwatch.GetElapsedTimeMilliseconds(tStep)) + " ms"); tStep = Stopwatch.GetTimestamp(); }
         }
         if (!this.diag.HasErrors()) {
             SendableChecker.Check(this.arena, sema, this.interner, this.diag, this.sourceMap, this.entryFiles, opts.StrictSendable);
+            if (profSema) { Console.ErrorWriteLine("[sema-time] SendableChecker " + Convert.ToString(Stopwatch.GetElapsedTimeMilliseconds(tStep)) + " ms"); tStep = Stopwatch.GetTimestamp(); }
         }
         if (!this.diag.HasErrors()) {
             ParseRiskChecker.Check(this.arena, sema, this.interner, this.diag, this.sourceMap, this.entryFiles,
                 opts.StrictParse, opts.StrictStringThrows, opts.StrictThrows, opts.StrictTasks);
+            if (profSema) { Console.ErrorWriteLine("[sema-time] ParseRiskChecker " + Convert.ToString(Stopwatch.GetElapsedTimeMilliseconds(tStep)) + " ms"); tStep = Stopwatch.GetTimestamp(); }
         }
         if (!this.diag.HasErrors()) {
-            ArchBoundaryChecker.Check(this.arena, sema, this.interner, this.diag, this.sourceMap, opts.StrictCatch, opts.StrictArch || opts.StrictAi, opts.IsLearnStrictness());
-        }
-        if (!this.diag.HasErrors()) {
-            SafetyIronRulesChecker.Check(
-                this.arena, sema, this.interner, this.diag, this.sourceMap,
-                opts.StrictNumeric, opts.StrictFloatEq, opts.StrictSecrets,
-                opts.StrictReflect || opts.StrictAi,
-                opts.Publish, opts.StrictPublishDebug || opts.StrictAi,
-                opts.IsLearnStrictness()
-            );
-        }
-        if (!this.diag.HasErrors()) {
-            SecurityHardeningChecker.Check(
-                this.arena, sema, this.interner, this.diag, this.sourceMap,
-                opts.StrictSendable, opts.StrictSecrets, opts.StrictDisposable,
-                opts.Publish, opts.StrictAi, opts.IsLearnStrictness()
-            );
-        }
-        if (!this.diag.HasErrors() && !opts.IsLearnStrictness()) {
-            PerfLintChecker.Check(this.arena, sema, this.interner, this.diag, this.sourceMap);
+            // Run the 6 strictly read-only AST/Sema checkers in parallel, then replay
+            // diagnostics in deterministic original order.
+            bool runPerfLint = !opts.IsLearnStrictness();
+            int roCount = 6;
+            DiagEngine[] subDiags = new DiagEngine[6];
+            for (int ci = 0; ci < 6; ci = ci + 1) {
+                DiagEngine sd = new DiagEngine();
+                sd.SetSourceMap(this.sourceMap);
+                subDiags[ci] = sd;
+            }
+            double[] subMs = new double[6];
+            AstArena pArena = this.arena;
+            StringInterner pInterner = this.interner;
+            SourceMap pSourceMap = this.sourceMap;
+            bool pProd = opts.IsProductionStrictness();
+            bool pLearn = opts.IsLearnStrictness();
+            bool pStrictCycles = opts.StrictCycles;
+            bool pStrictNull = opts.StrictNull;
+            bool pStrictCatch = opts.StrictCatch;
+            bool pStrictArch = opts.StrictArch || opts.StrictAi;
+            bool pStrictNumeric = opts.StrictNumeric;
+            bool pStrictFloatEq = opts.StrictFloatEq;
+            bool pStrictSecrets = opts.StrictSecrets;
+            bool pStrictReflect = opts.StrictReflect || opts.StrictAi;
+            bool pPublish = opts.Publish;
+            bool pStrictPubDbg = opts.StrictPublishDebug || opts.StrictAi;
+            bool pStrictSendable = opts.StrictSendable;
+            bool pStrictDisp = opts.StrictDisposable;
+            bool pStrictAi = opts.StrictAi;
+            int[] cursor = new int[1];
+            Parallel.ForRange(0, 64, (int ws, int we) => {
+                while (true) {
+                    int idx = Atomic.FetchAdd<int>(ref cursor[0], 1, MemoryOrder.Relaxed);
+                    if (idx >= roCount) { break; }
+                    long ts = profSema ? Stopwatch.GetTimestamp() : 0L;
+                    if (idx == 0) {
+                        SecurityHardeningChecker.Check(pArena, sema, pInterner, subDiags[0], pSourceMap,
+                            pStrictSendable, pStrictSecrets, pStrictDisp, pPublish, pStrictAi, pLearn);
+                    } else if (idx == 1) {
+                        if (runPerfLint) {
+                            PerfLintChecker.Check(pArena, sema, pInterner, subDiags[1], pSourceMap);
+                        }
+                    } else if (idx == 2) {
+                        NullFlowChecker.Check(pArena, sema, pInterner, subDiags[2], pSourceMap, pStrictNull);
+                    } else if (idx == 3) {
+                        ArchBoundaryChecker.Check(pArena, sema, pInterner, subDiags[3], pSourceMap, pStrictCatch, pStrictArch, pLearn);
+                    } else if (idx == 4) {
+                        SafetyIronRulesChecker.Check(pArena, sema, pInterner, subDiags[4], pSourceMap,
+                            pStrictNumeric, pStrictFloatEq, pStrictSecrets, pStrictReflect, pPublish, pStrictPubDbg, pLearn);
+                    } else {
+                        ArcCycleChecker.Check(pArena, sema, pInterner, subDiags[5], pSourceMap, pProd, pStrictCycles);
+                    }
+                    if (profSema) { subMs[idx] = Stopwatch.GetElapsedTimeMilliseconds(ts); }
+                }
+            });
+            int[] replayOrder = new int[] { 5, 2, 3, 4, 0, 1 };
+            for (int ri = 0; ri < replayOrder.Length; ri = ri + 1) {
+                if (this.diag.HasErrors()) { break; }
+                this.diag.ReplayFrom(subDiags[replayOrder[ri]]);
+            }
+            if (profSema) {
+                Console.ErrorWriteLine("[sema-time] ParallelReadOnlyCheckers " + Convert.ToString(Stopwatch.GetElapsedTimeMilliseconds(tStep)) +
+                    " ms (Sec=" + Convert.ToString(subMs[0]) + " Perf=" + Convert.ToString(subMs[1]) +
+                    " Null=" + Convert.ToString(subMs[2]) + " Arch=" + Convert.ToString(subMs[3]) +
+                    " Safe=" + Convert.ToString(subMs[4]) + " Arc=" + Convert.ToString(subMs[5]) + ")");
+            }
         }
         this.metrics.SemaMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
 
@@ -877,7 +1035,9 @@ public class CompilerPipeline {
         // Bare metal has no OS to link an executable against: the firmware build links the object.
         if (this.target.IsBareMetal && (emitKind == "exe" || emitKind == "dll" || emitKind == "lib")) { emitKind = "obj"; }
         WebPublisher? webOut = this.web;
-        string outPath = webOut != null ? webOut.DirectoryPath + "/app.wasm" : CompilerPipeline.ResolveOutputPath(opts, this.target, emitKind);
+        string outPath = webOut != null
+            ? webOut.DirectoryPath + "/app.wasm"
+            : (this.wasmPackage ? WasmPostLink.LinkedPath(opts) : CompilerPipeline.ResolveOutputPath(opts, this.target, emitKind));
         CompilerPipeline.EnsureParentDirectory(outPath);
         if (opts.EmitIrPath != null && opts.EmitIrPath.Length > 0) {
             CompilerPipeline.EnsureParentDirectory(opts.EmitIrPath);
@@ -929,9 +1089,25 @@ public class CompilerPipeline {
             (opts.EmitIrPath == null || opts.EmitIrPath.Length == 0);
         List<string> shardObjs = new List<string>();
         if (cacheEligible) {
-            this.metrics.CacheKey = BuildCache.ComputeKey(CacheSchemaVersion, this.target, opts, this.sourceMap);
+            this.metrics.CacheKey = this.precomputedCacheKey.Length > 0
+                ? this.precomputedCacheKey
+                : BuildCache.ComputeKey(CacheSchemaVersion, this.target, opts, this.sourceMap);
             if (BuildCache.TryRestoreSharded(cacheDir, this.metrics.CacheKey, this.target.ObjectExt, objPath, shardObjs)) {
                 this.metrics.CacheHit = true;
+            }
+        }
+        if (!this.metrics.CacheHit && this.skippedMirOptForCacheHit) {
+            this.skippedMirOptForCacheHit = false;
+            MirPassRunner.RunPostPrune(mir, this.diag, opts.StrictBounds, opts.OptimizeForSize,
+                opts.MinSize, opts.OptLevel, opts.StrictArithmetic, opts.EmitDebugInfo, opts.IsProductionStrictness(), opts.StrictDisposable);
+            if (opts.RuntimeFromSourceActive && !RuntimeLocator.ProgramNeedsIoRuntime(mir)) {
+                mir.DropRuntimeModuleInitializers();
+            }
+            if (opts.RuntimeFromSourceActive) {
+                mir.HoistRuntimeStaticInits();
+            }
+            if (this.diag.HasErrors()) {
+                return this.Fail(1);
             }
         }
         if (opts.ShowTimings && !isInternalUnitWorker) {
@@ -961,7 +1137,8 @@ public class CompilerPipeline {
             cgOpts.EmitIrPath = emitKind == "ll" ? outPath : opts.EmitIrPath;
             cgOpts.EmitIrStdout = opts.EmitIrStdout;
             cgOpts.EmitBcPath = emitBcOnly ? outPath : "";
-            cgOpts.VerifyModule = true;
+            cgOpts.VerifyModule = opts.EmitDebugInfo || emitIrOnly || emitBcOnly ||
+                Environment.GetEnvironmentVariable("ZAN_VERIFY_LLVM") == "1";
             cgOpts.EmitDebugInfo = opts.EmitDebugInfo;
             cgOpts.WebReactor = this.target.IsWeb;
             cgOpts.CheckLeaks = opts.CheckLeaks;
@@ -1017,14 +1194,20 @@ public class CompilerPipeline {
                 }
                 cgOpts.CodegenUnits = effUnits;
             }
-            if (!emitZmodOnly && cgOpts.CodegenUnits == 1) {
-                // Capture after pruning and runtime initializer rewrites. The earlier
-                // ProgramNeedsIoRuntime query predates those edits and cannot be reused.
-                if (driverPlan != null && emitKind != "lib") {
-                    driverPlan.RuntimeRequirements = RuntimeLocator.ScanMirRuntimeNeeds(mir);
-                }
-                cgOpts.ConsumeMir = true;
+            if (!emitZmodOnly) {
                 this.arena = new AstArena();
+                this.unitRoots.Clear();
+                if (!this.diag.HasErrors() && this.diag.WarningCount() == 0) {
+                    this.sourceMap.ReleaseSourceTexts();
+                }
+                if (cgOpts.CodegenUnits == 1) {
+                    // Capture after pruning and runtime initializer rewrites. The earlier
+                    // ProgramNeedsIoRuntime query predates those edits and cannot be reused.
+                    if (driverPlan != null && emitKind != "lib") {
+                        driverPlan.RuntimeRequirements = RuntimeLocator.ScanMirRuntimeNeeds(mir);
+                    }
+                    cgOpts.ConsumeMir = true;
+                }
             }
 
             bool cgOk = MirCodegen.EmitObject(mir, cgOpts, this.diag);
@@ -1087,8 +1270,8 @@ public class CompilerPipeline {
         string savedSubsystem = opts.Subsystem;
         string iconRes = "";
         List<string> zmodObjs = new List<string>();
-        // Mobile packages link the native binary to a staging path and package it afterwards.
-        string linkOut = this.mobilePackage ? MobilePostLink.LinkedPath(opts) : outPath;
+        // Mobile and WASM platform packages link to their staging/bundle path and package afterwards.
+        string linkOut = this.mobilePackage ? MobilePostLink.LinkedPath(opts) : (this.wasmPackage ? WasmPostLink.LinkedPath(opts) : outPath);
         string stageOut = (!this.mobilePackage && emitKind != "dll")
             ? CompilerPipeline.MakeLinkStagePath(linkOut)
             : linkOut;
@@ -1211,6 +1394,17 @@ public class CompilerPipeline {
                 this.diag.Warning("K0003", pkgWarnings[pw], SourceSpan.Invalid());
             }
             outPath = MobilePostLink.PackagePath(opts);
+        } else if (this.wasmPackage) {
+            string wasmPkgErr = "";
+            List<string> wasmWarnings = new List<string>();
+            if (!WasmPostLink.Run(opts, this.target, linkOut, this.entryFiles.Count > 0 ? this.entryFiles[0] : "", this.quietStdout, wasmWarnings, out wasmPkgErr)) {
+                this.diag.Error("K0002", wasmPkgErr, SourceSpan.Invalid());
+                return this.Fail(1);
+            }
+            for (int ww = 0; ww < wasmWarnings.Count; ww = ww + 1) {
+                this.diag.Warning("K0003", wasmWarnings[ww], SourceSpan.Invalid());
+            }
+            outPath = WasmPostLink.PackagePath(opts);
         } else if (emitKind != "lib" && driverPlan != null) {
             driverPlan.BundleSharedDrivers(outPath, mir, this.sourceFiles, opts, this.target);
         }
@@ -1231,7 +1425,10 @@ public class CompilerPipeline {
     }
 
     private static void CleanupLinkObject(string path, bool keep) {
-        if (path.Length == 0 || !File.Exists(path)) { return; }
+        if (path.Length == 0) { return; }
+        string ukeyPath = path + ".ukey";
+        if (File.Exists(ukeyPath)) { File.Delete(ukeyPath); }
+        if (!File.Exists(path)) { return; }
         if (keep) {
             Console.ErrorWriteLine("note: failed-link object retained at '" + path + "'");
         } else {
@@ -1280,7 +1477,7 @@ public class CompilerPipeline {
 
     private CompileResult Finish(string outPath, string objPath, string emitKind, bool linked,
         string mirDump, MirOptStats stats) {
-        if (this.wholeBuildManifestEligible && !this.metrics.CacheHit && !this.diag.HasErrors() &&
+        if (this.wholeBuildManifestEligible && !this.manifestShortCircuit && !this.diag.HasErrors() &&
             this.diag.WarningCount() == 0 && outPath.Length > 0 && !this.opts.EmitIrStdout &&
             (this.genEmbedSpecs == null || this.genEmbedSpecs.Count == 0)) {
             BuildCache.StoreWholeBuildManifest(
@@ -1721,5 +1918,18 @@ public class CompilerPipeline {
     private static string CanonicalPathKey(string path) {
         // All callers pass an absolute, slash-normalized path.
         return OperatingSystem.IsWindows() ? path.ToLower() : path;
+    }
+
+    private static bool ModuleHasFrameHot(MirModule mod) {
+        if (mod == null || mod.Funcs == null || mod.Symbols == null) { return false; }
+        for (int f = 0; f < mod.Funcs.Count; f = f + 1) {
+            MirFunc fn = mod.Funcs[f];
+            if (fn == null || fn.IsPruned || fn.IsExtern || fn.SymId <= 0) { continue; }
+            Symbol sym = mod.Symbols.GetSymbol(fn.SymId);
+            if (sym.IsValid() && (sym.ExtraFlags & SymExtraFlags.FrameHot()) != 0) {
+                return true;
+            }
+        }
+        return false;
     }
 }

@@ -351,10 +351,7 @@ public partial class ZanMemRuntime {
     // ---- Low-level helpers ----
 
     static void Backoff(int spins) {
-        if (spins < 64) {
-            Atomic.Pause();
-            return;
-        }
+        if (spins < 64) { Atomic.Pause(); return; }
 #if WINDOWS
         WinSwitchToThread();
 #else
@@ -362,37 +359,19 @@ public partial class ZanMemRuntime {
 #endif
     }
 
-    static void MemLock() {
+    static void SpinLock(ref int lk) {
         int spins = 0;
-        while (true) {
-            if (Atomic.Load(ref s_slabLock, MemoryOrder.Relaxed) == 0 &&
-                Atomic.Exchange(ref s_slabLock, 1, MemoryOrder.Acquire) == 0) {
-                return;
-            }
+        while (Atomic.Load(ref lk, MemoryOrder.Relaxed) != 0 ||
+               Atomic.Exchange(ref lk, 1, MemoryOrder.Acquire) != 0) {
             Backoff(spins);
             spins = (spins >= 64) ? 0 : (spins + 1);
         }
     }
 
-    static void MemUnlock() {
-        Atomic.Store(ref s_slabLock, 0, MemoryOrder.Release);
-    }
-
-    static void TrimLock() {
-        int spins = 0;
-        while (true) {
-            if (Atomic.Load(ref s_trimLock, MemoryOrder.Relaxed) == 0 &&
-                Atomic.Exchange(ref s_trimLock, 1, MemoryOrder.Acquire) == 0) {
-                return;
-            }
-            Backoff(spins);
-            spins = (spins >= 64) ? 0 : (spins + 1);
-        }
-    }
-
-    static void TrimUnlock() {
-        Atomic.Store(ref s_trimLock, 0, MemoryOrder.Release);
-    }
+    static void MemLock() => SpinLock(ref s_slabLock);
+    static void MemUnlock() => Atomic.Store(ref s_slabLock, 0, MemoryOrder.Release);
+    static void TrimLock() => SpinLock(ref s_trimLock);
+    static void TrimUnlock() => Atomic.Store(ref s_trimLock, 0, MemoryOrder.Release);
 
 #if WINDOWS
     [NoInline]
@@ -401,138 +380,64 @@ public partial class ZanMemRuntime {
         int st = Atomic.Load(ref s_nativeInitState, MemoryOrder.Acquire);
         if (st == 2) return;
         if (st == 0 && Atomic.CompareExchangeBool(ref s_nativeInitState, 0, 1, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
-            // "msvcrt.dll\0"
-            InlineArray<16, byte> msvcrtName = new InlineArray<16, byte>();
-            nint pM = NativeMemory.AddressOf(ref msvcrtName);
-            NativeMemory.At<byte>(pM, 0) = (byte)109; NativeMemory.At<byte>(pM, 1) = (byte)115;
-            NativeMemory.At<byte>(pM, 2) = (byte)118; NativeMemory.At<byte>(pM, 3) = (byte)99;
-            NativeMemory.At<byte>(pM, 4) = (byte)114; NativeMemory.At<byte>(pM, 5) = (byte)116;
-            NativeMemory.At<byte>(pM, 6) = (byte)46;  NativeMemory.At<byte>(pM, 7) = (byte)100;
-            NativeMemory.At<byte>(pM, 8) = (byte)108; NativeMemory.At<byte>(pM, 9) = (byte)108;
-            NativeMemory.At<byte>(pM, 10) = (byte)0;
-
-            // "ucrtbase.dll\0"
-            InlineArray<16, byte> ucrtName = new InlineArray<16, byte>();
-            nint pU = NativeMemory.AddressOf(ref ucrtName);
-            NativeMemory.At<byte>(pU, 0) = (byte)117;  NativeMemory.At<byte>(pU, 1) = (byte)99;
-            NativeMemory.At<byte>(pU, 2) = (byte)114;  NativeMemory.At<byte>(pU, 3) = (byte)116;
-            NativeMemory.At<byte>(pU, 4) = (byte)98;   NativeMemory.At<byte>(pU, 5) = (byte)97;
-            NativeMemory.At<byte>(pU, 6) = (byte)115;  NativeMemory.At<byte>(pU, 7) = (byte)101;
-            NativeMemory.At<byte>(pU, 8) = (byte)46;   NativeMemory.At<byte>(pU, 9) = (byte)100;
-            NativeMemory.At<byte>(pU, 10) = (byte)108; NativeMemory.At<byte>(pU, 11) = (byte)108;
-            NativeMemory.At<byte>(pU, 12) = (byte)0;
-
-            nint crt = WinGetModuleHandleA(pM);
-            if (crt == (nint)0) crt = WinGetModuleHandleA(pU);
-            if (crt == (nint)0) crt = WinLoadLibraryA(pU);
+            nint crt = WinGetModuleHandleA((nint)"msvcrt.dll");
+            if (crt == (nint)0) crt = WinGetModuleHandleA((nint)"ucrtbase.dll");
+            if (crt == (nint)0) crt = WinLoadLibraryA((nint)"ucrtbase.dll");
             if (crt == (nint)0) {
                 Atomic.Store(ref s_nativeInitState, 3, MemoryOrder.Release);
                 WinFatalInitExit((nint)"[zan-mem] fatal: failed to locate msvcrt.dll or ucrtbase.dll\n", 61U);
             }
-
-            // "malloc\0", "free\0", "calloc\0", "realloc\0"
-            InlineArray<16, byte> sym = new InlineArray<16, byte>();
-            nint ps = NativeMemory.AddressOf(ref sym);
-            NativeMemory.At<byte>(ps, 0) = (byte)109; NativeMemory.At<byte>(ps, 1) = (byte)97;
-            NativeMemory.At<byte>(ps, 2) = (byte)108; NativeMemory.At<byte>(ps, 3) = (byte)108;
-            NativeMemory.At<byte>(ps, 4) = (byte)111; NativeMemory.At<byte>(ps, 5) = (byte)99;
-            NativeMemory.At<byte>(ps, 6) = (byte)0;
-            s_nativeMalloc = WinGetProcAddress(crt, ps);
-
-            NativeMemory.At<byte>(ps, 0) = (byte)102; NativeMemory.At<byte>(ps, 1) = (byte)114;
-            NativeMemory.At<byte>(ps, 2) = (byte)101; NativeMemory.At<byte>(ps, 3) = (byte)101;
-            NativeMemory.At<byte>(ps, 4) = (byte)0;
-            s_nativeFree = WinGetProcAddress(crt, ps);
-
-            NativeMemory.At<byte>(ps, 0) = (byte)99;  NativeMemory.At<byte>(ps, 1) = (byte)97;
-            NativeMemory.At<byte>(ps, 2) = (byte)108; NativeMemory.At<byte>(ps, 3) = (byte)108;
-            NativeMemory.At<byte>(ps, 4) = (byte)111; NativeMemory.At<byte>(ps, 5) = (byte)99;
-            NativeMemory.At<byte>(ps, 6) = (byte)0;
-            s_nativeCalloc = WinGetProcAddress(crt, ps);
-
-            NativeMemory.At<byte>(ps, 0) = (byte)114; NativeMemory.At<byte>(ps, 1) = (byte)101;
-            NativeMemory.At<byte>(ps, 2) = (byte)97;  NativeMemory.At<byte>(ps, 3) = (byte)108;
-            NativeMemory.At<byte>(ps, 4) = (byte)108; NativeMemory.At<byte>(ps, 5) = (byte)111;
-            NativeMemory.At<byte>(ps, 6) = (byte)99;  NativeMemory.At<byte>(ps, 7) = (byte)0;
-            s_nativeRealloc = WinGetProcAddress(crt, ps);
-
+            s_nativeMalloc = WinGetProcAddress(crt, (nint)"malloc");
+            s_nativeFree = WinGetProcAddress(crt, (nint)"free");
+            s_nativeCalloc = WinGetProcAddress(crt, (nint)"calloc");
+            s_nativeRealloc = WinGetProcAddress(crt, (nint)"realloc");
             bool ok = s_nativeMalloc != (nint)0 && s_nativeFree != (nint)0 &&
                       s_nativeCalloc != (nint)0 && s_nativeRealloc != (nint)0;
             Atomic.Store(ref s_nativeInitState, ok ? 2 : 3, MemoryOrder.Release);
             if (!ok) WinFatalInitExit((nint)"[zan-mem] fatal: failed to resolve CRT malloc/free/calloc/realloc\n", 66U);
             return;
         }
-        while (Atomic.Load(ref s_nativeInitState, MemoryOrder.Acquire) == 1) {
-            Atomic.Pause();
-        }
+        while (Atomic.Load(ref s_nativeInitState, MemoryOrder.Acquire) == 1) Atomic.Pause();
         if (Atomic.Load(ref s_nativeInitState, MemoryOrder.Acquire) != 2) {
             WinFatalInitExit((nint)"[zan-mem] fatal: CRT allocator initialization failed\n", 53U);
         }
     }
 
-    static nint RealMalloc(ulong n) {
-        RequireNativeAlloc();
-        return NativeMemory.InvokeWithCC<nint>("c", s_nativeMalloc, n);
-    }
-
-    static void RealFree(nint p) {
-        RequireNativeAlloc();
-        NativeMemory.InvokeVoidWithCC("c", s_nativeFree, p);
-    }
-
-    static nint RealCalloc(ulong n, ulong m) {
-        RequireNativeAlloc();
-        return NativeMemory.InvokeWithCC<nint>("c", s_nativeCalloc, n, m);
-    }
-
-    static nint RealRealloc(nint p, ulong n) {
-        RequireNativeAlloc();
-        return NativeMemory.InvokeWithCC<nint>("c", s_nativeRealloc, p, n);
-    }
+    static nint RealMalloc(ulong n) { RequireNativeAlloc(); return NativeMemory.InvokeWithCC<nint>("c", s_nativeMalloc, n); }
+    static void RealFree(nint p) { RequireNativeAlloc(); NativeMemory.InvokeVoidWithCC("c", s_nativeFree, p); }
+    static nint RealCalloc(ulong n, ulong m) { RequireNativeAlloc(); return NativeMemory.InvokeWithCC<nint>("c", s_nativeCalloc, n, m); }
+    static nint RealRealloc(nint p, ulong n) { RequireNativeAlloc(); return NativeMemory.InvokeWithCC<nint>("c", s_nativeRealloc, p, n); }
 #else
-    static nint RealMalloc(ulong n) { return RealMallocRaw(n); }
-    static void RealFree(nint p) { RealFreeRaw(p); }
-    static nint RealCalloc(ulong n, ulong m) { return RealCallocRaw(n, m); }
-    static nint RealRealloc(nint p, ulong n) { return RealReallocRaw(p, n); }
+    static nint RealMalloc(ulong n) => RealMallocRaw(n);
+    static void RealFree(nint p) => RealFreeRaw(p);
+    static nint RealCalloc(ulong n, ulong m) => RealCallocRaw(n, m);
+    static nint RealRealloc(nint p, ulong n) => RealReallocRaw(p, n);
 #endif
 
     // ---- Size class tables ----
 
     static void SetClass(int idx, ushort sz) {
-        nint szPtr = NativeMemory.AddressOf(ref s_classSize);
-        nint dmPtr = NativeMemory.AddressOf(ref s_classDivM);
-        NativeMemory.At<ushort>(szPtr, (long)idx) = sz;
-        NativeMemory.At<ulong>(dmPtr, (long)idx) = (0xFFFFFFFFFFFFFFFFUL / (ulong)sz) + 1UL;
+        NativeMemory.At<ushort>(NativeMemory.AddressOf(ref s_classSize), (long)idx) = sz;
+        NativeMemory.At<ulong>(NativeMemory.AddressOf(ref s_classDivM), (long)idx) = (0xFFFFFFFFFFFFFFFFUL / (ulong)sz) + 1UL;
     }
 
     [NoInline]
     [Cold]
     static void BuildClassesLocked() {
-        // 24 general classes (16-byte aligned)
-        SetClass(0, (ushort)16);    SetClass(1, (ushort)32);    SetClass(2, (ushort)48);    SetClass(3, (ushort)64);
-        SetClass(4, (ushort)80);    SetClass(5, (ushort)96);    SetClass(6, (ushort)112);   SetClass(7, (ushort)128);
-        SetClass(8, (ushort)160);   SetClass(9, (ushort)192);   SetClass(10, (ushort)224);  SetClass(11, (ushort)256);
-        SetClass(12, (ushort)320);  SetClass(13, (ushort)384);  SetClass(14, (ushort)448);  SetClass(15, (ushort)512);
-        SetClass(16, (ushort)640);  SetClass(17, (ushort)768);  SetClass(18, (ushort)896);  SetClass(19, (ushort)1024);
-        SetClass(20, (ushort)1280); SetClass(21, (ushort)1536); SetClass(22, (ushort)1792); SetClass(23, (ushort)2048);
-        // 7 object-page classes (odd multiples of 8: 24..120)
-        SetClass(24, (ushort)24);   SetClass(25, (ushort)40);   SetClass(26, (ushort)56);   SetClass(27, (ushort)72);
-        SetClass(28, (ushort)88);   SetClass(29, (ushort)104);  SetClass(30, (ushort)120);
-        // 14 string-page classes (8-byte step 24..128, skewed +4)
-        SetClass(31, (ushort)24);   SetClass(32, (ushort)32);   SetClass(33, (ushort)40);   SetClass(34, (ushort)48);
-        SetClass(35, (ushort)56);   SetClass(36, (ushort)64);   SetClass(37, (ushort)72);   SetClass(38, (ushort)80);
-        SetClass(39, (ushort)88);   SetClass(40, (ushort)96);   SetClass(41, (ushort)104);  SetClass(42, (ushort)112);
-        SetClass(43, (ushort)120);  SetClass(44, (ushort)128);
+        // 24 general classes (16..2048, 16B-aligned), 7 odd-8 object classes (24..120), 14 skewed-4 string classes (24..128)
+        for (int i = 0; i < 8; i++) SetClass(i, (ushort)((i + 1) * 16));
+        for (int g = 0; g < 4; g++) {
+            for (int j = 0; j < 4; j++) SetClass(8 + g * 4 + j, (ushort)((128 << g) + (j + 1) * (32 << g)));
+        }
+        for (int i = 0; i < 7; i++) SetClass(24 + i, (ushort)(24 + i * 16));
+        for (int i = 0; i < 14; i++) SetClass(31 + i, (ushort)(24 + i * 8));
 
         nint szPtr = NativeMemory.AddressOf(ref s_classSize);
         nint mapPtr = NativeMemory.AddressOf(ref s_sizeClass);
         int c = 0;
         for (ulong s = 0UL; s <= ZAN_MEM_MAX_SMALL; s++) {
-            while (c < ZAN_MEM_OBJ_CLS0 && (ulong)NativeMemory.At<ushort>(szPtr, (long)c) < s) {
-                c++;
-            }
-            int mapped = (c < ZAN_MEM_OBJ_CLS0) ? c : (ZAN_MEM_OBJ_CLS0 - 1);
-            NativeMemory.At<byte>(mapPtr, (long)s) = (byte)mapped;
+            while (c < ZAN_MEM_OBJ_CLS0 && (ulong)NativeMemory.At<ushort>(szPtr, (long)c) < s) c++;
+            NativeMemory.At<byte>(mapPtr, (long)s) = (byte)((c < ZAN_MEM_OBJ_CLS0) ? c : (ZAN_MEM_OBJ_CLS0 - 1));
         }
 
         // Also initialize static initial slab hash table descriptor
@@ -543,7 +448,6 @@ public partial class ZanMemRuntime {
         if (Atomic.Load(ref s_slabTbl, MemoryOrder.Relaxed) == (nint)0) {
             Atomic.Store(ref s_slabTbl, NativeMemory.AddressOf(ref s_slabInitTbl), MemoryOrder.Release);
         }
-
         Atomic.Store(ref s_classReady, 1, MemoryOrder.Release);
     }
 
@@ -552,43 +456,18 @@ public partial class ZanMemRuntime {
     static void EnsureClasses() {
         if (Atomic.Load(ref s_classReady, MemoryOrder.Acquire) != 0) return;
         MemLock();
-        if (Atomic.Load(ref s_classReady, MemoryOrder.Relaxed) == 0) {
-            BuildClassesLocked();
-        }
+        if (Atomic.Load(ref s_classReady, MemoryOrder.Relaxed) == 0) BuildClassesLocked();
         MemUnlock();
     }
 
-    static ulong ClassSize(int cls) {
-        return (ulong)NativeMemory.At<ushort>(NativeMemory.AddressOf(ref s_classSize), (long)cls);
-    }
-
-    static ulong ClassDivM(int cls) {
-        return NativeMemory.At<ulong>(NativeMemory.AddressOf(ref s_classDivM), (long)cls);
-    }
-
-    static bool IsStrCls(int cls) {
-        return cls >= ZAN_MEM_STR_CLS0;
-    }
-
-    static ulong LinkOff(int cls) {
-        return IsStrCls(cls) ? 8UL : 0UL;
-    }
-
-    static nint LinkAddr(nint p, int cls) {
-        return (nint)((ulong)p + LinkOff(cls));
-    }
-
-    static nint CookieAddr(nint p, int cls) {
-        return (nint)((ulong)p + LinkOff(cls) + 8UL);
-    }
-
-    static ulong PageSpan(int cls) {
-        return IsStrCls(cls) ? (ZAN_MEM_PAGE - 4UL) : ZAN_MEM_PAGE;
-    }
-
-    static ulong ComputeCookie(nint p) {
-        return (((ulong)p) >> 4) ^ Atomic.Load(ref s_memSecret, MemoryOrder.Relaxed);
-    }
+    static ulong ClassSize(int cls) => (ulong)NativeMemory.At<ushort>(NativeMemory.AddressOf(ref s_classSize), (long)cls);
+    static ulong ClassDivM(int cls) => NativeMemory.At<ulong>(NativeMemory.AddressOf(ref s_classDivM), (long)cls);
+    static bool IsStrCls(int cls) => cls >= ZAN_MEM_STR_CLS0;
+    static ulong LinkOff(int cls) => IsStrCls(cls) ? 8UL : 0UL;
+    static nint LinkAddr(nint p, int cls) => (nint)((ulong)p + LinkOff(cls));
+    static nint CookieAddr(nint p, int cls) => (nint)((ulong)p + LinkOff(cls) + 8UL);
+    static ulong PageSpan(int cls) => IsStrCls(cls) ? (ZAN_MEM_PAGE - 4UL) : ZAN_MEM_PAGE;
+    static ulong ComputeCookie(nint p) => (((ulong)p) >> 4) ^ Atomic.Load(ref s_memSecret, MemoryOrder.Relaxed);
 
     static void CountAlloc(nint cPtr) {
         ref MemCache c = ref NativeMemory.AsRef<MemCache>(cPtr);
@@ -603,15 +482,11 @@ public partial class ZanMemRuntime {
 
     // ---- Slab ownership & page table indexing ----
 
-    static uint SlabHash(ulong baseAddr, uint mask) {
-        ulong h = (baseAddr >> 20) * 0x9E3779B97F4A7C15UL;
-        return (uint)(h >> 40) & mask;
-    }
+    static uint SlabHash(ulong baseAddr, uint mask) => (uint)(((baseAddr >> 20) * 0x9E3779B97F4A7C15UL) >> 40) & mask;
 
     static nint AllocSlabTable(uint cap) {
         if (cap == 0U || (cap & (cap - 1U)) != 0U || cap > 0x08000000U) return (nint)0;
-        ulong bytes = (ulong)sizeof(SlabTable) + (ulong)cap * 8UL;
-        nint tPtr = RealCalloc(1UL, bytes);
+        nint tPtr = RealCalloc(1UL, (ulong)sizeof(SlabTable) + (ulong)cap * 8UL);
         if (tPtr == (nint)0) return (nint)0;
         ref SlabTable t = ref NativeMemory.AsRef<SlabTable>(tPtr);
         t.Mask = cap - 1U;
@@ -632,8 +507,7 @@ public partial class ZanMemRuntime {
         nint slots = tbl.Slots;
         uint i = SlabHash(baseAddr, mask);
         for (uint n = 0U; n < 64U; n++) {
-            uint idx = (i + n) & mask;
-            ulong v = Atomic.LoadAt<ulong>(NativeMemory.Add<ulong>(slots, (long)idx), MemoryOrder.Acquire);
+            ulong v = Atomic.LoadAt<ulong>(NativeMemory.Add<ulong>(slots, (long)((i + n) & mask)), MemoryOrder.Acquire);
             if (v == baseAddr) return true;
             if (v == 0UL) return false;
         }
@@ -646,41 +520,13 @@ public partial class ZanMemRuntime {
         return (nint)baseAddr;
     }
 
-    static nint MetaOwnerAddr(nint metaPtr, uint pi) {
-        ref SlabMeta m = ref NativeMemory.AsRef<SlabMeta>(metaPtr);
-        return NativeMemory.Add<nint>(NativeMemory.AddressOf(ref m.Owner), (long)pi);
-    }
-
-    static nint MetaCls1Addr(nint metaPtr, uint pi) {
-        ref SlabMeta m = ref NativeMemory.AsRef<SlabMeta>(metaPtr);
-        return NativeMemory.Add<byte>(NativeMemory.AddressOf(ref m.Cls1), (long)pi);
-    }
-
-    static nint MetaTrimCntAddr(nint metaPtr, uint pi) {
-        ref SlabMeta m = ref NativeMemory.AsRef<SlabMeta>(metaPtr);
-        return NativeMemory.Add<ushort>(NativeMemory.AddressOf(ref m.TrimCnt), (long)pi);
-    }
-
-    static nint CacheFreeListAddr(nint cPtr, int cls) {
-        ref MemCache c = ref NativeMemory.AsRef<MemCache>(cPtr);
-        return NativeMemory.Add<nint>(NativeMemory.AddressOf(ref c.FreeList), (long)cls);
-    }
-
-    static nint CachePageBumpAddr(nint cPtr, int cls) {
-        ref MemCache c = ref NativeMemory.AsRef<MemCache>(cPtr);
-        return NativeMemory.Add<nint>(NativeMemory.AddressOf(ref c.PageBump), (long)cls);
-    }
-
-    static nint CachePageEndAddr(nint cPtr, int cls) {
-        ref MemCache c = ref NativeMemory.AsRef<MemCache>(cPtr);
-        return NativeMemory.Add<nint>(NativeMemory.AddressOf(ref c.PageEnd), (long)cls);
-    }
-
-    static nint CacheRemoteHeadAddr(nint cPtr, int stripe) {
-        ref MemCache c = ref NativeMemory.AsRef<MemCache>(cPtr);
-        nint baseR = NativeMemory.AddressOf(ref c.Remote);
-        return NativeMemory.Add<RemoteStripe>(baseR, (long)stripe); // Head is at offset 0 of RemoteStripe
-    }
+    static nint MetaOwnerAddr(nint metaPtr, uint pi) => NativeMemory.Add<nint>(NativeMemory.AddressOf(ref NativeMemory.AsRef<SlabMeta>(metaPtr).Owner), (long)pi);
+    static nint MetaCls1Addr(nint metaPtr, uint pi) => NativeMemory.Add<byte>(NativeMemory.AddressOf(ref NativeMemory.AsRef<SlabMeta>(metaPtr).Cls1), (long)pi);
+    static nint MetaTrimCntAddr(nint metaPtr, uint pi) => NativeMemory.Add<ushort>(NativeMemory.AddressOf(ref NativeMemory.AsRef<SlabMeta>(metaPtr).TrimCnt), (long)pi);
+    static nint CacheFreeListAddr(nint cPtr, int cls) => NativeMemory.Add<nint>(NativeMemory.AddressOf(ref NativeMemory.AsRef<MemCache>(cPtr).FreeList), (long)cls);
+    static nint CachePageBumpAddr(nint cPtr, int cls) => NativeMemory.Add<nint>(NativeMemory.AddressOf(ref NativeMemory.AsRef<MemCache>(cPtr).PageBump), (long)cls);
+    static nint CachePageEndAddr(nint cPtr, int cls) => NativeMemory.Add<nint>(NativeMemory.AddressOf(ref NativeMemory.AsRef<MemCache>(cPtr).PageEnd), (long)cls);
+    static nint CacheRemoteHeadAddr(nint cPtr, int stripe) => NativeMemory.Add<RemoteStripe>(NativeMemory.AddressOf(ref NativeMemory.AsRef<MemCache>(cPtr).Remote), (long)stripe);
 
     static int BlockClass(nint p) {
         uint pi = 0U;
@@ -690,83 +536,36 @@ public partial class ZanMemRuntime {
         if (c1 == 0U || c1 > (uint)ZAN_MEM_NCLASS) return -1;
         int cls = (int)c1 - 1;
         ulong off = (ulong)p & (ZAN_MEM_PAGE - 1UL);
-        ulong sz = ClassSize(cls);
         ulong dm = ClassDivM(cls);
-        if (off * dm > dm - 1UL || off + sz > PageSpan(cls)) return -1;
+        if (off * dm > dm - 1UL || off + ClassSize(cls) > PageSpan(cls)) return -1;
         return cls;
     }
 
     // ---- Cold fatal reporting (pure stack formatting, zero snprintf) ----
 
+    static long AppendCstr(nint dst, long pos, nint src) {
+        for (long i = 0L; ; i++) {
+            byte b = NativeMemory.At<byte>(src, i);
+            if (b == 0) return pos;
+            NativeMemory.At<byte>(dst, pos++) = b;
+        }
+    }
+
     [NoInline]
     [Cold]
     static void FatalBlock(int kind, nint p) {
-        // category = "mem\0"
-        InlineArray<8, byte> cat = new InlineArray<8, byte>();
-        nint catPtr = NativeMemory.AddressOf(ref cat);
-        NativeMemory.At<byte>(catPtr, 0) = (byte)109; // m
-        NativeMemory.At<byte>(catPtr, 1) = (byte)101; // e
-        NativeMemory.At<byte>(catPtr, 2) = (byte)109; // m
-        NativeMemory.At<byte>(catPtr, 3) = (byte)0;
-
         InlineArray<96, byte> msg = new InlineArray<96, byte>();
         nint mp = NativeMemory.AddressOf(ref msg);
-        long pos = 0L;
-        if (kind == 0) {
-            // "double free"
-            NativeMemory.At<byte>(mp, pos++) = (byte)100; NativeMemory.At<byte>(mp, pos++) = (byte)111;
-            NativeMemory.At<byte>(mp, pos++) = (byte)117; NativeMemory.At<byte>(mp, pos++) = (byte)98;
-            NativeMemory.At<byte>(mp, pos++) = (byte)108; NativeMemory.At<byte>(mp, pos++) = (byte)101;
-            NativeMemory.At<byte>(mp, pos++) = (byte)32;  NativeMemory.At<byte>(mp, pos++) = (byte)102;
-            NativeMemory.At<byte>(mp, pos++) = (byte)114; NativeMemory.At<byte>(mp, pos++) = (byte)101;
-            NativeMemory.At<byte>(mp, pos++) = (byte)101;
-        } else if (kind == 1) {
-            // "invalid free (not a block start)"
-            NativeMemory.At<byte>(mp, pos++) = (byte)105; NativeMemory.At<byte>(mp, pos++) = (byte)110;
-            NativeMemory.At<byte>(mp, pos++) = (byte)118; NativeMemory.At<byte>(mp, pos++) = (byte)97;
-            NativeMemory.At<byte>(mp, pos++) = (byte)108; NativeMemory.At<byte>(mp, pos++) = (byte)105;
-            NativeMemory.At<byte>(mp, pos++) = (byte)100; NativeMemory.At<byte>(mp, pos++) = (byte)32;
-            NativeMemory.At<byte>(mp, pos++) = (byte)102; NativeMemory.At<byte>(mp, pos++) = (byte)114;
-            NativeMemory.At<byte>(mp, pos++) = (byte)101; NativeMemory.At<byte>(mp, pos++) = (byte)101;
-            NativeMemory.At<byte>(mp, pos++) = (byte)32;  NativeMemory.At<byte>(mp, pos++) = (byte)40;
-            NativeMemory.At<byte>(mp, pos++) = (byte)110; NativeMemory.At<byte>(mp, pos++) = (byte)111;
-            NativeMemory.At<byte>(mp, pos++) = (byte)116; NativeMemory.At<byte>(mp, pos++) = (byte)32;
-            NativeMemory.At<byte>(mp, pos++) = (byte)97;  NativeMemory.At<byte>(mp, pos++) = (byte)32;
-            NativeMemory.At<byte>(mp, pos++) = (byte)98;  NativeMemory.At<byte>(mp, pos++) = (byte)108;
-            NativeMemory.At<byte>(mp, pos++) = (byte)111; NativeMemory.At<byte>(mp, pos++) = (byte)99;
-            NativeMemory.At<byte>(mp, pos++) = (byte)107; NativeMemory.At<byte>(mp, pos++) = (byte)32;
-            NativeMemory.At<byte>(mp, pos++) = (byte)115; NativeMemory.At<byte>(mp, pos++) = (byte)116;
-            NativeMemory.At<byte>(mp, pos++) = (byte)97;  NativeMemory.At<byte>(mp, pos++) = (byte)114;
-            NativeMemory.At<byte>(mp, pos++) = (byte)116; NativeMemory.At<byte>(mp, pos++) = (byte)41;
-        } else {
-            // "realloc of freed block"
-            NativeMemory.At<byte>(mp, pos++) = (byte)114; NativeMemory.At<byte>(mp, pos++) = (byte)101;
-            NativeMemory.At<byte>(mp, pos++) = (byte)97;  NativeMemory.At<byte>(mp, pos++) = (byte)108;
-            NativeMemory.At<byte>(mp, pos++) = (byte)108; NativeMemory.At<byte>(mp, pos++) = (byte)111;
-            NativeMemory.At<byte>(mp, pos++) = (byte)99;  NativeMemory.At<byte>(mp, pos++) = (byte)32;
-            NativeMemory.At<byte>(mp, pos++) = (byte)111; NativeMemory.At<byte>(mp, pos++) = (byte)102;
-            NativeMemory.At<byte>(mp, pos++) = (byte)32;  NativeMemory.At<byte>(mp, pos++) = (byte)102;
-            NativeMemory.At<byte>(mp, pos++) = (byte)114; NativeMemory.At<byte>(mp, pos++) = (byte)101;
-            NativeMemory.At<byte>(mp, pos++) = (byte)101; NativeMemory.At<byte>(mp, pos++) = (byte)100;
-            NativeMemory.At<byte>(mp, pos++) = (byte)32;  NativeMemory.At<byte>(mp, pos++) = (byte)98;
-            NativeMemory.At<byte>(mp, pos++) = (byte)108; NativeMemory.At<byte>(mp, pos++) = (byte)111;
-            NativeMemory.At<byte>(mp, pos++) = (byte)99;  NativeMemory.At<byte>(mp, pos++) = (byte)107;
-        }
-        // " of block 0x"
-        NativeMemory.At<byte>(mp, pos++) = (byte)32;  NativeMemory.At<byte>(mp, pos++) = (byte)111;
-        NativeMemory.At<byte>(mp, pos++) = (byte)102; NativeMemory.At<byte>(mp, pos++) = (byte)32;
-        NativeMemory.At<byte>(mp, pos++) = (byte)98;  NativeMemory.At<byte>(mp, pos++) = (byte)108;
-        NativeMemory.At<byte>(mp, pos++) = (byte)111; NativeMemory.At<byte>(mp, pos++) = (byte)99;
-        NativeMemory.At<byte>(mp, pos++) = (byte)107; NativeMemory.At<byte>(mp, pos++) = (byte)32;
-        NativeMemory.At<byte>(mp, pos++) = (byte)48;  NativeMemory.At<byte>(mp, pos++) = (byte)120;
-
+        nint label = kind == 0 ? (nint)"double free" : (kind == 1 ? (nint)"invalid free (not a block start)" : (nint)"realloc of freed block");
+        long pos = AppendCstr(mp, 0L, label);
+        pos = AppendCstr(mp, pos, (nint)" of block 0x");
         ulong addr = (ulong)p;
         for (int shift = 60; shift >= 0; shift -= 4) {
             uint nib = (uint)((addr >> shift) & 0xFUL);
             NativeMemory.At<byte>(mp, pos++) = (byte)((nib < 10U) ? (48U + nib) : (87U + nib));
         }
         NativeMemory.At<byte>(mp, pos) = (byte)0;
-        ZanRtFatal(catPtr, mp);
+        ZanRtFatal((nint)"mem", mp);
     }
 
     // ---- Remote free draining & thread retirement ----

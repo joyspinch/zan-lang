@@ -26,6 +26,24 @@ import android.view.inputmethod.InputMethodManager;
 public class ZanIme {
     private static WeakReference<View> host = new WeakReference<>(null);
     private static int lastHeight = -1;
+    private static int currentInputMode = 0;
+
+    private static int mapInputType(int mode) {
+        switch (mode) {
+            case 1: return InputType.TYPE_CLASS_NUMBER;
+            case 2: return InputType.TYPE_CLASS_NUMBER
+                | InputType.TYPE_NUMBER_FLAG_DECIMAL
+                | InputType.TYPE_NUMBER_FLAG_SIGNED;
+            case 3: return InputType.TYPE_CLASS_PHONE;
+            case 4: return InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS;
+            case 5: return InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_PASSWORD;
+            case 6: return InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_URI;
+            default: return InputType.TYPE_CLASS_TEXT;
+        }
+    }
 
     private static void reportHeight(View view) {
         if (host.get() != view) { return; }
@@ -44,7 +62,13 @@ public class ZanIme {
     }
 
     public static void show(final Activity a) {
+        show(a, 0);
+    }
+
+    public static void show(final Activity a, final int inputMode) {
         a.runOnUiThread(new Runnable() { public void run() {
+            boolean modeChanged = (currentInputMode != inputMode);
+            currentInputMode = inputMode;
             View view = host.get();
             if (view == null || view.getContext() != a || !view.isAttachedToWindow()) {
                 ViewGroup content =
@@ -53,7 +77,7 @@ public class ZanIme {
                 View v = new View(a) {
                     @Override public InputConnection onCreateInputConnection(
                             EditorInfo outAttrs) {
-                        outAttrs.inputType = InputType.TYPE_CLASS_TEXT;
+                        outAttrs.inputType = mapInputType(currentInputMode);
                         outAttrs.imeOptions =
                             EditorInfo.IME_FLAG_NO_FULLSCREEN |
                             EditorInfo.IME_FLAG_NO_EXTRACT_UI;
@@ -104,11 +128,15 @@ public class ZanIme {
                 });
                 content.addView(v, new ViewGroup.LayoutParams(1, 1));
                 view = v;
+                modeChanged = false;
             }
             view.requestFocus();
             InputMethodManager imm = (InputMethodManager)
                 a.getSystemService(Context.INPUT_METHOD_SERVICE);
             if (imm != null) {
+                if (modeChanged) {
+                    imm.restartInput(view);
+                }
                 imm.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT);
             }
         }});

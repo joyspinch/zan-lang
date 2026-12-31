@@ -92,18 +92,98 @@ public partial class MirCodegen {
 
         bool isVariadic = decl.SymId > 0 && this.mir.Symbols != null &&
             (this.mir.Symbols.GetSymbol(decl.SymId).ExtraFlags & SymExtraFlags.Variadic()) != 0;
+        bool usesSret = decl.UsesSret && !isVoid;
+        int sretOffset = usesSret ? 1 : 0;
+        nint sretOrigRetLlTy = usesSret ? this.mapper.MapType(decl.RetTypeId) : 0;
+        bool tailSretForward = usesSret && this.curTailErrOutRet && this.curTailErrOutRetIsLast &&
+            this.curUsesSret && this.curSretParamIdx >= 0 && decl.UsesErrOut && !this.FuncAlwaysThrows(fid) &&
+            soft == 0 && !this.NeedsNativeInvoke(fid) && this.curInstEhCleanup == 0 &&
+            dstLocal >= 0 && this.curTailErrOutRetLocal == dstLocal &&
+            decl.RetTypeId == this.curRetTypeId && guardDstTid == this.curRetTypeId;
+        bool directSretDst = false;
+        if (!tailSretForward && usesSret && dstLocal >= 0 && dstLocal < this.curLocalPtrs.Length &&
+            !this.curLocalDirectSsa[dstLocal] && this.curLocalPtrs[dstLocal] != 0 &&
+            decl.RetTypeId == guardDstTid && !this.mapper.StructNeedsArc(guardDstTid)) {
+            bool aliased = false;
+            for (int ai = 0; ai < argLen; ai = ai + 1) {
+                int aLoc = this.curFunc.ArgPool[argStart + ai];
+                if (aLoc == dstLocal) { aliased = true; break; }
+                if (aLoc >= 0 && aLoc < this.curFunc.Locals.Count) {
+                    TypeKind ak = this.mir.Types.GetType(this.curFunc.Locals[aLoc].TypeId).Kind;
+                    if (ak == TypeKind.Ref || ak == TypeKind.Ptr) { aliased = true; break; }
+                }
+                if (ai < decl.ParamTypeIds.Count) {
+                    TypeKind pk = this.mir.Types.GetType(decl.ParamTypeIds[ai]).Kind;
+                    if (pk == TypeKind.Ref || pk == TypeKind.Ptr) { aliased = true; break; }
+                }
+            }
+            if (!aliased) { directSretDst = true; }
+        }
+        nint sretPtr = 0;
+        if (tailSretForward) {
+            sretPtr = this.mod.GetParam(this.curLlvmFn, (uint)this.curSretParamIdx);
+        } else if (directSretDst) {
+            sretPtr = this.curLocalPtrs[dstLocal];
+        } else if (usesSret) {
+            sretPtr = this.BuildEntryAllocaForBulk(sretOrigRetLlTy, "sret.tmp");
+        }
         int expectedParams = decl.ParamTypeIds.Count;
         int totalArgs = (isVariadic && argLen > expectedParams) ? argLen : expectedParams;
-        nint[] callArgs = new nint[totalArgs + (decl.UsesErrOut ? 1 : 0)];
+        nint[] callArgs = new nint[sretOffset + totalArgs + (decl.UsesErrOut ? 1 : 0)];
+        if (usesSret) {
+            callArgs[0] = sretPtr;
+        }
         for (int i = 0; i < expectedParams; i = i + 1) {
             int pTid = decl.ParamTypeIds[i];
             if (i == 0 && standRecv != 0) {
-                callArgs[i] = standRecv;
+                callArgs[sretOffset + i] = standRecv;
+            } else if (decl.AllowIndirectParams && this.IsStructIndirectParam(pTid)) {
+                if (i < argLen) {
+                    int argLocal = this.curFunc.ArgPool[argStart + i];
+                    if (argLocal >= 0 && argLocal < this.curLocalPtrs.Length &&
+                        !this.curLocalDirectSsa[argLocal] && this.curLocalPtrs[argLocal] != 0 &&
+                        this.curFunc.Locals[argLocal].TypeId == pTid) {
+                        bool argAliasRisk = (sretPtr != 0 && sretPtr == this.curLocalPtrs[argLocal]) ||
+                            (this.cgAddrEscaped != null && argLocal < this.cgAddrEscaped.Length && this.cgAddrEscaped[argLocal]);
+                        if (!argAliasRisk) {
+                            bool localAddrOrParam = this.curFunc.Locals[argLocal].IsParam ||
+                                (this.cgAddrTaken != null && argLocal < this.cgAddrTaken.Length && this.cgAddrTaken[argLocal]);
+                            for (int oi = 0; oi < expectedParams; oi = oi + 1) {
+                                if (oi == i) { continue; }
+                                int opTid = decl.ParamTypeIds[oi];
+                                bool opRefOrPtr = this.mapper.IsRefType(opTid) || this.mir.Types.GetType(opTid).Kind == TypeKind.Ptr;
+                                if (!opRefOrPtr) { continue; }
+                                if (localAddrOrParam || (oi < argLen && this.curFunc.ArgPool[argStart + oi] == argLocal)) {
+                                    argAliasRisk = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (argAliasRisk) {
+                            nint tmpArg = this.BuildEntryAllocaForBulk(this.mapper.MapType(pTid), "ind.arg");
+                            long copyBytes = this.LargeAggregateBytes(pTid);
+                            this.builder.BuildMemCpy(tmpArg, 1U, this.curLocalPtrs[argLocal], 1U,
+                                this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)copyBytes, false));
+                            callArgs[sretOffset + i] = tmpArg;
+                        } else {
+                            callArgs[sretOffset + i] = this.curLocalPtrs[argLocal];
+                        }
+                    } else {
+                        nint tmpArg = this.BuildEntryAllocaForBulk(this.mapper.MapType(pTid), "ind.arg");
+                        this.builder.BuildStore(this.PrepareCallArg(argLocal, pTid), tmpArg);
+                        callArgs[sretOffset + i] = tmpArg;
+                    }
+                } else {
+                    nint pLlTy = this.mapper.MapType(pTid);
+                    nint tmpArg = this.BuildEntryAllocaForBulk(pLlTy, "ind.arg");
+                    this.ZeroLocalSlot(tmpArg, pTid, pLlTy);
+                    callArgs[sretOffset + i] = tmpArg;
+                }
             } else if (i < argLen) {
                 int argLocal = this.curFunc.ArgPool[argStart + i];
-                callArgs[i] = this.PrepareCallArg(argLocal, pTid);
+                callArgs[sretOffset + i] = this.PrepareCallArg(argLocal, pTid);
             } else {
-                callArgs[i] = this.ctx.ConstNull(this.mapper.MapType(pTid));
+                callArgs[sretOffset + i] = this.ctx.ConstNull(this.mapper.MapType(pTid));
             }
         }
         for (int i = expectedParams; i < totalArgs; i = i + 1) {
@@ -118,10 +198,10 @@ public partial class MirCodegen {
             } else if (ati.Kind == TypeKind.I8 || ati.Kind == TypeKind.I16) {
                 val = this.builder.BuildSExt(val, this.ctx.Int32Type(), "vasext");
             }
-            callArgs[i] = val;
+            callArgs[sretOffset + i] = val;
         }
         if (decl.UsesErrOut) {
-            callArgs[totalArgs] = this.curErrSlot;
+            callArgs[sretOffset + totalArgs] = this.curErrSlot;
         }
 
         CAbiExternSig? abiSig = decl.CAbiSig;
@@ -144,12 +224,19 @@ public partial class MirCodegen {
             return;
         }
         nint res = this.NeedsNativeInvoke(fid)
-            ? this.EmitNativeInvoke(decl.FnTy, decl.FnVal, callArgs, isVoid)
-            : this.builder.BuildCall2(decl.FnTy, decl.FnVal, callArgs, isVoid ? "" : "call");
+            ? this.EmitNativeInvoke(decl.FnTy, decl.FnVal, callArgs, isVoid || usesSret)
+            : this.builder.BuildCall2(decl.FnTy, decl.FnVal, callArgs, (isVoid || usesSret) ? "" : "call");
+        if (usesSret) {
+            this.mod.AddTypeAttr(res, 1U, "sret", sretOrigRetLlTy, true);
+        }
         if (abiSig != null && abiSig.HasIntExts) {
             this.CAbiApplyDeclAttrs(res, abiSig, true);
         }
-        if (this.curTailErrOutRet && decl.UsesErrOut && !this.FuncAlwaysThrows(fid) &&
+        if (tailSretForward) {
+            this.builder.BuildRetVoid();
+            return;
+        }
+        if (!usesSret && this.curTailErrOutRet && decl.UsesErrOut && !this.FuncAlwaysThrows(fid) &&
             soft == 0 && !this.NeedsNativeInvoke(fid) && this.curInstEhCleanup == 0) {
             if (this.curTailErrOutRetIsLast) {
                 bool callerVoid = this.curRetTypeId == this.mir.Types.TypeVoid || this.mapper.MapType(this.curRetTypeId) == this.ctx.VoidType();
@@ -171,13 +258,13 @@ public partial class MirCodegen {
             }
         }
         bool preStoredDirectSsa = false;
-        if (!isVoid && dstLocal >= 0 && this.curLocalDirectSsa != null &&
+        if (!usesSret && !isVoid && dstLocal >= 0 && this.curLocalDirectSsa != null &&
             dstLocal < this.curLocalDirectSsa.Length && this.curLocalDirectSsa[dstLocal] &&
             decl.RetTypeId == guardDstTid) {
             this.StoreLocalRaw(dstLocal, res, guardDstTid);
             preStoredDirectSsa = true;
         }
-        bool noPostStore = isVoid || dstLocal < 0 || preStoredDirectSsa;
+        bool noPostStore = isVoid || dstLocal < 0 || preStoredDirectSsa || (usesSret && directSretDst);
         nint ehContBb = 0;
         if (noPostStore) {
             if (soft != 0 && preJoinBb != 0) {
@@ -201,7 +288,23 @@ public partial class MirCodegen {
         if (ehBranchedToCont && ehContBb != 0 && ehContBb == this.curTailGotoSingleEdgeBb && this.curBlockIdx >= 0) {
             this.curBlockExitBlocks[this.curBlockIdx] = this.builder.GetInsertBlock();
         }
-        if (!preStoredDirectSsa && !isVoid && dstLocal >= 0) {
+        if (usesSret) {
+            if (!directSretDst && dstLocal >= 0) {
+                if (!this.curLocalDirectSsa[dstLocal] && this.curLocalPtrs[dstLocal] != 0 && decl.RetTypeId == guardDstTid) {
+                    long copyBytes = this.LargeAggregateBytes(guardDstTid);
+                    if (copyBytes > 0L) {
+                        this.builder.BuildMemCpy(this.curLocalPtrs[dstLocal], 1U, sretPtr, 1U,
+                            this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)copyBytes, false));
+                    } else {
+                        nint loadedSret = this.builder.BuildLoad2(sretOrigRetLlTy, sretPtr, "sret.ld");
+                        this.StoreLocalRaw(dstLocal, loadedSret, guardDstTid);
+                    }
+                } else {
+                    nint loadedSret = this.builder.BuildLoad2(sretOrigRetLlTy, sretPtr, "sret.ld");
+                    this.StoreLocalRaw(dstLocal, this.CoerceValue(loadedSret, decl.RetTypeId, guardDstTid), guardDstTid);
+                }
+            }
+        } else if (!preStoredDirectSsa && !isVoid && dstLocal >= 0) {
             res = this.CoerceValue(res, decl.RetTypeId, guardDstTid);
             this.StoreLocalRaw(dstLocal, res, guardDstTid);
         }
@@ -286,19 +389,28 @@ public partial class MirCodegen {
             if (fn.Locals[i].IsParam) { paramTypeIds.Add(fn.Locals[i].TypeId); }
         }
         bool usesErrOut = this.FuncUsesErrOut(fid);
-        nint retTy = this.mapper.MapType(fn.ReturnTypeId);
-        nint[] paramTys = new nint[paramTypeIds.Count + (usesErrOut ? 1 : 0)];
+        bool usesSret = this.FuncUsesSret(fid);
+        bool allowIndParams = this.FuncAllowIndirectParams(fid);
+        int paramBase = usesSret ? 1 : 0;
+        nint retTy = usesSret ? this.ctx.VoidType() : this.mapper.MapType(fn.ReturnTypeId);
+        nint[] paramTys = new nint[paramBase + paramTypeIds.Count + (usesErrOut ? 1 : 0)];
+        if (usesSret) {
+            paramTys[0] = this.ctx.PtrType();
+        }
         for (int i = 0; i < paramTypeIds.Count; i = i + 1) {
-            paramTys[i] = this.mapper.MapType(paramTypeIds[i]);
+            bool indP = allowIndParams && this.IsStructIndirectParam(paramTypeIds[i]);
+            paramTys[paramBase + i] = indP ? this.ctx.PtrType() : this.mapper.MapType(paramTypeIds[i]);
         }
         if (usesErrOut) {
-            paramTys[paramTypeIds.Count] = this.ctx.PtrType();
+            paramTys[paramBase + paramTypeIds.Count] = this.ctx.PtrType();
         }
         bool isVariadic = fn.SymId > 0 && this.mir.Symbols != null &&
             (this.mir.Symbols.GetSymbol(fn.SymId).ExtraFlags & SymExtraFlags.Variadic()) != 0;
         nint fnTy = this.ctx.FunctionType(retTy, paramTys, isVariadic);
         FuncDeclInfo updated = new FuncDeclInfo(fid, fn.SymId, decl.MangledName, decl.FnVal, fnTy, fn.ReturnTypeId, paramTypeIds, fn.IsExtern);
         updated.UsesErrOut = usesErrOut;
+        updated.UsesSret = usesSret;
+        updated.AllowIndirectParams = allowIndParams;
         this.funcDecls[fid] = updated;
         return updated;
     }
@@ -361,6 +473,8 @@ public partial class MirCodegen {
             ? this.vtables.ResolveLeafImplFunc(this.curFunc.Locals[recvLocal].TypeId, inst.SymId) : -1;
         bool usedLeaf = false;
         if (leafFid >= 0 && leafFid < this.funcDecls.Count && this.funcDecls[leafFid].FnVal != 0 &&
+            !this.funcDecls[leafFid].UsesSret && !this.funcDecls[leafFid].UsesErrOut &&
+            !this.funcDecls[leafFid].AllowIndirectParams &&
             this.funcDecls[leafFid].ParamTypeIds.Count == decl.ParamTypeIds.Count &&
             (leafFid >= this.mir.Funcs.Count || !this.mir.Funcs[leafFid].UsesGctx)) {
             decl = this.funcDecls[leafFid];
@@ -600,9 +714,17 @@ public partial class MirCodegen {
                 int elemTid = arrTi.ElemTypeId;
                 nint elemTy = this.mapper.MapType(elemTid);
                 nint ePtr = this.builder.BuildInBoundsGep2(elemTy, this.LoadLocal(arrLocal), this.CoerceValue(this.LoadLocal(idxLocal), this.curFunc.Locals[idxLocal].TypeId, this.mir.Types.TypeI64), "arr.at.p");
+                int dstTid = this.curFunc.Locals[dstLocal].TypeId;
+                if (!this.curLocalDirectSsa[dstLocal] && this.curLocalPtrs[dstLocal] != 0 && elemTid == dstTid) {
+                    long copyBytes = this.LargeAggregateBytes(elemTid);
+                    if (copyBytes > 0L) {
+                        this.builder.BuildMemCpy(this.curLocalPtrs[dstLocal], 1U, ePtr, 1U,
+                            this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)copyBytes, false));
+                        return;
+                    }
+                }
                 nint val = this.builder.BuildLoad2(elemTy, ePtr, "arr.at");
                 if (this.tbaa != null) { this.tbaa.AttachArrayElem(this.builder, val, elemTid); }
-                int dstTid = this.curFunc.Locals[dstLocal].TypeId;
                 this.StoreLocalRaw(dstLocal, this.CoerceValue(val, elemTid, dstTid), dstTid);
             }
             return;

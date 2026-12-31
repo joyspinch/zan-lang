@@ -1,0 +1,788 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using Zan.Compiler.Base;
+using Zan.Compiler.Packaging;
+
+namespace Zan.Compiler.Driver;
+
+/// <summary>
+/// Post-link multi-platform bundler for --target wasm32 (--wasm-platform):
+/// produces self-contained per-platform bundles (web, wx-minigame, wx-miniprogram,
+/// tt-minigame, tt-miniprogram), stages remote assets with a SHA-256 manifest.json
+/// outside mini-program main packages, injects platform auth/CDN configuration,
+/// and enforces mini-program / mini-game main-package size budgets.
+/// </summary>
+public class WasmPostLink {
+    private const long MiniProgramLimitBytes = 2097152L;
+    private const long MiniGameLimitBytes = 4194304L;
+
+    public static bool Wanted(CompileOptions opts) {
+        return opts.WasmPlatform.Length > 0;
+    }
+
+    public static bool IsMiniGame(string platform) {
+        return platform == "wx-minigame" || platform == "tt-minigame";
+    }
+
+    public static bool IsMiniProgram(string platform) {
+        return platform == "wx-miniprogram" || platform == "tt-miniprogram";
+    }
+
+    public static bool IsMiniPlatform(string platform) {
+        return WasmPostLink.IsMiniGame(platform) || WasmPostLink.IsMiniProgram(platform);
+    }
+
+    public static bool IsValidPlatform(string platform) {
+        return platform == "web" ||
+            platform == "wx-minigame" || platform == "wx-miniprogram" ||
+            platform == "tt-minigame" || platform == "tt-miniprogram";
+    }
+
+    public static void ApplyDefines(CompileOptions opts) {
+        string p = opts.WasmPlatform;
+        if (p.Length == 0) { return; }
+        WasmPostLink.AddDefineOnce(opts, "ZAN_WASM_PLATFORM");
+        if (p == "web") { WasmPostLink.AddDefineOnce(opts, "ZAN_PLATFORM_WEB"); }
+        else if (p == "wx-minigame") {
+            WasmPostLink.AddDefineOnce(opts, "ZAN_PLATFORM_WX_MINIGAME");
+            WasmPostLink.AddDefineOnce(opts, "ZAN_MINIGAME");
+        } else if (p == "wx-miniprogram") {
+            WasmPostLink.AddDefineOnce(opts, "ZAN_PLATFORM_WX_MINIPROGRAM");
+            WasmPostLink.AddDefineOnce(opts, "ZAN_MINIPROGRAM");
+        } else if (p == "tt-minigame") {
+            WasmPostLink.AddDefineOnce(opts, "ZAN_PLATFORM_TT_MINIGAME");
+            WasmPostLink.AddDefineOnce(opts, "ZAN_MINIGAME");
+        } else if (p == "tt-miniprogram") {
+            WasmPostLink.AddDefineOnce(opts, "ZAN_PLATFORM_TT_MINIPROGRAM");
+            WasmPostLink.AddDefineOnce(opts, "ZAN_MINIPROGRAM");
+        }
+    }
+
+    private static void AddDefineOnce(CompileOptions opts, string sym) {
+        if (!opts.Defines.Contains(sym)) {
+            opts.Defines.Add(sym);
+        }
+    }
+
+    public static bool Validate(CompileOptions opts, TargetSpec target, out string error) {
+        error = "";
+        if (!WasmPostLink.IsValidPlatform(opts.WasmPlatform)) {
+            error = "invalid --wasm-platform '" + opts.WasmPlatform + "' (expected web, wx-minigame, wx-miniprogram, tt-minigame, or tt-miniprogram)";
+            return false;
+        }
+        if (!target.IsWasm || target.IsWeb) {
+            error = "--wasm-platform requires --target wasm32 (or wasm32-wasi)";
+            return false;
+        }
+        if (opts.EmitKind != "exe" || opts.CompileOnly) {
+            error = "--wasm-platform packages an executable; drop -c / --emit-lib";
+            return false;
+        }
+        if (opts.WasmOrientation.Length > 0 && opts.WasmOrientation != "landscape" && opts.WasmOrientation != "portrait") {
+            error = "invalid --wasm-orientation '" + opts.WasmOrientation + "' (expected landscape or portrait)";
+            return false;
+        }
+        for (int i = 0; i < opts.RemoteAssets.Count; i = i + 1) {
+            string src = "";
+            string alias = "";
+            WasmPostLink.ParseRemoteAssetSpec(opts.RemoteAssets[i], out src, out alias);
+            if (src.Length == 0 || (!File.Exists(src) && !Directory.Exists(src))) {
+                error = "--remote-asset path not found: '" + opts.RemoteAssets[i] + "'";
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public static string BundleDir(CompileOptions opts) {
+        if (opts.OutputPath.Length > 0) {
+            string norm = opts.OutputPath.Replace("\\", "/");
+            if (norm.ToLower().EndsWith(".wasm")) {
+                string d = PkgFile.DirName(norm);
+                return d.Length > 0 ? d : ".";
+            }
+            return CompilerPath.TrimTrailingSlash(norm);
+        }
+        return "dist/" + opts.WasmPlatform;
+    }
+
+    public static string LinkedPath(CompileOptions opts) {
+        return WasmPostLink.BundleDir(opts) + "/app.wasm";
+    }
+
+    public static string PackagePath(CompileOptions opts) {
+        string br = WasmPostLink.BundleDir(opts) + "/app.wasm.br";
+        if (File.Exists(br)) { return br; }
+        return WasmPostLink.LinkedPath(opts);
+    }
+
+    public static bool Run(
+        CompileOptions opts,
+        TargetSpec target,
+        string linkedPath,
+        string entryFile,
+        bool quiet,
+        List<string> warnings,
+        out string error
+    ) {
+        error = "";
+        string platform = opts.WasmPlatform;
+        string outDir = WasmPostLink.BundleDir(opts);
+        string webDir = WasmPostLink.FindWasmWebDir();
+        if (webDir.Length == 0) {
+            error = "WASM runtime web directory (toolchain/wasm32/web) not found next to the compiler";
+            return false;
+        }
+        if (!File.Exists(linkedPath)) {
+            error = "linked WASM output not found: '" + linkedPath + "'";
+            return false;
+        }
+
+        Dictionary<string, string> proj = WasmPostLink.ProjectKeys(opts, entryFile);
+        string title = opts.WasmTitle.Length > 0 ? opts.WasmTitle : WasmPostLink.Key(proj, "wasmTitle");
+        if (title.Length == 0) {
+            title = WasmPostLink.StripZan(PkgFile.BaseName(entryFile));
+        }
+        if (title.Length == 0) { title = "Zan App"; }
+
+        string version = opts.WasmVersion.Length > 0 ? opts.WasmVersion : WasmPostLink.Key(proj, "wasmVersion");
+        if (version.Length == 0) { version = "1.0.0"; }
+
+        string orientation = opts.WasmOrientation.Length > 0 ? opts.WasmOrientation : WasmPostLink.Key(proj, "wasmOrientation");
+        if (orientation.Length == 0) { orientation = "landscape"; }
+
+        string appId = opts.WasmAppId.Length > 0 ? opts.WasmAppId : WasmPostLink.ResolveProjectAppId(proj, platform);
+        string cdnBase = opts.CdnBase.Length > 0 ? opts.CdnBase : WasmPostLink.Key(proj, "wasmCdnBase");
+        string authUrl = opts.WasmAuthUrl.Length > 0 ? opts.WasmAuthUrl : WasmPostLink.Key(proj, "wasmAuthUrl");
+
+        List<string> remoteSpecs = new List<string>();
+        for (int i = 0; i < opts.RemoteAssets.Count; i = i + 1) {
+            remoteSpecs.Add(opts.RemoteAssets[i]);
+        }
+        if (remoteSpecs.Count == 0) {
+            string projRemote = WasmPostLink.Key(proj, "wasmRemoteAssets");
+            if (projRemote.Length > 0) {
+                List<string> parts = projRemote.Split(",");
+                for (int i = 0; i < parts.Count; i = i + 1) {
+                    string item = parts[i].Trim();
+                    if (item.Length > 0) { remoteSpecs.Add(item); }
+                }
+            }
+        }
+
+        if (platform == "web" && cdnBase.Length == 0 && remoteSpecs.Count > 0) {
+            cdnBase = "./cdn";
+        }
+
+        if (!Directory.Exists(outDir)) {
+            Directory.CreateDirectory(outDir);
+        }
+
+        if (!quiet) {
+            Console.WriteLine("  packaging WASM (" + platform + ") -> " + outDir);
+        }
+
+        // 1. Copy runtime JS files from toolchain/wasm32/web.
+        List<string> runtimeFiles = new List<string>();
+        runtimeFiles.Add("zan-gui-worker.js");
+        runtimeFiles.Add("zan-gui-canvas2d.js");
+        runtimeFiles.Add("zan-gui-miniprogram.js");
+        runtimeFiles.Add("zan-platform-bridge.js");
+        if (platform == "web") {
+            runtimeFiles.Add("zan-gui-page.js");
+            runtimeFiles.Add("zan-audio-page.js");
+            runtimeFiles.Add("zan-audio-worklet.js");
+        }
+        for (int i = 0; i < runtimeFiles.Count; i = i + 1) {
+            string name = runtimeFiles[i];
+            string src = webDir + "/" + name;
+            if (!File.Exists(src)) {
+                error = "missing WASM runtime file: '" + src + "'";
+                return false;
+            }
+            if (!WasmPostLink.CopyFileOverwrite(src, outDir + "/" + name)) {
+                error = "cannot copy '" + src + "' to '" + outDir + "/" + name + "'";
+                return false;
+            }
+        }
+
+        // 2. Stage remote assets + manifest.json (kept outside mini-program main package by default).
+        List<string> stagedNames = new List<string>();
+        List<string> stagedMounts = new List<string>();
+        List<long> stagedSizes = new List<long>();
+        List<string> stagedHashes = new List<string>();
+        if (remoteSpecs.Count > 0) {
+            string cdnOut = opts.CdnOutDir.Length > 0 ? CompilerPath.TrimTrailingSlash(opts.CdnOutDir.Replace("\\", "/")) : WasmPostLink.DefaultCdnOutDir(outDir, platform);
+            if (!WasmPostLink.StageRemoteAssets(remoteSpecs, cdnOut, platform, version, stagedNames, stagedMounts, stagedSizes, stagedHashes, out error)) {
+                return false;
+            }
+            if (!quiet) {
+                Console.WriteLine("  staged " + Convert.ToString(stagedNames.Count) + " remote asset(s) -> " + cdnOut + "/manifest.json");
+            }
+            if (WasmPostLink.IsMiniPlatform(platform) && cdnBase.Length == 0) {
+                warnings.Add("--remote-asset staged remote assets to '" + cdnOut + "', but --cdn-base (or zan.proj wasmCdnBase) is empty; upload '" + cdnOut + "' to your HTTPS CDN and pass --cdn-base <url> before submitting");
+            }
+        }
+
+        // 3. Compress app.wasm (.br on mini platforms when brotli is in PATH; .gz on --publish / web).
+        string wasmFile = "app.wasm";
+        if (WasmPostLink.IsMiniPlatform(platform)) {
+            string brPath = outDir + "/app.wasm.br";
+            if (WasmPostLink.TryBrotliCompress(linkedPath, brPath)) {
+                wasmFile = "app.wasm.br";
+                if (File.Exists(linkedPath)) { File.Delete(linkedPath); }
+            } else {
+                if (opts.Publish) {
+                    WebPublisher.Gzip(linkedPath, true);
+                }
+                warnings.Add("brotli CLI not found in PATH; keeping uncompressed app.wasm in '" + outDir + "' (install brotli for ~70% smaller mini-program/mini-game packages)");
+            }
+        } else if (opts.Publish) {
+            WebPublisher.Gzip(linkedPath, true);
+        }
+
+        // 4. Enforce main-package size guardrails on mini-program / mini-game platforms.
+        string packagedWasmPath = outDir + "/" + wasmFile;
+        long wasmSize = FileInfo.GetLength(packagedWasmPath);
+        if (WasmPostLink.IsMiniProgram(platform) && wasmSize > MiniProgramLimitBytes) {
+            warnings.Add("main package '" + wasmFile + "' is " + PipelineMetrics.FormatBytes(wasmSize) + ", exceeding the 2 MB mini-program main-package limit; use -Oz, brotli, and --remote-asset to move data out of the main package");
+        } else if (WasmPostLink.IsMiniGame(platform) && wasmSize > MiniGameLimitBytes) {
+            warnings.Add("main package '" + wasmFile + "' is " + PipelineMetrics.FormatBytes(wasmSize) + ", exceeding the 4 MB mini-game main-package limit; use -Oz, brotli, and --remote-asset to move data out of the main package");
+        }
+
+        // 5. Write zan-config.js and platform entry/manifest files.
+        string configJs = WasmPostLink.BuildConfigJs(platform, title, version, appId, cdnBase, authUrl, wasmFile, stagedNames, stagedMounts, stagedSizes, stagedHashes);
+        if (!WasmPostLink.WriteTextFile(outDir + "/zan-config.js", configJs, out error)) { return false; }
+
+        if (platform == "web") {
+            return WasmPostLink.EmitWebEntry(outDir, title, out error);
+        }
+        if (WasmPostLink.IsMiniGame(platform)) {
+            return WasmPostLink.EmitMiniGameEntry(outDir, platform, title, appId, orientation, out error);
+        }
+        return WasmPostLink.EmitMiniProgramEntry(outDir, platform, title, appId, out error);
+    }
+
+    private static string DefaultCdnOutDir(string outDir, string platform) {
+        if (platform == "web") {
+            return outDir + "/cdn";
+        }
+        string parent = PkgFile.DirName(outDir);
+        return parent.Length > 0 ? (parent + "/cdn") : "cdn";
+    }
+
+    private static bool StageRemoteAssets(
+        List<string> specs,
+        string cdnOut,
+        string platform,
+        string version,
+        List<string> outNames,
+        List<string> outMounts,
+        List<long> outSizes,
+        List<string> outHashes,
+        out string error
+    ) {
+        error = "";
+        if (!Directory.Exists(cdnOut)) {
+            Directory.CreateDirectory(cdnOut);
+        }
+        for (int i = 0; i < specs.Count; i = i + 1) {
+            string src = "";
+            string alias = "";
+            WasmPostLink.ParseRemoteAssetSpec(specs[i], out src, out alias);
+            if (File.Exists(src)) {
+                string rel = alias.Length > 0 ? alias : PkgFile.BaseName(src);
+                if (!WasmPostLink.StageOneRemoteFile(src, rel, cdnOut, outNames, outMounts, outSizes, outHashes, out error)) {
+                    return false;
+                }
+            } else if (Directory.Exists(src)) {
+                string prefix = alias.Length > 0 ? CompilerPath.TrimTrailingSlash(alias.Replace("\\", "/")) : PkgFile.BaseName(CompilerPath.TrimTrailingSlash(src.Replace("\\", "/")));
+                List<string> tree = PkgFile.ListTree(src);
+                for (int k = 0; k < tree.Count; k = k + 1) {
+                    string rel = prefix.Length > 0 ? (prefix + "/" + tree[k]) : tree[k];
+                    if (!WasmPostLink.StageOneRemoteFile(src + "/" + tree[k], rel, cdnOut, outNames, outMounts, outSizes, outHashes, out error)) {
+                        return false;
+                    }
+                }
+            } else {
+                error = "remote asset not found: '" + src + "'";
+                return false;
+            }
+        }
+
+        StringBuilder manifest = new StringBuilder();
+        manifest.Append("{\n");
+        manifest.Append("  \"version\": \"" + WasmPostLink.EscapeJson(version) + "\",\n");
+        manifest.Append("  \"platform\": \"" + WasmPostLink.EscapeJson(platform) + "\",\n");
+        manifest.Append("  \"assets\": [\n");
+        for (int i = 0; i < outNames.Count; i = i + 1) {
+            manifest.Append("    {\"name\": \"" + WasmPostLink.EscapeJson(outNames[i]) +
+                "\", \"mount\": \"" + WasmPostLink.EscapeJson(outMounts[i]) +
+                "\", \"size\": " + Convert.ToString(outSizes[i]) +
+                ", \"sha256\": \"" + outHashes[i] + "\"}");
+            if (i + 1 < outNames.Count) { manifest.Append(","); }
+            manifest.Append("\n");
+        }
+        manifest.Append("  ]\n");
+        manifest.Append("}\n");
+        return WasmPostLink.WriteTextFile(cdnOut + "/manifest.json", manifest.ToString(), out error);
+    }
+
+    private static bool StageOneRemoteFile(
+        string srcPath,
+        string rawRel,
+        string cdnOut,
+        List<string> outNames,
+        List<string> outMounts,
+        List<long> outSizes,
+        List<string> outHashes,
+        out string error
+    ) {
+        error = "";
+        string rel = rawRel.Replace("\\", "/");
+        int relStart = 0;
+        while (relStart < rel.Length && ((int)rel[relStart] & 255) == 47) { relStart = relStart + 1; }
+        if (relStart > 0) { rel = rel.Substring(relStart, rel.Length - relStart); }
+        if (rel.Length == 0 || rel.Contains("..")) {
+            error = "invalid remote asset alias: '" + rawRel + "'";
+            return false;
+        }
+        byte[] data = File.ReadAllBytes(srcPath);
+        string dest = cdnOut + "/" + rel;
+        string parent = PkgFile.DirName(dest);
+        if (parent.Length > 0 && !Directory.Exists(parent)) {
+            Directory.CreateDirectory(parent);
+        }
+        if (!PkgFile.WriteAllBytes(dest, data)) {
+            error = "cannot write remote asset '" + dest + "'";
+            return false;
+        }
+        outNames.Add(rel);
+        outMounts.Add("/" + rel);
+        outSizes.Add((long)data.Length);
+        outHashes.Add(Sha256.HashBytes(data));
+        return true;
+    }
+
+    private static string BuildConfigJs(
+        string platform,
+        string title,
+        string version,
+        string appId,
+        string cdnBase,
+        string authUrl,
+        string wasmFile,
+        List<string> names,
+        List<string> mounts,
+        List<long> sizes,
+        List<string> hashes
+    ) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("// Generated by zanc --wasm-platform=" + platform + "\n");
+        sb.Append("export const ZAN_CONFIG = {\n");
+        sb.Append("  platform: \"" + WasmPostLink.EscapeJson(platform) + "\",\n");
+        sb.Append("  title: \"" + WasmPostLink.EscapeJson(title) + "\",\n");
+        sb.Append("  version: \"" + WasmPostLink.EscapeJson(version) + "\",\n");
+        sb.Append("  appId: \"" + WasmPostLink.EscapeJson(appId) + "\",\n");
+        sb.Append("  cdnBase: \"" + WasmPostLink.EscapeJson(cdnBase) + "\",\n");
+        sb.Append("  authUrl: \"" + WasmPostLink.EscapeJson(authUrl) + "\",\n");
+        sb.Append("  wasmPath: \"" + WasmPostLink.EscapeJson(wasmFile) + "\",\n");
+        sb.Append("  remoteAssets: [\n");
+        for (int i = 0; i < names.Count; i = i + 1) {
+            sb.Append("    { name: \"" + WasmPostLink.EscapeJson(names[i]) +
+                "\", mount: \"" + WasmPostLink.EscapeJson(mounts[i]) +
+                "\", size: " + Convert.ToString(sizes[i]) +
+                ", sha256: \"" + hashes[i] + "\" }");
+            if (i + 1 < names.Count) { sb.Append(","); }
+            sb.Append("\n");
+        }
+        sb.Append("  ],\n");
+        sb.Append("};\n");
+        return sb.ToString();
+    }
+
+    private static bool EmitWebEntry(string outDir, string title, out string error) {
+        string html =
+            "<!doctype html>\n" +
+            "<html lang=\"zh-CN\">\n" +
+            "<head>\n" +
+            "<meta charset=\"utf-8\">\n" +
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n" +
+            "<title>" + WasmPostLink.EscapeHtml(title) + "</title>\n" +
+            "<style>\n" +
+            "  html, body { margin: 0; height: 100%; overflow: hidden; background: #16181d; }\n" +
+            "  #stage { position: fixed; inset: 0; }\n" +
+            "  canvas { display: block; width: 100%; height: 100%; outline: none; }\n" +
+            "  #status { position: fixed; left: 10px; bottom: 10px; color: #c7ccd6; font: 12px system-ui, sans-serif; white-space: pre; }\n" +
+            "</style>\n" +
+            "</head>\n" +
+            "<body>\n" +
+            "<div id=\"stage\"><canvas id=\"screen\"></canvas></div>\n" +
+            "<div id=\"status\"></div>\n" +
+            "<script type=\"module\">\n" +
+            "  import { ZAN_CONFIG } from './zan-config.js';\n" +
+            "  import { ZanPlatformBridge } from './zan-platform-bridge.js';\n" +
+            "  import { startZanGui, ZanGuiHost } from './zan-gui-page.js';\n" +
+            "  import { startZanMiniProgram } from './zan-gui-miniprogram.js';\n" +
+            "  const status = document.getElementById('status');\n" +
+            "  const params = new URLSearchParams(location.search);\n" +
+            "  const wasm = params.get('wasm') || ZAN_CONFIG.wasmPath || 'app.wasm';\n" +
+            "  const mode = params.get('mode') || 'html';\n" +
+            "  const useWorker = params.get('worker') === '1' || params.get('webgl') === '0';\n" +
+            "  const canvas = document.getElementById('screen');\n" +
+            "  const bridge = new ZanPlatformBridge(ZAN_CONFIG);\n" +
+            "  async function boot() {\n" +
+            "    status.textContent = 'Loading assets...';\n" +
+            "    const files = await bridge.loadRemoteAssets((p, name) => {\n" +
+            "      status.textContent = 'Loading ' + name + ' (' + Math.round(p * 100) + '%)';\n" +
+            "    });\n" +
+            "    const env = bridge.buildEnv();\n" +
+            "    status.textContent = '';\n" +
+            "    if (useWorker) {\n" +
+            "      await startZanGui({\n" +
+            "        canvas, wasm, args: [wasm], env, files,\n" +
+            "        webgl: params.get('webgl') !== '0',\n" +
+            "        onExit: (code, err) => { status.textContent = err ? 'crashed: ' + err : 'exited: ' + code; },\n" +
+            "      });\n" +
+            "      return;\n" +
+            "    }\n" +
+            "    const dpr = window.devicePixelRatio || 1;\n" +
+            "    let appRef = null;\n" +
+            "    const earlyRecords = [];\n" +
+            "    const host = new ZanGuiHost({\n" +
+            "      canvas, shared: false, devicePixelRatio: dpr,\n" +
+            "      pushSink: (kind, x, y, button, code, mods, flag, text) => {\n" +
+            "        if (appRef) appRef.pushRecord(kind, x, y, button, code, mods, flag, text);\n" +
+            "        else earlyRecords.push([kind, x, y, button, code, mods, flag, text]);\n" +
+            "      },\n" +
+            "      onExit: (code, err) => { status.textContent = err ? 'crashed: ' + err : 'exited: ' + code; },\n" +
+            "    });\n" +
+            "    host.attachDom();\n" +
+            "    const app = await startZanMiniProgram({\n" +
+            "      canvas, wasmPath: wasm, args: [wasm], env, files,\n" +
+            "      width: window.innerWidth, height: window.innerHeight, dpr,\n" +
+            "      renderDrawBatch: mode === 'html' ? (msg) => host.queueHtml(msg) : undefined,\n" +
+            "      onOp: (msg) => host.handleOp(msg),\n" +
+            "      onDownload: (msg) => host.download(msg),\n" +
+            "      onTitle: (t) => { document.title = t; },\n" +
+            "      onExit: (code) => { status.textContent = 'exited: ' + code; },\n" +
+            "    });\n" +
+            "    appRef = app;\n" +
+            "    while (earlyRecords.length > 0) {\n" +
+            "      const rec = earlyRecords.shift();\n" +
+            "      app.pushRecord(rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6], rec[7]);\n" +
+            "    }\n" +
+            "    host.measureCanvas();\n" +
+            "  }\n" +
+            "  boot().catch((e) => { status.textContent = String(e); });\n" +
+            "</script>\n" +
+            "</body>\n" +
+            "</html>\n";
+        return WasmPostLink.WriteTextFile(outDir + "/index.html", html, out error);
+    }
+
+    private static bool EmitMiniGameEntry(
+        string outDir,
+        string platform,
+        string title,
+        string appId,
+        string orientation,
+        out string error
+    ) {
+        string apiName = platform == "tt-minigame" ? "tt" : "wx";
+        string gameJson =
+            "{\n" +
+            "  \"deviceOrientation\": \"" + WasmPostLink.EscapeJson(orientation) + "\",\n" +
+            "  \"showStatusBar\": false,\n" +
+            "  \"networkTimeout\": {\n" +
+            "    \"request\": 15000,\n" +
+            "    \"downloadFile\": 60000\n" +
+            "  }\n" +
+            "}\n";
+        if (!WasmPostLink.WriteTextFile(outDir + "/game.json", gameJson, out error)) { return false; }
+
+        string projJson =
+            "{\n" +
+            "  \"appid\": \"" + WasmPostLink.EscapeJson(appId) + "\",\n" +
+            "  \"projectname\": \"" + WasmPostLink.EscapeJson(title) + "\",\n" +
+            "  \"compileType\": \"game\",\n" +
+            "  \"setting\": {\n" +
+            "    \"es6\": true,\n" +
+            "    \"minified\": true,\n" +
+            "    \"urlCheck\": false\n" +
+            "  }\n" +
+            "}\n";
+        if (!WasmPostLink.WriteTextFile(outDir + "/project.config.json", projJson, out error)) { return false; }
+
+        string gameJs =
+            "import { ZAN_CONFIG } from './zan-config.js';\n" +
+            "import { ZanPlatformBridge } from './zan-platform-bridge.js';\n" +
+            "import { startZanMiniProgram } from './zan-gui-miniprogram.js';\n" +
+            "\n" +
+            "const api = " + apiName + ";\n" +
+            "const canvas = api.createCanvas();\n" +
+            "const info = api.getSystemInfoSync();\n" +
+            "const bridge = new ZanPlatformBridge(ZAN_CONFIG);\n" +
+            "\n" +
+            "async function main() {\n" +
+            "  try { await bridge.login(); } catch (err) { console.warn('[zan] login skipped:', err); }\n" +
+            "  const files = await bridge.loadRemoteAssets();\n" +
+            "  const app = await startZanMiniProgram({\n" +
+            "    canvas,\n" +
+            "    hostApi: api,\n" +
+            "    wasmPath: '/' + (ZAN_CONFIG.wasmPath || 'app.wasm'),\n" +
+            "    width: info.windowWidth,\n" +
+            "    height: info.windowHeight,\n" +
+            "    dpr: info.pixelRatio || 1,\n" +
+            "    env: bridge.buildEnv(),\n" +
+            "    files,\n" +
+            "  });\n" +
+            "  api.onTouchStart((e) => app.onTouchStart(e));\n" +
+            "  api.onTouchMove((e) => app.onTouchMove(e));\n" +
+            "  api.onTouchEnd((e) => app.onTouchEnd(e));\n" +
+            "  api.onTouchCancel(() => app.onTouchCancel());\n" +
+            "  if (typeof api.onWindowResize === 'function') {\n" +
+            "    api.onWindowResize((res) => app.onResize(res.windowWidth, res.windowHeight, info.pixelRatio || 1));\n" +
+            "  }\n" +
+            "}\n" +
+            "\n" +
+            "main().catch((err) => console.error('[zan] boot failed:', err));\n";
+        return WasmPostLink.WriteTextFile(outDir + "/game.js", gameJs, out error);
+    }
+
+    private static bool EmitMiniProgramEntry(
+        string outDir,
+        string platform,
+        string title,
+        string appId,
+        out string error
+    ) {
+        bool isTt = platform == "tt-miniprogram";
+        string apiName = isTt ? "tt" : "wx";
+        string markupExt = isTt ? ".ttml" : ".wxml";
+        string styleExt = isTt ? ".ttss" : ".wxss";
+
+        string appJson =
+            "{\n" +
+            "  \"pages\": [\"pages/index/index\"],\n" +
+            "  \"window\": {\n" +
+            "    \"navigationBarTitleText\": \"" + WasmPostLink.EscapeJson(title) + "\",\n" +
+            "    \"navigationBarBackgroundColor\": \"#16181d\",\n" +
+            "    \"navigationBarTextStyle\": \"white\",\n" +
+            "    \"backgroundColor\": \"#16181d\"\n" +
+            "  }\n" +
+            "}\n";
+        if (!WasmPostLink.WriteTextFile(outDir + "/app.json", appJson, out error)) { return false; }
+
+        string appJs = "App({ onLaunch() {} });\n";
+        if (!WasmPostLink.WriteTextFile(outDir + "/app.js", appJs, out error)) { return false; }
+
+        string projJson =
+            "{\n" +
+            "  \"appid\": \"" + WasmPostLink.EscapeJson(appId) + "\",\n" +
+            "  \"projectname\": \"" + WasmPostLink.EscapeJson(title) + "\",\n" +
+            "  \"compileType\": \"miniprogram\",\n" +
+            "  \"setting\": {\n" +
+            "    \"es6\": true,\n" +
+            "    \"minified\": true,\n" +
+            "    \"urlCheck\": false\n" +
+            "  }\n" +
+            "}\n";
+        if (!WasmPostLink.WriteTextFile(outDir + "/project.config.json", projJson, out error)) { return false; }
+
+        string pageDir = outDir + "/pages/index";
+        if (!Directory.Exists(pageDir)) {
+            Directory.CreateDirectory(pageDir);
+        }
+
+        string pageJson = "{\"disableScroll\": true}\n";
+        if (!WasmPostLink.WriteTextFile(pageDir + "/index.json", pageJson, out error)) { return false; }
+
+        string pageMarkup =
+            "<view class=\"stage\">\n" +
+            "  <canvas id=\"zan-canvas\" type=\"2d\" class=\"screen\"\n" +
+            "    bindtouchstart=\"onTS\" bindtouchmove=\"onTM\" bindtouchend=\"onTE\" bindtouchcancel=\"onTC\" />\n" +
+            "</view>\n";
+        if (!WasmPostLink.WriteTextFile(pageDir + "/index" + markupExt, pageMarkup, out error)) { return false; }
+
+        string pageStyle =
+            "page, .stage, .screen { width: 100vw; height: 100vh; margin: 0; padding: 0; overflow: hidden; background: #16181d; }\n";
+        if (!WasmPostLink.WriteTextFile(pageDir + "/index" + styleExt, pageStyle, out error)) { return false; }
+
+        string pageJs =
+            "import { ZAN_CONFIG } from '../../zan-config.js';\n" +
+            "import { ZanPlatformBridge } from '../../zan-platform-bridge.js';\n" +
+            "import { startZanMiniProgram } from '../../zan-gui-miniprogram.js';\n" +
+            "\n" +
+            "const api = " + apiName + ";\n" +
+            "\n" +
+            "Page({\n" +
+            "  onReady() {\n" +
+            "    const q = api.createSelectorQuery();\n" +
+            "    q.select('#zan-canvas').fields({ node: true, size: true }).exec(async (res) => {\n" +
+            "      const item = res && res[0];\n" +
+            "      if (!item || !item.node) return;\n" +
+            "      const info = api.getSystemInfoSync();\n" +
+            "      const bridge = new ZanPlatformBridge(ZAN_CONFIG);\n" +
+            "      try { await bridge.login(); } catch (err) { console.warn('[zan] login skipped:', err); }\n" +
+            "      const files = await bridge.loadRemoteAssets();\n" +
+            "      this._zanApp = await startZanMiniProgram({\n" +
+            "        canvas: item.node,\n" +
+            "        hostApi: api,\n" +
+            "        wasmPath: '/' + (ZAN_CONFIG.wasmPath || 'app.wasm'),\n" +
+            "        width: item.width,\n" +
+            "        height: item.height,\n" +
+            "        dpr: info.pixelRatio || 1,\n" +
+            "        env: bridge.buildEnv(),\n" +
+            "        files,\n" +
+            "      });\n" +
+            "    });\n" +
+            "  },\n" +
+            "  onTS(e) { if (this._zanApp) this._zanApp.onTouchStart(e); },\n" +
+            "  onTM(e) { if (this._zanApp) this._zanApp.onTouchMove(e); },\n" +
+            "  onTE(e) { if (this._zanApp) this._zanApp.onTouchEnd(e); },\n" +
+            "  onTC() { if (this._zanApp) this._zanApp.onTouchCancel(); },\n" +
+            "  onUnload() { if (this._zanApp) { this._zanApp.destroy(); this._zanApp = null; } },\n" +
+            "});\n";
+        return WasmPostLink.WriteTextFile(pageDir + "/index.js", pageJs, out error);
+    }
+
+    private static bool TryBrotliCompress(string srcPath, string destPath) {
+        string brotli = WasmPostLink.FindExecutableInPath("brotli");
+        if (brotli.Length == 0) { return false; }
+        List<string> args = new List<string>();
+        args.Add("-q");
+        args.Add("11");
+        args.Add("-f");
+        args.Add("-o");
+        args.Add(destPath);
+        args.Add(srcPath);
+        int rc = Process.RunWithStandardStreams(brotli, args);
+        return rc == 0 && File.Exists(destPath);
+    }
+
+    private static string FindExecutableInPath(string name) {
+        string pathEnv = Environment.GetEnvironmentVariable("PATH");
+        if (pathEnv == null || pathEnv.Length == 0) { return ""; }
+        string sep = OperatingSystem.IsWindows() ? ";" : ":";
+        string suffix = OperatingSystem.IsWindows() ? ".exe" : "";
+        List<string> dirs = pathEnv.Split(sep);
+        for (int i = 0; i < dirs.Count; i = i + 1) {
+            string d = dirs[i].Trim();
+            if (d.Length == 0) { continue; }
+            string cand = CompilerPath.TrimTrailingSlash(d.Replace("\\", "/")) + "/" + name + suffix;
+            if (File.Exists(cand)) { return cand; }
+        }
+        return "";
+    }
+
+    private static string FindWasmWebDir() {
+        List<string> cands = new List<string>();
+        string sysroot = RuntimeLocator.FindWasiSysroot();
+        if (sysroot.Length > 0) {
+            cands.Add(CompilerPath.TrimTrailingSlash(sysroot.Replace("\\", "/")) + "/web");
+        }
+        string exe = Environment.ProcessPath;
+        string exeDir = exe != null && exe.Length > 0 ? PkgFile.DirName(exe.Replace("\\", "/")) : "";
+        if (exeDir.Length > 0) {
+            cands.Add(exeDir + "/toolchain/wasm32/web");
+            cands.Add(exeDir + "/../toolchain/wasm32/web");
+            cands.Add(exeDir + "/../../toolchain/wasm32/web");
+        }
+        cands.Add("toolchain/wasm32/web");
+        for (int i = 0; i < cands.Count; i = i + 1) {
+            if (File.Exists(cands[i] + "/zan-gui-miniprogram.js")) {
+                return cands[i];
+            }
+        }
+        return "";
+    }
+
+    private static void ParseRemoteAssetSpec(string spec, out string src, out string alias) {
+        src = "";
+        alias = "";
+        if (spec == null || spec.Length == 0) { return; }
+        int eq = spec.IndexOf("=");
+        if (eq > 0) {
+            src = spec.Substring(0, eq).Trim();
+            alias = spec.Substring(eq + 1, spec.Length - eq - 1).Trim();
+        } else {
+            src = spec.Trim();
+            alias = "";
+        }
+    }
+
+    private static string ResolveProjectAppId(Dictionary<string, string> proj, string platform) {
+        string specific = "";
+        if (platform == "wx-minigame") { specific = WasmPostLink.Key(proj, "wxMiniGameAppId"); }
+        else if (platform == "wx-miniprogram") { specific = WasmPostLink.Key(proj, "wxMiniProgramAppId"); }
+        else if (platform == "tt-minigame") { specific = WasmPostLink.Key(proj, "ttMiniGameAppId"); }
+        else if (platform == "tt-miniprogram") { specific = WasmPostLink.Key(proj, "ttMiniProgramAppId"); }
+        if (specific.Length > 0) { return specific; }
+        return WasmPostLink.Key(proj, "wasmAppId");
+    }
+
+    private static Dictionary<string, string> ProjectKeys(CompileOptions opts, string entryFile) {
+        Dictionary<string, string> kv = new Dictionary<string, string>();
+        string root = opts.PackageProject.Length > 0 ? opts.PackageProject : PackageDiscovery.FindProjectRootForPath(entryFile);
+        if (root.Length == 0 || !File.Exists(root + "/zan.proj")) { return kv; }
+        string text = File.ReadAllText(root + "/zan.proj");
+        int start = 0;
+        for (int i = 0; i <= text.Length; i = i + 1) {
+            if (i < text.Length && ((int)text[i] & 255) != 10) { continue; }
+            string line = text.Substring(start, i - start);
+            start = i + 1;
+            int eq = line.IndexOf("=");
+            if (eq < 0) { continue; }
+            string key = line.Substring(0, eq).Trim();
+            if (key.Length > 0) { kv[key] = line.Substring(eq + 1, line.Length - eq - 1).Trim(); }
+        }
+        return kv;
+    }
+
+    private static string Key(Dictionary<string, string> kv, string key) {
+        string val = "";
+        return kv.TryGetValue(key, out val) ? val : "";
+    }
+
+    private static string StripZan(string name) {
+        return name.EndsWith(".zan") ? name.Substring(0, name.Length - 4) : name;
+    }
+
+    private static bool CopyFileOverwrite(string src, string dest) {
+        byte[] data = File.ReadAllBytes(src);
+        return PkgFile.WriteAllBytes(dest, data);
+    }
+
+    private static bool WriteTextFile(string path, string content, out string error) {
+        error = "";
+        byte[] bytes = content.ToBytes();
+        if (!PkgFile.WriteAllBytes(path, bytes)) {
+            error = "cannot write '" + path + "'";
+            return false;
+        }
+        return true;
+    }
+
+    private static string EscapeJson(string s) {
+        if (s == null || s.Length == 0) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = (int)s[i] & 255;
+            if (c == 34) { sb.Append("\\\""); }
+            else if (c == 92) { sb.Append("\\\\"); }
+            else if (c == 10) { sb.Append("\\n"); }
+            else if (c == 13) { sb.Append("\\r"); }
+            else if (c == 9) { sb.Append("\\t"); }
+            else { sb.Append(s.Substring(i, 1)); }
+        }
+        return sb.ToString();
+    }
+
+    private static string EscapeHtml(string s) {
+        if (s == null || s.Length == 0) { return ""; }
+        return s.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;").Replace("\"", "&quot;");
+    }
+}

@@ -44,6 +44,7 @@ public partial class MirCodegen {
     private int[][] nullFactsCopySrc = new int[0][];
     private bool[][] nullFactsAddrTaken = new bool[0][];
     private int[] funcRefParamState = new int[0];
+    private bool[] nonNullRefTypeCache = new bool[0];
     private bool[] curNonNull = new bool[0];
     // Per local: the single local it is only ever copied from (-1 none, -2 several);
     // names a temp receiver after the variable it came from.
@@ -94,8 +95,8 @@ public partial class MirCodegen {
     private HashSet<int> nonNullFields = new HashSet<int>();
     private HashSet<int> nonNullStaticFields = new HashSet<int>();
     private Dictionary<int, HashSet<int>> fieldMayMutateFuncs = new Dictionary<int, HashSet<int>>();
-    private Dictionary<int, int> thisFieldBitBySym = new Dictionary<int, int>();
-    private Dictionary<int, int> thisFieldClassBySym = new Dictionary<int, int>();
+    private int[] thisFieldBitBySym = new int[0];
+    private int[] thisFieldClassBySym = new int[0];
     private Dictionary<int, ulong> thisFieldClassAllMaskLo = new Dictionary<int, ulong>();
     private Dictionary<int, ulong> thisFieldClassAllMaskHi = new Dictionary<int, ulong>();
     private Dictionary<int, List<int>> thisFieldClassSyms = new Dictionary<int, List<int>>();
@@ -103,11 +104,10 @@ public partial class MirCodegen {
     private ulong[] thisFieldFuncMutMaskHi = new ulong[0];
     private Dictionary<long, ulong> thisFieldCrossMutMaskLo = new Dictionary<long, ulong>();
     private Dictionary<long, ulong> thisFieldCrossMutMaskHi = new Dictionary<long, ulong>();
-    private int[][] thisFieldFuncRpo = new int[0][];
-    private Dictionary<long, ulong>[] thisFieldCallSiteMasksLo = new Dictionary<long, ulong>[0];
-    private Dictionary<long, ulong>[] thisFieldCallSiteMasksHi = new Dictionary<long, ulong>[0];
-    private Dictionary<long, ulong>[] thisFieldCallSitePresLo = new Dictionary<long, ulong>[0];
-    private Dictionary<long, ulong>[] thisFieldCallSitePresHi = new Dictionary<long, ulong>[0];
+    private Dictionary<long, int>[] thisFieldCallSiteIdx = new Dictionary<long, int>[0];
+    private List<ulong>[] thisFieldCallSiteData = new List<ulong>[0];
+    private byte[] thisFieldHasWork = new byte[0];
+    private List<int>? thisFieldGfpCands = null;
     private bool[] thisFieldAnalyzedCaller = new bool[0];
     private ulong[] funcEntryThisFieldNonNullLo = new ulong[0];
     private ulong[] funcEntryThisFieldNonNullHi = new ulong[0];
@@ -145,9 +145,11 @@ public partial class MirCodegen {
     private List<int> curDomFieldTryDepth = new List<int>();
     private List<int> curDomFieldUnwindBb = new List<int>();
     private int[][] csIdom = new int[0][];
+    private int[][] csRpo = new int[0][];
     private int[][] csBlockNonNull = new int[0][];
     private int[][] csBlockNonNull2 = new int[0][];
     private bool[][] csSingleDef = new bool[0][];
+    private bool[][] csConstNull = new bool[0][];
     private int[][] csPredHead = new int[0][];
     private List<int>[] csPredFrom = new List<int>[0];
     private List<int>[] csPredNext = new List<int>[0];
@@ -165,7 +167,13 @@ public partial class MirCodegen {
     }
 
     private bool IsNonNullRefType(int tid) {
-        if (tid <= 0 || this.mir == null || this.mir.Types == null || this.mapper == null) {
+        if (tid <= 0) {
+            return false;
+        }
+        if (tid < this.nonNullRefTypeCache.Length) {
+            return this.nonNullRefTypeCache[tid];
+        }
+        if (this.mir == null || this.mir.Types == null || this.mapper == null) {
             return false;
         }
         int inner = this.mir.Types.UnwrapNullable(tid);
@@ -176,6 +184,26 @@ public partial class MirCodegen {
         return t.Kind == TypeKind.Class || t.Kind == TypeKind.Interface || t.Kind == TypeKind.Object ||
             t.Kind == TypeKind.GenericInst || t.Kind == TypeKind.Array || t.Kind == TypeKind.String ||
             t.Kind == TypeKind.Delegate;
+    }
+
+    private void PrecomputeNonNullRefTypeCache() {
+        if (this.mir == null || this.mir.Types == null || this.mapper == null) {
+            this.nonNullRefTypeCache = new bool[0];
+            return;
+        }
+        int tc = this.mir.Types.TypeCount();
+        bool[] cache = new bool[tc];
+        for (int tid = 1; tid < tc; tid = tid + 1) {
+            int inner = this.mir.Types.UnwrapNullable(tid);
+            if (inner <= 0 || this.mapper.IsStructValueType(inner)) { continue; }
+            SemaType t = this.mir.Types.GetType(inner);
+            if (t.Kind == TypeKind.Class || t.Kind == TypeKind.Interface || t.Kind == TypeKind.Object ||
+                t.Kind == TypeKind.GenericInst || t.Kind == TypeKind.Array || t.Kind == TypeKind.String ||
+                t.Kind == TypeKind.Delegate) {
+                cache[tid] = true;
+            }
+        }
+        this.nonNullRefTypeCache = cache;
     }
 
     /// Runtime extern string allocators verified in CoreStr.zan to never return null (panic on OOM).
@@ -712,6 +740,7 @@ public partial class MirCodegen {
         bool prof = Environment.GetEnvironmentVariable("ZAN_CODEGEN_TIME") == "1";
         long tStart = prof ? Stopwatch.GetTimestamp() : 0L;
         this.PrecomputeFuncRefParamState();
+        this.PrecomputeNonNullRefTypeCache();
         bool allowParamSummaries = this.mir != null && this.mir.EntryFuncId >= 0 &&
             !this.mir.KeepUserDeclarations && !this.mir.UsesReflectCreateInstance &&
             !this.mir.UsesReflectCreateInstanceDynamic &&
@@ -736,10 +765,12 @@ public partial class MirCodegen {
         Dictionary<int, List<int>> candStaticReaderFuncs = new Dictionary<int, List<int>>();
         double msPrepField = 0.0;
         double msPrepList = 0.0;
+        bool[]? liveFunc = allowParamSummaries ? this.ComputeClosedWorldLiveFuncs(n, internalDirect) : null;
         if (allowParamSummaries) {
             long tPf0 = prof ? Stopwatch.GetTimestamp() : 0L;
             this.PrepareWholeProgramFieldFacts(
                 internalDirect,
+                liveFunc,
                 out candFieldSyms,
                 out candFieldWriteFuncs,
                 out candFieldWriteLocals,
@@ -747,6 +778,7 @@ public partial class MirCodegen {
                 out candFieldWriteInstIdxs,
                 out candFieldReaderFuncs);
             this.PrepareWholeProgramStaticFieldFacts(
+                liveFunc,
                 out candStaticFieldSyms,
                 out candStaticWriteFuncs,
                 out candStaticWriteLocals,
@@ -843,7 +875,7 @@ public partial class MirCodegen {
         if (!anyWork) { return; }
 
         this.CollectNonNullCallGraph(
-            n, allowParamSummaries, candRet, lastRetCaller, retCallers,
+            n, allowParamSummaries, liveFunc, candRet, lastRetCaller, retCallers,
             callCallers, callArgStarts, callArgLens, callBlks, callInstIdxs,
             extCallCount, lastParamCaller, paramCalleesOf);
 
@@ -854,6 +886,7 @@ public partial class MirCodegen {
         bool[][] cachedSingle = allowParamSummaries ? new bool[n][] : new bool[0][];
         bool[] dirty = new bool[n];
         for (int f = 0; f < n; f = f + 1) {
+            if (liveFunc != null && !liveFunc[f]) { continue; }
             MirFunc fn = this.mir.Funcs[f];
             if (fn != null && !fn.IsPruned && !fn.IsExtern && fn.Blocks.Count > 0 &&
                 (allowParamSummaries || candRet[f])) {
@@ -876,6 +909,7 @@ public partial class MirCodegen {
         List<int> needCsCallers = allowParamSummaries ? new List<int>() : new List<int>();
         bool[] seenCsCaller = allowParamSummaries ? new bool[n] : new bool[0];
         bool[] paramChangedFlags = allowParamSummaries ? new bool[n] : new bool[0];
+        int[] workCursor = new int[1];
         while (changed && round < 16) {
             changed = false;
             round = round + 1;
@@ -888,20 +922,31 @@ public partial class MirCodegen {
             }
             int nDirty = dirtyList.Count;
             nfCalls = nfCalls + nDirty;
-            if (nDirty >= 64) {
-                Parallel.ForRange(0, nDirty, (int start, int end) => {
-                    for (int di = start; di < end; di = di + 1) {
-                        int f = dirtyList[di];
-                        MirFunc fn = this.mir.Funcs[f];
-                        bool[] nonNull;
-                        bool[] elemNonNull;
-                        bool[] addrTaken;
-                        int[] copySrc;
-                        this.ComputeNullFacts(f, fn, out nonNull, out elemNonNull, out addrTaken, out copySrc);
-                        roundNonNull[f] = nonNull;
-                        roundElemNonNull[f] = elemNonNull;
-                        roundAddrTaken[f] = addrTaken;
-                        roundCopySrc[f] = copySrc;
+            if (nDirty >= 8) {
+                int nWorkers = MirCfgUtil.ParallelWorkerCount();
+                int chunk = nDirty >= 256 ? 8 : 1;
+                int nTasks = (nDirty + chunk - 1) / chunk;
+                if (nWorkers > nTasks) { nWorkers = nTasks; }
+                workCursor[0] = 0;
+                Parallel.ForRange(0, nWorkers, (int ws, int we) => {
+                    while (true) {
+                        int baseIdx = Atomic.FetchAdd<int>(ref workCursor[0], chunk, MemoryOrder.Relaxed);
+                        if (baseIdx >= nDirty) { break; }
+                        int lim = baseIdx + chunk;
+                        if (lim > nDirty) { lim = nDirty; }
+                        for (int di = baseIdx; di < lim; di = di + 1) {
+                            int f = dirtyList[di];
+                            MirFunc fn = this.mir.Funcs[f];
+                            bool[] nonNull;
+                            bool[] elemNonNull;
+                            bool[] addrTaken;
+                            int[] copySrc;
+                            this.ComputeNullFacts(f, fn, out nonNull, out elemNonNull, out addrTaken, out copySrc);
+                            roundNonNull[f] = nonNull;
+                            roundElemNonNull[f] = elemNonNull;
+                            roundAddrTaken[f] = addrTaken;
+                            roundCopySrc[f] = copySrc;
+                        }
                     }
                 });
             } else {
@@ -937,9 +982,17 @@ public partial class MirCodegen {
                     bool allRet = true;
                     for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
                         MirTerm t = fn.Blocks[b].Term;
-                        if (t.Kind == MirTermKind.Return && (t.RetLocal < 0 || t.RetLocal >= nonNull.Length || !nonNull[t.RetLocal])) {
-                            allRet = false;
-                            break;
+                        if (t.Kind == MirTermKind.Return) {
+                            if (t.RetLocal < 0 || t.RetLocal >= nonNull.Length) {
+                                allRet = false;
+                                break;
+                            }
+                            if (!nonNull[t.RetLocal] &&
+                                (!allowParamSummaries ||
+                                 !this.IsArgNonNullAtCallSite(f, fn, b, -1, t.RetLocal, nonNull, roundAddrTaken[f], roundCopySrc[f]))) {
+                                allRet = false;
+                                break;
+                            }
                         }
                     }
                     if (allRet) {
@@ -973,71 +1026,11 @@ public partial class MirCodegen {
 
             if (prof) { msNf = msNf + Stopwatch.GetElapsedTimeMilliseconds(tNf0); }
             long tPar0 = prof ? Stopwatch.GetTimestamp() : 0L;
-            if (allowParamSummaries) {
-                paramCands.Clear();
-                needCsCallers.Clear();
-                for (int f = 0; f < n; f = f + 1) {
-                    List<int> pLocs = paramLocs[f];
-                    if (pLocs == null || extCallCount[f] <= 0) { continue; }
-                    if (round > 1 && !paramCheckDirty[f]) { continue; }
-                    paramCands.Add(f);
-                    List<int> callers = callCallers[f];
-                    List<int> aStarts = callArgStarts[f];
-                    List<int> aLens = callArgLens[f];
-                    bool[] pNonNull = this.funcParamNonNull[f];
-                    MirFunc fn = this.mir.Funcs[f];
-                    for (int pi = 0; pi < pLocs.Count; pi = pi + 1) {
-                        if (pNonNull[pi] || !this.IsNonNullRefType(fn.Locals[pLocs[pi]].TypeId)) { continue; }
-                        for (int cs = 0; cs < callers.Count; cs = cs + 1) {
-                            int cFid = callers[cs];
-                            if (pi >= aLens[cs] || roundNonNull[cFid] == null) { break; }
-                            if (this.csSingleDef[cFid] != null || seenCsCaller[cFid]) { continue; }
-                            MirFunc cFn = this.mir.Funcs[cFid];
-                            int argLoc = cFn.ArgPool[aStarts[cs] + pi];
-                            if (argLoc >= 0 && argLoc < roundNonNull[cFid].Length && !roundNonNull[cFid][argLoc]) {
-                                seenCsCaller[cFid] = true;
-                                needCsCallers.Add(cFid);
-                            }
-                        }
-                    }
-                }
-                int nNeedCs = needCsCallers.Count;
-                if (nNeedCs >= 64) {
-                    Parallel.ForRange(0, nNeedCs, (int start, int end) => {
-                        for (int ci = start; ci < end; ci = ci + 1) {
-                            int cFid = needCsCallers[ci];
-                            this.EnsureCallSiteCallerCache(cFid, this.mir.Funcs[cFid], roundAddrTaken[cFid], roundCopySrc[cFid]);
-                        }
-                    });
-                } else {
-                    for (int ci = 0; ci < nNeedCs; ci = ci + 1) {
-                        int cFid = needCsCallers[ci];
-                        this.EnsureCallSiteCallerCache(cFid, this.mir.Funcs[cFid], roundAddrTaken[cFid], roundCopySrc[cFid]);
-                    }
-                }
-                int nParamCands = paramCands.Count;
-                for (int pci = 0; pci < nParamCands; pci = pci + 1) {
-                    paramChangedFlags[pci] = false;
-                }
-                if (nParamCands >= 64) {
-                    Parallel.ForRange(0, nParamCands, (int start, int end) => {
-                        for (int pci = start; pci < end; pci = pci + 1) {
-                            int f = paramCands[pci];
-                            paramChangedFlags[pci] = this.CheckFuncParamNonNull(f, paramLocs[f], callCallers[f], callArgStarts[f], callArgLens[f], callBlks[f], callInstIdxs[f], roundNonNull, roundElemNonNull, roundAddrTaken, roundCopySrc, cachedSingle);
-                        }
-                    });
-                } else {
-                    for (int pci = 0; pci < nParamCands; pci = pci + 1) {
-                        int f = paramCands[pci];
-                        paramChangedFlags[pci] = this.CheckFuncParamNonNull(f, paramLocs[f], callCallers[f], callArgStarts[f], callArgLens[f], callBlks[f], callInstIdxs[f], roundNonNull, roundElemNonNull, roundAddrTaken, roundCopySrc, cachedSingle);
-                    }
-                }
-                for (int pci = 0; pci < nParamCands; pci = pci + 1) {
-                    if (paramChangedFlags[pci]) {
-                        changed = true;
-                        nextDirty[paramCands[pci]] = true;
-                    }
-                }
+            if (allowParamSummaries && this.RunParamNonNullSummaryRound(
+                    n, round, paramCheckDirty, paramLocs, callCallers, callArgStarts, callArgLens, callBlks, callInstIdxs,
+                    extCallCount, roundNonNull, roundElemNonNull, roundAddrTaken, roundCopySrc, cachedSingle,
+                    paramCands, needCsCallers, seenCsCaller, paramChangedFlags, workCursor, nextDirty)) {
+                changed = true;
             }
             if (prof) { msParam = msParam + Stopwatch.GetElapsedTimeMilliseconds(tPar0); }
             long tFld0 = prof ? Stopwatch.GetTimestamp() : 0L;
@@ -1090,18 +1083,172 @@ public partial class MirCodegen {
                 "ms flds=" + msFields.ToString("F1") +
                 "ms lsts=" + msLists.ToString("F1") +
                 "ms fldFlow=" + msFieldFlow.ToString("F1") +
-                "ms gfp=" + msGfp.ToString("F1") + "ms");
+                "ms gfp=" + msGfp.ToString("F1") +
+                "ms");
         }
         this.ClearWholeProgramSummaryScratch();
-        if (allowParamSummaries) { this.ClearCallSiteSummaryCache(); }
         if (!changed) {
             this.StoreConvergedNullFacts(n, roundNonNull, roundCopySrc, roundAddrTaken);
         }
     }
 
+    private bool RunParamNonNullSummaryRound(
+        int n,
+        int round,
+        bool[] paramCheckDirty,
+        List<int>[] paramLocs,
+        List<int>[] callCallers,
+        List<int>[] callArgStarts,
+        List<int>[] callArgLens,
+        List<int>[] callBlks,
+        List<int>[] callInstIdxs,
+        int[] extCallCount,
+        bool[][] roundNonNull,
+        bool[][] roundElemNonNull,
+        bool[][] roundAddrTaken,
+        int[][] roundCopySrc,
+        bool[][] cachedSingle,
+        List<int> paramCands,
+        List<int> needCsCallers,
+        bool[] seenCsCaller,
+        bool[] paramChangedFlags,
+        int[] workCursor,
+        bool[] nextDirty
+    ) {
+        paramCands.Clear();
+        needCsCallers.Clear();
+        for (int f = 0; f < n; f = f + 1) {
+            List<int> pLocs = paramLocs[f];
+            if (pLocs == null || extCallCount[f] <= 0) { continue; }
+            if (round > 1 && !paramCheckDirty[f]) { continue; }
+            paramCands.Add(f);
+            List<int> callers = callCallers[f];
+            List<int> aStarts = callArgStarts[f];
+            List<int> aLens = callArgLens[f];
+            bool[] pNonNull = this.funcParamNonNull[f];
+            MirFunc fn = this.mir.Funcs[f];
+            for (int pi = 0; pi < pLocs.Count; pi = pi + 1) {
+                if (pNonNull[pi] || !this.IsNonNullRefType(fn.Locals[pLocs[pi]].TypeId)) { continue; }
+                for (int cs = 0; cs < callers.Count; cs = cs + 1) {
+                    int cFid = callers[cs];
+                    if (pi >= aLens[cs] || roundNonNull[cFid] == null) { break; }
+                    if (this.csSingleDef[cFid] != null || seenCsCaller[cFid]) { continue; }
+                    MirFunc cFn = this.mir.Funcs[cFid];
+                    int argLoc = cFn.ArgPool[aStarts[cs] + pi];
+                    if (argLoc >= 0 && argLoc < roundNonNull[cFid].Length && !roundNonNull[cFid][argLoc]) {
+                        seenCsCaller[cFid] = true;
+                        needCsCallers.Add(cFid);
+                    }
+                }
+            }
+        }
+        int nNeedCs = needCsCallers.Count;
+        if (nNeedCs >= 4) {
+            int nWorkers = MirCfgUtil.ParallelWorkerCount();
+            if (nWorkers > nNeedCs) { nWorkers = nNeedCs; }
+            workCursor[0] = 0;
+            Parallel.ForRange(0, nWorkers, (int ws, int we) => {
+                while (true) {
+                    int ci = Atomic.FetchAdd<int>(ref workCursor[0], 1, MemoryOrder.Relaxed);
+                    if (ci >= nNeedCs) { break; }
+                    int cFid = needCsCallers[ci];
+                    this.EnsureCallSiteCallerCache(cFid, this.mir.Funcs[cFid], roundAddrTaken[cFid], roundCopySrc[cFid]);
+                }
+            });
+        } else {
+            for (int ci = 0; ci < nNeedCs; ci = ci + 1) {
+                int cFid = needCsCallers[ci];
+                this.EnsureCallSiteCallerCache(cFid, this.mir.Funcs[cFid], roundAddrTaken[cFid], roundCopySrc[cFid]);
+            }
+        }
+        int nParamCands = paramCands.Count;
+        for (int pci = 0; pci < nParamCands; pci = pci + 1) {
+            paramChangedFlags[pci] = false;
+        }
+        if (nParamCands >= 16) {
+            int nWorkers = MirCfgUtil.ParallelWorkerCount();
+            int chunk = nParamCands >= 256 ? 8 : 1;
+            int nTasks = (nParamCands + chunk - 1) / chunk;
+            if (nWorkers > nTasks) { nWorkers = nTasks; }
+            workCursor[0] = 0;
+            Parallel.ForRange(0, nWorkers, (int ws, int we) => {
+                while (true) {
+                    int baseIdx = Atomic.FetchAdd<int>(ref workCursor[0], chunk, MemoryOrder.Relaxed);
+                    if (baseIdx >= nParamCands) { break; }
+                    int lim = baseIdx + chunk;
+                    if (lim > nParamCands) { lim = nParamCands; }
+                    for (int pci = baseIdx; pci < lim; pci = pci + 1) {
+                        int f = paramCands[pci];
+                        paramChangedFlags[pci] = this.CheckFuncParamNonNull(f, paramLocs[f], callCallers[f], callArgStarts[f], callArgLens[f], callBlks[f], callInstIdxs[f], roundNonNull, roundElemNonNull, roundAddrTaken, roundCopySrc, cachedSingle);
+                    }
+                }
+            });
+        } else {
+            for (int pci = 0; pci < nParamCands; pci = pci + 1) {
+                int f = paramCands[pci];
+                paramChangedFlags[pci] = this.CheckFuncParamNonNull(f, paramLocs[f], callCallers[f], callArgStarts[f], callArgLens[f], callBlks[f], callInstIdxs[f], roundNonNull, roundElemNonNull, roundAddrTaken, roundCopySrc, cachedSingle);
+            }
+        }
+        bool anyChanged = false;
+        for (int pci = 0; pci < nParamCands; pci = pci + 1) {
+            if (paramChangedFlags[pci]) {
+                anyChanged = true;
+                nextDirty[paramCands[pci]] = true;
+            }
+        }
+        return anyChanged;
+    }
+
+    private bool[] ComputeClosedWorldLiveFuncs(int n, bool[] internalDirect) {
+        bool[] live = new bool[n];
+        List<int> queue = new List<int>();
+        for (int f = 0; f < n; f = f + 1) {
+            MirFunc fn = this.mir.Funcs[f];
+            if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+            if (internalDirect == null || !internalDirect[f]) {
+                live[f] = true;
+                queue.Add(f);
+            }
+        }
+        int head = 0;
+        while (head < queue.Count) {
+            int cur = queue[head];
+            head = head + 1;
+            MirFunc fn = this.mir.Funcs[cur];
+            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                MirBlock blk = fn.Blocks[b];
+                for (int k = 0; k < blk.Insts.Count; k = k + 1) {
+                    MirInst inst = blk.Insts[k];
+                    if (inst.Op != MirOp.Call) { continue; }
+                    int cf = this.ResolveCalleeFid(inst.SymId, (inst.Flags & MirInstFlags.DirectFuncId()) != 0);
+                    if (cf >= 0 && cf < n && !live[cf]) {
+                        MirFunc cfn = this.mir.Funcs[cf];
+                        if (cfn != null && !cfn.IsPruned && !cfn.IsExtern && cfn.Blocks.Count > 0) {
+                            live[cf] = true;
+                            queue.Add(cf);
+                        }
+                    }
+                }
+                MirTerm t = blk.Term;
+                if (t.Kind == MirTermKind.Invoke) {
+                    int cf = this.ResolveCalleeFid(t.CallSymId, (t.Flags & MirInstFlags.DirectFuncId()) != 0);
+                    if (cf >= 0 && cf < n && !live[cf]) {
+                        MirFunc cfn = this.mir.Funcs[cf];
+                        if (cfn != null && !cfn.IsPruned && !cfn.IsExtern && cfn.Blocks.Count > 0) {
+                            live[cf] = true;
+                            queue.Add(cf);
+                        }
+                    }
+                }
+            }
+        }
+        return live;
+    }
+
     private void CollectNonNullCallGraph(
         int n,
         bool allowParamSummaries,
+        bool[]? liveFunc,
         bool[] candRet,
         int[] lastRetCaller,
         List<int>[] retCallers,
@@ -1115,6 +1262,7 @@ public partial class MirCodegen {
         List<int>[] paramCalleesOf
     ) {
         for (int caller = 0; caller < n; caller = caller + 1) {
+            if (liveFunc != null && !liveFunc[caller]) { continue; }
             MirFunc cfn = this.mir.Funcs[caller];
             if (cfn == null || cfn.IsPruned || cfn.IsExtern || cfn.Blocks.Count == 0) { continue; }
             if (!allowParamSummaries && !candRet[caller]) { continue; }
@@ -1382,6 +1530,7 @@ public partial class MirCodegen {
 
     private void PrepareWholeProgramFieldFacts(
         bool[] internalDirect,
+        bool[]? liveFunc,
         out List<int> candFieldSyms,
         out Dictionary<int, List<int>> candFieldWriteFuncs,
         out Dictionary<int, List<int>> candFieldWriteLocals,
@@ -1442,6 +1591,7 @@ public partial class MirCodegen {
         int[] emptyFnDefs = new int[0];
         bool[] emptyFnFlags = new bool[0];
         for (int f = 0; f < n; f = f + 1) {
+            if (liveFunc != null && !liveFunc[f]) { continue; }
             MirFunc fn = this.mir.Funcs[f];
             if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
             int lc = fn.Locals.Count;
@@ -1643,6 +1793,7 @@ public partial class MirCodegen {
     }
 
     private void PrepareWholeProgramStaticFieldFacts(
+        bool[]? liveFunc,
         out List<int> candStaticFieldSyms,
         out Dictionary<int, List<int>> staticWriteFuncs,
         out Dictionary<int, List<int>> staticWriteLocals,
@@ -1665,8 +1816,12 @@ public partial class MirCodegen {
         int n = this.mir.Funcs.Count;
         if (n == 0) { return; }
 
+        if (this.mir.AstMetadataFrozen && this.mir.FrozenInitFids.Count > 0) {
+            return;
+        }
         HashSet<int> badStaticFields = new HashSet<int>();
         for (int f = 0; f < n; f = f + 1) {
+            if (liveFunc != null && !liveFunc[f]) { continue; }
             MirFunc fn = this.mir.Funcs[f];
             if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
             AstArena? arena = this.mir.Arena;
@@ -1681,7 +1836,9 @@ public partial class MirCodegen {
                             AstNode an = arena.GetNode(arena.GetChild(attrSlot, ai));
                             if (an.Kind == AstKind.AttrNode && an.NameId > 0) {
                                 string aname = this.mir.Interner.Get(an.NameId);
-                                if (aname == "Init" || aname.EndsWith(".Init")) { return; }
+                                if (aname == "Init" || aname.EndsWith(".Init")) {
+                                    return;
+                                }
                             }
                         }
                     }
@@ -1752,7 +1909,6 @@ public partial class MirCodegen {
         Dictionary<int, int> initStep = new Dictionary<int, int>();
         Dictionary<int, int> firstDirectReadStep = new Dictionary<int, int>();
         List<int> bfsQueue = new List<int>();
-
         if (rtInit >= 0 && rtInit < n && this.mir.Funcs[rtInit] != null &&
             !this.mir.Funcs[rtInit].IsPruned && this.mir.Funcs[rtInit].EhFrameCount == 0 &&
             this.mir.Funcs[rtInit].Blocks.Count > 0 && this.mir.Funcs[rtInit].Blocks[0].Term.Kind != MirTermKind.TryEnter) {
@@ -1769,7 +1925,9 @@ public partial class MirCodegen {
 
         foreach (int fSym in initStep) {
             int s = initStep[fSym];
-            if (s > earliestOpaqueStep || badStaticFields.Contains(fSym)) { continue; }
+            if (s > earliestOpaqueStep || badStaticFields.Contains(fSym)) {
+                continue;
+            }
             Symbol fs = this.mir.Symbols.GetSymbol(fSym);
             if (!fs.IsValid() || fs.Kind != SymbolKind.Field || !fs.IsStatic() || !this.IsNonNullRefType(fs.TypeId)) {
                 continue;
@@ -1984,8 +2142,8 @@ public partial class MirCodegen {
         this.nonNullFields = new HashSet<int>();
         this.nonNullStaticFields = new HashSet<int>();
         this.fieldMayMutateFuncs = new Dictionary<int, HashSet<int>>();
-        this.thisFieldBitBySym = new Dictionary<int, int>();
-        this.thisFieldClassBySym = new Dictionary<int, int>();
+        this.thisFieldBitBySym = new int[0];
+        this.thisFieldClassBySym = new int[0];
         this.thisFieldClassAllMaskLo = new Dictionary<int, ulong>();
         this.thisFieldClassAllMaskHi = new Dictionary<int, ulong>();
         this.thisFieldClassSyms = new Dictionary<int, List<int>>();
@@ -1993,11 +2151,10 @@ public partial class MirCodegen {
         this.thisFieldFuncMutMaskHi = new ulong[0];
         this.thisFieldCrossMutMaskLo = new Dictionary<long, ulong>();
         this.thisFieldCrossMutMaskHi = new Dictionary<long, ulong>();
-        this.thisFieldFuncRpo = new int[0][];
-        this.thisFieldCallSiteMasksLo = new Dictionary<long, ulong>[0];
-        this.thisFieldCallSiteMasksHi = new Dictionary<long, ulong>[0];
-        this.thisFieldCallSitePresLo = new Dictionary<long, ulong>[0];
-        this.thisFieldCallSitePresHi = new Dictionary<long, ulong>[0];
+        this.thisFieldCallSiteIdx = new Dictionary<long, int>[0];
+        this.thisFieldCallSiteData = new List<ulong>[0];
+        this.thisFieldHasWork = new byte[0];
+        this.thisFieldGfpCands = null;
         this.thisFieldAnalyzedCaller = new bool[0];
         this.funcEntryThisFieldNonNullLo = new ulong[0];
         this.funcEntryThisFieldNonNullHi = new ulong[0];
@@ -2018,15 +2175,17 @@ public partial class MirCodegen {
     }
 
     private void ClearWholeProgramSummaryScratch() {
+        this.thisFieldClassAllMaskLo = new Dictionary<int, ulong>();
+        this.thisFieldClassAllMaskHi = new Dictionary<int, ulong>();
+        this.thisFieldClassSyms = new Dictionary<int, List<int>>();
         this.thisFieldFuncMutMaskLo = new ulong[0];
         this.thisFieldFuncMutMaskHi = new ulong[0];
         this.thisFieldCrossMutMaskLo = new Dictionary<long, ulong>();
         this.thisFieldCrossMutMaskHi = new Dictionary<long, ulong>();
-        this.thisFieldFuncRpo = new int[0][];
-        this.thisFieldCallSiteMasksLo = new Dictionary<long, ulong>[0];
-        this.thisFieldCallSiteMasksHi = new Dictionary<long, ulong>[0];
-        this.thisFieldCallSitePresLo = new Dictionary<long, ulong>[0];
-        this.thisFieldCallSitePresHi = new Dictionary<long, ulong>[0];
+        this.thisFieldCallSiteIdx = new Dictionary<long, int>[0];
+        this.thisFieldCallSiteData = new List<ulong>[0];
+        this.thisFieldHasWork = new byte[0];
+        this.thisFieldGfpCands = null;
         this.thisFieldAnalyzedCaller = new bool[0];
         this.funcEntryThisFieldNonNullLo = new ulong[0];
         this.funcEntryThisFieldNonNullHi = new ulong[0];

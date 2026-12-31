@@ -118,5 +118,5 @@ S20–S24 中的 `Gui.Form`、`[HtmlView]` 和 `zan-gui-aot` 属于对应编译�
 - **对外基准对比（脚本已落地，待三端归档，对应 `TASKS.md` `B-ID247` / `B-ID238`）**：`scripts/bench_1_0_compare.py` 与 `tests/run_size_budget.cmake` 已落地（同题对比 Go / Rust / C# NativeAOT 的体积、冷启动、RSS、HTTP QPS/P99 与 GUI 帧抖动），待随三端 Release 验收归档。
 - **已落地基础与剩余演进目标**（详见 [`docs/ROADMAP_1_0.md`](ROADMAP_1_0.md)）：
   - 生态与稳定契约：1.0 兼容性契约（`docs/COMPATIBILITY_1_0.md`）、105+ 独立包仓、`src/pm/`（`zan.lock`、SHA-256 缓存、HTTPS 私有 Registry 与 P-256 签名校验）已落地；剩余 Core 20 切固定 `v1.0.0` Tag 与编译器版本约束声明。
-  - 跨平台与渲染：Retained Layer、统一 2D/3D RHI 与持久图集已落地；剩余 Win/macOS/Linux 三端干净 CI 全绿、Windows 彻底移除 `WindowsGdiPresenter` 回退与 Linux Wayland 第二期补齐。
+  - 跨平台与渲染：Retained Layer、统一 2D/3D RHI 与持久图集已落地；剩余 Win/macOS/Linux 三端干净 CI 全绿与 Linux Wayland 第二期补齐（`WindowsGdiPresenter` 已不在 `zan-gui/src/` 中）。
   - 可观测诊断工具：在线 ARC 堆与孤儿环快照（`CoreArc.zan` `zan_arc_dump_snapshot` / `ArcDiagnostics.zan`）与离线符号反解（`scripts/zan_symbolicate.py`）已落地；剩余原生 Profiler（`perf`/Instruments/ETW）火焰图适配与 DAP 时间回溯。

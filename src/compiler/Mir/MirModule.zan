@@ -29,6 +29,22 @@ public class MirModule {
     public bool IsSingleThreaded;
     public bool UsesReflectCreateInstance;
     public bool UsesReflectCreateInstanceDynamic;
+    public bool UsesAnyReflection;
+    public bool AstMetadataFrozen;
+    public Dictionary<int, int> FrozenRuntimeSourceFlags;
+    public HashSet<int> FrozenBlockingAttrSyms;
+    public HashSet<string> FrozenAliasTargetNames;
+    public List<int> FrozenInitFids;
+    public List<int> FrozenInitPrios;
+    public List<int> FrozenFiniFids;
+    public List<int> FrozenFiniPrios;
+    public List<int> FrozenAliasFids;
+    public List<string> FrozenAliasTargets;
+    public List<bool> FrozenAliasIsWeak;
+    public Dictionary<int, int> FrozenStaticFieldAligns;
+    public Dictionary<int, long> FrozenStaticConstIntInits;
+    public Dictionary<int, double> FrozenStaticConstFloatInits;
+    public Dictionary<int, int> FrozenDirectGenericBaseTypes;
     public HashSet<int> ReflectCreateInstanceSyms;
     public HashSet<int> ReflectCreateInstanceSpecs;
     public List<int> TypeStaticInitOrder;
@@ -95,6 +111,20 @@ public class MirModule {
         this.defaultCtorFuncId = new Dictionary<int, int>();
         this.genericTypeToSpecIdx = new Dictionary<int, int>();
         this.stringPoolSet = new HashSet<int>();
+        this.FrozenRuntimeSourceFlags = new Dictionary<int, int>();
+        this.FrozenBlockingAttrSyms = new HashSet<int>();
+        this.FrozenAliasTargetNames = new HashSet<string>();
+        this.FrozenInitFids = new List<int>();
+        this.FrozenInitPrios = new List<int>();
+        this.FrozenFiniFids = new List<int>();
+        this.FrozenFiniPrios = new List<int>();
+        this.FrozenAliasFids = new List<int>();
+        this.FrozenAliasTargets = new List<string>();
+        this.FrozenAliasIsWeak = new List<bool>();
+        this.FrozenStaticFieldAligns = new Dictionary<int, int>();
+        this.FrozenStaticConstIntInits = new Dictionary<int, long>();
+        this.FrozenStaticConstFloatInits = new Dictionary<int, double>();
+        this.FrozenDirectGenericBaseTypes = new Dictionary<int, int>();
     }
 
     public int GetOrAddGctxInstance(
@@ -156,6 +186,10 @@ public class MirModule {
 
     /// <summary>RuntimeSourceFlags of the runtime source file declaring symbol symId, or 0.</summary>
     public int RuntimeSourceFlagsOfSym(int symId) {
+        if (this.AstMetadataFrozen) {
+            int ff = 0;
+            return (symId > 0 && this.FrozenRuntimeSourceFlags.TryGetValue(symId, out ff)) ? ff : 0;
+        }
         AstArena? arena = this.Arena;
         if (this.RuntimeSourceFiles.Count == 0 || symId <= 0 || this.Symbols == null || arena == null) {
             return 0;
@@ -166,6 +200,154 @@ public class MirModule {
         int flags = 0;
         if (this.RuntimeSourceFiles.TryGetValue(fileId, out flags)) { return flags; }
         return 0;
+    }
+
+    /// <summary>
+    /// Snapshots all post-prune AST-derived metadata (runtime source flags, function
+    /// lifecycle/alias/blocking attributes, static field alignments and constant initializers,
+    /// and direct generic base types) so AstArena can be released before MIR optimization.
+    /// </summary>
+    public void FreezeAstMetadataAndReleaseArena() {
+        if (this.AstMetadataFrozen) { return; }
+        AstArena? arena = this.Arena;
+        if (arena == null) { return; }
+
+        if (this.Symbols != null) {
+            int symCount = this.Symbols.SymbolCount();
+            if (this.RuntimeSourceFiles.Count > 0) {
+                for (int sid = 1; sid < symCount; sid = sid + 1) {
+                    Symbol s = this.Symbols.GetSymbol(sid);
+                    if (!s.IsValid() || s.AstNodeId < 0) { continue; }
+                    int flags = 0;
+                    if (this.RuntimeSourceFiles.TryGetValue(arena.GetNode(s.AstNodeId).Span.FileId, out flags)) {
+                        this.FrozenRuntimeSourceFlags[sid] = flags;
+                    }
+                }
+            }
+
+            if (this.Interner != null) {
+                for (int f = 0; f < this.Funcs.Count; f = f + 1) {
+                    MirFunc fn = this.Funcs[f];
+                    if (fn == null || fn.IsPruned || fn.SymId <= 0) { continue; }
+                    Symbol fs = this.Symbols.GetSymbol(fn.SymId);
+                    if (!fs.IsValid() || fs.AstNodeId < 0) { continue; }
+                    AstNode dn = arena.GetNode(fs.AstNodeId);
+                    int attrSlot = (dn.Kind == AstKind.MethodDecl || dn.Kind == AstKind.CtorDecl || dn.Kind == AstKind.DtorDecl) ? dn.D : dn.C;
+                    if (attrSlot < 0) { continue; }
+                    AstNode attrList = arena.GetNode(attrSlot);
+                    bool hasWeak = (fs.ExtraFlags & SymExtraFlags.WeakExport()) != 0;
+                    for (int ai = 0; ai < attrList.ListLen; ai = ai + 1) {
+                        int aId = arena.GetChild(attrSlot, ai);
+                        AstNode an = arena.GetNode(aId);
+                        if (an.Kind != AstKind.AttrNode || an.NameId <= 0) { continue; }
+                        string aname = this.Interner.Get(an.NameId);
+                        if (aname == "Weak" || aname.EndsWith(".Weak")) {
+                            hasWeak = true;
+                            this.FrozenBlockingAttrSyms.Add(fn.SymId);
+                        } else if (aname == "Init" || aname.EndsWith(".Init")) {
+                            this.FrozenBlockingAttrSyms.Add(fn.SymId);
+                            int prio = 65535;
+                            if (an.ListLen > 0) {
+                                AstNode arg = arena.GetNode(arena.GetChild(aId, 0));
+                                if (arg.Kind == AstKind.LitInt && arg.IntVal >= 0L) { prio = (int)arg.IntVal; }
+                            }
+                            this.FrozenInitFids.Add(f);
+                            this.FrozenInitPrios.Add(prio);
+                        } else if (aname == "Fini" || aname.EndsWith(".Fini")) {
+                            this.FrozenBlockingAttrSyms.Add(fn.SymId);
+                            int prio = 65535;
+                            if (an.ListLen > 0) {
+                                AstNode arg = arena.GetNode(arena.GetChild(aId, 0));
+                                if (arg.Kind == AstKind.LitInt && arg.IntVal >= 0L) { prio = (int)arg.IntVal; }
+                            }
+                            this.FrozenFiniFids.Add(f);
+                            this.FrozenFiniPrios.Add(prio);
+                        } else if (aname == "Alias" || aname.EndsWith(".Alias")) {
+                            this.FrozenBlockingAttrSyms.Add(fn.SymId);
+                            if (an.ListLen > 0) {
+                                AstNode arg = arena.GetNode(arena.GetChild(aId, 0));
+                                if (arg.Kind == AstKind.LitString && arg.NameId > 0) {
+                                    string targetName = this.Interner.Get(arg.NameId);
+                                    this.FrozenAliasTargetNames.Add(targetName);
+                                    this.FrozenAliasFids.Add(f);
+                                    this.FrozenAliasTargets.Add(targetName);
+                                    this.FrozenAliasIsWeak.Add(hasWeak);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (int sid = 1; sid < symCount; sid = sid + 1) {
+                Symbol s = this.Symbols.GetSymbol(sid);
+                if (!s.IsValid() || !s.IsStatic() || s.AstNodeId < 0) { continue; }
+                AstNode fnNode = arena.GetNode(s.AstNodeId);
+                if (this.Interner != null) {
+                    int attrListId = fnNode.Kind == AstKind.FieldDecl ? fnNode.C : (fnNode.Kind == AstKind.PropertyDecl ? fnNode.D : -1);
+                    if (attrListId >= 0) {
+                        AstNode attrList = arena.GetNode(attrListId);
+                        int maxAlign = 0;
+                        for (int i = 0; i < attrList.ListLen; i = i + 1) {
+                            int aId = arena.GetChild(attrListId, i);
+                            AstNode an = arena.GetNode(aId);
+                            if (an.Kind != AstKind.AttrNode || an.ListLen <= 0) { continue; }
+                            string aname = this.Interner.Get(an.NameId);
+                            if (aname == "Align" || aname.EndsWith(".Align")) {
+                                AstNode arg = arena.GetNode(arena.GetChild(aId, 0));
+                                if (arg.Kind == AstKind.LitInt && arg.IntVal > 0L) {
+                                    int v = (int)arg.IntVal;
+                                    if (v > maxAlign) { maxAlign = v; }
+                                }
+                            }
+                        }
+                        if (maxAlign > 0) {
+                            this.FrozenStaticFieldAligns[sid] = maxAlign;
+                        }
+                    }
+                }
+                if (s.Kind == SymbolKind.Field && fnNode.Kind == AstKind.FieldDecl && fnNode.B >= 0 && this.Types != null) {
+                    TypeKind tk = this.Types.GetType(s.TypeId).Kind;
+                    if (tk == TypeKind.F32 || tk == TypeKind.F64) {
+                        double fv = 0.0;
+                        if (StaticInitializer.TryFloat(this, fnNode.B, s.ParentSymId, out fv)) {
+                            this.FrozenStaticConstFloatInits[sid] = fv;
+                        }
+                    } else if (tk != TypeKind.Decimal && tk != TypeKind.Struct && tk != TypeKind.Ptr && tk != TypeKind.Ref &&
+                               tk != TypeKind.Nullable && tk != TypeKind.InlineArray && tk != TypeKind.SimdVec &&
+                               tk != TypeKind.Array && tk != TypeKind.String && tk != TypeKind.Class &&
+                               tk != TypeKind.Interface && tk != TypeKind.Object && tk != TypeKind.Delegate &&
+                               tk != TypeKind.Func && tk != TypeKind.Task && tk != TypeKind.GenericInst) {
+                        long cv = 0L;
+                        if (StaticInitializer.TryInt(this, fnNode.B, s.ParentSymId, out cv)) {
+                            this.FrozenStaticConstIntInits[sid] = cv;
+                        }
+                    }
+                }
+            }
+
+            if (this.Sema != null && this.Types != null) {
+                for (int sid = 1; sid < symCount; sid = sid + 1) {
+                    Symbol s = this.Symbols.GetSymbol(sid);
+                    if (!s.IsValid() || s.Kind != SymbolKind.Class || s.BaseSymId <= 0 || s.TypeId <= 0) { continue; }
+                    int baseTid = MirGenericBuilder.ResolveDirectBaseType(arena, this.Sema, this.Interner, s.TypeId);
+                    if (baseTid > 0 && this.Types.GetType(baseTid).Kind == TypeKind.GenericInst) {
+                        this.FrozenDirectGenericBaseTypes[s.TypeId] = baseTid;
+                    }
+                }
+                for (int gi = 0; gi < this.GenericSpecs.Count; gi = gi + 1) {
+                    MirGenericSpec spec = this.GenericSpecs[gi];
+                    if (spec.GenericTypeId <= 0) { continue; }
+                    int baseTid = MirGenericBuilder.ResolveDirectBaseType(arena, this.Sema, this.Interner, spec.GenericTypeId);
+                    if (baseTid > 0 && this.Types.GetType(baseTid).Kind == TypeKind.GenericInst) {
+                        this.FrozenDirectGenericBaseTypes[spec.GenericTypeId] = baseTid;
+                    }
+                }
+            }
+        }
+
+        this.AstMetadataFrozen = true;
+        this.Arena = null;
     }
 
     /// <summary>
@@ -501,11 +683,11 @@ public class MirModule {
         sb.Append(MirModule.OpName(inst.Op));
         switch (inst.Op) {
             case MirOp.ConstInt: sb.Append(" "); sb.Append(Convert.ToString(inst.IntVal)); break;
-            case MirOp.ConstFloat: sb.Append(" "); sb.Append(Convert.ToString(inst.FloatVal)); break;
+            case MirOp.ConstFloat: sb.Append(" "); sb.Append(Convert.ToString(inst.GetFloatVal())); break;
             case MirOp.ConstBool: sb.Append(inst.IntVal != 0L ? " true" : " false"); break;
             case MirOp.ConstString:
                 sb.Append(" \"");
-                if (interner != null && inst.StrId > 0) { sb.Append(interner.Get(inst.StrId)); } else { MirModule.AppendTag(sb, "str#", inst.StrId); }
+                int sid = inst.GetStrId(); if (interner != null && sid > 0) { sb.Append(interner.Get(sid)); } else { MirModule.AppendTag(sb, "str#", sid); }
                 sb.Append("\"");
                 break;
             case MirOp.ConstNull: sb.Append(" : "); sb.Append(this.FormatType(inst.TypeId, interner)); break;

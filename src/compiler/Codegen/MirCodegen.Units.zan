@@ -64,10 +64,20 @@ public partial class MirCodegen {
             rc = ShardProcess.RunSubprocessUnits(planned, this.opts.RawArgs);
             return -1;
         }
-        if (!this.isWindowsTarget && !this.opts.ObfuscateStrings && !this.ModuleUsesReflection()) {
+        bool usesReflect = this.ModuleUsesReflection();
+        if (!this.isWindowsTarget && !this.opts.ObfuscateStrings && !usesReflect) {
             this.PrepareShardedModuleState();
             sharder.EnableSkipNonOwned(true);
         }
+        if (!usesReflect && this.mir.Arena != null && this.mir.RuntimeSourceFiles.Count == 0) {
+            this.PrecollectLifecycleAttrs();
+            this.mir.Arena = null;
+        }
+        this.cachedInternalDirect = new bool[0];
+        this.closedWorldVirtualCache.Clear();
+        this.closedWorldIndirectCache.Clear();
+        this.ehVirtualFuncsBySlot.Clear();
+        this.ehVirtualFuncsByName.Clear();
         int unit = sharder.ForkUnits(this.mod, this.tm, keepInlineCopies, out rc);
         if (unit >= 0) {
             this.unitSharder = sharder;
@@ -113,6 +123,7 @@ public partial class MirCodegen {
                 if (sh.Unit == 0) {
                     this.EmitPgoProfileFilename();
                 }
+                this.ReleaseCodegenAnalysisScratch();
                 code = sh.FinishUnit(
                     passPipeline,
                     ModuleSharder.UnitObjPath(this.opts.EmitObjPath, sh.Unit),
@@ -140,18 +151,21 @@ public partial class MirCodegen {
         this.LowerAllFunctions();
         this.debugInfo.ClearLocation(this.builder);
         this.reflectCg.FinalizeModule(this.builder);
-        this.BuildClassDestructorTable();
-        this.EmitLifecycleAndAliasAttrs();
-        if (this.opts.PreferHighPerformanceGpu) {
-            if (!this.EmitGpuPreference("NvOptimusEnablement") ||
-                !this.EmitGpuPreference("AmdPowerXpressRequestHighPerformance")) { return false; }
+        ModuleSharder? us = this.unitSharder;
+        bool emitUnit0Only = us == null || !us.SkipNonOwned || us.Unit == 0;
+        if (emitUnit0Only) {
+            this.BuildClassDestructorTable();
+            this.EmitLifecycleAndAliasAttrs();
+            if (this.opts.PreferHighPerformanceGpu) {
+                if (!this.EmitGpuPreference("NvOptimusEnablement") ||
+                    !this.EmitGpuPreference("AmdPowerXpressRequestHighPerformance")) { return false; }
+            }
+            this.EmitEntryWrapper();
+            this.EmitBareResetTrampoline();
         }
-        this.EmitEntryWrapper();
-        this.EmitBareResetTrampoline();
         this.InlineDarwinTsdGet();
 
         LibcAbi? rtLibc = this.rt.Libc;
-        ModuleSharder? us = this.unitSharder;
         if ((us == null || us.Unit == 0) && rtLibc != null) {
             EmbedPacker embedPacker = new EmbedPacker(
                 this.ctx,
@@ -214,6 +228,9 @@ public partial class MirCodegen {
     /// True when any function carries [Alias(...)]; aliases bind two symbols to
     /// one body, which the unit split does not model, so such programs stay single-unit.
     private bool HasAliasAttrs() {
+        if (this.mir != null && this.mir.AstMetadataFrozen) {
+            return this.mir.FrozenAliasFids.Count > 0;
+        }
         AstArena? arena = this.mir != null ? this.mir.Arena : null;
         if (this.mir == null || arena == null || this.mir.Symbols == null || this.mir.Interner == null) {
             return false;

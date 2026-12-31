@@ -445,8 +445,8 @@ N 节点互引，报文为 "mutual strong-reference cycle detected"）；纯 Zan
 | D0020 | W | `--runtime-from-source`: runtime sources not found; the prebuilt runtime is linked |
 | D0021 | W | `--runtime-from-source`: a global program type shadows a name the runtime sources use; the prebuilt runtime is linked |
 | K0001 | E | native linking failed |
-| K0002 | E | mobile packaging failed (`--emit-apk` / `--emit-ipa` / `--emit-hap`: shell assets, manifest patch, zip, signing) |
-| K0003 | W | `--emit-hap` wrote a HAP that will not install as is: unsigned (no `ZAN_OHOS_HAP_SIGN_TOOL` signing configured) and/or without the ArkTS entry ability bytecode (`ets/modules.abc` missing from the hap shell) |
+| K0002 | E | mobile or WASM platform packaging failed (`--emit-apk` / `--emit-ipa` / `--emit-hap` / `--wasm-platform`: shell assets, manifest patch, remote asset staging, zip, signing) |
+| K0003 | W | packaging produced an artifact with deployment caveats (`--emit-hap` unsigned or missing `ets/modules.abc`; `--wasm-platform` missing `brotli` compression, mini-program > 2 MB / mini-game > 4 MB main package limit, or `--remote-asset` without `--cdn-base`) |
 | K0004 | W | a custom or default Windows executable icon could not be embedded |
 | K0005 | E | an explicitly requested or project-discovered app icon could not be embedded |
 | L0001 | E | unterminated block comment |
