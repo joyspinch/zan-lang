@@ -29,6 +29,7 @@ namespace Zan.Compiler.Sema;
 /// - W2255: Single-character string literal passed to `StartsWith`/`EndsWith`/`IndexOf`/`LastIndexOf`/`StringBuilder.Append` inside a loop
 /// - W2256: `StringBuilder.Append(Convert.ToString(x))` / `Append(x.ToString())` for primitive `x` inside a loop
 /// - W2257: Loop empty-string equality compare (`s == ""` / `s != ""`)
+/// - W2258: `Trim`/`TrimStart`/`TrimEnd` followed by `.Length` check against `0` (or `== ""`/`!= ""`)
 /// Suppressed automatically under `--strictness learn`.
 /// </summary>
 public class PerfLintChecker {
@@ -463,6 +464,9 @@ public class PerfLintChecker {
                     this.CheckLoopCaseFoldCompare(n);
                     this.CheckLoopSubstringCompare(n);
                     this.CheckLoopEmptyStringCompare(n);
+                }
+                if (n.Op == TokenKind.EqEq || n.Op == TokenKind.BangEq || n.Op == TokenKind.Greater || n.Op == TokenKind.Less) {
+                    this.CheckTrimEmptyCompare(n);
                 }
                 this.WalkChildren(nodeId, n, loopDepth);
                 return;
@@ -1072,6 +1076,56 @@ public class PerfLintChecker {
             "comparing a string with empty literal '\"\"' inside a loop adds unnecessary string equality overhead",
             n.Span,
             "use '.Length == 0' / '.Length > 0' (or 'string.IsNullOrEmpty(s)' if nullable)"
+        );
+    }
+
+    // ---- W2258: Trim().Length == 0 / > 0 or Trim() == "" -------------------
+
+    private bool IsTrimCall(int exprId) {
+        if (exprId < 0 || exprId >= this.arena.NodeCount()) { return false; }
+        AstNode e = this.arena.GetNode(exprId);
+        if (e.Kind != AstKind.Call || e.A < 0 || e.ListLen != 0) { return false; }
+        AstNode callee = this.arena.GetNode(e.A);
+        if (callee.Kind != AstKind.MemberAccess || callee.A < 0 || callee.NameId <= 0) { return false; }
+        string name = this.interner.Get(callee.NameId);
+        if (name != "Trim" && name != "TrimStart" && name != "TrimEnd") { return false; }
+        return this.IsStringNode(callee.A);
+    }
+
+    private bool IsTrimLengthAccess(int exprId) {
+        if (exprId < 0 || exprId >= this.arena.NodeCount()) { return false; }
+        AstNode e = this.arena.GetNode(exprId);
+        if (e.Kind != AstKind.MemberAccess || e.A < 0 || e.NameId <= 0) { return false; }
+        if (this.interner.Get(e.NameId) != "Length") { return false; }
+        return this.IsTrimCall(e.A);
+    }
+
+    private bool IsZeroIntLit(int exprId) {
+        if (exprId < 0 || exprId >= this.arena.NodeCount()) { return false; }
+        AstNode e = this.arena.GetNode(exprId);
+        return e.Kind == AstKind.LitInt && e.IntVal == 0L;
+    }
+
+    private void CheckTrimEmptyCompare(in AstNode n) {
+        bool hit = false;
+        if (n.Op == TokenKind.EqEq || n.Op == TokenKind.BangEq) {
+            if ((this.IsTrimLengthAccess(n.A) && this.IsZeroIntLit(n.B)) ||
+                (this.IsTrimLengthAccess(n.B) && this.IsZeroIntLit(n.A)) ||
+                (this.IsTrimCall(n.A) && this.IsEmptyStringLit(n.B)) ||
+                (this.IsTrimCall(n.B) && this.IsEmptyStringLit(n.A))) {
+                hit = true;
+            }
+        } else if (n.Op == TokenKind.Greater) {
+            hit = this.IsTrimLengthAccess(n.A) && this.IsZeroIntLit(n.B);
+        } else if (n.Op == TokenKind.Less) {
+            hit = this.IsZeroIntLit(n.A) && this.IsTrimLengthAccess(n.B);
+        }
+        if (!hit) { return; }
+        this.diag.Warning(
+            "W2258",
+            "calling Trim/TrimStart/TrimEnd only to check emptiness allocates a temporary string",
+            n.Span,
+            "use 'string.IsNullOrWhiteSpace(s)' (or '!string.IsNullOrWhiteSpace(s)') instead"
         );
     }
 
