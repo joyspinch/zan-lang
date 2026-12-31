@@ -1906,7 +1906,7 @@ list(SORT _zanfmt_srcs)
 set(_zanfmt_exe ${CMAKE_BINARY_DIR}/zanfmt${_exe_ext})
 add_custom_command(OUTPUT ${_zanfmt_exe}
     COMMAND "${_zanc2_tool_compiler}" ${_zanfmt_srcs}
-            --no-packages --no-strict-null --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags} -O2 -o ${_zanfmt_exe}
+            --no-packages --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags} -O2 -o ${_zanfmt_exe}
     DEPENDS ${_zanc2_tool_rt_deps} ${_zanfmt_srcs}
     COMMENT "Building lexer-backed zanfmt from Zan source")
 # The target cannot be called `zanfmt`: on platforms with no executable suffix
@@ -1948,7 +1948,7 @@ list(SORT _zandoc_srcs)
 set(_zandoc_exe ${CMAKE_BINARY_DIR}/zandoc${_exe_ext})
 add_custom_command(OUTPUT ${_zandoc_exe}
     COMMAND "${_zanc2_tool_compiler}" ${_zandoc_srcs}
-            --no-strict-null --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags} -O2 -o ${_zandoc_exe}
+            --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags} -O2 -o ${_zandoc_exe}
     DEPENDS ${_zanc2_tool_rt_deps} ${_zandoc_srcs}
     COMMENT "Building AST-backed zandoc from Zan source")
 add_custom_target(zandoc_tool ALL DEPENDS ${_zandoc_exe})
@@ -1971,7 +1971,7 @@ list(SORT _zancheck_srcs)
 set(_zancheck_exe ${CMAKE_BINARY_DIR}/zan-check${_exe_ext})
 add_custom_command(OUTPUT ${_zancheck_exe}
     COMMAND "${_zanc2_tool_compiler}" ${_zancheck_srcs}
-            --no-strict-null --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" --package-project ${CMAKE_SOURCE_DIR} ${_zanc2_tool_rt_flags} -O2 -o ${_zancheck_exe}
+            --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" --package-project ${CMAKE_SOURCE_DIR} ${_zanc2_tool_rt_flags} -O2 -o ${_zancheck_exe}
     DEPENDS ${_zanc2_tool_rt_deps} ${_zancheck_srcs}
     COMMENT "Building AST-backed zan-check from Zan source")
 add_custom_target(zancheck_tool ALL DEPENDS ${_zancheck_exe})

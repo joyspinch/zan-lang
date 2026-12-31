@@ -376,7 +376,7 @@ set(_zan_lsp_exe "${CMAKE_BINARY_DIR}/zan-lsp${CMAKE_EXECUTABLE_SUFFIX}")
 add_custom_command(OUTPUT "${_zan_lsp_exe}"
     COMMAND "${_zanc2_tool_compiler}"
             ${_zan_lsp_srcs}
-            --no-packages --no-strict-null --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags} -O2 -o "${_zan_lsp_exe}"
+            --no-packages --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags} -O2 -o "${_zan_lsp_exe}"
     DEPENDS ${_zanc2_tool_rt_deps} ${_zan_lsp_srcs}
     COMMENT "Building pure-Zan zan-lsp")
 add_custom_target(zan_lsp_tool ALL DEPENDS "${_zan_lsp_exe}")
@@ -398,7 +398,7 @@ set(_zan_dap_exe "${CMAKE_BINARY_DIR}/zan-dap${CMAKE_EXECUTABLE_SUFFIX}")
 add_custom_command(OUTPUT "${_zan_dap_exe}"
     COMMAND "${_zanc2_tool_compiler}"
             ${_zan_dap_srcs}
-            --no-packages --no-strict-null --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags} -O2 -o "${_zan_dap_exe}"
+            --no-packages --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags} -O2 -o "${_zan_dap_exe}"
     DEPENDS ${_zanc2_tool_rt_deps} ${_zan_dap_srcs}
     COMMENT "Building pure-Zan zan-dap")
 add_custom_target(zan_dap_tool ALL DEPENDS "${_zan_dap_exe}")
@@ -421,7 +421,7 @@ set(_zan_pm_exe "${CMAKE_BINARY_DIR}/zan-pm${CMAKE_EXECUTABLE_SUFFIX}")
 add_custom_command(OUTPUT "${_zan_pm_exe}"
     COMMAND "${_zanc2_tool_compiler}"
             ${_zan_pm_srcs}
-            --no-packages --no-strict-null --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags} -O2 -o "${_zan_pm_exe}"
+            --no-packages --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags} -O2 -o "${_zan_pm_exe}"
     DEPENDS ${_zanc2_tool_rt_deps} ${_zan_pm_srcs}
     COMMENT "Building pure-Zan zan-pm")
 add_custom_target(zan_pm_tool ALL DEPENDS "${_zan_pm_exe}")
