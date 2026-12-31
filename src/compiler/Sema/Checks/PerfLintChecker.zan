@@ -27,6 +27,7 @@ namespace Zan.Compiler.Sema;
 /// - W2253: Loop `Substring(...)` used directly in `==`/`!=` string comparison
 /// - W2254: `StringBuilder.Append(s.Substring(...))` inside a loop allocating an unnecessary temporary substring
 /// - W2255: Single-character string literal passed to `StartsWith`/`EndsWith`/`IndexOf`/`LastIndexOf`/`StringBuilder.Append` inside a loop
+/// - W2256: `StringBuilder.Append(Convert.ToString(x))` / `Append(x.ToString())` for primitive `x` inside a loop
 /// Suppressed automatically under `--strictness learn`.
 /// </summary>
 public class PerfLintChecker {
@@ -540,6 +541,7 @@ public class PerfLintChecker {
         // StringBuilder.Append(s.Substring(...)) inside a loop (W2254)
         if (meth == "Append" && n.ListLen == 1) {
             this.CheckLoopSbAppendSubstring(nodeId, callee.A);
+            this.CheckLoopSbAppendToString(nodeId, callee.A);
         }
         // Single-char string literal in hot string/StringBuilder APIs inside a loop (W2255)
         if ((meth == "StartsWith" || meth == "EndsWith" || meth == "Contains" || meth == "Append") && n.ListLen == 1) {
@@ -989,6 +991,62 @@ public class PerfLintChecker {
             a0.Span,
             "use the Replace(char, char) overload instead of 1-character strings"
         );
+    }
+
+    // ---- W2256: StringBuilder.Append(Convert.ToString(x) / x.ToString()) ----
+
+    private bool HasDirectSbAppendOverload(int nodeId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return false; }
+        int tid = this.sema.GetNodeType(nodeId);
+        if (tid <= 0) { return false; }
+        TypeKind k = this.sema.Types.GetType(tid).Kind;
+        return k == TypeKind.Bool || k == TypeKind.Char ||
+            k == TypeKind.I8 || k == TypeKind.U8 ||
+            k == TypeKind.I16 || k == TypeKind.U16 ||
+            k == TypeKind.I32 || k == TypeKind.U32 ||
+            k == TypeKind.I64 || k == TypeKind.U64 ||
+            k == TypeKind.F32 || k == TypeKind.F64 ||
+            k == TypeKind.String;
+    }
+
+    private void CheckLoopSbAppendToString(int callNodeId, int recvNodeId) {
+        int recvTid = this.sema.GetNodeType(recvNodeId);
+        if (recvTid <= 0) { return; }
+        int u = this.sema.Types.UnwrapNullable(this.sema.Types.UnwrapRef(recvTid));
+        if (u <= 0) { return; }
+        SemaType rt = this.sema.Types.GetType(u);
+        if (rt.SymId <= 0 || this.interner.Get(this.sema.Symbols.GetSymbol(rt.SymId).NameId) != "StringBuilder") {
+            return;
+        }
+        int argId = this.arena.GetChild(callNodeId, 0);
+        if (argId < 0 || argId >= this.arena.NodeCount()) { return; }
+        AstNode arg = this.arena.GetNode(argId);
+        if (arg.Kind != AstKind.Call || arg.A < 0) { return; }
+        AstNode innerCallee = this.arena.GetNode(arg.A);
+        if (innerCallee.Kind != AstKind.MemberAccess || innerCallee.A < 0 || innerCallee.NameId <= 0) { return; }
+        if (this.interner.Get(innerCallee.NameId) != "ToString") { return; }
+        if (arg.ListLen == 0 && this.HasDirectSbAppendOverload(innerCallee.A)) {
+            this.diag.Warning(
+                "W2256",
+                "calling 'StringBuilder.Append(x.ToString())' inside a loop allocates a temporary string per iteration",
+                arg.Span,
+                "pass 'x' directly to 'Append(x)' to format in place without allocating"
+            );
+            return;
+        }
+        if (arg.ListLen == 1) {
+            AstNode icRecv = this.arena.GetNode(innerCallee.A);
+            if (icRecv.Kind == AstKind.Ident && icRecv.NameId > 0 &&
+                this.interner.Get(icRecv.NameId) == "Convert" &&
+                this.HasDirectSbAppendOverload(this.arena.GetChild(argId, 0))) {
+                this.diag.Warning(
+                    "W2256",
+                    "calling 'StringBuilder.Append(Convert.ToString(x))' inside a loop allocates a temporary string per iteration",
+                    arg.Span,
+                    "pass 'x' directly to 'Append(x)' to format in place without allocating"
+                );
+            }
+        }
     }
 
     // ---- W2249: Loop case-folding string comparison -------------------------
