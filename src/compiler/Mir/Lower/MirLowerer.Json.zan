@@ -7,29 +7,36 @@ using Zan.Compiler.Sema;
 namespace Zan.Compiler.Mir;
 
 // B-ID246 compile-time JSON static codec call lowering:
-// Rewrites Zan.Json.Json.Serialize<T>(obj) -> T.ZanJsonSerialize(obj) and
-// Zan.Json.Json.Deserialize<T>(json) -> T.ZanJsonDeserialize(json) whenever T
-// has a compile-time synthesized static codec (from JsonCodecDesugarer),
+// Rewrites Zan.Json.Json.Serialize<T>(obj) -> T.ZanJsonSerialize(obj),
+// Zan.Json.Json.Serialize<List<T>>(list) -> T.ZanJsonSerializeList(list),
+// Zan.Json.Json.SerializeToBytes<T>(obj) -> T.ZanJsonSerializeToBytes(obj),
+// Zan.Json.Json.SerializeToBytes<List<T>>(list) -> T.ZanJsonSerializeListToBytes(list),
+// Zan.Json.Json.Deserialize<T>(json) -> T.ZanJsonDeserialize(json),
+// Zan.Json.Json.Deserialize<List<T>>(json) -> T.ZanJsonDeserializeList(json),
+// and Zan.Json.Json.DeserializeBytes<T / List<T>>(...) -> T.ZanJsonDeserialize[List]Bytes(...)
+// whenever T has a compile-time synthesized static codec (from JsonCodecDesugarer),
 // eliminating typeof(T), TypeInfo lookup, and CreateInstance() reflection.
 public partial class MirLowerer {
     private int TryLowerJsonStaticCall(int nodeId, in AstNode callee, int callSymId, int exprType) {
         if (callSymId <= 0 || this.Interner == null) { return -1; }
         AstNode n = this.Arena.GetNode(nodeId);
-        if (n.ListLen != 1) { return -1; }
+        if (n.ListLen != 1 && n.ListLen != 3) { return -1; }
 
         Symbol cs = this.Sema.Symbols.GetSymbol(callSymId);
         if (!cs.IsValid() || !cs.IsStatic()) { return -1; }
         int fullId = cs.FullNameId;
-        bool isSer = fullId > 0 && fullId == this.fnJsonSerialize;
-        bool isDes = fullId > 0 && fullId == this.fnJsonDeserialize;
-        if (!isSer && !isDes) { return -1; }
+        bool isSer = fullId > 0 && fullId == this.fnJsonSerialize && n.ListLen == 1;
+        bool isSerBytes = fullId > 0 && fullId == this.fnJsonSerializeToBytes && n.ListLen == 1;
+        bool isDes = fullId > 0 && fullId == this.fnJsonDeserialize && n.ListLen == 1;
+        bool isDesBytes = fullId > 0 && fullId == this.fnJsonDeserializeBytes && (n.ListLen == 1 || n.ListLen == 3);
+        if (!isSer && !isSerBytes && !isDes && !isDesBytes) { return -1; }
 
         int argNodeId = this.Arena.GetChild(nodeId, 0);
         int targetTypeId = 0;
-        if (isDes) {
+        if (isDes || isDesBytes) {
             targetTypeId = exprType;
         } else {
-            // For Json.Serialize<T>(obj), T may be explicit or inferred from arg0.
+            // For Json.Serialize<T>(obj) / Json.SerializeToBytes<T>(obj), T may be explicit or inferred from arg0.
             List<int> mta = this.ResolveCallMethodTypeArgs(n, callSymId, 0, null);
             if (mta != null && mta.Count == 1 && mta[0] > 0) {
                 targetTypeId = mta[0];
@@ -40,20 +47,64 @@ public partial class MirLowerer {
         if (targetTypeId <= 0) { return -1; }
         int effTargetTypeId = this.Sema.Types.UnwrapNullable(targetTypeId);
         SemaType ti = this.Sema.Types.GetType(effTargetTypeId);
-        if (ti.Kind != TypeKind.Class || ti.SymId <= 0) { return -1; }
 
-        string staticMethodName = isSer ? "ZanJsonSerialize" : "ZanJsonDeserialize";
-        int staticSymId = this.Sema.Symbols.LookupDirectMember(ti.SymId, this.Interner.Intern(staticMethodName));
+        bool isListTarget = false;
+        int dtoSymId = 0;
+        if (ti.Kind == TypeKind.Class && ti.SymId > 0) {
+            dtoSymId = ti.SymId;
+        } else if (ti.Kind == TypeKind.GenericInst && ti.SymId > 0) {
+            int listSym = this.FindGenericListSymId();
+            if (listSym > 0 && ti.SymId == listSym) {
+                List<int> tArgs = this.Sema.Types.GetTypeArgs(effTargetTypeId);
+                if (tArgs != null && tArgs.Count == 1 && tArgs[0] > 0) {
+                    int elemTid = this.Sema.Types.UnwrapNullable(tArgs[0]);
+                    SemaType eti = this.Sema.Types.GetType(elemTid);
+                    if (eti.Kind == TypeKind.Class && eti.SymId > 0) {
+                        isListTarget = true;
+                        dtoSymId = eti.SymId;
+                    }
+                }
+            }
+        }
+        if (dtoSymId <= 0) { return -1; }
+
+        string staticMethodName = "";
+        int expectedParams = 1;
+        if (isSer) {
+            staticMethodName = isListTarget ? "ZanJsonSerializeList" : "ZanJsonSerialize";
+        } else if (isSerBytes) {
+            staticMethodName = isListTarget ? "ZanJsonSerializeListToBytes" : "ZanJsonSerializeToBytes";
+        } else if (isDes) {
+            staticMethodName = isListTarget ? "ZanJsonDeserializeList" : "ZanJsonDeserialize";
+        } else {
+            staticMethodName = isListTarget ? "ZanJsonDeserializeListBytes" : "ZanJsonDeserializeBytes";
+            expectedParams = 3;
+        }
+
+        int staticSymId = this.Sema.Symbols.LookupDirectMember(dtoSymId, this.Interner.Intern(staticMethodName));
         if (staticSymId <= 0) { return -1; }
         Symbol sms = this.Sema.Symbols.GetSymbol(staticSymId);
-        if (!sms.IsValid() || !sms.IsStatic() || sms.Kind != SymbolKind.Method || this.Sema.Symbols.GetParamCount(staticSymId) != 1) {
+        if (!sms.IsValid() || !sms.IsStatic() || sms.Kind != SymbolKind.Method || this.Sema.Symbols.GetParamCount(staticSymId) != expectedParams) {
             return -1;
         }
 
-        int argLoc = this.LowerExpr(argNodeId);
         List<int> args = new List<int>();
-        args.Add(argLoc);
-        int retType = isSer ? this.Sema.Types.TypeString : targetTypeId;
+        if (isDesBytes && n.ListLen == 1) {
+            int arrLoc = this.LowerExpr(argNodeId);
+            int zeroLoc = this.AllocTemp(this.Sema.Types.TypeI32, n.Span);
+            this.Emit(MirInst.MakeConstInt(zeroLoc, this.Sema.Types.TypeI32, 0L, n.Span));
+            int lenLoc = this.AllocTemp(this.Sema.Types.TypeI32, n.Span);
+            this.Emit(MirInst.MakeGetField(lenLoc, this.Sema.Types.TypeI32, arrLoc, 0, -1, MirInstFlags.ArrayLength(), n.Span));
+            args.Add(arrLoc);
+            args.Add(zeroLoc);
+            args.Add(lenLoc);
+        } else {
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                args.Add(this.LowerExpr(this.Arena.GetChild(nodeId, i)));
+            }
+        }
+
+        int retType = isSer ? this.Sema.Types.TypeString : (isSerBytes ? exprType : targetTypeId);
         int dst = this.AllocTemp(retType, n.Span);
         this.EmitCallOrInvoke(dst, retType, staticSymId, args, false, false, -1, n.Span);
         if (this.NeedsArcType(retType)) {
