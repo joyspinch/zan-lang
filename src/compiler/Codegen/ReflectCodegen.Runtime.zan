@@ -386,48 +386,58 @@ public partial class ReflectCodegen {
         return ok;
     }
 
-    // i32 zan_refl_find_field(ptr typeRec, ptr nameStr)
-    private void EmitFindFieldHelper(LlvmBuilder b) {
+    // i32 zan_refl_find_field / zan_refl_find_sfield(ptr typeRec, ptr nameStr)
+    private void EmitFindFieldHelper(LlvmBuilder b) =>
+        this.EmitFindByNameHelper(b, "zan_refl_find_field", 7U, 8U, true, out this.tyFindField, out this.fnFindField);
+    private void EmitFindSFieldHelper(LlvmBuilder b) =>
+        this.EmitFindByNameHelper(b, "zan_refl_find_sfield", 15U, 16U, false, out this.tyFindSField, out this.fnFindSField);
+
+    private void EmitFindByNameHelper(LlvmBuilder b, string fnName, uint cntFieldIdx, uint arrFieldIdx, bool isCompactField, out nint fnTy, out nint fn) {
         nint ptrTy = this.ctx.PtrType();
         nint i32Ty = this.ctx.Int32Type();
         nint i64Ty = this.ctx.Int64Type();
         nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
 
-        this.tyFindField = this.ctx.FunctionType(i32Ty, ptrTy, ptrTy, false);
-        this.fnFindField = this.AddInternalOptFunc("zan_refl_find_field", this.tyFindField);
+        fnTy = this.ctx.FunctionType(i32Ty, ptrTy, ptrTy, false);
+        fn = this.AddInternalOptFunc(fnName, fnTy);
 
-        nint entry = this.mod.AppendBasicBlock(this.fnFindField, "entry");
-        nint prep = this.mod.AppendBasicBlock(this.fnFindField, "prep");
-        nint loopHdr = this.mod.AppendBasicBlock(this.fnFindField, "loop");
-        nint body = this.mod.AppendBasicBlock(this.fnFindField, "body");
-        nint step = this.mod.AppendBasicBlock(this.fnFindField, "step");
-        nint retNeg = this.mod.AppendBasicBlock(this.fnFindField, "notfound");
+        nint entry = this.mod.AppendBasicBlock(fn, "entry");
+        nint prep = this.mod.AppendBasicBlock(fn, "prep");
+        nint loopHdr = this.mod.AppendBasicBlock(fn, "loop");
+        nint body = this.mod.AppendBasicBlock(fn, "body");
+        nint hit = this.mod.AppendBasicBlock(fn, "hit");
+        nint step = this.mod.AppendBasicBlock(fn, "step");
+        nint retNeg = this.mod.AppendBasicBlock(fn, "notfound");
 
         b.PositionAtEnd(entry);
-        nint tr = this.mod.GetParam(this.fnFindField, 0U);
-        nint nm = this.mod.GetParam(this.fnFindField, 1U);
-        nint bad = b.BuildOr(
+        nint tr = this.mod.GetParam(fn, 0U);
+        nint nm = this.mod.GetParam(fn, 1U);
+        b.BuildCondBr(b.BuildOr(
             b.BuildICmp(LlvmIntPredicate.Eq, tr, nullPtr, "t0"),
-            b.BuildICmp(LlvmIntPredicate.Eq, nm, nullPtr, "n0"), "bad");
-        b.BuildCondBr(bad, retNeg, prep);
+            b.BuildICmp(LlvmIntPredicate.Eq, nm, nullPtr, "n0"), "bad"), retNeg, prep);
 
         b.PositionAtEnd(prep);
-        nint fCnt = b.BuildLoad2(i32Ty, b.BuildStructGep2(this.typeRecTy, tr, 7U, "fc.p"), "fc");
-        nint fArr = b.BuildLoad2(ptrTy, b.BuildStructGep2(this.typeRecTy, tr, 8U, "fa.p"), "fa");
+        nint cnt = b.BuildLoad2(i32Ty, b.BuildStructGep2(this.typeRecTy, tr, cntFieldIdx, "c.p"), "c");
+        nint arr = b.BuildLoad2(ptrTy, b.BuildStructGep2(this.typeRecTy, tr, arrFieldIdx, "a.p"), "a");
         b.BuildBr(loopHdr);
 
         b.PositionAtEnd(loopHdr);
         nint idxPhi = b.BuildPhi(i32Ty, "i");
-        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Slt, idxPhi, fCnt, "lt"), body, retNeg);
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Slt, idxPhi, cnt, "lt"), body, retNeg);
 
         b.PositionAtEnd(body);
         nint i64 = b.BuildSExt(idxPhi, i64Ty, "i64");
-        nint fRec = this.EmitCompactRow(b, fArr, i64, false);
-        nint fName = this.EmitCompactSlot(b, fArr, fRec, false, 0U);
+        nint itemName = 0;
+        if (isCompactField) {
+            nint fRec = this.EmitCompactRow(b, arr, i64, false);
+            itemName = this.EmitCompactSlot(b, arr, fRec, false, 0U);
+        } else {
+            nint sRec = b.BuildInBoundsGep2(this.sfieldRecTy, arr, i64, "sr");
+            itemName = b.BuildLoad2(ptrTy, b.BuildStructGep2(this.sfieldRecTy, sRec, 0U, "sn.p"), "sn");
+        }
         nint eqTy = 0; nint eqFn = this.rt.GetStrEq(out eqTy);
-        nint eq = b.BuildCall2(eqTy, eqFn, fName, nm, "eq");
-        nint hit = this.mod.AppendBasicBlock(this.fnFindField, "hit");
-        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne, eq, this.ctx.ConstInt(i32Ty, 0UL, false), "is.eq"), hit, step);
+        nint eq = b.BuildCall2(eqTy, eqFn, itemName, nm, "eq");
+        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne, eq, this.ctx.ConstInt(i32Ty, 0UL, false), "ok"), hit, step);
 
         b.PositionAtEnd(hit);
         b.BuildRet(idxPhi);
@@ -435,7 +445,6 @@ public partial class ReflectCodegen {
         b.PositionAtEnd(step);
         nint nextI = b.BuildAdd(idxPhi, this.ctx.ConstInt(i32Ty, 1UL, false), "ni");
         b.BuildBr(loopHdr);
-
         b.AddIncoming(idxPhi, this.ctx.ConstInt(i32Ty, 0UL, false), prep, nextI, step);
 
         b.PositionAtEnd(retNeg);
@@ -530,58 +539,11 @@ public partial class ReflectCodegen {
         b.BuildRet(this.ctx.ConstInt(i32Ty, unchecked((ulong)-1L), true));
     }
 
-    // i32 zan_refl_find_sfield(ptr typeRec, ptr nameStr)
-    private void EmitFindSFieldHelper(LlvmBuilder b) {
-        nint ptrTy = this.ctx.PtrType();
+    private nint EmitFieldIsFloat(LlvmBuilder b, nint fKind) {
         nint i32Ty = this.ctx.Int32Type();
-        nint i64Ty = this.ctx.Int64Type();
-        nint nullPtr = this.ctx.ConstPointerNull(ptrTy);
-
-        this.tyFindSField = this.ctx.FunctionType(i32Ty, ptrTy, ptrTy, false);
-        this.fnFindSField = this.AddInternalOptFunc("zan_refl_find_sfield", this.tyFindSField);
-
-        nint entry = this.mod.AppendBasicBlock(this.fnFindSField, "entry");
-        nint prep = this.mod.AppendBasicBlock(this.fnFindSField, "prep");
-        nint loopHdr = this.mod.AppendBasicBlock(this.fnFindSField, "loop");
-        nint body = this.mod.AppendBasicBlock(this.fnFindSField, "body");
-        nint step = this.mod.AppendBasicBlock(this.fnFindSField, "step");
-        nint retNeg = this.mod.AppendBasicBlock(this.fnFindSField, "neg");
-
-        b.PositionAtEnd(entry);
-        nint tr = this.mod.GetParam(this.fnFindSField, 0U);
-        nint nm = this.mod.GetParam(this.fnFindSField, 1U);
-        b.BuildCondBr(b.BuildOr(
-            b.BuildICmp(LlvmIntPredicate.Eq, tr, nullPtr, "t0"),
-            b.BuildICmp(LlvmIntPredicate.Eq, nm, nullPtr, "n0"), "bad"), retNeg, prep);
-
-        b.PositionAtEnd(prep);
-        nint cnt = b.BuildLoad2(i32Ty, b.BuildStructGep2(this.typeRecTy, tr, 15U, "sc.p"), "sc");
-        nint arr = b.BuildLoad2(ptrTy, b.BuildStructGep2(this.typeRecTy, tr, 16U, "sa.p"), "sa");
-        b.BuildBr(loopHdr);
-
-        b.PositionAtEnd(loopHdr);
-        nint idxPhi = b.BuildPhi(i32Ty, "i");
-        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Slt, idxPhi, cnt, "lt"), body, retNeg);
-
-        b.PositionAtEnd(body);
-        nint sRec = b.BuildInBoundsGep2(this.sfieldRecTy, arr, b.BuildSExt(idxPhi, i64Ty, "i64"), "sr");
-        nint sName = b.BuildLoad2(ptrTy, b.BuildStructGep2(this.sfieldRecTy, sRec, 0U, "sn.p"), "sn");
-        nint eqTy = 0; nint eqFn = this.rt.GetStrEq(out eqTy);
-        nint eq = b.BuildCall2(eqTy, eqFn, sName, nm, "eq");
-        nint hit = this.mod.AppendBasicBlock(this.fnFindSField, "hit");
-        b.BuildCondBr(b.BuildICmp(LlvmIntPredicate.Ne, eq, this.ctx.ConstInt(i32Ty, 0UL, false), "ok"), hit, step);
-
-        b.PositionAtEnd(hit);
-        b.BuildRet(idxPhi);
-
-        b.PositionAtEnd(step);
-        nint nextI = b.BuildAdd(idxPhi, this.ctx.ConstInt(i32Ty, 1UL, false), "ni");
-        b.BuildBr(loopHdr);
-
-        b.AddIncoming(idxPhi, this.ctx.ConstInt(i32Ty, 0UL, false), prep, nextI, step);
-
-        b.PositionAtEnd(retNeg);
-        b.BuildRet(this.ctx.ConstInt(i32Ty, unchecked((ulong)-1L), true));
+        return b.BuildOr(
+            b.BuildICmp(LlvmIntPredicate.Eq, fKind, this.ctx.ConstInt(i32Ty, (ulong)FkF32, false), "k32"),
+            b.BuildICmp(LlvmIntPredicate.Eq, fKind, this.ctx.ConstInt(i32Ty, (ulong)FkF64, false), "k64"), "kflt");
     }
 
     private void EmitReadScalarAsI64Switch(LlvmBuilder b, nint fn, nint fPtr, nint kindVal, nint defBb) {
@@ -827,75 +789,50 @@ public partial class ReflectCodegen {
     }
 
     // i64 zan_refl_get_field_i64(ptr obj, ptr typeRec, i32 idx)
-    private void EmitGetFieldI64Helper(LlvmBuilder b) {
-        nint ptrTy = this.ctx.PtrType();
-        nint i32Ty = this.ctx.Int32Type();
-        nint i64Ty = this.ctx.Int64Type();
+    private void EmitGetFieldI64Helper(LlvmBuilder b) => this.EmitGetFieldScalarHelper(b, false);
+    private void EmitGetFieldF64Helper(LlvmBuilder b) => this.EmitGetFieldScalarHelper(b, true);
 
-        this.tyGetFieldI64 = this.ctx.FunctionType(i64Ty, ptrTy, ptrTy, i32Ty, false);
-        this.fnGetFieldI64 = this.AddInternalOptFunc("zan_refl_get_field_i64", this.tyGetFieldI64);
-
-        nint obj = 0; nint tr = 0; nint idx = 0; nint fArr = 0; nint fRec = 0;
-        nint fKind = 0; nint fFlags = 0; nint callBox = 0; nint bGetter = 0;
-        nint callProp = 0; nint getter = 0; nint dirBb = 0; nint retZ = 0;
-        this.EmitFieldDispatchPrologue(b, this.fnGetFieldI64, false, true,
-            out obj, out tr, out idx, out fArr, out fRec, out fKind, out fFlags,
-            out callBox, out bGetter, out callProp, out getter, out dirBb, out retZ);
-
-        b.PositionAtEnd(callBox);
-        nint bObj = b.BuildCall2(this.ctx.FunctionType(ptrTy, ptrTy, false), bGetter, obj, "b.obj");
-        b.BuildRet(b.BuildCall2(this.tyUnboxI64, this.fnUnboxI64, bObj, this.ctx.ConstInt(this.ctx.Int8Type(), 1UL, false), "b.i64"));
-
-        b.PositionAtEnd(callProp);
-        nint bits = b.BuildCall2(this.ctx.FunctionType(i64Ty, ptrTy, false), getter, obj, "g.bits");
-        nint isFlt = b.BuildOr(
-            b.BuildICmp(LlvmIntPredicate.Eq, fKind, this.ctx.ConstInt(i32Ty, (ulong)FkF32, false), "k32"),
-            b.BuildICmp(LlvmIntPredicate.Eq, fKind, this.ctx.ConstInt(i32Ty, (ulong)FkF64, false), "k64"), "kflt");
-        nint fConv = b.BuildFPToSI(b.BuildBitCast(bits, this.ctx.DoubleType(), "bd"), i64Ty, "d2i");
-        b.BuildRet(b.BuildSelect(isFlt, fConv, bits, "p.res"));
-
-        b.PositionAtEnd(dirBb);
-        nint fPtr = b.BuildInBoundsGep2(this.ctx.Int8Type(), obj, this.EmitCompactSlot(b, fArr, fRec, false, 3U), "fp");
-        this.EmitReadScalarAsI64Switch(b, this.fnGetFieldI64, fPtr, fKind, retZ);
-
-        b.PositionAtEnd(retZ);
-        b.BuildRet(this.ctx.ConstInt(i64Ty, 0UL, false));
-    }
-
-    // double zan_refl_get_field_f64(ptr obj, ptr typeRec, i32 idx)
-    private void EmitGetFieldF64Helper(LlvmBuilder b) {
+    private void EmitGetFieldScalarHelper(LlvmBuilder b, bool isFloat) {
         nint ptrTy = this.ctx.PtrType();
         nint i32Ty = this.ctx.Int32Type();
         nint i64Ty = this.ctx.Int64Type();
         nint f64Ty = this.ctx.DoubleType();
+        nint retTy = isFloat ? f64Ty : i64Ty;
 
-        this.tyGetFieldF64 = this.ctx.FunctionType(f64Ty, ptrTy, ptrTy, i32Ty, false);
-        this.fnGetFieldF64 = this.AddInternalOptFunc("zan_refl_get_field_f64", this.tyGetFieldF64);
+        nint fnTy = this.ctx.FunctionType(retTy, ptrTy, ptrTy, i32Ty, false);
+        nint fn = this.AddInternalOptFunc(isFloat ? "zan_refl_get_field_f64" : "zan_refl_get_field_i64", fnTy);
+        if (isFloat) { this.tyGetFieldF64 = fnTy; this.fnGetFieldF64 = fn; }
+        else { this.tyGetFieldI64 = fnTy; this.fnGetFieldI64 = fn; }
 
         nint obj = 0; nint tr = 0; nint idx = 0; nint fArr = 0; nint fRec = 0;
         nint fKind = 0; nint fFlags = 0; nint callBox = 0; nint bGetter = 0;
         nint callProp = 0; nint getter = 0; nint dirBb = 0; nint retZ = 0;
-        this.EmitFieldDispatchPrologue(b, this.fnGetFieldF64, false, true,
+        this.EmitFieldDispatchPrologue(b, fn, false, true,
             out obj, out tr, out idx, out fArr, out fRec, out fKind, out fFlags,
             out callBox, out bGetter, out callProp, out getter, out dirBb, out retZ);
 
         b.PositionAtEnd(callBox);
         nint bObj = b.BuildCall2(this.ctx.FunctionType(ptrTy, ptrTy, false), bGetter, obj, "b.obj");
-        b.BuildRet(b.BuildCall2(this.tyUnboxF64, this.fnUnboxF64, bObj, this.ctx.ConstInt(this.ctx.Int8Type(), 1UL, false), "b.f64"));
+        b.BuildRet(b.BuildCall2(isFloat ? this.tyUnboxF64 : this.tyUnboxI64, isFloat ? this.fnUnboxF64 : this.fnUnboxI64, bObj, this.ctx.ConstInt(this.ctx.Int8Type(), 1UL, false), "b.val"));
 
         b.PositionAtEnd(callProp);
         nint bits = b.BuildCall2(this.ctx.FunctionType(i64Ty, ptrTy, false), getter, obj, "g.bits");
-        nint isFlt = b.BuildOr(
-            b.BuildICmp(LlvmIntPredicate.Eq, fKind, this.ctx.ConstInt(i32Ty, (ulong)FkF32, false), "k32"),
-            b.BuildICmp(LlvmIntPredicate.Eq, fKind, this.ctx.ConstInt(i32Ty, (ulong)FkF64, false), "k64"), "kflt");
-        b.BuildRet(b.BuildSelect(isFlt, b.BuildBitCast(bits, f64Ty, "bd"), b.BuildSIToFP(bits, f64Ty, "i2d"), "f.res"));
+        nint isFlt = this.EmitFieldIsFloat(b, fKind);
+        nint asDbl = b.BuildBitCast(bits, f64Ty, "bd");
+        b.BuildRet(isFloat
+            ? b.BuildSelect(isFlt, asDbl, b.BuildSIToFP(bits, f64Ty, "i2d"), "f.res")
+            : b.BuildSelect(isFlt, b.BuildFPToSI(asDbl, i64Ty, "d2i"), bits, "p.res"));
 
         b.PositionAtEnd(dirBb);
         nint fPtr = b.BuildInBoundsGep2(this.ctx.Int8Type(), obj, this.EmitCompactSlot(b, fArr, fRec, false, 3U), "fp");
-        this.EmitF64DirectSwitch(b, this.fnGetFieldF64, fPtr, fKind, this.tyGetFieldI64, this.fnGetFieldI64, obj, tr, idx, true, false, 0);
+        if (isFloat) {
+            this.EmitF64DirectSwitch(b, fn, fPtr, fKind, this.tyGetFieldI64, this.fnGetFieldI64, obj, tr, idx, true, false, 0);
+        } else {
+            this.EmitReadScalarAsI64Switch(b, fn, fPtr, fKind, retZ);
+        }
 
         b.PositionAtEnd(retZ);
-        b.BuildRet(this.ctx.ConstReal(f64Ty, 0.0));
+        b.BuildRet(isFloat ? this.ctx.ConstReal(f64Ty, 0.0) : this.ctx.ConstInt(i64Ty, 0UL, false));
     }
 
     private void EmitF64DirectSwitch(
@@ -1008,76 +945,47 @@ public partial class ReflectCodegen {
     }
 
     // i8 zan_refl_set_field_i64(ptr obj, ptr typeRec, i32 idx, i64 val)
-    private void EmitSetFieldI64Helper(LlvmBuilder b) {
+    private void EmitSetFieldI64Helper(LlvmBuilder b) => this.EmitSetFieldScalarHelper(b, false);
+    private void EmitSetFieldF64Helper(LlvmBuilder b) => this.EmitSetFieldScalarHelper(b, true);
+
+    private void EmitSetFieldScalarHelper(LlvmBuilder b, bool isFloat) {
         nint ptrTy = this.ctx.PtrType();
         nint i8Ty = this.ctx.Int8Type();
         nint i32Ty = this.ctx.Int32Type();
         nint i64Ty = this.ctx.Int64Type();
+        nint valTy = isFloat ? this.ctx.DoubleType() : i64Ty;
 
-        this.tySetFieldI64 = this.ctx.FunctionType(i8Ty, ptrTy, ptrTy, i32Ty, i64Ty, false);
-        this.fnSetFieldI64 = this.AddInternalOptFunc("zan_refl_set_field_i64", this.tySetFieldI64);
+        nint fnTy = this.ctx.FunctionType(i8Ty, ptrTy, ptrTy, i32Ty, valTy, false);
+        nint fn = this.AddInternalOptFunc(isFloat ? "zan_refl_set_field_f64" : "zan_refl_set_field_i64", fnTy);
+        if (isFloat) { this.tySetFieldF64 = fnTy; this.fnSetFieldF64 = fn; }
+        else { this.tySetFieldI64 = fnTy; this.fnSetFieldI64 = fn; }
 
         nint obj = 0; nint tr = 0; nint idx = 0; nint fArr = 0; nint fRec = 0;
         nint fKind = 0; nint fFlags = 0; nint callBox = 0; nint bSetter = 0;
         nint callProp = 0; nint setter = 0; nint dirBb = 0; nint retF = 0;
-        this.EmitFieldDispatchPrologue(b, this.fnSetFieldI64, true, true,
+        this.EmitFieldDispatchPrologue(b, fn, true, true,
             out obj, out tr, out idx, out fArr, out fRec, out fKind, out fFlags,
             out callBox, out bSetter, out callProp, out setter, out dirBb, out retF);
-        nint val = this.mod.GetParam(this.fnSetFieldI64, 3U);
+        nint val = this.mod.GetParam(fn, 3U);
 
         b.PositionAtEnd(callBox);
-        b.BuildRet(this.EmitCallBoxedSetterScalar(b, bSetter, obj, val, VTableBuilder.BoxPrimI64));
+        b.BuildRet(this.EmitCallBoxedSetterScalar(b, bSetter, obj, val, isFloat ? VTableBuilder.BoxPrimF64 : VTableBuilder.BoxPrimI64));
 
         b.PositionAtEnd(callProp);
-        nint isFlt = b.BuildOr(
-            b.BuildICmp(LlvmIntPredicate.Eq, fKind, this.ctx.ConstInt(i32Ty, (ulong)FkF32, false), "k32"),
-            b.BuildICmp(LlvmIntPredicate.Eq, fKind, this.ctx.ConstInt(i32Ty, (ulong)FkF64, false), "k64"), "kflt");
-        nint fBits = b.BuildBitCast(b.BuildSIToFP(val, this.ctx.DoubleType(), "i2d"), i64Ty, "d2b");
-        b.BuildCall2(this.ctx.FunctionType(this.ctx.VoidType(), ptrTy, i64Ty, false), setter, obj, b.BuildSelect(isFlt, fBits, val, "ab"), "");
+        nint isFlt = this.EmitFieldIsFloat(b, fKind);
+        nint argBits = isFloat
+            ? b.BuildSelect(isFlt, b.BuildBitCast(val, i64Ty, "d2b"), b.BuildFPToSI(val, i64Ty, "d2i"), "ab")
+            : b.BuildSelect(isFlt, b.BuildBitCast(b.BuildSIToFP(val, this.ctx.DoubleType(), "i2d"), i64Ty, "d2b"), val, "ab");
+        b.BuildCall2(this.ctx.FunctionType(this.ctx.VoidType(), ptrTy, i64Ty, false), setter, obj, argBits, "");
         b.BuildRet(this.ctx.ConstInt(i8Ty, 1UL, false));
 
         b.PositionAtEnd(dirBb);
         nint fPtr = b.BuildInBoundsGep2(i8Ty, obj, this.EmitCompactSlot(b, fArr, fRec, false, 3U), "fp");
-        this.EmitWriteScalarFromI64Switch(b, this.fnSetFieldI64, fPtr, fKind, val, retF);
-
-        b.PositionAtEnd(retF);
-        b.BuildRet(this.ctx.ConstInt(i8Ty, 0UL, false));
-    }
-
-    // i8 zan_refl_set_field_f64(ptr obj, ptr typeRec, i32 idx, double val)
-    private void EmitSetFieldF64Helper(LlvmBuilder b) {
-        nint ptrTy = this.ctx.PtrType();
-        nint i8Ty = this.ctx.Int8Type();
-        nint i32Ty = this.ctx.Int32Type();
-        nint i64Ty = this.ctx.Int64Type();
-        nint f64Ty = this.ctx.DoubleType();
-        nint one8 = this.ctx.ConstInt(i8Ty, 1UL, false);
-
-        this.tySetFieldF64 = this.ctx.FunctionType(i8Ty, ptrTy, ptrTy, i32Ty, f64Ty, false);
-        this.fnSetFieldF64 = this.AddInternalOptFunc("zan_refl_set_field_f64", this.tySetFieldF64);
-
-        nint obj = 0; nint tr = 0; nint idx = 0; nint fArr = 0; nint fRec = 0;
-        nint fKind = 0; nint fFlags = 0; nint callBox = 0; nint bSetter = 0;
-        nint callProp = 0; nint setter = 0; nint dirBb = 0; nint retF = 0;
-        this.EmitFieldDispatchPrologue(b, this.fnSetFieldF64, true, true,
-            out obj, out tr, out idx, out fArr, out fRec, out fKind, out fFlags,
-            out callBox, out bSetter, out callProp, out setter, out dirBb, out retF);
-        nint val = this.mod.GetParam(this.fnSetFieldF64, 3U);
-
-        b.PositionAtEnd(callBox);
-        b.BuildRet(this.EmitCallBoxedSetterScalar(b, bSetter, obj, val, VTableBuilder.BoxPrimF64));
-
-        b.PositionAtEnd(callProp);
-        nint isFlt = b.BuildOr(
-            b.BuildICmp(LlvmIntPredicate.Eq, fKind, this.ctx.ConstInt(i32Ty, (ulong)FkF32, false), "k32"),
-            b.BuildICmp(LlvmIntPredicate.Eq, fKind, this.ctx.ConstInt(i32Ty, (ulong)FkF64, false), "k64"), "kflt");
-        nint argBits = b.BuildSelect(isFlt, b.BuildBitCast(val, i64Ty, "d2b"), b.BuildFPToSI(val, i64Ty, "d2i"), "ab");
-        b.BuildCall2(this.ctx.FunctionType(this.ctx.VoidType(), ptrTy, i64Ty, false), setter, obj, argBits, "");
-        b.BuildRet(one8);
-
-        b.PositionAtEnd(dirBb);
-        nint fPtr = b.BuildInBoundsGep2(i8Ty, obj, this.EmitCompactSlot(b, fArr, fRec, false, 3U), "fp");
-        this.EmitF64DirectSwitch(b, this.fnSetFieldF64, fPtr, fKind, this.tySetFieldI64, this.fnSetFieldI64, obj, tr, idx, true, true, val);
+        if (isFloat) {
+            this.EmitF64DirectSwitch(b, fn, fPtr, fKind, this.tySetFieldI64, this.fnSetFieldI64, obj, tr, idx, true, true, val);
+        } else {
+            this.EmitWriteScalarFromI64Switch(b, fn, fPtr, fKind, val, retF);
+        }
 
         b.PositionAtEnd(retF);
         b.BuildRet(this.ctx.ConstInt(i8Ty, 0UL, false));
@@ -1230,49 +1138,37 @@ public partial class ReflectCodegen {
 
     // ---- Static Field Helpers ----
 
-    private void EmitGetSFieldI64Helper(LlvmBuilder b) {
+    private void EmitGetSFieldI64Helper(LlvmBuilder b) => this.EmitGetSFieldScalarHelper(b, false);
+    private void EmitGetSFieldF64Helper(LlvmBuilder b) => this.EmitGetSFieldScalarHelper(b, true);
+
+    private void EmitGetSFieldScalarHelper(LlvmBuilder b, bool isFloat) {
         nint ptrTy = this.ctx.PtrType();
         nint i64Ty = this.ctx.Int64Type();
-
-        this.tyGetSFieldI64 = this.ctx.FunctionType(i64Ty, ptrTy, ptrTy, false);
-        this.fnGetSFieldI64 = this.AddInternalOptFunc("zan_refl_get_sfield_i64", this.tyGetSFieldI64);
-
-        nint tr = 0; nint nm = 0; nint gPtr = 0; nint kind = 0; nint flags = 0;
-        nint callBox = 0; nint bGetter = 0; nint dirBb = 0; nint retZ = 0;
-        this.EmitSFieldDispatchPrologue(b, this.fnGetSFieldI64, false, true,
-            out tr, out nm, out gPtr, out kind, out flags, out callBox, out bGetter, out dirBb, out retZ);
-
-        b.PositionAtEnd(callBox);
-        nint bObj = b.BuildCall2(this.ctx.FunctionType(ptrTy, ptrTy, false), bGetter, this.ctx.ConstPointerNull(ptrTy), "b.obj");
-        b.BuildRet(b.BuildCall2(this.tyUnboxI64, this.fnUnboxI64, bObj, this.ctx.ConstInt(this.ctx.Int8Type(), 1UL, false), "b.i64"));
-
-        b.PositionAtEnd(dirBb);
-        this.EmitReadScalarAsI64Switch(b, this.fnGetSFieldI64, gPtr, kind, retZ);
-
-        b.PositionAtEnd(retZ);
-        b.BuildRet(this.ctx.ConstInt(i64Ty, 0UL, false));
-    }
-
-    private void EmitGetSFieldF64Helper(LlvmBuilder b) {
-        nint ptrTy = this.ctx.PtrType();
-        nint i32Ty = this.ctx.Int32Type();
         nint f64Ty = this.ctx.DoubleType();
 
-        this.tyGetSFieldF64 = this.ctx.FunctionType(f64Ty, ptrTy, ptrTy, false);
-        this.fnGetSFieldF64 = this.AddInternalOptFunc("zan_refl_get_sfield_f64", this.tyGetSFieldF64);
+        nint fnTy = this.ctx.FunctionType(isFloat ? f64Ty : i64Ty, ptrTy, ptrTy, false);
+        nint fn = this.AddInternalOptFunc(isFloat ? "zan_refl_get_sfield_f64" : "zan_refl_get_sfield_i64", fnTy);
+        if (isFloat) { this.tyGetSFieldF64 = fnTy; this.fnGetSFieldF64 = fn; }
+        else { this.tyGetSFieldI64 = fnTy; this.fnGetSFieldI64 = fn; }
 
         nint tr = 0; nint nm = 0; nint gPtr = 0; nint kind = 0; nint flags = 0;
         nint callBox = 0; nint bGetter = 0; nint dirBb = 0; nint retZ = 0;
-        this.EmitSFieldDispatchPrologue(b, this.fnGetSFieldF64, false, true,
+        this.EmitSFieldDispatchPrologue(b, fn, false, true,
             out tr, out nm, out gPtr, out kind, out flags, out callBox, out bGetter, out dirBb, out retZ);
 
         b.PositionAtEnd(callBox);
         nint bObj = b.BuildCall2(this.ctx.FunctionType(ptrTy, ptrTy, false), bGetter, this.ctx.ConstPointerNull(ptrTy), "b.obj");
-        b.BuildRet(b.BuildCall2(this.tyUnboxF64, this.fnUnboxF64, bObj, this.ctx.ConstInt(this.ctx.Int8Type(), 1UL, false), "b.f64"));
+        b.BuildRet(b.BuildCall2(isFloat ? this.tyUnboxF64 : this.tyUnboxI64, isFloat ? this.fnUnboxF64 : this.fnUnboxI64, bObj, this.ctx.ConstInt(this.ctx.Int8Type(), 1UL, false), "b.val"));
 
         b.PositionAtEnd(dirBb);
-        this.EmitF64DirectSwitch(b, this.fnGetSFieldF64, gPtr, kind, this.tyGetSFieldI64, this.fnGetSFieldI64, tr, nm, 0, false, false, 0);
-        b.PositionAtEnd(retZ); b.BuildRet(this.ctx.ConstReal(f64Ty, 0.0));
+        if (isFloat) {
+            this.EmitF64DirectSwitch(b, fn, gPtr, kind, this.tyGetSFieldI64, this.fnGetSFieldI64, tr, nm, 0, false, false, 0);
+        } else {
+            this.EmitReadScalarAsI64Switch(b, fn, gPtr, kind, retZ);
+        }
+
+        b.PositionAtEnd(retZ);
+        b.BuildRet(isFloat ? this.ctx.ConstReal(f64Ty, 0.0) : this.ctx.ConstInt(i64Ty, 0UL, false));
     }
 
     private void EmitGetSFieldPtrHelper(LlvmBuilder b) {
@@ -1297,53 +1193,37 @@ public partial class ReflectCodegen {
         b.BuildRet(nullPtr);
     }
 
-    private void EmitSetSFieldI64Helper(LlvmBuilder b) {
+    private void EmitSetSFieldI64Helper(LlvmBuilder b) => this.EmitSetSFieldScalarHelper(b, false);
+    private void EmitSetSFieldF64Helper(LlvmBuilder b) => this.EmitSetSFieldScalarHelper(b, true);
+
+    private void EmitSetSFieldScalarHelper(LlvmBuilder b, bool isFloat) {
         nint ptrTy = this.ctx.PtrType();
         nint i8Ty = this.ctx.Int8Type();
-        nint i64Ty = this.ctx.Int64Type();
+        nint valTy = isFloat ? this.ctx.DoubleType() : this.ctx.Int64Type();
 
-        this.tySetSFieldI64 = this.ctx.FunctionType(i8Ty, ptrTy, ptrTy, i64Ty, false);
-        this.fnSetSFieldI64 = this.AddInternalOptFunc("zan_refl_set_sfield_i64", this.tySetSFieldI64);
+        nint fnTy = this.ctx.FunctionType(i8Ty, ptrTy, ptrTy, valTy, false);
+        nint fn = this.AddInternalOptFunc(isFloat ? "zan_refl_set_sfield_f64" : "zan_refl_set_sfield_i64", fnTy);
+        if (isFloat) { this.tySetSFieldF64 = fnTy; this.fnSetSFieldF64 = fn; }
+        else { this.tySetSFieldI64 = fnTy; this.fnSetSFieldI64 = fn; }
 
         nint tr = 0; nint nm = 0; nint gPtr = 0; nint kind = 0; nint flags = 0;
         nint callBox = 0; nint bSetter = 0; nint dirBb = 0; nint retF = 0;
-        this.EmitSFieldDispatchPrologue(b, this.fnSetSFieldI64, true, true,
+        this.EmitSFieldDispatchPrologue(b, fn, true, true,
             out tr, out nm, out gPtr, out kind, out flags, out callBox, out bSetter, out dirBb, out retF);
-        nint val = this.mod.GetParam(this.fnSetSFieldI64, 2U);
+        nint val = this.mod.GetParam(fn, 2U);
 
         b.PositionAtEnd(callBox);
-        b.BuildRet(this.EmitCallBoxedSetterScalar(b, bSetter, this.ctx.ConstPointerNull(ptrTy), val, VTableBuilder.BoxPrimI64));
+        b.BuildRet(this.EmitCallBoxedSetterScalar(b, bSetter, this.ctx.ConstPointerNull(ptrTy), val, isFloat ? VTableBuilder.BoxPrimF64 : VTableBuilder.BoxPrimI64));
 
         b.PositionAtEnd(dirBb);
-        this.EmitWriteScalarFromI64Switch(b, this.fnSetSFieldI64, gPtr, kind, val, retF);
+        if (isFloat) {
+            this.EmitF64DirectSwitch(b, fn, gPtr, kind, this.tySetSFieldI64, this.fnSetSFieldI64, tr, nm, 0, false, true, val);
+        } else {
+            this.EmitWriteScalarFromI64Switch(b, fn, gPtr, kind, val, retF);
+        }
 
         b.PositionAtEnd(retF);
         b.BuildRet(this.ctx.ConstInt(i8Ty, 0UL, false));
-    }
-
-    private void EmitSetSFieldF64Helper(LlvmBuilder b) {
-        nint ptrTy = this.ctx.PtrType();
-        nint i8Ty = this.ctx.Int8Type();
-        nint i32Ty = this.ctx.Int32Type();
-        nint i64Ty = this.ctx.Int64Type();
-        nint f64Ty = this.ctx.DoubleType();
-        nint one8 = this.ctx.ConstInt(i8Ty, 1UL, false);
-
-        this.tySetSFieldF64 = this.ctx.FunctionType(i8Ty, ptrTy, ptrTy, f64Ty, false);
-        this.fnSetSFieldF64 = this.AddInternalOptFunc("zan_refl_set_sfield_f64", this.tySetSFieldF64);
-
-        nint tr = 0; nint nm = 0; nint gPtr = 0; nint kind = 0; nint flags = 0;
-        nint callBox = 0; nint bSetter = 0; nint dirBb = 0; nint retF = 0;
-        this.EmitSFieldDispatchPrologue(b, this.fnSetSFieldF64, true, true,
-            out tr, out nm, out gPtr, out kind, out flags, out callBox, out bSetter, out dirBb, out retF);
-        nint val = this.mod.GetParam(this.fnSetSFieldF64, 2U);
-
-        b.PositionAtEnd(callBox);
-        b.BuildRet(this.EmitCallBoxedSetterScalar(b, bSetter, this.ctx.ConstPointerNull(ptrTy), val, VTableBuilder.BoxPrimF64));
-
-        b.PositionAtEnd(dirBb);
-        this.EmitF64DirectSwitch(b, this.fnSetSFieldF64, gPtr, kind, this.tySetSFieldI64, this.fnSetSFieldI64, tr, nm, 0, false, true, val);
-        b.PositionAtEnd(retF); b.BuildRet(this.ctx.ConstInt(i8Ty, 0UL, false));
     }
 
     private void EmitSetSFieldPtrHelper(LlvmBuilder b) {

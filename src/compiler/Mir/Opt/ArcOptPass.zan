@@ -140,7 +140,7 @@ internal class ArcOptWorkState {
 //  - Cross-block SESE & exclusive-branch Retain(x) ... Release(x) pair elimination
 public class ArcOptPass {
     public static MirOptStats Run(MirModule mod) {
-        return ArcOptPass.Run(mod, null);
+        return ArcOptPass.Run(mod, new bool[0]);
     }
 
     internal static MirOptStats Run(MirModule mod, bool[] modifiedFuncs) {
@@ -431,13 +431,7 @@ public class ArcOptPass {
         }
 
         if (!anyArcOp && !anyNewObj) {
-            if (anyNop) {
-                for (int b = 0; b < nBlocks; b = b + 1) {
-                    if ((blkFlags[b] & (byte)16) != (byte)0) {
-                        ArcOptPass.CompactBlockNopsLazy(blocks[b]);
-                    }
-                }
-            }
+            if (anyNop) { ArcOptPass.CompactFlaggedBlocks(blocks, blkFlags, nBlocks); }
             return stats;
         }
 
@@ -476,18 +470,14 @@ public class ArcOptPass {
         }
 
         if (!anyArcOp) {
-            for (int b = 0; b < nBlocks; b = b + 1) {
-                if ((blkFlags[b] & (byte)16) != (byte)0) {
-                    ArcOptPass.CompactBlockNopsLazy(blocks[b]);
-                }
-            }
+            ArcOptPass.CompactFlaggedBlocks(blocks, blkFlags, nBlocks);
             funcModified = anyZeroElided;
             return stats;
         }
 
         int[] candIdx = ws.CandIdx;
         int stride = 1;
-        ulong[] liveOut = null;
+        ulong[] liveOut = new ulong[0];
         if ((anyMoveCandBlock || anyMoveStoreCand) && nBlocks > 1) {
             for (int l = 0; l < nLocals; l = l + 1) { candIdx[l] = -1; }
             int nCand = 0;
@@ -690,14 +680,18 @@ public class ArcOptPass {
         }
 
         // Compact Nops only in blocks that actually contain Nops.
+        ArcOptPass.CompactFlaggedBlocks(blocks, blkFlags, nBlocks);
+
+        funcModified = anyZeroElided || stats.RetainsElided > 0 || stats.ReleasesElided > 0;
+        return stats;
+    }
+
+    private static void CompactFlaggedBlocks(List<MirBlock> blocks, byte[] blkFlags, int nBlocks) {
         for (int b = 0; b < nBlocks; b = b + 1) {
             if ((blkFlags[b] & (byte)16) != (byte)0) {
                 ArcOptPass.CompactBlockNopsLazy(blocks[b]);
             }
         }
-
-        funcModified = anyZeroElided || stats.RetainsElided > 0 || stats.ReleasesElided > 0;
-        return stats;
     }
 
     private static bool CleanupHoldsBoth(MirFunc fn, in MirInst inst, int x, int y) {
@@ -1063,7 +1057,7 @@ public class ArcOptPass {
         }
         if (relBlkCount == 0) { return; }
 
-        int[] idom = null;
+        int[] idom = new int[0];
         for (int bR = 0; bR < nBlocks; bR = bR + 1) {
             if (!reachable[bR] || (blkFlags[bR] & (byte)1) == (byte)0) { continue; }
             MirBlock blkR = blocks[bR];
@@ -1103,7 +1097,7 @@ public class ArcOptPass {
                     }
                 }
 
-                if (idom == null) {
+                if (idom.Length == 0) {
                     idom = ArcOptPass.ComputeIdomFlatZeroAlloc(nBlocks, ws);
                 }
                 int matchBlk = -1;
@@ -1412,7 +1406,7 @@ public class ArcOptPass {
                    blk.Term.Kind == MirTermKind.Unreachable;
         }
         int cx = (candIdx != null && x >= 0 && x < candIdx.Length) ? candIdx[x] : -1;
-        return liveOut != null && cx >= 0 && (liveOut[blockId * stride + (cx >> 6)] & (1UL << (cx & 63))) == 0UL;
+        return liveOut.Length > 0 && cx >= 0 && (liveOut[blockId * stride + (cx >> 6)] & (1UL << (cx & 63))) == 0UL;
     }
 
     private static bool HasArgPoolUses(MirOp op) {
@@ -1542,7 +1536,7 @@ public class ArcOptPass {
             }
         }
 
-        if (changed) { return null; }
+        if (changed) { return new ulong[0]; }
         return liveOut;
     }
 
@@ -1609,79 +1603,33 @@ public class ArcOptPass {
                 int row = b * stride;
                 MirTerm t = blocks[b].Term;
                 MirTermKind tk = t.Kind;
-
-                if (tk == MirTermKind.Goto) {
-                    int ta = t.TargetA;
-                    if (ta >= 0 && ta < nBlocks) {
-                        int rowA = ta * stride;
-                        for (int w = 0; w < stride; w = w + 1) {
-                            ulong outWord = liveIn[rowA + w];
-                            ulong inWord = useSet[row + w] | (outWord & ~defSet[row + w]);
-                            liveOut[row + w] = outWord;
-                            if (inWord != liveIn[row + w]) {
-                                liveIn[row + w] = inWord;
-                                changed = true;
-                            }
-                        }
-                    } else {
-                        for (int w = 0; w < stride; w = w + 1) {
-                            ulong inWord = useSet[row + w];
-                            liveOut[row + w] = 0UL;
-                            if (inWord != liveIn[row + w]) {
-                                liveIn[row + w] = inWord;
-                                changed = true;
-                            }
-                        }
-                    }
-                } else if (tk == MirTermKind.Branch || tk == MirTermKind.Invoke || tk == MirTermKind.TryEnter) {
-                    int ta = t.TargetA;
-                    int tb = t.TargetB;
-                    bool validA = ta >= 0 && ta < nBlocks;
-                    bool validB = tb >= 0 && tb < nBlocks;
-                    int rowA = validA ? ta * stride : 0;
-                    int rowB = validB ? tb * stride : 0;
-                    for (int w = 0; w < stride; w = w + 1) {
-                        ulong outWord = 0UL;
-                        if (validA) { outWord = liveIn[rowA + w]; }
-                        if (validB) { outWord = outWord | liveIn[rowB + w]; }
-                        ulong inWord = useSet[row + w] | (outWord & ~defSet[row + w]);
-                        liveOut[row + w] = outWord;
-                        if (inWord != liveIn[row + w]) {
-                            liveIn[row + w] = inWord;
-                            changed = true;
-                        }
-                    }
-                } else if (tk == MirTermKind.Switch) {
-                    int ta = t.TargetA;
-                    bool validA = ta >= 0 && ta < nBlocks;
-                    int rowA = validA ? ta * stride : 0;
-                    for (int w = 0; w < stride; w = w + 1) {
-                        ulong outWord = validA ? liveIn[rowA + w] : 0UL;
+                bool hasA = (tk == MirTermKind.Goto || tk == MirTermKind.Branch || tk == MirTermKind.Invoke || tk == MirTermKind.TryEnter || tk == MirTermKind.Switch) &&
+                            t.TargetA >= 0 && t.TargetA < nBlocks;
+                bool hasB = (tk == MirTermKind.Branch || tk == MirTermKind.Invoke || tk == MirTermKind.TryEnter) &&
+                            t.TargetB >= 0 && t.TargetB < nBlocks;
+                bool isSwitch = tk == MirTermKind.Switch;
+                int rowA = hasA ? t.TargetA * stride : 0;
+                int rowB = hasB ? t.TargetB * stride : 0;
+                for (int w = 0; w < stride; w = w + 1) {
+                    ulong outWord = hasA ? liveIn[rowA + w] : 0UL;
+                    if (hasB) { outWord = outWord | liveIn[rowB + w]; }
+                    if (isSwitch) {
                         for (int c = 0; c < t.CaseLen; c = c + 1) {
                             int tgt = switchCases[t.CaseStart + c].TargetBlock;
                             if (tgt >= 0 && tgt < nBlocks) { outWord = outWord | liveIn[tgt * stride + w]; }
                         }
-                        ulong inWord = useSet[row + w] | (outWord & ~defSet[row + w]);
-                        liveOut[row + w] = outWord;
-                        if (inWord != liveIn[row + w]) {
-                            liveIn[row + w] = inWord;
-                            changed = true;
-                        }
                     }
-                } else {
-                    for (int w = 0; w < stride; w = w + 1) {
-                        ulong inWord = useSet[row + w];
-                        liveOut[row + w] = 0UL;
-                        if (inWord != liveIn[row + w]) {
-                            liveIn[row + w] = inWord;
-                            changed = true;
-                        }
+                    ulong inWord = useSet[row + w] | (outWord & ~defSet[row + w]);
+                    liveOut[row + w] = outWord;
+                    if (inWord != liveIn[row + w]) {
+                        liveIn[row + w] = inWord;
+                        changed = true;
                     }
                 }
             }
         }
 
-        if (changed) { return null; }
+        if (changed) { return new ulong[0]; }
         return liveOut;
     }
 

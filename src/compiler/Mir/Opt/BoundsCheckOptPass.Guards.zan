@@ -143,8 +143,8 @@ public partial class BoundsCheckOptPass {
         }
         int[] dirtyLocals = work.DirtyLocals;
         int[] dirtyStamp = work.DirtyStamp;
-        List<int> scFrom = null;
-        List<int> scTo = null;
+        List<int>? scFrom = null;
+        List<int>? scTo = null;
 
         for (int b = 0; b < nBlocks; b = b + 1) {
             if (!reachable[b]) { continue; }
@@ -233,7 +233,7 @@ public partial class BoundsCheckOptPass {
             }
         }
 
-        if (scFrom != null) {
+        if (scFrom != null && scTo != null) {
             BoundsCheckOptPass.PropagateShortCircuitGuards(fn, defs, work, scFrom, scTo);
         }
         BoundsCheckOptPass.PropagatePhiLimitLeqGuards(fn, reachable, defs, work);
@@ -398,8 +398,8 @@ public partial class BoundsCheckOptPass {
         MirBlock blk,
         in MirInst phiInst,
         bool invert,
-        ref List<int> scFrom,
-        ref List<int> scTo
+        ref List<int>? scFrom,
+        ref List<int>? scTo
     ) {
         if (phiInst.ArgLen < 4 || (phiInst.ArgLen & 1) != 0) { return; }
         int nBlocks = fn.Blocks.Count;
@@ -432,12 +432,12 @@ public partial class BoundsCheckOptPass {
             : (invert ? blk.Term.TargetB : blk.Term.TargetA);
         if (targetBB < 0 || targetBB >= nBlocks || work.PredCount[targetBB] != 1) { return; }
 
-        if (scFrom == null) {
-            scFrom = new List<int>();
-            scTo = new List<int>();
-        }
-        scFrom.Add(varPred);
-        scTo.Add(targetBB);
+        List<int> fromList = scFrom ?? new List<int>();
+        List<int> toList = scTo ?? new List<int>();
+        scFrom = fromList;
+        scTo = toList;
+        fromList.Add(varPred);
+        toList.Add(targetBB);
 
         MirBlock vBlk = fn.Blocks[varPred];
         int cur = varLoc;
@@ -1063,24 +1063,42 @@ public partial class BoundsCheckOptPass {
         return false;
     }
 
+    private static bool TryResolveShiftedBase(
+        MirFunc fn, BceWorkState work, int b, int curStamp, int idx, TypeKind idxKind, bool isPlus,
+        out int baseLoc, out long off
+    ) {
+        int nLocals = fn.Locals.Count;
+        baseLoc = isPlus ? work.PlusStepBase[idx] : work.MinusStepBase[idx];
+        off = isPlus ? work.PlusStepConst[idx] : work.MinusStepConst[idx];
+        if (baseLoc < 0 || baseLoc >= nLocals || off <= 0L || off > 2147483647L ||
+            work.AddrTaken[baseLoc] || work.RedefinedStamp[baseLoc] == curStamp ||
+            work.LocalKinds[baseLoc] != idxKind) {
+            return false;
+        }
+        return isPlus
+            ? (work.AlwaysNonNeg[baseLoc] || BoundsCheckOptPass.HasDominatingNonNegGuard(fn, work, baseLoc, b))
+            : (work.KnownMinVal[baseLoc] >= off || BoundsCheckOptPass.DominatingMinConstGuard(fn, work, baseLoc, b) >= off);
+    }
+
+    private static bool IsShiftedBoundVarOk(MirFunc fn, int[] defs, BceWorkState work, in BoundsGuardFact gf, int nLocals, long off, bool isPlus) {
+        if (gf.UpperBoundVar < 0 || gf.UpperBoundVar >= nLocals) { return false; }
+        return isPlus
+            ? (gf.UpperBoundSlack >= off && BoundsCheckOptPass.IsBoundVarNonNegAt(fn, work, gf.UpperBoundVar, gf.BranchBlock))
+            : (defs[gf.UpperBoundVar] <= 1 && !work.AddrTaken[gf.UpperBoundVar] &&
+               (gf.UpperBoundSlack == 0L || BoundsCheckOptPass.IsBoundVarNonNegAt(fn, work, gf.UpperBoundVar, gf.BranchBlock)));
+    }
+
     private static bool TryProve1DShiftedDir(
         MirFunc fn, int[] defs, BceWorkState work, int b, int instIdx, int curStamp,
         int arr, int idx, bool arrSameBlkDef, TypeKind idxKind, bool isPlus
     ) {
         int nBlocks = fn.Blocks.Count;
         int nLocals = fn.Locals.Count;
-        int baseLoc = isPlus ? work.PlusStepBase[idx] : work.MinusStepBase[idx];
-        long off = isPlus ? work.PlusStepConst[idx] : work.MinusStepConst[idx];
-        if (baseLoc < 0 || baseLoc >= nLocals || off <= 0L || off > 2147483647L ||
-            work.AddrTaken[baseLoc] || work.RedefinedStamp[baseLoc] == curStamp ||
-            work.LocalKinds[baseLoc] != idxKind) {
+        int baseLoc = -1;
+        long off = 0L;
+        if (!BoundsCheckOptPass.TryResolveShiftedBase(fn, work, b, curStamp, idx, idxKind, isPlus, out baseLoc, out off)) {
             return false;
         }
-        bool lowerOk = isPlus
-            ? (work.AlwaysNonNeg[baseLoc] || BoundsCheckOptPass.HasDominatingNonNegGuard(fn, work, baseLoc, b))
-            : (work.KnownMinVal[baseLoc] >= off || BoundsCheckOptPass.DominatingMinConstGuard(fn, work, baseLoc, b) >= off);
-        if (!lowerOk) { return false; }
-
         for (int g = work.GuardHead[baseLoc]; g >= 0; g = work.GuardNext[g]) {
             BoundsGuardFact gf = work.Guards[g];
             if (!work.Dominates(gf.GuardedBlock, b, nBlocks)) { continue; }
@@ -1095,11 +1113,8 @@ public partial class BoundsCheckOptPass {
                 (isPlus ? (gf.UpperConstLen <= work.NewArrLen[arr] - off) : (gf.UpperConstLen - off <= work.NewArrLen[arr]))) {
                 return true;
             }
-            bool bvOk = gf.UpperBoundVar >= 0 && gf.UpperBoundVar < nLocals && (isPlus
-                ? (gf.UpperBoundSlack >= off && BoundsCheckOptPass.IsBoundVarNonNegAt(fn, work, gf.UpperBoundVar, gf.BranchBlock))
-                : (defs[gf.UpperBoundVar] <= 1 && !work.AddrTaken[gf.UpperBoundVar] &&
-                   (gf.UpperBoundSlack == 0L || BoundsCheckOptPass.IsBoundVarNonNegAt(fn, work, gf.UpperBoundVar, gf.BranchBlock))));
-            if (bvOk && BoundsCheckOptPass.MatchesUpperBoundVar(fn, defs, work, arr, gf.UpperBoundVar, b, instIdx, arrSameBlkDef, false)) {
+            if (BoundsCheckOptPass.IsShiftedBoundVarOk(fn, defs, work, gf, nLocals, off, isPlus) &&
+                BoundsCheckOptPass.MatchesUpperBoundVar(fn, defs, work, arr, gf.UpperBoundVar, b, instIdx, arrSameBlkDef, false)) {
                 return true;
             }
         }
@@ -1329,17 +1344,8 @@ public partial class BoundsCheckOptPass {
                         }
                     }
                 }
-                if (anyMultiDefCand) {
-                    for (int b = 0; b < nBlocks; b = b + 1) {
-                        if (!reachable[b]) { continue; }
-                        List<MirInst> bInsts = fn.Blocks[b].Insts;
-                        for (int i = 0; i < bInsts.Count; i = i + 1) {
-                            MirInst inst = bInsts[i];
-                            int d = inst.DstLocal;
-                            if (d < 0 || d >= nLocals || defs[d] <= 1 || candShape[d] == -2) { continue; }
-                            BoundsCheckOptPass.MergeMdCandShape(candShape, addrTaken, nLocals, d, inst.SrcA, ref seeded);
-                        }
-                    }
+                if (anyMultiDefCand && BoundsCheckOptPass.ScanMdMultiDefShapes(fn, reachable, defs, addrTaken, candShape, nBlocks, nLocals, false)) {
+                    seeded = true;
                 }
             }
 
@@ -1377,21 +1383,8 @@ public partial class BoundsCheckOptPass {
                         pruned = true;
                     }
                 }
-                if (anyMultiDefCand) {
-                    for (int b = 0; b < nBlocks; b = b + 1) {
-                        if (!reachable[b]) { continue; }
-                        List<MirInst> bInsts = fn.Blocks[b].Insts;
-                        for (int i = 0; i < bInsts.Count; i = i + 1) {
-                            MirInst inst = bInsts[i];
-                            int d = inst.DstLocal;
-                            if (d < 0 || d >= nLocals || defs[d] <= 1 || candShape[d] < 0) { continue; }
-                            int s = inst.SrcA;
-                            if (s < 0 || s >= nLocals || addrTaken[s] || candShape[s] != candShape[d]) {
-                                candShape[d] = -2;
-                                pruned = true;
-                            }
-                        }
-                    }
+                if (anyMultiDefCand && BoundsCheckOptPass.ScanMdMultiDefShapes(fn, reachable, defs, addrTaken, candShape, nBlocks, nLocals, true)) {
+                    pruned = true;
                 }
             }
 
@@ -1572,24 +1565,43 @@ public partial class BoundsCheckOptPass {
                BoundsCheckOptPass.TryProveMultiDimShifted(fn, defs, work, b, curStamp, arrRoot, shapeId, axis, idx, idxKind, dConst, dVar, false);
     }
 
+    private static bool ScanMdMultiDefShapes(
+        MirFunc fn, bool[] reachable, int[] defs, bool[] addrTaken, int[] candShape, int nBlocks, int nLocals, bool pruneMode
+    ) {
+        bool changed = false;
+        for (int b = 0; b < nBlocks; b = b + 1) {
+            if (!reachable[b]) { continue; }
+            List<MirInst> bInsts = fn.Blocks[b].Insts;
+            for (int i = 0; i < bInsts.Count; i = i + 1) {
+                MirInst inst = bInsts[i];
+                int d = inst.DstLocal;
+                if (d < 0 || d >= nLocals || defs[d] <= 1) { continue; }
+                if (pruneMode) {
+                    if (candShape[d] < 0) { continue; }
+                    int s = inst.SrcA;
+                    if (s < 0 || s >= nLocals || addrTaken[s] || candShape[s] != candShape[d]) {
+                        candShape[d] = -2;
+                        changed = true;
+                    }
+                } else if (candShape[d] != -2) {
+                    BoundsCheckOptPass.MergeMdCandShape(candShape, addrTaken, nLocals, d, inst.SrcA, ref changed);
+                }
+            }
+        }
+        return changed;
+    }
+
     private static bool TryProveMultiDimShifted(
         MirFunc fn, int[] defs, BceWorkState work, int b, int curStamp,
         int arrRoot, int shapeId, int axis, int idx, TypeKind idxKind, long dConst, int dVar, bool isPlus
     ) {
         int nBlocks = fn.Blocks.Count;
         int nLocals = fn.Locals.Count;
-        int baseLoc = isPlus ? work.PlusStepBase[idx] : work.MinusStepBase[idx];
-        long off = isPlus ? work.PlusStepConst[idx] : work.MinusStepConst[idx];
-        if (baseLoc < 0 || baseLoc >= nLocals || off <= 0L || off > 2147483647L ||
-            work.AddrTaken[baseLoc] || work.RedefinedStamp[baseLoc] == curStamp ||
-            work.LocalKinds[baseLoc] != idxKind) {
+        int baseLoc = -1;
+        long off = 0L;
+        if (!BoundsCheckOptPass.TryResolveShiftedBase(fn, work, b, curStamp, idx, idxKind, isPlus, out baseLoc, out off)) {
             return false;
         }
-        bool lowerOk = isPlus
-            ? (work.AlwaysNonNeg[baseLoc] || BoundsCheckOptPass.HasDominatingNonNegGuard(fn, work, baseLoc, b))
-            : (work.KnownMinVal[baseLoc] >= off || BoundsCheckOptPass.DominatingMinConstGuard(fn, work, baseLoc, b) >= off);
-        if (!lowerOk) { return false; }
-
         for (int g = work.GuardHead[baseLoc]; g >= 0; g = work.GuardNext[g]) {
             BoundsGuardFact gf = work.Guards[g];
             if (!work.Dominates(gf.GuardedBlock, b, nBlocks)) { continue; }
@@ -1598,11 +1610,8 @@ public partial class BoundsCheckOptPass {
                 (isPlus ? (gf.UpperConstLen <= dConst - off) : (gf.UpperConstLen - off <= dConst))) {
                 return true;
             }
-            bool bvOk = gf.UpperBoundVar >= 0 && gf.UpperBoundVar < nLocals && (isPlus
-                ? (gf.UpperBoundSlack >= off && BoundsCheckOptPass.IsBoundVarNonNegAt(fn, work, gf.UpperBoundVar, gf.BranchBlock))
-                : (defs[gf.UpperBoundVar] <= 1 && !work.AddrTaken[gf.UpperBoundVar] &&
-                   (gf.UpperBoundSlack == 0L || BoundsCheckOptPass.IsBoundVarNonNegAt(fn, work, gf.UpperBoundVar, gf.BranchBlock))));
-            if (bvOk && BoundsCheckOptPass.MatchesMultiDimBoundVar(work, gf.UpperBoundVar, arrRoot, shapeId, axis, dConst, dVar)) {
+            if (BoundsCheckOptPass.IsShiftedBoundVarOk(fn, defs, work, gf, nLocals, off, isPlus) &&
+                BoundsCheckOptPass.MatchesMultiDimBoundVar(work, gf.UpperBoundVar, arrRoot, shapeId, axis, dConst, dVar)) {
                 return true;
             }
         }

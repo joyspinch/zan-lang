@@ -285,7 +285,7 @@ internal class BoundsCheckMultiDimLoop {
         bool[] inLoop = new bool[origNBlocks];
         inLoop[hdr] = true;
         inLoop[body] = true;
-        List<int> liveOutPhis = null;
+        List<int> liveOutPhis;
         if (!BoundsCheck1DLoop.CollectLiveOutHeaderPhis(
                 fn, origNBlocks, origNLocals, inLoop, exit, defInLoop, hdrPhiDef, out liveOutPhis)) {
             return false;
@@ -370,19 +370,14 @@ internal class BoundsCheckMultiDimLoop {
         MirBlock hfBlk = fn.Blocks[hdrFast];
         for (int i = 0; i < hdrBlk.Insts.Count; i = i + 1) {
             MirInst ci = hdrBlk.Insts[i];
-            if (ci.DstLocal >= 0 && ci.DstLocal < origNLocals) { ci.DstLocal = lMap[ci.DstLocal]; }
-            if (ci.SrcA >= 0 && ci.SrcA < origNLocals) { ci.SrcA = lMap[ci.SrcA]; }
-            if (ci.SrcB >= 0 && ci.SrcB < origNLocals) { ci.SrcB = lMap[ci.SrcB]; }
-            if (ci.SrcC >= 0 && ci.SrcC < origNLocals) { ci.SrcC = lMap[ci.SrcC]; }
+            BoundsCheckMultiDimLoop.RemapInstLocals(ref ci, lMap, origNLocals);
             if (ci.Op == MirOp.Phi) {
                 int newStart = fn.ArgPool.Count;
                 for (int a = 0; a < ci.ArgLen; a = a + 2) {
                     int inBlk = fn.ArgPool[ci.ArgStart + a];
                     int inVal = fn.ArgPool[ci.ArgStart + a + 1];
-                    int mappedBlk = (inBlk == slowPreBB || inBlk == pre) ? lastChkBB : ((inBlk == body) ? bodyFast : inBlk);
-                    int mappedVal = (inVal >= 0 && inVal < origNLocals) ? lMap[inVal] : inVal;
-                    fn.ArgPool.Add(mappedBlk);
-                    fn.ArgPool.Add(mappedVal);
+                    fn.ArgPool.Add((inBlk == slowPreBB || inBlk == pre) ? lastChkBB : ((inBlk == body) ? bodyFast : inBlk));
+                    fn.ArgPool.Add((inVal >= 0 && inVal < origNLocals) ? lMap[inVal] : inVal);
                 }
                 ci.ArgStart = newStart;
             }
@@ -393,10 +388,7 @@ internal class BoundsCheckMultiDimLoop {
         MirBlock bfBlk = fn.Blocks[bodyFast];
         for (int i = 0; i < bodyBlk.Insts.Count; i = i + 1) {
             MirInst ci = bodyBlk.Insts[i];
-            if (ci.DstLocal >= 0 && ci.DstLocal < origNLocals) { ci.DstLocal = lMap[ci.DstLocal]; }
-            if (ci.SrcA >= 0 && ci.SrcA < origNLocals) { ci.SrcA = lMap[ci.SrcA]; }
-            if (ci.SrcB >= 0 && ci.SrcB < origNLocals) { ci.SrcB = lMap[ci.SrcB]; }
-            if (ci.SrcC >= 0 && ci.SrcC < origNLocals) { ci.SrcC = lMap[ci.SrcC]; }
+            BoundsCheckMultiDimLoop.RemapInstLocals(ref ci, lMap, origNLocals);
             if (ci.ArgLen > 0) {
                 int newStart = fn.ArgPool.Count;
                 for (int a = 0; a < ci.ArgLen; a = a + 1) {
@@ -421,17 +413,34 @@ internal class BoundsCheckMultiDimLoop {
         return true;
     }
 
+    private static void RemapInstLocals(ref MirInst ci, int[] lMap, int origNLocals) {
+        if (ci.DstLocal >= 0 && ci.DstLocal < origNLocals) { ci.DstLocal = lMap[ci.DstLocal]; }
+        if (ci.SrcA >= 0 && ci.SrcA < origNLocals) { ci.SrcA = lMap[ci.SrcA]; }
+        if (ci.SrcB >= 0 && ci.SrcB < origNLocals) { ci.SrcB = lMap[ci.SrcB]; }
+        if (ci.SrcC >= 0 && ci.SrcC < origNLocals) { ci.SrcC = lMap[ci.SrcC]; }
+    }
+
+    private static bool IsValidOuterI32(BceWorkState work, int[] defs, bool[] defInLoop, int origNLocals, int v) {
+        return v >= 0 && v < origNLocals && !defInLoop[v] && defs[v] <= 1 &&
+            !work.AddrTaken[v] && work.LocalKinds[v] == TypeKind.I32;
+    }
+
+    private static bool TryGetSmallPosConst(BceWorkState work, int origNLocals, int loc, out long val) {
+        val = 0L;
+        if (loc < 0 || loc >= origNLocals || !work.HasConstInt[loc]) { return false; }
+        long k = work.ConstIntVal[loc];
+        if (k < 1L || k > 16L) { return false; }
+        val = k;
+        return true;
+    }
+
     private static bool TryGetSingleDef(MirFunc fn, int[] defs, BceWorkState work, int origNLocals, int loc, out int outBlk, out MirInst outInst) {
         outBlk = -1;
         outInst = MirInst.MakeNop(SourceSpan.Invalid());
-        if (loc < 0 || loc >= origNLocals || defs[loc] != 1 || work.AddrTaken[loc]) {
-            return false;
-        }
+        if (loc < 0 || loc >= origNLocals || defs[loc] != 1 || work.AddrTaken[loc]) { return false; }
         int db = work.SingleDefBlk[loc];
         int di = work.SingleDefIdx[loc];
-        if (db < 0 || di < 0 || db >= fn.Blocks.Count || di >= fn.Blocks[db].Insts.Count) {
-            return false;
-        }
+        if (db < 0 || di < 0 || db >= fn.Blocks.Count || di >= fn.Blocks[db].Insts.Count) { return false; }
         MirInst inst = fn.Blocks[db].Insts[di];
         if (inst.DstLocal != loc) { return false; }
         outBlk = db;
@@ -442,30 +451,18 @@ internal class BoundsCheckMultiDimLoop {
     // Proves `iv >= minConst` for an induction variable `iv = phi(c0, iv + 1)` guarded by `iv < limit` (`limit: int`).
     // Because `iv < limit <= Int32.MaxValue` implies `iv <= Int32.MaxValue - 1`, `iv + 1` never overflows 32-bit int.
     private static long GetGuaranteedLoopIvMin(
-        MirFunc fn,
-        int[] defs,
-        BceWorkState work,
-        int origNLocals,
-        int hdrHint,
-        int bodyHint,
-        int domTarget,
-        int iv
+        MirFunc fn, int[] defs, BceWorkState work, int origNLocals, int hdrHint, int bodyHint, int domTarget, int iv
     ) {
         if (iv < 0 || iv >= origNLocals || work.AddrTaken[iv]) { return -1L; }
         long best = work.AlwaysNonNeg[iv] ? 0L : -1L;
-        if (work.HasConstInt[iv] && work.ConstIntVal[iv] > best) {
-            best = work.ConstIntVal[iv];
-        }
-        if (work.KnownMinVal[iv] > best) {
-            best = work.KnownMinVal[iv];
-        }
+        if (work.HasConstInt[iv] && work.ConstIntVal[iv] > best) { best = work.ConstIntVal[iv]; }
+        if (work.KnownMinVal[iv] > best) { best = work.KnownMinVal[iv]; }
         int phiBlk = -1;
         MirInst phiInst;
         if (!BoundsCheckMultiDimLoop.TryGetSingleDef(fn, defs, work, origNLocals, iv, out phiBlk, out phiInst) ||
-            phiInst.Op != MirOp.Phi || phiInst.ArgLen != 4) {
+            phiInst.Op != MirOp.Phi || phiInst.ArgLen != 4 || (hdrHint >= 0 && phiBlk != hdrHint)) {
             return best;
         }
-        if (hdrHint >= 0 && phiBlk != hdrHint) { return best; }
         int b0 = fn.ArgPool[phiInst.ArgStart];
         int v0 = fn.ArgPool[phiInst.ArgStart + 1];
         int b1 = fn.ArgPool[phiInst.ArgStart + 2];
@@ -474,8 +471,8 @@ internal class BoundsCheckMultiDimLoop {
             int initLoc = swap == 0 ? v0 : v1;
             int stepLoc = swap == 0 ? v1 : v0;
             int stepPred = swap == 0 ? b1 : b0;
-            if (bodyHint >= 0 && stepPred != bodyHint) { continue; }
-            if (initLoc < 0 || initLoc >= origNLocals || !work.HasConstInt[initLoc] || work.ConstIntVal[initLoc] < 0L) {
+            if ((bodyHint >= 0 && stepPred != bodyHint) ||
+                initLoc < 0 || initLoc >= origNLocals || !work.HasConstInt[initLoc] || work.ConstIntVal[initLoc] < 0L) {
                 continue;
             }
             int sBlk = -1;
@@ -486,99 +483,66 @@ internal class BoundsCheckMultiDimLoop {
                 continue;
             }
             int cSide = sInst.SrcA == iv ? sInst.SrcB : (sInst.SrcB == iv ? sInst.SrcA : -1);
-            if (cSide < 0 || cSide >= origNLocals || !work.HasConstInt[cSide] || work.ConstIntVal[cSide] != 1L) {
-                continue;
-            }
+            if (cSide < 0 || cSide >= origNLocals || !work.HasConstInt[cSide] || work.ConstIntVal[cSide] != 1L) { continue; }
             bool hasLessGuard = hdrHint >= 0;
             if (!hasLessGuard && domTarget >= 0) {
                 for (int g = work.GuardHead[iv]; g >= 0; g = work.GuardNext[g]) {
-                    BoundsGuardFact gf = work.Guards[g];
-                    if (work.Dominates(gf.GuardedBlock, domTarget, fn.Blocks.Count)) {
+                    if (work.Dominates(work.Guards[g].GuardedBlock, domTarget, fn.Blocks.Count)) {
                         hasLessGuard = true;
                         break;
                     }
                 }
             }
-            if (hasLessGuard && work.ConstIntVal[initLoc] > best) {
-                best = work.ConstIntVal[initLoc];
-            }
+            if (hasLessGuard && work.ConstIntVal[initLoc] > best) { best = work.ConstIntVal[initLoc]; }
         }
         return best;
     }
 
     private static int FindDominatingOuterUpperVar(
-        MirFunc fn,
-        BceWorkState work,
-        int[] defs,
-        bool[] defInLoop,
-        int origNBlocks,
-        int origNLocals,
-        int pre,
-        int baseVar
+        MirFunc fn, BceWorkState work, int[] defs, bool[] defInLoop, int origNBlocks, int origNLocals, int pre, int baseVar
     ) {
         for (int g = work.GuardHead[baseVar]; g >= 0; g = work.GuardNext[g]) {
             BoundsGuardFact gf = work.Guards[g];
             if (!work.Dominates(gf.GuardedBlock, pre, origNBlocks)) { continue; }
-            if (gf.UpperBoundSlack <= 0L && gf.UpperBoundVar >= 0 && gf.UpperBoundVar < origNLocals &&
-                !defInLoop[gf.UpperBoundVar] && defs[gf.UpperBoundVar] <= 1 &&
-                !work.AddrTaken[gf.UpperBoundVar] && work.LocalKinds[gf.UpperBoundVar] == TypeKind.I32) {
+            if (gf.UpperBoundSlack <= 0L && BoundsCheckMultiDimLoop.IsValidOuterI32(work, defs, defInLoop, origNLocals, gf.UpperBoundVar)) {
                 return gf.UpperBoundVar;
             }
-            if (gf.BranchBlock >= 0 && gf.BranchBlock < origNBlocks) {
-                MirBlock brBlk = fn.Blocks[gf.BranchBlock];
-                if (brBlk.HasTerminator && brBlk.Term.Kind == MirTermKind.Branch) {
-                    int brCond = brBlk.Term.CondLocal;
-                    for (int ci = brBlk.Insts.Count - 1; ci >= 0; ci = ci - 1) {
-                        MirInst cInst = brBlk.Insts[ci];
-                        int cd = cInst.DstLocal;
-                        if (cd == brCond) {
-                            if (cInst.Op == MirOp.Cmp && (cInst.Flags & MirInstFlags.UnsignedOp()) == 0) {
-                                int rawUpper = -1;
-                                if (gf.GuardedBlock == brBlk.Term.TargetA) {
-                                    if (cInst.TokenOp == TokenKind.Less && cInst.SrcA == baseVar) { rawUpper = cInst.SrcB; }
-                                    else if (cInst.TokenOp == TokenKind.Greater && cInst.SrcB == baseVar) { rawUpper = cInst.SrcA; }
-                                } else if (gf.GuardedBlock == brBlk.Term.TargetB) {
-                                    if (cInst.TokenOp == TokenKind.GreaterEq && cInst.SrcA == baseVar) { rawUpper = cInst.SrcB; }
-                                    else if (cInst.TokenOp == TokenKind.LessEq && cInst.SrcB == baseVar) { rawUpper = cInst.SrcA; }
-                                }
-                                if (rawUpper >= 0 && rawUpper < origNLocals &&
-                                    !defInLoop[rawUpper] && defs[rawUpper] <= 1 &&
-                                    !work.AddrTaken[rawUpper] && work.LocalKinds[rawUpper] == TypeKind.I32) {
-                                    return rawUpper;
-                                }
-                            }
-                            break;
+            if (gf.BranchBlock < 0 || gf.BranchBlock >= origNBlocks) { continue; }
+            MirBlock brBlk = fn.Blocks[gf.BranchBlock];
+            if (!brBlk.HasTerminator || brBlk.Term.Kind != MirTermKind.Branch) { continue; }
+            int brCond = brBlk.Term.CondLocal;
+            for (int ci = brBlk.Insts.Count - 1; ci >= 0; ci = ci - 1) {
+                MirInst cInst = brBlk.Insts[ci];
+                int cd = cInst.DstLocal;
+                if (cd == brCond) {
+                    if (cInst.Op == MirOp.Cmp && (cInst.Flags & MirInstFlags.UnsignedOp()) == 0) {
+                        int rawUpper = -1;
+                        if (gf.GuardedBlock == brBlk.Term.TargetA) {
+                            if (cInst.TokenOp == TokenKind.Less && cInst.SrcA == baseVar) { rawUpper = cInst.SrcB; }
+                            else if (cInst.TokenOp == TokenKind.Greater && cInst.SrcB == baseVar) { rawUpper = cInst.SrcA; }
+                        } else if (gf.GuardedBlock == brBlk.Term.TargetB) {
+                            if (cInst.TokenOp == TokenKind.GreaterEq && cInst.SrcA == baseVar) { rawUpper = cInst.SrcB; }
+                            else if (cInst.TokenOp == TokenKind.LessEq && cInst.SrcB == baseVar) { rawUpper = cInst.SrcA; }
                         }
-                        if (cd == baseVar) { break; }
+                        if (BoundsCheckMultiDimLoop.IsValidOuterI32(work, defs, defInLoop, origNLocals, rawUpper)) {
+                            return rawUpper;
+                        }
                     }
+                    break;
                 }
+                if (cd == baseVar) { break; }
             }
         }
         return -1;
     }
 
     private static bool TryResolveAxisLimitAndSlack(
-        MirFunc fn,
-        int[] defs,
-        BceWorkState work,
-        bool[] defInLoop,
-        int origNBlocks,
-        int origNLocals,
-        int pre,
-        int body,
-        int jLoc,
-        int colsLimit,
-        long jMinGuaranteed,
-        int idx,
-        out int outLimit,
-        out int outSlack
+        MirFunc fn, int[] defs, BceWorkState work, bool[] defInLoop, int origNBlocks, int origNLocals,
+        int pre, int body, int jLoc, int colsLimit, long jMinGuaranteed, int idx, out int outLimit, out int outSlack
     ) {
         outLimit = -1;
         outSlack = 0;
-        if (idx == jLoc) {
-            outLimit = colsLimit;
-            return true;
-        }
+        if (idx == jLoc) { outLimit = colsLimit; return true; }
         if (defInLoop[idx]) {
             int dBlk = -1;
             MirInst dInst;
@@ -586,43 +550,27 @@ internal class BoundsCheckMultiDimLoop {
                 dBlk != body || dInst.Op != MirOp.Binary || (dInst.Flags & MirInstFlags.Checked()) != 0) {
                 return false;
             }
-            if (dInst.TokenOp == TokenKind.Minus && dInst.SrcA == jLoc) {
-                int kLoc = dInst.SrcB;
-                if (kLoc >= 0 && kLoc < origNLocals && work.HasConstInt[kLoc]) {
-                    long k = work.ConstIntVal[kLoc];
-                    if (k >= 1L && k <= 16L && jMinGuaranteed >= k) {
-                        outLimit = colsLimit;
-                        outSlack = 0;
-                        return true;
-                    }
+            bool isPlus = dInst.TokenOp == TokenKind.Plus;
+            if (dInst.TokenOp == TokenKind.Minus || isPlus) {
+                int kLoc = (!isPlus && dInst.SrcA == jLoc) ? dInst.SrcB
+                    : (isPlus ? (dInst.SrcA == jLoc ? dInst.SrcB : (dInst.SrcB == jLoc ? dInst.SrcA : -1)) : -1);
+                long k = 0L;
+                if (BoundsCheckMultiDimLoop.TryGetSmallPosConst(work, origNLocals, kLoc, out k) &&
+                    jMinGuaranteed >= (isPlus ? 0L : k)) {
+                    outLimit = colsLimit;
+                    outSlack = isPlus ? (int)k : 0;
+                    return true;
                 }
-                return false;
-            }
-            if (dInst.TokenOp == TokenKind.Plus) {
-                int kLoc = dInst.SrcA == jLoc ? dInst.SrcB : (dInst.SrcB == jLoc ? dInst.SrcA : -1);
-                if (kLoc >= 0 && kLoc < origNLocals && work.HasConstInt[kLoc]) {
-                    long k = work.ConstIntVal[kLoc];
-                    if (k >= 1L && k <= 16L && jMinGuaranteed >= 0L) {
-                        outLimit = colsLimit;
-                        outSlack = (int)k;
-                        return true;
-                    }
-                }
+                if (!isPlus) { return false; }
             }
         }
 
         // Loop-invariant axis index (defined outside {hdr, body}, or `outerBase +/- k` inside body).
-        if (!defInLoop[idx] && defs[idx] <= 1) {
-            long minDirect = BoundsCheckMultiDimLoop.GetGuaranteedLoopIvMin(fn, defs, work, origNLocals, -1, -1, pre, idx);
-            if (minDirect >= 0L) {
-                int directLim = BoundsCheckMultiDimLoop.FindDominatingOuterUpperVar(
-                    fn, work, defs, defInLoop, origNBlocks, origNLocals, pre, idx);
-                if (directLim >= 0) {
-                    outLimit = directLim;
-                    outSlack = 0;
-                    return true;
-                }
-            }
+        if (!defInLoop[idx] && defs[idx] <= 1 &&
+            BoundsCheckMultiDimLoop.GetGuaranteedLoopIvMin(fn, defs, work, origNLocals, -1, -1, pre, idx) >= 0L) {
+            int directLim = BoundsCheckMultiDimLoop.FindDominatingOuterUpperVar(
+                fn, work, defs, defInLoop, origNBlocks, origNLocals, pre, idx);
+            if (directLim >= 0) { outLimit = directLim; return true; }
         }
         int oBlk = -1;
         MirInst oInst;
@@ -631,53 +579,26 @@ internal class BoundsCheckMultiDimLoop {
             oInst.Op != MirOp.Binary || (oInst.Flags & MirInstFlags.Checked()) != 0) {
             return false;
         }
-        if (oInst.TokenOp == TokenKind.Minus) {
-            int baseVar = oInst.SrcA;
-            int kLoc = oInst.SrcB;
-            if (baseVar < 0 || baseVar >= origNLocals || defInLoop[baseVar] || defs[baseVar] > 1 ||
-                work.AddrTaken[baseVar] || work.LocalKinds[baseVar] != TypeKind.I32 ||
-                kLoc < 0 || kLoc >= origNLocals || !work.HasConstInt[kLoc]) {
-                return false;
-            }
-            long k = work.ConstIntVal[kLoc];
-            if (k < 1L || k > 16L) { return false; }
-            long baseMin = BoundsCheckMultiDimLoop.GetGuaranteedLoopIvMin(fn, defs, work, origNLocals, -1, -1, pre, baseVar);
-            if (baseMin < k) { return false; }
-            int baseLim = BoundsCheckMultiDimLoop.FindDominatingOuterUpperVar(
-                fn, work, defs, defInLoop, origNBlocks, origNLocals, pre, baseVar);
-            if (baseLim >= 0) {
-                outLimit = baseLim;
-                outSlack = 0;
-                return true;
-            }
+        bool oPlus = oInst.TokenOp == TokenKind.Plus;
+        if (oInst.TokenOp != TokenKind.Minus && !oPlus) { return false; }
+        int baseVar = oInst.SrcA;
+        int oKLoc = oInst.SrcB;
+        if (oPlus && (oKLoc < 0 || oKLoc >= origNLocals || !work.HasConstInt[oKLoc])) {
+            baseVar = oInst.SrcB;
+            oKLoc = oInst.SrcA;
+        }
+        long oK = 0L;
+        if (!BoundsCheckMultiDimLoop.IsValidOuterI32(work, defs, defInLoop, origNLocals, baseVar) ||
+            !BoundsCheckMultiDimLoop.TryGetSmallPosConst(work, origNLocals, oKLoc, out oK)) {
             return false;
         }
-        if (oInst.TokenOp == TokenKind.Plus) {
-            int baseVar = -1;
-            int kLoc = -1;
-            if (oInst.SrcB >= 0 && oInst.SrcB < origNLocals && work.HasConstInt[oInst.SrcB]) {
-                baseVar = oInst.SrcA;
-                kLoc = oInst.SrcB;
-            } else if (oInst.SrcA >= 0 && oInst.SrcA < origNLocals && work.HasConstInt[oInst.SrcA]) {
-                baseVar = oInst.SrcB;
-                kLoc = oInst.SrcA;
-            }
-            if (baseVar < 0 || baseVar >= origNLocals || defInLoop[baseVar] || defs[baseVar] > 1 ||
-                work.AddrTaken[baseVar] || work.LocalKinds[baseVar] != TypeKind.I32 || kLoc < 0) {
-                return false;
-            }
-            long k = work.ConstIntVal[kLoc];
-            if (k < 1L || k > 16L) { return false; }
-            long baseMin = BoundsCheckMultiDimLoop.GetGuaranteedLoopIvMin(fn, defs, work, origNLocals, -1, -1, pre, baseVar);
-            if (baseMin < 0L) { return false; }
-            int baseLim = BoundsCheckMultiDimLoop.FindDominatingOuterUpperVar(
-                fn, work, defs, defInLoop, origNBlocks, origNLocals, pre, baseVar);
-            if (baseLim >= 0) {
-                outLimit = baseLim;
-                outSlack = (int)k;
-                return true;
-            }
-        }
-        return false;
+        long baseMin = BoundsCheckMultiDimLoop.GetGuaranteedLoopIvMin(fn, defs, work, origNLocals, -1, -1, pre, baseVar);
+        if (baseMin < (oPlus ? 0L : oK)) { return false; }
+        int baseLim = BoundsCheckMultiDimLoop.FindDominatingOuterUpperVar(
+            fn, work, defs, defInLoop, origNBlocks, origNLocals, pre, baseVar);
+        if (baseLim < 0) { return false; }
+        outLimit = baseLim;
+        outSlack = oPlus ? (int)oK : 0;
+        return true;
     }
 }

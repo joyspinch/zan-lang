@@ -43,6 +43,18 @@ public class MirDevirtPass {
     private Dictionary<long, int> ifaceUniqueCache;
     private Dictionary<long, int> classTreeUniqueCache;
 
+    private void InitScratch() {
+        this.scratchAddrTaken = new bool[64];
+        this.scratchConcreteSym = new int[64];
+        this.scratchDefCount = new int[64];
+        this.scratchSingleConcrete = new int[64];
+        this.scratchCopySrc = new int[64];
+        this.scratchStack = new List<int>();
+        this.classMethodCache = new Dictionary<long, int>();
+        this.ifaceUniqueCache = new Dictionary<long, int>();
+        this.classTreeUniqueCache = new Dictionary<long, int>();
+    }
+
     private MirDevirtPass(MirModule mod) {
         this.mod = mod;
         this.allowClosedWorld = mod != null && mod.EntryFuncId >= 0 && mod.HasReachabilityInfo &&
@@ -54,9 +66,9 @@ public class MirDevirtPass {
         this.nonUniqueTypes = new bool[sc];
         this.ifaceVisitedStamp = new int[sc];
         this.ifaceVisitEpoch = 0;
-        this.funcHasRefParam = null;
-        this.funcIsIdentityThis = null;
-        this.funcReturnConcrete = null;
+        this.funcHasRefParam = new bool[0];
+        this.funcIsIdentityThis = new bool[0];
+        this.funcReturnConcrete = new int[0];
         this.scratchAddrTaken = new bool[64];
         this.scratchConcreteSym = new int[64];
         this.scratchDefCount = new int[64];
@@ -75,7 +87,7 @@ public class MirDevirtPass {
         this.classChildren = shared.classChildren;
         this.ifaceLiveImpls = shared.ifaceLiveImpls;
         this.nonUniqueTypes = shared.nonUniqueTypes;
-        this.ifaceVisitedStamp = null;
+        this.ifaceVisitedStamp = new int[0];
         this.ifaceVisitEpoch = 0;
         this.funcHasRefParam = shared.funcHasRefParam;
         this.funcIsIdentityThis = shared.funcIsIdentityThis;
@@ -91,29 +103,22 @@ public class MirDevirtPass {
         this.classTreeUniqueCache = new Dictionary<long, int>();
     }
 
-    public static MirOptStats Run(MirModule mod) {
-        MirDevirtPass.RunAndCount(mod);
-        return MirOptStats.Zero();
-    }
+    public static MirOptStats Run(MirModule mod) { MirDevirtPass.RunAndCount(mod); return MirOptStats.Zero(); }
 
     public static int RunAndCount(MirModule mod) {
-        if (mod == null || mod.Symbols == null || mod.Types == null || mod.Funcs.Count == 0) {
-            return 0;
-        }
-        MirDevirtPass pass = new MirDevirtPass(mod);
-        return pass.Execute();
+        if (mod == null || mod.Symbols == null || mod.Types == null || mod.Funcs.Count == 0) { return 0; }
+        return new MirDevirtPass(mod).Execute();
     }
+
+    private static bool IsDevirtEligibleFunc(MirFunc fn) =>
+        fn != null && !fn.IsPruned && !fn.IsExtern && fn.Blocks.Count > 0 && fn.Locals.Count > 0;
 
     private int Execute() {
         int funcCount = this.mod.Funcs.Count;
         bool anyEligible = false;
         for (int f = 0; f < funcCount; f = f + 1) {
             MirFunc fn = this.mod.Funcs[f];
-            if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 || fn.Locals.Count == 0) { continue; }
-            if (this.HasEligibleCallVirtual(fn)) {
-                anyEligible = true;
-                break;
-            }
+            if (MirDevirtPass.IsDevirtEligibleFunc(fn) && this.HasEligibleCallVirtual(fn)) { anyEligible = true; break; }
         }
         if (!anyEligible) { return 0; }
 
@@ -131,30 +136,24 @@ public class MirDevirtPass {
                 int localConv = 0;
                 for (int f = start; f < end; f = f + 1) {
                     MirFunc fn = this.mod.Funcs[f];
-                    if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 || fn.Locals.Count == 0) { continue; }
-                    if (!worker.HasEligibleCallVirtual(fn)) { continue; }
+                    if (!MirDevirtPass.IsDevirtEligibleFunc(fn) || !worker.HasEligibleCallVirtual(fn)) { continue; }
                     localConv = localConv + worker.DevirtFuncDirect(fn);
                     if (needsIfaceExpand != null && !fn.IsAsync && fn.EhFrameCount == 0 && worker.HasEligibleCallVirtual(fn)) {
                         needsIfaceExpand[f] = true;
                     }
                 }
-                if (localConv != 0) {
-                    Atomic.FetchAdd<int>(ref acc[0], localConv, MemoryOrder.Relaxed);
-                }
+                if (localConv != 0) { Atomic.FetchAdd<int>(ref acc[0], localConv, MemoryOrder.Relaxed); }
             });
             converted = acc[0];
             if (needsIfaceExpand != null) {
                 for (int f = 0; f < funcCount; f = f + 1) {
-                    if (needsIfaceExpand[f]) {
-                        converted = converted + this.TryExpandPolymorphicIfaceCalls(this.mod.Funcs[f]);
-                    }
+                    if (needsIfaceExpand[f]) { converted = converted + this.TryExpandPolymorphicIfaceCalls(this.mod.Funcs[f]); }
                 }
             }
         } else {
             for (int f = 0; f < funcCount; f = f + 1) {
                 MirFunc fn = this.mod.Funcs[f];
-                if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 || fn.Locals.Count == 0) { continue; }
-                if (!this.HasEligibleCallVirtual(fn)) { continue; }
+                if (!MirDevirtPass.IsDevirtEligibleFunc(fn) || !this.HasEligibleCallVirtual(fn)) { continue; }
                 converted = converted + this.DevirtFuncDirect(fn);
                 if (this.allowClosedWorld && !fn.IsAsync && fn.EhFrameCount == 0) {
                     converted = converted + this.TryExpandPolymorphicIfaceCalls(fn);
@@ -285,7 +284,7 @@ public class MirDevirtPass {
     }
 
     private void EnsureFuncRefParamCache() {
-        if (this.funcHasRefParam != null) { return; }
+        if (this.funcHasRefParam.Length > 0) { return; }
         int fc = this.mod.Funcs.Count;
         bool[] cache = new bool[fc];
         for (int f = 0; f < fc; f = f + 1) {
@@ -344,7 +343,7 @@ public class MirDevirtPass {
     }
 
     private void EnsureFuncIdentityThisCache() {
-        if (this.funcIsIdentityThis != null) { return; }
+        if (this.funcIsIdentityThis.Length > 0) { return; }
         int fc = this.mod.Funcs.Count;
         bool[] cache = new bool[fc];
         for (int f = 0; f < fc; f = f + 1) {
@@ -391,7 +390,7 @@ public class MirDevirtPass {
         }
         if ((inst.Flags & MirInstFlags.GenericSpecObj()) != 0) {
             if (inst.FieldIdx > 0) {
-                MirGenericSpec spec = this.mod.GetGenericSpecById(inst.FieldIdx);
+                MirGenericSpec? spec = this.mod.GetGenericSpecById(inst.FieldIdx);
                 if (spec != null && !spec.IsStruct && spec.TemplateSymId > 0) {
                     Symbol ts = this.mod.Symbols.GetSymbol(spec.TemplateSymId);
                     if (ts.IsValid() && (ts.Flags & AstFlags.Abstract()) == 0) {
@@ -680,25 +679,10 @@ public class MirDevirtPass {
             List<MirInst> insts = blk.Insts;
             for (int i = 0; i < insts.Count; i = i + 1) {
                 MirInst inst = insts[i];
-                if (inst.Op != MirOp.CallVirtual || inst.ArgLen <= 0 || inst.SymId <= 0) {
-                    continue;
-                }
-                if ((inst.Flags & MirInstFlags.DirectFuncId()) != 0) {
-                    continue;
-                }
-                if (this.mod.Symbols.GetTypeParamCount(inst.SymId) != 0) { continue; }
-                int accessorKind = (inst.Flags & MirInstFlags.PropGetterCall()) != 0
-                    ? 1
-                    : ((inst.Flags & MirInstFlags.PropSetterCall()) != 0 ? 2 : 0);
-                Symbol memberSym = this.mod.Symbols.GetSymbol(inst.SymId);
-                if (!memberSym.IsValid() || memberSym.IsStatic()) { continue; }
-                if (accessorKind > 0) {
-                    if (memberSym.Kind != SymbolKind.Property || (memberSym.ExtraFlags & SymExtraFlags.IsIndexer()) != 0) {
-                        continue;
-                    }
-                } else if (memberSym.Kind != SymbolKind.Method) {
-                    continue;
-                }
+                if (inst.Op != MirOp.CallVirtual || (inst.Flags & MirInstFlags.DirectFuncId()) != 0) { continue; }
+                int accessorKind = 0;
+                Symbol memberSym = Symbol.InvalidSymbol();
+                if (!this.IsEligibleVirtualMember(inst, out accessorKind, out memberSym)) { continue; }
 
                 int recvLoc = fn.ArgPool[inst.ArgStart];
                 if (recvLoc < 0 || recvLoc >= fn.Locals.Count) { continue; }
@@ -852,25 +836,26 @@ public class MirDevirtPass {
         return fid;
     }
 
+    private bool IsEligibleVirtualMember(in MirInst inst, out int accessorKind, out Symbol memberSym) {
+        accessorKind = 0;
+        memberSym = Symbol.InvalidSymbol();
+        if (inst.ArgLen <= 0 || inst.SymId <= 0 || this.mod.Symbols.GetTypeParamCount(inst.SymId) != 0) { return false; }
+        accessorKind = (inst.Flags & MirInstFlags.PropGetterCall()) != 0
+            ? 1 : ((inst.Flags & MirInstFlags.PropSetterCall()) != 0 ? 2 : 0);
+        memberSym = this.mod.Symbols.GetSymbol(inst.SymId);
+        if (!memberSym.IsValid() || memberSym.IsStatic()) { return false; }
+        return accessorKind > 0
+            ? (memberSym.Kind == SymbolKind.Property && (memberSym.ExtraFlags & SymExtraFlags.IsIndexer()) == 0)
+            : (memberSym.Kind == SymbolKind.Method);
+    }
+
     private int TryResolveDirectTarget(MirFunc caller, in MirInst inst, int[] concreteSym, bool[] addrTaken) {
-        if (inst.ArgLen <= 0 || inst.SymId <= 0) { return -1; }
         bool hasDirectFlag = (inst.Flags & MirInstFlags.DirectFuncId()) != 0;
         bool isIfaceCall = (inst.Flags & MirInstFlags.InterfaceCall()) != 0;
         if (hasDirectFlag && !isIfaceCall) { return -1; }
-
-        int accessorKind = (inst.Flags & MirInstFlags.PropGetterCall()) != 0
-            ? 1
-            : ((inst.Flags & MirInstFlags.PropSetterCall()) != 0 ? 2 : 0);
-        if (this.mod.Symbols.GetTypeParamCount(inst.SymId) != 0) { return -1; }
-        Symbol memberSym = this.mod.Symbols.GetSymbol(inst.SymId);
-        if (!memberSym.IsValid() || memberSym.IsStatic()) { return -1; }
-        if (accessorKind > 0) {
-            if (memberSym.Kind != SymbolKind.Property || (memberSym.ExtraFlags & SymExtraFlags.IsIndexer()) != 0) {
-                return -1;
-            }
-        } else if (memberSym.Kind != SymbolKind.Method) {
-            return -1;
-        }
+        int accessorKind = 0;
+        Symbol memberSym = Symbol.InvalidSymbol();
+        if (!this.IsEligibleVirtualMember(inst, out accessorKind, out memberSym)) { return -1; }
 
         int recvLocal = caller.ArgPool[inst.ArgStart];
         if (recvLocal < 0 || recvLocal >= caller.Locals.Count) { return -1; }
@@ -881,7 +866,8 @@ public class MirDevirtPass {
             return this.CallsiteMatchesTarget(caller, inst, targetFid) ? targetFid : -1;
         }
         if (knownTag < 0) {
-            MirGenericSpec spec = this.mod.GetGenericSpecById(0 - knownTag);
+            MirGenericSpec? spec = this.mod.GetGenericSpecById(0 - knownTag);
+            if (spec == null) { return -1; }
             targetFid = this.ResolveGenericSpecMember(spec, inst, memberSym, accessorKind, isIfaceCall);
             return this.CallsiteMatchesTarget(caller, inst, targetFid) ? targetFid : -1;
         }
@@ -999,136 +985,61 @@ public class MirDevirtPass {
         return uniqueFid;
     }
 
-    private int ResolveClassMemberBase(int classSymId, int targetMemberSymId, int accessorKind) {
-        if (accessorKind > 0) {
-            return this.ResolveClassPropertyBase(classSymId, targetMemberSymId, accessorKind);
-        }
-        return this.ResolveClassMethodBase(classSymId, targetMemberSymId);
-    }
-
-    private int ResolveClassPropertyBase(int classSymId, int targetPropSymId, int accessorKind) {
-        long cacheKey = MirDevirtPass.MakeMemberCacheKey(classSymId, targetPropSymId, accessorKind);
-        int cached = -1;
-        if (this.classMethodCache.TryGetValue(cacheKey, out cached)) {
-            return cached;
-        }
-        Symbol targetSym = this.mod.Symbols.GetSymbol(targetPropSymId);
-        if (!targetSym.IsValid()) {
-            this.classMethodCache[cacheKey] = -1;
-            return -1;
-        }
-        int implSym = 0;
-        int cur = classSymId;
-        int guard = 0;
-        while (cur > 0 && guard < 32 && implSym == 0) {
-            int mc = this.mod.Symbols.GetMemberCount(cur);
-            for (int i = 0; i < mc; i = i + 1) {
-                int mid = this.mod.Symbols.GetMember(cur, i);
-                Symbol ms = this.mod.Symbols.GetSymbol(mid);
-                if (!ms.IsValid() || ms.Kind != SymbolKind.Property || ms.IsStatic()) { continue; }
-                if ((ms.ExtraFlags & SymExtraFlags.IsIndexer()) != 0) { continue; }
-                if (ms.NameId != targetSym.NameId) { continue; }
-                implSym = mid;
-                break;
+    private int FinishResolvedMember(long cacheKey, int implSym, int accessorKind) {
+        int result = -1;
+        if (implSym > 0) {
+            Symbol implInfo = this.mod.Symbols.GetSymbol(implSym);
+            if (implInfo.IsValid() && (implInfo.Flags & AstFlags.Abstract()) == 0) {
+                int fid = accessorKind > 0 ? this.mod.FindPropSlotFunc(implSym, accessorKind) : this.mod.LookupFuncBySym(implSym);
+                if (fid >= 0 && fid < this.mod.Funcs.Count) {
+                    MirFunc targetFn = this.mod.Funcs[fid];
+                    if (targetFn != null && !targetFn.IsPruned && !targetFn.IsExtern && targetFn.Blocks.Count > 0 && !targetFn.IsStatic) {
+                        result = fid;
+                    }
+                }
             }
-            cur = this.mod.Symbols.GetSymbol(cur).BaseSymId;
-            guard = guard + 1;
         }
-        if (implSym <= 0) {
-            this.classMethodCache[cacheKey] = -1;
-            return -1;
-        }
-        Symbol implInfo = this.mod.Symbols.GetSymbol(implSym);
-        if (!implInfo.IsValid() || (implInfo.Flags & AstFlags.Abstract()) != 0) {
-            this.classMethodCache[cacheKey] = -1;
-            return -1;
-        }
-        int fid = this.mod.FindPropSlotFunc(implSym, accessorKind);
-        if (fid < 0 || fid >= this.mod.Funcs.Count) {
-            this.classMethodCache[cacheKey] = -1;
-            return -1;
-        }
-        MirFunc targetFn = this.mod.Funcs[fid];
-        if (targetFn == null || targetFn.IsPruned || targetFn.IsExtern || targetFn.Blocks.Count == 0 || targetFn.IsStatic) {
-            this.classMethodCache[cacheKey] = -1;
-            return -1;
-        }
-        this.classMethodCache[cacheKey] = fid;
-        return fid;
+        this.classMethodCache[cacheKey] = result;
+        return result;
     }
 
-    private int ResolveClassMethodBase(int classSymId, int targetMethodSymId) {
-        long cacheKey = MirDevirtPass.MakeMemberCacheKey(classSymId, targetMethodSymId, 0);
+    private int ResolveClassMemberBase(int classSymId, int targetMemberSymId, int accessorKind) {
+        long cacheKey = MirDevirtPass.MakeMemberCacheKey(classSymId, targetMemberSymId, accessorKind);
         int cached = -1;
-        if (this.classMethodCache.TryGetValue(cacheKey, out cached)) {
-            return cached;
-        }
-        Symbol targetSym = this.mod.Symbols.GetSymbol(targetMethodSymId);
-        if (!targetSym.IsValid()) {
-            this.classMethodCache[cacheKey] = -1;
-            return -1;
-        }
-        int expectedParams = this.mod.Symbols.GetParamCount(targetMethodSymId);
-        bool targetOwnerGeneric = targetSym.ParentSymId > 0 && this.mod.Symbols.GetTypeParamCount(targetSym.ParentSymId) > 0;
+        if (this.classMethodCache.TryGetValue(cacheKey, out cached)) { return cached; }
+        Symbol targetSym = this.mod.Symbols.GetSymbol(targetMemberSymId);
+        if (!targetSym.IsValid()) { this.classMethodCache[cacheKey] = -1; return -1; }
+        int expectedParams = accessorKind == 0 ? this.mod.Symbols.GetParamCount(targetMemberSymId) : 0;
+        bool targetOwnerGeneric = accessorKind == 0 && targetSym.ParentSymId > 0 && this.mod.Symbols.GetTypeParamCount(targetSym.ParentSymId) > 0;
 
         int implSym = 0;
         int cur = classSymId;
-        int guard = 0;
-        while (cur > 0 && guard < 32 && implSym == 0) {
+        for (int guard = 0; cur > 0 && guard < 32 && implSym == 0; guard = guard + 1) {
             int mc = this.mod.Symbols.GetMemberCount(cur);
             int arityFallback = 0;
             int arityMatches = 0;
             for (int i = 0; i < mc; i = i + 1) {
                 int mid = this.mod.Symbols.GetMember(cur, i);
                 Symbol ms = this.mod.Symbols.GetSymbol(mid);
-                if (!ms.IsValid() || ms.Kind != SymbolKind.Method || ms.IsStatic()) { continue; }
-                if (ms.NameId != targetSym.NameId) { continue; }
-                if (this.mod.Symbols.GetTypeParamCount(mid) != 0) { continue; }
-                if (this.mod.Symbols.GetParamCount(mid) != expectedParams) { continue; }
-                if (this.ParamSignatureMatches(targetMethodSymId, mid, expectedParams)) {
-                    implSym = mid;
-                    break;
+                if (!ms.IsValid() || ms.IsStatic() || ms.NameId != targetSym.NameId) { continue; }
+                if (accessorKind > 0) {
+                    if (ms.Kind != SymbolKind.Property || (ms.ExtraFlags & SymExtraFlags.IsIndexer()) != 0) { continue; }
+                    implSym = mid; break;
                 }
-                if (targetOwnerGeneric) {
-                    arityFallback = mid;
-                    arityMatches = arityMatches + 1;
-                }
+                if (ms.Kind != SymbolKind.Method || this.mod.Symbols.GetTypeParamCount(mid) != 0 || this.mod.Symbols.GetParamCount(mid) != expectedParams) { continue; }
+                if (this.ParamSignatureMatches(targetMemberSymId, mid, expectedParams)) { implSym = mid; break; }
+                if (targetOwnerGeneric) { arityFallback = mid; arityMatches = arityMatches + 1; }
             }
-            if (implSym == 0 && targetOwnerGeneric && arityMatches == 1) {
-                implSym = arityFallback;
-            }
+            if (implSym == 0 && targetOwnerGeneric && arityMatches == 1) { implSym = arityFallback; }
             cur = this.mod.Symbols.GetSymbol(cur).BaseSymId;
-            guard = guard + 1;
         }
-        if (implSym <= 0) {
-            this.classMethodCache[cacheKey] = -1;
-            return -1;
-        }
-
-        Symbol implInfo = this.mod.Symbols.GetSymbol(implSym);
-        if (!implInfo.IsValid() || (implInfo.Flags & AstFlags.Abstract()) != 0) {
-            this.classMethodCache[cacheKey] = -1;
-            return -1;
-        }
-        int fid = this.mod.LookupFuncBySym(implSym);
-        if (fid < 0 || fid >= this.mod.Funcs.Count) {
-            this.classMethodCache[cacheKey] = -1;
-            return -1;
-        }
-        MirFunc targetFn = this.mod.Funcs[fid];
-        if (targetFn == null || targetFn.IsPruned || targetFn.IsExtern || targetFn.Blocks.Count == 0 || targetFn.IsStatic) {
-            this.classMethodCache[cacheKey] = -1;
-            return -1;
-        }
-        this.classMethodCache[cacheKey] = fid;
-        return fid;
+        return this.FinishResolvedMember(cacheKey, implSym, accessorKind);
     }
 
     private bool CallsiteMatchesTarget(MirFunc caller, in MirInst inst, int fid) {
         if (fid < 0 || fid >= this.mod.Funcs.Count) { return false; }
         MirFunc targetFn = this.mod.Funcs[fid];
-        if (inst.DstLocal >= 0 && targetFn.ReturnTypeId != caller.Locals[inst.DstLocal].TypeId) { return false; }
-        if (inst.DstLocal >= 0 && targetFn.ReturnTypeId == this.mod.Types.TypeVoid) { return false; }
+        if (inst.DstLocal >= 0 && (targetFn.ReturnTypeId != caller.Locals[inst.DstLocal].TypeId || targetFn.ReturnTypeId == this.mod.Types.TypeVoid)) { return false; }
         return this.CallerArgsMatchFunc(caller, inst, targetFn);
     }
 
@@ -1136,12 +1047,15 @@ public class MirDevirtPass {
         for (int p = 0; p < count; p = p + 1) {
             int pa = this.mod.Symbols.GetParam(aSymId, p);
             int pb = this.mod.Symbols.GetParam(bSymId, p);
-            if (pa <= 0 || pb <= 0) { return false; }
-            Symbol sa = this.mod.Symbols.GetSymbol(pa);
-            Symbol sb = this.mod.Symbols.GetSymbol(pb);
-            if (sa.TypeId != sb.TypeId) { return false; }
+            if (pa <= 0 || pb <= 0 || this.mod.Symbols.GetSymbol(pa).TypeId != this.mod.Symbols.GetSymbol(pb).TypeId) { return false; }
         }
         return true;
+    }
+
+    private bool IsRefReceiverType(int tid) {
+        SemaType ty = this.mod.Types.GetType(tid);
+        return ty.Kind == TypeKind.Class || ty.Kind == TypeKind.Interface || ty.Kind == TypeKind.Object ||
+            (ty.Kind == TypeKind.GenericInst && !this.mod.Types.IsValueType(tid));
     }
 
     private bool CallerArgsMatchFunc(MirFunc caller, in MirInst inst, MirFunc callee) {
@@ -1153,20 +1067,11 @@ public class MirDevirtPass {
             int al = caller.ArgPool[inst.ArgStart + p];
             if (al < 0 || al >= caller.Locals.Count) { return false; }
             if (p == 0) {
-                int aTid = caller.Locals[al].TypeId;
-                int pTid = pl.TypeId;
-                SemaType aTy = this.mod.Types.GetType(aTid);
-                SemaType pTy = this.mod.Types.GetType(pTid);
-                bool aRef = aTy.Kind == TypeKind.Class || aTy.Kind == TypeKind.Interface || aTy.Kind == TypeKind.Object ||
-                    (aTy.Kind == TypeKind.GenericInst && !this.mod.Types.IsValueType(aTid));
-                bool pRef = pTy.Kind == TypeKind.Class || pTy.Kind == TypeKind.Interface || pTy.Kind == TypeKind.Object ||
-                    (pTy.Kind == TypeKind.GenericInst && !this.mod.Types.IsValueType(pTid));
-                if (!aRef || !pRef) { return false; }
+                if (!this.IsRefReceiverType(caller.Locals[al].TypeId) || !this.IsRefReceiverType(pl.TypeId)) { return false; }
                 continue;
             }
             if (caller.Locals[al].TypeId != pl.TypeId) { return false; }
         }
-        if (callee.Locals.Count > argc && callee.Locals[argc].IsParam) { return false; }
-        return true;
+        return callee.Locals.Count <= argc || !callee.Locals[argc].IsParam;
     }
 }

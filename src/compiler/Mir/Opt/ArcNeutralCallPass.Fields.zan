@@ -248,56 +248,72 @@ public partial class ArcNeutralCallPass {
             }
             writesAny[f] = any;
         }
-        bool changed = true;
-        int iter = 0;
-        while (changed && iter < 32) {
-            changed = false;
-            iter = iter + 1;
-            for (int f = 0; f < nFuncs; f = f + 1) {
-                if (writesAny[f]) { continue; }
-                MirFunc fn = mod.Funcs[f];
-                if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
-                int baseOff = f * words;
-                bool any = false;
-                for (int b = 0; b < fn.Blocks.Count && !any; b = b + 1) {
-                    List<MirInst> insts = fn.Blocks[b].Insts;
-                    for (int i = 0; i < insts.Count && !any; i = i + 1) {
-                        MirInst inst = insts[i];
-                        if (inst.Op == MirOp.Call) {
-                            int cid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0 ? inst.SymId : work.LookupFid(inst.SymId);
-                            if (cid >= 0 && cid < nFuncs) {
-                                if (writesAny[cid]) {
-                                    any = true;
-                                } else {
-                                    int cOff = cid * words;
-                                    for (int w = 0; w < words; w = w + 1) {
-                                        ulong nw = bits[baseOff + w] | bits[cOff + w];
-                                        if (nw != bits[baseOff + w]) { bits[baseOff + w] = nw; changed = true; }
-                                    }
-                                }
+        List<int>[] callersOf = new List<int>[nFuncs];
+        int[] lastCaller = new int[nFuncs];
+        for (int i = 0; i < nFuncs; i = i + 1) { lastCaller[i] = -1; }
+        for (int f = 0; f < nFuncs; f = f + 1) {
+            if (writesAny[f]) { continue; }
+            MirFunc fn = mod.Funcs[f];
+            if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+            bool any = false;
+            for (int b = 0; b < fn.Blocks.Count && !any; b = b + 1) {
+                List<MirInst> insts = fn.Blocks[b].Insts;
+                for (int i = 0; i < insts.Count && !any; i = i + 1) {
+                    MirInst inst = insts[i];
+                    if (inst.Op == MirOp.Call) {
+                        int cid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0 ? inst.SymId : work.LookupFid(inst.SymId);
+                        if (cid >= 0 && cid < nFuncs && cid != f) {
+                            if (writesAny[cid]) {
+                                any = true;
+                            } else if (lastCaller[cid] != f) {
+                                lastCaller[cid] = f;
+                                if (callersOf[cid] == null) { callersOf[cid] = new List<int>(); }
+                                callersOf[cid].Add(f);
                             }
-                        } else if (inst.Op == MirOp.CallVirtual) {
-                            int[] impls = work.GetVCallImpls(inst.SymId);
-                            if (impls != null) {
-                                for (int k = 0; k < impls.Length; k = k + 1) {
-                                    int cid = impls[k];
-                                    if (cid < 0 || cid >= nFuncs || writesAny[cid]) { any = true; break; }
-                                    int cOff = cid * words;
-                                    for (int w = 0; w < words; w = w + 1) {
-                                        ulong nw = bits[baseOff + w] | bits[cOff + w];
-                                        if (nw != bits[baseOff + w]) { bits[baseOff + w] = nw; changed = true; }
-                                    }
+                        }
+                    } else if (inst.Op == MirOp.CallVirtual) {
+                        int[] impls = work.GetVCallImpls(inst.SymId);
+                        if (impls != null) {
+                            for (int k = 0; k < impls.Length; k = k + 1) {
+                                int cid = impls[k];
+                                if (cid < 0 || cid >= nFuncs || writesAny[cid]) {
+                                    any = true;
+                                    break;
+                                }
+                                if (cid != f && lastCaller[cid] != f) {
+                                    lastCaller[cid] = f;
+                                    if (callersOf[cid] == null) { callersOf[cid] = new List<int>(); }
+                                    callersOf[cid].Add(f);
                                 }
                             }
                         }
                     }
                 }
-                if (any) {
-                    writesAny[f] = true;
-                    changed = true;
+            }
+            if (any) { writesAny[f] = true; }
+        }
+        int[] ring = new int[nFuncs];
+        bool[] inQueue = new bool[nFuncs];
+        int qHead = 0;
+        int qTail = 0;
+        int qCount = 0;
+        for (int f = 0; f < nFuncs; f = f + 1) {
+            bool seed = writesAny[f];
+            if (!seed) {
+                int baseOff = f * words;
+                for (int w = 0; w < words; w = w + 1) {
+                    if (bits[baseOff + w] != 0UL) { seed = true; break; }
                 }
             }
+            if (seed) {
+                ring[qTail] = f;
+                qTail = qTail + 1;
+                if (qTail == nFuncs) { qTail = 0; }
+                qCount = qCount + 1;
+                inQueue[f] = true;
+            }
         }
+        ArcNeutralCallPass.PropagateFieldWriteWorklist(callersOf, bits, writesAny, nFuncs, words, ring, inQueue, ref qHead, ref qTail, ref qCount);
         // Summarize destructor field writes and fold into functions that may release objects.
         ulong[] dtorBits = new ulong[words];
         bool dtorAny = false;
@@ -319,62 +335,76 @@ public partial class ArcNeutralCallPass {
         if (dtorHasBits) {
             for (int f = 0; f < nFuncs; f = f + 1) {
                 if (!hasObjRelease[f] || writesAny[f]) { continue; }
-                if (dtorAny) { writesAny[f] = true; continue; }
-                int baseOff = f * words;
-                for (int w = 0; w < words; w = w + 1) { bits[baseOff + w] = bits[baseOff + w] | dtorBits[w]; }
-            }
-            // One transitive closure pass to propagate dtor writes to callers.
-            changed = true;
-            iter = 0;
-            while (changed && iter < 16) {
-                changed = false;
-                iter = iter + 1;
-                for (int f = 0; f < nFuncs; f = f + 1) {
-                    if (writesAny[f]) { continue; }
-                    MirFunc fn = mod.Funcs[f];
-                    if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+                bool fChanged = false;
+                if (dtorAny) {
+                    writesAny[f] = true;
+                    fChanged = true;
+                } else {
                     int baseOff = f * words;
-                    bool any = false;
-                    for (int b = 0; b < fn.Blocks.Count && !any; b = b + 1) {
-                        List<MirInst> insts = fn.Blocks[b].Insts;
-                        for (int i = 0; i < insts.Count && !any; i = i + 1) {
-                            MirInst inst = insts[i];
-                            if (inst.Op == MirOp.Call) {
-                                int cid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0 ? inst.SymId : work.LookupFid(inst.SymId);
-                                if (cid >= 0 && cid < nFuncs) {
-                                    if (writesAny[cid]) { any = true; }
-                                    else {
-                                        int cOff = cid * words;
-                                        for (int w = 0; w < words; w = w + 1) {
-                                            ulong nw = bits[baseOff + w] | bits[cOff + w];
-                                            if (nw != bits[baseOff + w]) { bits[baseOff + w] = nw; changed = true; }
-                                        }
-                                    }
-                                }
-                            } else if (inst.Op == MirOp.CallVirtual) {
-                                int[] impls = work.GetVCallImpls(inst.SymId);
-                                if (impls != null) {
-                                    for (int k = 0; k < impls.Length; k = k + 1) {
-                                        int cid = impls[k];
-                                        if (cid < 0 || cid >= nFuncs || writesAny[cid]) { any = true; break; }
-                                        int cOff = cid * words;
-                                        for (int w = 0; w < words; w = w + 1) {
-                                            ulong nw = bits[baseOff + w] | bits[cOff + w];
-                                            if (nw != bits[baseOff + w]) { bits[baseOff + w] = nw; changed = true; }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    for (int w = 0; w < words; w = w + 1) {
+                        ulong nw = bits[baseOff + w] | dtorBits[w];
+                        if (nw != bits[baseOff + w]) { bits[baseOff + w] = nw; fChanged = true; }
                     }
-                    if (any) { writesAny[f] = true; changed = true; }
+                }
+                if (fChanged && !inQueue[f]) {
+                    ring[qTail] = f;
+                    qTail = qTail + 1;
+                    if (qTail == nFuncs) { qTail = 0; }
+                    qCount = qCount + 1;
+                    inQueue[f] = true;
                 }
             }
+            // Transitive closure over prebuilt reverse call graph to propagate dtor writes to callers.
+            ArcNeutralCallPass.PropagateFieldWriteWorklist(callersOf, bits, writesAny, nFuncs, words, ring, inQueue, ref qHead, ref qTail, ref qCount);
         }
         work.FnFieldWriteBits = bits;
         work.FnWritesAnyField = writesAny;
         work.DtorFieldWriteBits = dtorBits;
         work.DtorWritesAnyField = dtorAny;
+    }
+
+    private static bool OrWordBits(ulong[] bits, int baseOff, int cOff, int words) {
+        bool changed = false;
+        for (int w = 0; w < words; w = w + 1) {
+            ulong nw = bits[baseOff + w] | bits[cOff + w];
+            if (nw != bits[baseOff + w]) { bits[baseOff + w] = nw; changed = true; }
+        }
+        return changed;
+    }
+
+    private static void PropagateFieldWriteWorklist(
+        List<int>[] callersOf, ulong[] bits, bool[] writesAny, int nFuncs, int words,
+        int[] ring, bool[] inQueue, ref int qHead, ref int qTail, ref int qCount
+    ) {
+        while (qCount > 0) {
+            int c = ring[qHead];
+            qHead = qHead + 1;
+            if (qHead == nFuncs) { qHead = 0; }
+            qCount = qCount - 1;
+            inQueue[c] = false;
+            List<int> callers = callersOf[c];
+            if (callers == null) { continue; }
+            bool cAny = writesAny[c];
+            int cOff = c * words;
+            for (int i = 0; i < callers.Count; i = i + 1) {
+                int caller = callers[i];
+                if (writesAny[caller]) { continue; }
+                bool callerChanged = false;
+                if (cAny) {
+                    writesAny[caller] = true;
+                    callerChanged = true;
+                } else if (ArcNeutralCallPass.OrWordBits(bits, caller * words, cOff, words)) {
+                    callerChanged = true;
+                }
+                if (callerChanged && !inQueue[caller]) {
+                    ring[qTail] = caller;
+                    qTail = qTail + 1;
+                    if (qTail == nFuncs) { qTail = 0; }
+                    qCount = qCount + 1;
+                    inQueue[caller] = true;
+                }
+            }
+        }
     }
 
     private static bool IsNoFieldWriteExtern(MirModule mod, MirFunc fn, ArcNeutralWork work) {
@@ -607,7 +637,7 @@ public partial class ArcNeutralCallPass {
             retainBlk[l] = -1;
             retainIdx[l] = -1;
         }
-        HashSet<int> fnWritten = null;
+        HashSet<int>? fnWritten = null;
         for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
             MirBlock blk = fn.Blocks[b];
             if (blk.Term.Kind == MirTermKind.Invoke && blk.Term.RetLocal >= 0 && blk.Term.RetLocal < nLocals) {

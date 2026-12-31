@@ -31,7 +31,7 @@ public class CompilerPipeline {
     private bool logVerbose;
     private bool quietStdout;
     private bool mobilePackage;
-    private WebPublisher web;
+    private WebPublisher? web;
     private List<string> entryFiles;
     private List<string> sourceFiles;
     private List<string> genWorkDirs;
@@ -52,6 +52,24 @@ public class CompilerPipeline {
     private int headerCacheMisses = 0;
     private int astCacheHits = 0;
     private int astCacheMisses = 0;
+
+    private CompilerPipeline() {
+        this.opts = new CompileOptions();
+        this.target = TargetSpec.Host();
+        this.sourceMap = new SourceMap();
+        this.diag = new DiagEngine(100);
+        this.metrics = new PipelineMetrics();
+        this.entryFiles = new List<string>();
+        this.sourceFiles = new List<string>();
+        this.genWorkDirs = new List<string>();
+        this.genEmbedSpecs = new List<string>();
+        this.genEmbedFilters = new List<string>();
+        this.genDepFiles = new List<string>();
+        this.pkgGenerators = new List<PackageGeneratorEntry>();
+        this.interner = new StringInterner();
+        this.arena = new AstArena();
+        this.unitRoots = new List<int>();
+    }
 
     public static CompileResult Run(CompileOptions opts) {
         CompilerPipeline pipeline = new CompilerPipeline();
@@ -92,14 +110,15 @@ public class CompilerPipeline {
         }
 
         this.diag = new DiagEngine();
-        this.target = (opts.TargetTriple != null && opts.TargetTriple.Length > 0)
+        TargetSpec? parsedTarget = (opts.TargetTriple != null && opts.TargetTriple.Length > 0)
             ? TargetSpec.Parse(opts.TargetTriple)
             : TargetSpec.Host();
-        if (this.target == null) {
+        if (parsedTarget == null) {
             this.target = TargetSpec.Host();
             this.diag.Error("D0005", "invalid target specification '" + opts.TargetTriple + "'", SourceSpan.Invalid());
             return this.Fail(1);
         }
+        this.target = parsedTarget;
         if (opts.ExportMap.Length > 0 && (this.target.IsWasm || this.target.IsBareMetal)) {
             this.diag.Error("D0005", "--export-map requires a native shared library target", SourceSpan.Invalid());
             return this.Fail(1);
@@ -134,11 +153,12 @@ public class CompilerPipeline {
                 this.diag.Error("D0005", "--target web requires an executable with the bundled WASI toolchain and page lifetime (no --check-leaks)", SourceSpan.Invalid());
                 return this.Fail(1);
             }
-            this.web = new WebPublisher();
-            this.web.Pwa = opts.Pwa;
-            this.web.Canvas = opts.WebCanvas;
-            this.web.Component = opts.WebComponent;
-            this.web.ModuleDirs = opts.WebModules;
+            WebPublisher webPub = new WebPublisher();
+            webPub.Pwa = opts.Pwa;
+            webPub.Canvas = opts.WebCanvas;
+            webPub.Component = opts.WebComponent;
+            webPub.ModuleDirs = opts.WebModules;
+            this.web = webPub;
             if (opts.WebComponent != "") { opts.Defines.Add("WEB_COMPONENT"); }
             if (opts.WebCanvas) {
                 opts.Defines.Add("WEB_CANVAS");
@@ -258,7 +278,7 @@ public class CompilerPipeline {
         }
 
         bool missingNamespacesFound = false;
-        List<string> searchRoots = null;
+        List<string> searchRoots = new List<string>();
         List<string> packageRoots = new List<string>();
         List<string> indexedTexts = new List<string>();
         this.sourceFiles = CompilerPipeline.ResolveSourceFiles(
@@ -306,11 +326,12 @@ public class CompilerPipeline {
         this.unitRoots = new List<int>();
         Dictionary<int, int> rtFileFlags = new Dictionary<int, int>();
         HashSet<int> noCheckFileIds = new HashSet<int>();
-        CompileResult early = this.ParseSources(displayPaths, searchRoots, packageRoots, indexedTexts, rtFileFlags, noCheckFileIds);
+        CompileResult? early = this.ParseSources(displayPaths, searchRoots, packageRoots, indexedTexts, rtFileFlags, noCheckFileIds);
         indexedTexts.Clear();
         if (early != null) { return early; }
 
-        SemaResult sema = this.Analyze();
+        SemaResult? sema = this.Analyze();
+        if (sema == null) { return this.Fail(1); }
         if (opts.EmitSemanticGraphDir != null && opts.EmitSemanticGraphDir.Length > 0 && sema != null && sema.Symbols != null) {
             string sgErr = "";
             bool sgOk = SemanticGraphEmitter.Emit(
@@ -361,7 +382,8 @@ public class CompilerPipeline {
 
         if (opts.EmitDepsPath != null && opts.EmitDepsPath.Length > 0) {
             List<string> deps = this.CollectManifestDependencies();
-            if (this.web != null) { deps = this.web.Dependencies(deps); }
+            WebPublisher? webDeps = this.web;
+            if (webDeps != null) { deps = webDeps.Dependencies(deps); }
             CompilerPipeline.EmitDependencies(opts.EmitDepsPath, deps);
         }
 
@@ -499,7 +521,7 @@ public class CompilerPipeline {
     }
 
     // A non-null result completes a dump/metadata request or reports a parse failure.
-    private CompileResult ParseSources(Dictionary<string, string> displayPaths, List<string> searchRoots,
+    private CompileResult? ParseSources(Dictionary<string, string> displayPaths, List<string> searchRoots,
             List<string> packageRoots, List<string> indexedTexts,
         Dictionary<int, int> rtFileFlags, HashSet<int> noCheckFileIds) {
         CompileOptions opts = this.opts;
@@ -561,7 +583,7 @@ public class CompilerPipeline {
                                 return this.Fail(1);
                             }
                         }
-                        SourceFile dependency = this.sourceMap.GetFile(fileId);
+                        SourceFile? dependency = this.sourceMap.GetFile(fileId);
                         if (dependency != null) { dependency.IsPackageDependency = true; }
                         break;
                     }
@@ -589,7 +611,10 @@ public class CompilerPipeline {
             }
             List<Token> tokens = lexer.Tokenize();
             if (opts.DumpTokens) {
-                FrontendDumper.DumpTokens(tokens, this.sourceMap.GetFile(fileId), this.interner);
+                SourceFile? dumpSf = this.sourceMap.GetFile(fileId);
+                if (dumpSf != null) {
+                    FrontendDumper.DumpTokens(tokens, dumpSf, this.interner);
+                }
                 continue;
             }
             unitId = parser.ParseUnit(fileId, tokens);
@@ -610,8 +635,9 @@ public class CompilerPipeline {
             return CompileResult.Ok("", "", "", MirOptStats.Zero(), this.diag.WarningCount(), this.metrics);
         }
 
-        if (this.web != null) {
-            this.web.Generate(this.arena, this.interner, this.sourceMap, this.unitRoots, this.entryFiles,
+        WebPublisher? webGen = this.web;
+        if (webGen != null) {
+            webGen.Generate(this.arena, this.interner, this.sourceMap, this.unitRoots, this.entryFiles,
                 this.target, this.diag, parser, opts.OutputPath);
             if (this.diag.HasErrors()) { return this.Fail(1); }
         }
@@ -684,7 +710,7 @@ public class CompilerPipeline {
         if (!opts.NoPrelude) {
             BuiltinPrelude.InjectCorePrelude(this.arena, this.interner, this.diag, this.target, this.sourceMap, parser, this.unitRoots, !opts.NoRuntimeChecks, rtSourceDir.Length > 0);
             for (int pfi = programFileCount; pfi < this.sourceMap.FileCount(); pfi = pfi + 1) {
-                SourceFile psf = this.sourceMap.GetFile(pfi);
+                SourceFile? psf = this.sourceMap.GetFile(pfi);
                 if (psf != null && psf.Path == "<builtin:query_rt>") {
                     noCheckFileIds.Add(pfi);
                 }
@@ -721,7 +747,7 @@ public class CompilerPipeline {
                 string path = this.sourceFiles[i];
                 string text = File.ReadAllText(path);
                 int fileId = this.sourceMap.AddFile(path, text);
-                SourceFile rtSf = this.sourceMap.GetFile(fileId);
+                SourceFile? rtSf = this.sourceMap.GetFile(fileId);
                 if (rtSf != null) { rtSf.IsRuntimeSource = true; }
                 int rf = rtFlags[i - programFileCount];
                 rtFileFlags[fileId] = rf;
@@ -850,7 +876,8 @@ public class CompilerPipeline {
         string emitKind = (opts.EmitKind != null && opts.EmitKind.Length > 0) ? opts.EmitKind : "exe";
         // Bare metal has no OS to link an executable against: the firmware build links the object.
         if (this.target.IsBareMetal && (emitKind == "exe" || emitKind == "dll" || emitKind == "lib")) { emitKind = "obj"; }
-        string outPath = this.web != null ? this.web.DirectoryPath + "/app.wasm" : CompilerPipeline.ResolveOutputPath(opts, this.target, emitKind);
+        WebPublisher? webOut = this.web;
+        string outPath = webOut != null ? webOut.DirectoryPath + "/app.wasm" : CompilerPipeline.ResolveOutputPath(opts, this.target, emitKind);
         CompilerPipeline.EnsureParentDirectory(outPath);
         if (opts.EmitIrPath != null && opts.EmitIrPath.Length > 0) {
             CompilerPipeline.EnsureParentDirectory(opts.EmitIrPath);
@@ -915,7 +942,7 @@ public class CompilerPipeline {
                 Console.ErrorWriteLine("build cache: off");
             }
         }
-        NativeDriverLinker driverPlan = null;
+        NativeDriverLinker? driverPlan = null;
         if (!emitIrOnly && !emitBcOnly && !emitObjOnly) {
             driverPlan = NativeDriverLinker.Resolve(mir, this.sourceFiles, opts, this.target);
         }
@@ -997,11 +1024,10 @@ public class CompilerPipeline {
                     driverPlan.RuntimeRequirements = RuntimeLocator.ScanMirRuntimeNeeds(mir);
                 }
                 cgOpts.ConsumeMir = true;
-                this.arena = null;
+                this.arena = new AstArena();
             }
 
-            MirCodegen codegen = new MirCodegen();
-            bool cgOk = codegen.EmitObject(mir, cgOpts, this.diag);
+            bool cgOk = MirCodegen.EmitObject(mir, cgOpts, this.diag);
             if (!cgOk || this.diag.HasErrors()) {
                 this.metrics.LlvmCodegenMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
                 return this.Fail(1);
@@ -1045,12 +1071,12 @@ public class CompilerPipeline {
         return this.Link(mir, driverPlan, shardObjs, emitKind, objPath, outPath, mirDump, stats);
     }
 
-    private CompileResult Link(MirModule mir, NativeDriverLinker driverPlan, List<string> shardObjs,
+    private CompileResult Link(MirModule mir, NativeDriverLinker? driverPlan, List<string> shardObjs,
         string emitKind, string objPath, string outPath, string mirDump, MirOptStats stats) {
         CompileOptions opts = this.opts;
         // 7. Native driver discovery + native link / archive + post-link shared driver bundling.
         long phaseStart = Stopwatch.GetTimestamp();
-        if (this.logVerbose && driverPlan.ResolvedDriverCount > 0) {
+        if (this.logVerbose && driverPlan != null && driverPlan.ResolvedDriverCount > 0) {
             Console.WriteLine(
                 "[drivers] resolved " + Convert.ToString(driverPlan.ResolvedDriverCount) +
                 " native driver(s) (mode=" + opts.LinkMode + ")"
@@ -1170,8 +1196,9 @@ public class CompilerPipeline {
             return this.Fail(1);
         }
 
-        if (this.web != null) {
-            if (!this.web.Publish(this.diag, opts.Publish)) { return this.Fail(1); }
+        WebPublisher? webFinal = this.web;
+        if (webFinal != null) {
+            if (!webFinal.Publish(this.diag, opts.Publish)) { return this.Fail(1); }
         } else if (this.mobilePackage) {
             // Driver libraries travel inside the package instead of next to the output.
             string pkgErr = "";
@@ -1594,10 +1621,10 @@ public class CompilerPipeline {
         // worklist. Only verbose output needs a second set of entry keys.
         for (int i = 0; i < reachable.Count; i++) {
             // Match the worklist before normalizing relative index keys to absolute paths.
-            FileHeaderInfo header = null;
-            index.FileHeaders.TryGetValue(reachable[i], out header);
-            indexedTexts.Add(header != null ? header.SourceText : null);
-            reachable[i] = CompilerPipeline.NormalizeCanonicalPath(reachable[i]);
+            string reachKey = reachable[i];
+            FileHeaderInfo header;
+            indexedTexts.Add(index.FileHeaders.TryGetValue(reachKey, out header) ? header.SourceText : null);
+            reachable[i] = CompilerPipeline.NormalizeCanonicalPath(reachKey);
         }
         if (logVerbose) {
             HashSet<string> entryKeys = new HashSet<string>();

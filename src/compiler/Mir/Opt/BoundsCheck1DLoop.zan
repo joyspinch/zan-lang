@@ -133,16 +133,22 @@ internal class BoundsCheck1DLoop {
                 if (t < 0 || t >= origNBlocks || t == exit) { return false; }
                 if (t == hdr) {
                     if (u != latch) { return false; }
-                } else if (!inLoop[t]) {
-                    if (bodyBlocks.Count >= 8) { return false; }
-                    inLoop[t] = true;
-                    bodyBlocks.Add(t);
+                } else {
+                    if (work.Dominates(t, u, origNBlocks)) { return false; }
+                    if (!inLoop[t]) {
+                        if (bodyBlocks.Count >= 8) { return false; }
+                        inLoop[t] = true;
+                        bodyBlocks.Add(t);
+                    }
                 }
             } else if (tm.Kind == MirTermKind.Branch) {
                 int ta = tm.TargetA;
                 int tb = tm.TargetB;
                 if (ta < 0 || ta >= origNBlocks || tb < 0 || tb >= origNBlocks ||
                     ta == hdr || tb == hdr || ta == exit || tb == exit) {
+                    return false;
+                }
+                if (work.Dominates(ta, u, origNBlocks) || work.Dominates(tb, u, origNBlocks)) {
                     return false;
                 }
                 if (!inLoop[ta]) {
@@ -303,6 +309,8 @@ internal class BoundsCheck1DLoop {
         int softFlag = MirInstFlags.SoftBoundsCheck();
         int skipMask = MirInstFlags.MultiDimArray() | MirInstFlags.ArrayLength();
         List<int> chkArrs = new List<int>();
+        List<int> chkBases = new List<int>();
+        List<long> chkConstOffs = new List<long>();
         int elimCount = 0;
 
         for (int bi = 0; bi < bodyBlocks.Count; bi = bi + 1) {
@@ -327,19 +335,42 @@ internal class BoundsCheck1DLoop {
                     if ((inst.Flags & MirInstFlags.Checked()) != 0) { return false; }
                     continue;
                 }
+                if (op == MirOp.Load) {
+                    if ((inst.Flags & softFlag) != 0) { return false; }
+                    if (inst.DstLocal >= 0 && inst.DstLocal < origNLocals && fn.Locals[inst.DstLocal].NeedsArc) {
+                        return false;
+                    }
+                    continue;
+                }
+                if (op == MirOp.Store) {
+                    if ((inst.Flags & softFlag) != 0) { return false; }
+                    if (inst.SrcB >= 0 && inst.SrcB < origNLocals && fn.Locals[inst.SrcB].NeedsArc) {
+                        return false;
+                    }
+                    continue;
+                }
                 if (op == MirOp.GetElem || op == MirOp.SetElem || op == MirOp.IndexAddr) {
+                    int baseLoc = -1;
+                    long constOff = 0L;
                     if ((inst.Flags & softFlag) != 0 && (inst.Flags & skipMask) == 0 &&
                         inst.SrcA >= 0 && inst.SrcA < origNLocals &&
                         work.LocalKinds[inst.SrcA] == TypeKind.Array &&
                         !defInLoop[inst.SrcA] && defs[inst.SrcA] <= 1 && !work.AddrTaken[inst.SrcA] &&
-                        inst.SrcB == idxLoc) {
+                        BoundsCheck1DLoop.TryMatchLoopIndexExpr(
+                            fn, bodyBlocks, defInLoop, defs, work, origNLocals,
+                            inst.SrcB, idxLoc, idxKind, out baseLoc, out constOff)) {
                         bool dup = false;
                         for (int k = 0; k < chkArrs.Count; k = k + 1) {
-                            if (chkArrs[k] == inst.SrcA) { dup = true; break; }
+                            if (chkArrs[k] == inst.SrcA && chkBases[k] == baseLoc && chkConstOffs[k] == constOff) {
+                                dup = true;
+                                break;
+                            }
                         }
                         if (!dup) {
                             if (chkArrs.Count >= 8) { return false; }
                             chkArrs.Add(inst.SrcA);
+                            chkBases.Add(baseLoc);
+                            chkConstOffs.Add(constOff);
                         }
                         elimCount = elimCount + 1;
                     }
@@ -350,22 +381,88 @@ internal class BoundsCheck1DLoop {
         }
         if (elimCount == 0 || chkArrs.Count == 0) { return false; }
 
-        List<int> liveOutPhis = null;
+        List<int> liveOutPhis;
         if (!BoundsCheck1DLoop.CollectLiveOutHeaderPhis(
                 fn, origNBlocks, origNLocals, inLoop, exit, defInLoop, hdrPhiDef, out liveOutPhis)) {
             return false;
         }
 
         BoundsCheck1DLoop.EmitVersionedLoop(
-            mod, fn, work, origNBlocks, origNLocals, pre, hdr, bodyEntry, exit,
-            bodyBlocks, defInLoop, chkArrs, liveOutPhis,
+            mod, fn, defs, work, origNBlocks, origNLocals, pre, hdr, bodyEntry, exit,
+            bodyBlocks, defInLoop, chkArrs, chkBases, chkConstOffs, liveOutPhis,
             condLoc, idxLoc, limitLoc, initLoc, stepLoc, idxKind, isLeq, ref stats);
         return true;
+    }
+
+    private static bool TryMatchLoopIndexExpr(
+        MirFunc fn,
+        List<int> bodyBlocks,
+        bool[] defInLoop,
+        int[] defs,
+        BceWorkState work,
+        int origNLocals,
+        int exprLoc,
+        int idxLoc,
+        TypeKind idxKind,
+        out int baseLoc,
+        out long constOff
+    ) {
+        baseLoc = -1;
+        constOff = 0L;
+        if (exprLoc == idxLoc) { return true; }
+        int cur = exprLoc;
+        for (int hop = 0; hop < 4; hop = hop + 1) {
+            if (cur < 0 || cur >= origNLocals || !defInLoop[cur] || defs[cur] != 1) {
+                return false;
+            }
+            bool found = false;
+            MirInst defInst = default(MirInst);
+            for (int bi = 0; bi < bodyBlocks.Count && !found; bi = bi + 1) {
+                MirBlock uBlk = fn.Blocks[bodyBlocks[bi]];
+                for (int i = 0; i < uBlk.Insts.Count; i = i + 1) {
+                    if (uBlk.Insts[i].DstLocal == cur) {
+                        defInst = uBlk.Insts[i];
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if (!found) { return false; }
+            if (defInst.Op == MirOp.Copy || defInst.Op == MirOp.Move) {
+                cur = defInst.SrcA;
+                if (cur == idxLoc) { return true; }
+                continue;
+            }
+            if (defInst.Op == MirOp.Binary && defInst.TokenOp == TokenKind.Plus &&
+                (defInst.Flags & MirInstFlags.Checked()) == 0 &&
+                work.LocalKinds[cur] == idxKind) {
+                int other = -1;
+                if (defInst.SrcA == idxLoc) {
+                    other = defInst.SrcB;
+                } else if (defInst.SrcB == idxLoc) {
+                    other = defInst.SrcA;
+                }
+                if (other < 0 || other >= origNLocals || work.LocalKinds[other] != idxKind) {
+                    return false;
+                }
+                if (work.HasConstInt[other] && work.ConstIntVal[other] >= 0L) {
+                    constOff = work.ConstIntVal[other];
+                    return true;
+                }
+                if (!defInLoop[other] && !work.AddrTaken[other]) {
+                    baseLoc = other;
+                    return true;
+                }
+            }
+            return false;
+        }
+        return false;
     }
 
     private static void EmitVersionedLoop(
         MirModule mod,
         MirFunc fn,
+        int[] defs,
         BceWorkState work,
         int origNBlocks,
         int origNLocals,
@@ -376,6 +473,8 @@ internal class BoundsCheck1DLoop {
         List<int> bodyBlocks,
         bool[] defInLoop,
         List<int> chkArrs,
+        List<int> chkBases,
+        List<long> chkConstOffs,
         List<int> liveOutPhis,
         int condLoc,
         int idxLoc,
@@ -411,10 +510,37 @@ internal class BoundsCheck1DLoop {
         if (stepChkBB >= 0) { chkBBs.Add(stepChkBB); }
         int ovfChkBB = needOverflowGuard ? fn.AddBlock() : -1;
         if (ovfChkBB >= 0) { chkBBs.Add(ovfChkBB); }
-        int[] arrChkBBs = new int[chkArrs.Count];
-        for (int k = 0; k < chkArrs.Count; k = k + 1) {
-            arrChkBBs[k] = fn.AddBlock();
-            chkBBs.Add(arrChkBBs[k]);
+
+        int nArrChks = chkArrs.Count;
+        int[] arrBaseNegBBs = new int[nArrChks];
+        int[] arrBaseLenBBs = new int[nArrChks];
+        int[] arrLimBBs = new int[nArrChks];
+        int[] arrOvfBBs = new int[nArrChks];
+        for (int k = 0; k < nArrChks; k = k + 1) {
+            arrBaseNegBBs[k] = -1;
+            arrBaseLenBBs[k] = -1;
+            arrLimBBs[k] = -1;
+            arrOvfBBs[k] = -1;
+            int baseLoc = chkBases[k];
+            long constOff = chkConstOffs[k];
+            bool isAffine = (baseLoc >= 0 || constOff > 0L);
+            if (!isAffine) {
+                arrLimBBs[k] = fn.AddBlock();
+                chkBBs.Add(arrLimBBs[k]);
+            } else {
+                if (baseLoc >= 0 && !work.AlwaysNonNeg[baseLoc]) {
+                    arrBaseNegBBs[k] = fn.AddBlock();
+                    chkBBs.Add(arrBaseNegBBs[k]);
+                }
+                arrBaseLenBBs[k] = fn.AddBlock();
+                chkBBs.Add(arrBaseLenBBs[k]);
+                arrLimBBs[k] = fn.AddBlock();
+                chkBBs.Add(arrLimBBs[k]);
+                if (idxKind == TypeKind.I32) {
+                    arrOvfBBs[k] = fn.AddBlock();
+                    chkBBs.Add(arrOvfBBs[k]);
+                }
+            }
         }
 
         int hdrFast = fn.AddBlock();
@@ -471,21 +597,97 @@ internal class BoundsCheck1DLoop {
         }
 
         int arrLenFlag = MirInstFlags.ArrayLength();
-        for (int k = 0; k < chkArrs.Count; k = k + 1) {
-            int nextTgt = (ciIdx + 1 < chkBBs.Count) ? chkBBs[ciIdx + 1] : hdrFast;
-            MirBlock cb = fn.Blocks[arrChkBBs[k]];
-            int len64Loc = fn.AddTemp(i64Tid, false, span);
-            int lim64Loc = limitLoc;
-            cb.AddInst(MirInst.MakeGetField(len64Loc, i64Tid, chkArrs[k], 0, -1, arrLenFlag, span));
-            if (idxKind != TypeKind.I64) {
-                lim64Loc = fn.AddTemp(i64Tid, false, span);
-                cb.AddInst(MirInst.MakeCast(lim64Loc, i64Tid, limitLoc, span));
+        TokenKind cmpOp = isLeq ? TokenKind.Less : TokenKind.LessEq;
+        for (int k = 0; k < nArrChks; k = k + 1) {
+            int baseLoc = chkBases[k];
+            long constOff = chkConstOffs[k];
+            bool isAffine = (baseLoc >= 0 || constOff > 0L);
+            if (!isAffine) {
+                int nextTgt = (ciIdx + 1 < chkBBs.Count) ? chkBBs[ciIdx + 1] : hdrFast;
+                MirBlock cb = fn.Blocks[arrLimBBs[k]];
+                int len64Loc = fn.AddTemp(i64Tid, false, span);
+                int lim64Loc = limitLoc;
+                cb.AddInst(MirInst.MakeGetField(len64Loc, i64Tid, chkArrs[k], 0, -1, arrLenFlag, span));
+                if (idxKind != TypeKind.I64) {
+                    lim64Loc = fn.AddTemp(i64Tid, false, span);
+                    cb.AddInst(MirInst.MakeCast(lim64Loc, i64Tid, limitLoc, span));
+                }
+                int okLoc = fn.AddTemp(boolTid, false, span);
+                cb.AddInst(MirInst.MakeCmp(okLoc, boolTid, cmpOp, lim64Loc, len64Loc, MirInstFlags.None(), span));
+                cb.SetTerm(MirTerm.MakeBranch(okLoc, nextTgt, slowPreBB, span));
+                ciIdx = ciIdx + 1;
+            } else {
+                int base64Loc = -1;
+                if (arrBaseNegBBs[k] >= 0) {
+                    int nextTgt = (ciIdx + 1 < chkBBs.Count) ? chkBBs[ciIdx + 1] : hdrFast;
+                    MirBlock cb = fn.Blocks[arrBaseNegBBs[k]];
+                    if (idxKind == TypeKind.I64) {
+                        base64Loc = baseLoc;
+                    } else {
+                        base64Loc = fn.AddTemp(i64Tid, false, span);
+                        cb.AddInst(MirInst.MakeCast(base64Loc, i64Tid, baseLoc, span));
+                    }
+                    int zero64Loc = fn.AddTemp(i64Tid, false, span);
+                    int okLoc = fn.AddTemp(boolTid, false, span);
+                    cb.AddInst(MirInst.MakeConstInt(zero64Loc, i64Tid, 0L, span));
+                    cb.AddInst(MirInst.MakeCmp(okLoc, boolTid, TokenKind.GreaterEq, base64Loc, zero64Loc, MirInstFlags.None(), span));
+                    cb.SetTerm(MirTerm.MakeBranch(okLoc, nextTgt, slowPreBB, span));
+                    ciIdx = ciIdx + 1;
+                }
+
+                int len64Loc = fn.AddTemp(i64Tid, false, span);
+                {
+                    int nextTgt = (ciIdx + 1 < chkBBs.Count) ? chkBBs[ciIdx + 1] : hdrFast;
+                    MirBlock cb = fn.Blocks[arrBaseLenBBs[k]];
+                    if (base64Loc < 0) {
+                        if (baseLoc >= 0) {
+                            if (idxKind == TypeKind.I64) {
+                                base64Loc = baseLoc;
+                            } else {
+                                base64Loc = fn.AddTemp(i64Tid, false, span);
+                                cb.AddInst(MirInst.MakeCast(base64Loc, i64Tid, baseLoc, span));
+                            }
+                        } else {
+                            base64Loc = fn.AddTemp(i64Tid, false, span);
+                            cb.AddInst(MirInst.MakeConstInt(base64Loc, i64Tid, constOff, span));
+                        }
+                    }
+                    cb.AddInst(MirInst.MakeGetField(len64Loc, i64Tid, chkArrs[k], 0, -1, arrLenFlag, span));
+                    int okLoc = fn.AddTemp(boolTid, false, span);
+                    cb.AddInst(MirInst.MakeCmp(okLoc, boolTid, TokenKind.LessEq, base64Loc, len64Loc, MirInstFlags.None(), span));
+                    cb.SetTerm(MirTerm.MakeBranch(okLoc, nextTgt, slowPreBB, span));
+                    ciIdx = ciIdx + 1;
+                }
+
+                int lim64Loc = limitLoc;
+                {
+                    int nextTgt = (ciIdx + 1 < chkBBs.Count) ? chkBBs[ciIdx + 1] : hdrFast;
+                    MirBlock cb = fn.Blocks[arrLimBBs[k]];
+                    int rem64Loc = fn.AddTemp(i64Tid, false, span);
+                    cb.AddInst(MirInst.MakeBinary(rem64Loc, i64Tid, TokenKind.Minus, len64Loc, base64Loc, MirInstFlags.None(), span));
+                    if (idxKind != TypeKind.I64) {
+                        lim64Loc = fn.AddTemp(i64Tid, false, span);
+                        cb.AddInst(MirInst.MakeCast(lim64Loc, i64Tid, limitLoc, span));
+                    }
+                    int okLoc = fn.AddTemp(boolTid, false, span);
+                    cb.AddInst(MirInst.MakeCmp(okLoc, boolTid, cmpOp, lim64Loc, rem64Loc, MirInstFlags.None(), span));
+                    cb.SetTerm(MirTerm.MakeBranch(okLoc, nextTgt, slowPreBB, span));
+                    ciIdx = ciIdx + 1;
+                }
+
+                if (arrOvfBBs[k] >= 0) {
+                    int nextTgt = (ciIdx + 1 < chkBBs.Count) ? chkBBs[ciIdx + 1] : hdrFast;
+                    MirBlock cb = fn.Blocks[arrOvfBBs[k]];
+                    int sum64Loc = fn.AddTemp(i64Tid, false, span);
+                    int maxSumLoc = fn.AddTemp(i64Tid, false, span);
+                    int okLoc = fn.AddTemp(boolTid, false, span);
+                    cb.AddInst(MirInst.MakeBinary(sum64Loc, i64Tid, TokenKind.Plus, base64Loc, lim64Loc, MirInstFlags.None(), span));
+                    cb.AddInst(MirInst.MakeConstInt(maxSumLoc, i64Tid, isLeq ? 2147483647L : 2147483648L, span));
+                    cb.AddInst(MirInst.MakeCmp(okLoc, boolTid, TokenKind.LessEq, sum64Loc, maxSumLoc, MirInstFlags.None(), span));
+                    cb.SetTerm(MirTerm.MakeBranch(okLoc, nextTgt, slowPreBB, span));
+                    ciIdx = ciIdx + 1;
+                }
             }
-            int okLoc = fn.AddTemp(boolTid, false, span);
-            TokenKind cmpOp = isLeq ? TokenKind.Less : TokenKind.LessEq;
-            cb.AddInst(MirInst.MakeCmp(okLoc, boolTid, cmpOp, lim64Loc, len64Loc, MirInstFlags.None(), span));
-            cb.SetTerm(MirTerm.MakeBranch(okLoc, nextTgt, slowPreBB, span));
-            ciIdx = ciIdx + 1;
         }
 
         // Redirect pre -> chkBBs[0], and rewrite hdr's incoming Phi predecessor pre -> slowPreBB.
@@ -547,12 +749,17 @@ internal class BoundsCheck1DLoop {
                 MirInst ci = srcBlk.Insts[i];
                 bool clearSoft = false;
                 if ((ci.Op == MirOp.GetElem || ci.Op == MirOp.SetElem || ci.Op == MirOp.IndexAddr) &&
-                    (ci.Flags & softFlag) != 0 && (ci.Flags & skipMask) == 0 &&
-                    ci.SrcB == idxLoc) {
-                    for (int k = 0; k < chkArrs.Count; k = k + 1) {
-                        if (chkArrs[k] == ci.SrcA) {
-                            clearSoft = true;
-                            break;
+                    (ci.Flags & softFlag) != 0 && (ci.Flags & skipMask) == 0) {
+                    int baseLoc = -1;
+                    long constOff = 0L;
+                    if (BoundsCheck1DLoop.TryMatchLoopIndexExpr(
+                            fn, bodyBlocks, defInLoop, defs, work, origNLocals,
+                            ci.SrcB, idxLoc, idxKind, out baseLoc, out constOff)) {
+                        for (int k = 0; k < chkArrs.Count; k = k + 1) {
+                            if (chkArrs[k] == ci.SrcA && chkBases[k] == baseLoc && chkConstOffs[k] == constOff) {
+                                clearSoft = true;
+                                break;
+                            }
                         }
                     }
                 }
@@ -610,7 +817,7 @@ internal class BoundsCheck1DLoop {
         bool[] hdrPhiDef,
         out List<int> liveOutPhis
     ) {
-        liveOutPhis = null;
+        liveOutPhis = new List<int>();
         int exitPreds = 0;
         for (int b = 0; b < origNBlocks; b = b + 1) {
             MirBlock pb = fn.Blocks[b];
@@ -630,7 +837,7 @@ internal class BoundsCheck1DLoop {
                 }
             }
         }
-        bool[] seen = null;
+        bool[] seen = new bool[0];
         for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
             if (b < origNBlocks && inLoop[b]) { continue; }
             MirBlock blk = fn.Blocks[b];
@@ -684,9 +891,8 @@ internal class BoundsCheck1DLoop {
     ) {
         if (loc < 0 || loc >= origNLocals || !defInLoop[loc]) { return true; }
         if (!hdrPhiDef[loc] || exitPreds != 1) { return false; }
-        if (seen == null) {
+        if (seen.Length == 0) {
             seen = new bool[origNLocals];
-            liveOutPhis = new List<int>();
         }
         if (!seen[loc]) {
             seen[loc] = true;

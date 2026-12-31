@@ -60,11 +60,11 @@ public class ModuleSharder {
     private int unit = -1;
     private bool keepCopies;
     private bool skipNonOwned;
-    private LlvmModule unitMod;
-    private LlvmTargetMachine unitTm;
+    private LlvmModule? unitMod;
+    private LlvmTargetMachine? unitTm;
 
     // MIR-function partition (index = MIR function index; -1 = no body).
-    private int[] mirOwner;
+    private int[] mirOwner = new int[0];
     private Dictionary<long, int> ownerByFn = new Dictionary<long, int>();
     private List<nint> smallCopies = new List<nint>();
     private int pendingDrops;
@@ -137,23 +137,28 @@ public class ModuleSharder {
     /// partitions the MIR functions. <paramref name="fnVals"/>[i] is the declared
     /// LLVM function of MIR function i (0 if none). Returns the unit count.
     /// </summary>
-    public int Plan(MirModule mir, nint[] fnVals, string[] fnNames, int requested) {
+    public int Plan(MirModule mir, nint[] fnVals, string[] fnNames, int requested, bool useStableHash = true) {
         if (requested == 1 || !LlvmLib.HasShardingSymbols() || mir == null) { return 1; }
         int nf = mir.Funcs.Count;
         List<int> idx = new List<int>();
         List<string> keys = new List<string>();
         List<string> stableNames = new List<string>();
+        List<long> weights = new List<long>();
         long totalMir = 0L;
         for (int f = 0; f < nf && f < fnVals.Length; f = f + 1) {
             MirFunc fn = mir.Funcs[f];
             if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0 || fnVals[f] == 0) { continue; }
             long n = 1L;
+            long w = 1L;
             for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
-                n = n + (long)fn.Blocks[b].Insts.Count + 1L;
+                long bi = (long)fn.Blocks[b].Insts.Count;
+                n = n + bi + 1L;
+                w = w + bi + 3L;
             }
             idx.Add(f);
             keys.Add(ModuleSharder.GroupKey(fnNames[f]));
             stableNames.Add(ModuleSharder.StableFuncKey(fnNames[f]));
+            weights.Add(w);
             totalMir = totalMir + n;
         }
         int u = requested;
@@ -162,11 +167,17 @@ public class ModuleSharder {
             else if (totalMir < AutoMidMirInsts) { u = 4; }
             else if (totalMir < AutoHighMirInsts) { u = 8; }
             else { u = AutoMaxUnits; }
+            if (!useStableHash) {
+                int cpus = Parallel.ProcessorCount;
+                if (cpus >= 2 && u > cpus) { u = cpus; }
+            }
         }
         if (u > idx.Count) { u = idx.Count; }
         if (u < 2) { return 1; }
         this.units = u;
-        int[] owner = ModuleSharder.PartitionStable(keys, stableNames, u);
+        int[] owner = useStableHash
+            ? ModuleSharder.PartitionStable(keys, stableNames, u)
+            : ModuleSharder.PartitionBalanced(keys, stableNames, weights, u);
         this.mirOwner = new int[nf];
         for (int f = 0; f < nf; f = f + 1) { this.mirOwner[f] = -1; }
         for (int i = 0; i < idx.Count; i = i + 1) {
@@ -257,8 +268,11 @@ public class ModuleSharder {
     private bool FlushDrops() {
         if (this.pendingDrops == 0) { return true; }
         this.pendingDrops = 0;
+        LlvmTargetMachine? tm = this.unitTm;
+        LlvmModule? mod = this.unitMod;
+        if (tm == null || mod == null) { return true; }
         string err = "";
-        return this.unitTm.RunPasses(this.unitMod, "elim-avail-extern", out err);
+        return tm.RunPasses(mod, "elim-avail-extern", out err);
     }
 
     /// <summary>
@@ -267,10 +281,13 @@ public class ModuleSharder {
     /// <paramref name="objPath"/>. Returns the child's exit code.
     /// </summary>
     public int FinishUnit(string pipeline, string objPath, bool emitBitcode = false, double msBodies = 0.0) {
+        LlvmModule? mod = this.unitMod;
+        LlvmTargetMachine? tm = this.unitTm;
+        if (mod == null || tm == null) { return 1; }
         bool prof = Environment.GetEnvironmentVariable("ZAN_CODEGEN_TIME") == "1";
         long t0 = prof ? Stopwatch.GetTimestamp() : 0L;
         string err = "";
-        nint m = this.unitMod.Handle;
+        nint m = mod.Handle;
         string tag = "zanc2: codegen unit " + this.unit.ToString() + ": ";
         if (NativeMemory.Invoke<nint>(LlvmLib.Sym.FnGetFirstGlobalAlias, m) != 0 ||
             NativeMemory.Invoke<nint>(LlvmLib.Sym.FnGetFirstGlobalIFunc, m) != 0) {
@@ -346,7 +363,7 @@ public class ModuleSharder {
         double msStrip = prof ? Stopwatch.GetElapsedTimeMilliseconds(t0) : 0.0;
         string unitCacheKey = "";
         if (this.cacheDir.Length > 0) {
-            string irText = this.unitMod.PrintToString();
+            string irText = mod.PrintToString();
             string envFlags = Environment.GetEnvironmentVariable("ZAN_LLVM_FLAGS");
             string cachePipeline = (envFlags != null && envFlags.Length > 0) ? (pipeline + "|flags:" + envFlags) : pipeline;
             if (emitBitcode) {
@@ -368,10 +385,10 @@ public class ModuleSharder {
             }
         }
         long tPass = prof ? Stopwatch.GetTimestamp() : 0L;
-        if (pipeline.Length > 0 && !this.unitTm.RunPasses(this.unitMod, pipeline, out err)) {
+        if (pipeline.Length > 0 && !tm.RunPasses(mod, pipeline, out err)) {
             string fbPipe = CodegenOptions.FallbackSizePipeline(pipeline);
             string fbErr = "";
-            if (fbPipe.Length > 0 && this.unitTm.RunPasses(this.unitMod, fbPipe, out fbErr)) {
+            if (fbPipe.Length > 0 && tm.RunPasses(mod, fbPipe, out fbErr)) {
                 pipeline = fbPipe;
             } else {
                 Console.ErrorWriteLine(tag + err);
@@ -382,16 +399,16 @@ public class ModuleSharder {
         long tClo = prof ? Stopwatch.GetTimestamp() : 0L;
         if (pipeline.Length > 0 && !emitBitcode) {
             bool optSize = pipeline.IndexOf("<Os>") >= 0 || pipeline.IndexOf("<Oz>") >= 0 || pipeline.IndexOf("mergefunc") >= 0;
-            ClosureInliner.Run(this.unitMod, this.unitTm, optSize);
+            ClosureInliner.Run(mod, tm, optSize);
         }
         double msClosure = prof ? Stopwatch.GetElapsedTimeMilliseconds(tClo) : 0.0;
         long tEmit = prof ? Stopwatch.GetTimestamp() : 0L;
         if (emitBitcode) {
-            if (!this.unitMod.WriteBitcodeToFile(objPath)) {
+            if (!mod.WriteBitcodeToFile(objPath)) {
                 Console.ErrorWriteLine(tag + "failed to write LLVM bitcode unit");
                 return 1;
             }
-        } else if (!this.unitTm.EmitToFile(this.unitMod, objPath, LlvmCodeGenFileType.ObjectFile, out err)) {
+        } else if (!tm.EmitToFile(mod, objPath, LlvmCodeGenFileType.ObjectFile, out err)) {
             Console.ErrorWriteLine(tag + err);
             return 1;
         }
@@ -541,6 +558,125 @@ public class ModuleSharder {
             owner[i] = (int)(ModuleSharder.HashKey64(hk) % uMod);
         }
         return owner;
+    }
+
+    /// Deterministic LPT (Longest Processing Time) weighted bin-packing for cold
+    /// builds without a unit cache: keeps small cohesive classes together while
+    /// splitting oversized groups per-method to eliminate straggler units.
+    private static int[] PartitionBalanced(List<string> keys, List<string> stableNames, List<long> weights, int units) {
+        int nf = keys.Count;
+        int[] owner = new int[nf];
+        Dictionary<string, int> groupCount = new Dictionary<string, int>();
+        Dictionary<string, long> groupWeight = new Dictionary<string, long>();
+        long totalWeight = 0L;
+        for (int i = 0; i < nf; i = i + 1) {
+            string k = keys[i];
+            int cnt = 0;
+            groupCount.TryGetValue(k, out cnt);
+            groupCount[k] = cnt + 1;
+            long gw = 0L;
+            groupWeight.TryGetValue(k, out gw);
+            groupWeight[k] = gw + weights[i];
+            totalWeight = totalWeight + weights[i];
+        }
+        long maxGroupWeight = totalWeight / (long)(units * 2);
+        if (maxGroupWeight < 1L) { maxGroupWeight = 1L; }
+
+        List<string> itemKeys = new List<string>();
+        List<long> itemWeights = new List<long>();
+        List<List<int>> itemMembers = new List<List<int>>();
+        Dictionary<string, int> groupItemIdx = new Dictionary<string, int>();
+        for (int i = 0; i < nf; i = i + 1) {
+            string k = keys[i];
+            int cnt = 0;
+            groupCount.TryGetValue(k, out cnt);
+            long gw = 0L;
+            groupWeight.TryGetValue(k, out gw);
+            if (cnt > LargeGroupSplitThreshold || gw > maxGroupWeight) {
+                List<int> single = new List<int>();
+                single.Add(i);
+                itemKeys.Add(stableNames[i]);
+                itemWeights.Add(weights[i]);
+                itemMembers.Add(single);
+            } else {
+                int gi = -1;
+                if (!groupItemIdx.TryGetValue(k, out gi)) {
+                    gi = itemKeys.Count;
+                    groupItemIdx[k] = gi;
+                    itemKeys.Add(k);
+                    itemWeights.Add(gw);
+                    itemMembers.Add(new List<int>());
+                }
+                itemMembers[gi].Add(i);
+            }
+        }
+
+        int ni = itemKeys.Count;
+        int[] order = new int[ni];
+        for (int i = 0; i < ni; i = i + 1) { order[i] = i; }
+        // Deterministic in-place heapsort: descending by itemWeight, tie-break ascending by itemKey.
+        for (int start = ni / 2 - 1; start >= 0; start = start - 1) {
+            ModuleSharder.SiftDownBalanced(order, itemWeights, itemKeys, start, ni);
+        }
+        for (int end = ni - 1; end > 0; end = end - 1) {
+            int tmp = order[0];
+            order[0] = order[end];
+            order[end] = tmp;
+            ModuleSharder.SiftDownBalanced(order, itemWeights, itemKeys, 0, end);
+        }
+
+        long[] unitLoad = new long[units];
+        // Unit 0 owns all module globals and non-local LinkExternal codegen helpers;
+        // pre-seed its load by ~12.5% of an average unit so all units finish together.
+        if (units > 1 && totalWeight > 0L) {
+            unitLoad[0] = totalWeight / (long)(units * 8);
+        }
+        for (int p = 0; p < ni; p = p + 1) {
+            int it = order[p];
+            int best = 0;
+            long bestLoad = unitLoad[0];
+            for (int u = 1; u < units; u = u + 1) {
+                if (unitLoad[u] < bestLoad) {
+                    bestLoad = unitLoad[u];
+                    best = u;
+                }
+            }
+            unitLoad[best] = unitLoad[best] + itemWeights[it];
+            List<int> members = itemMembers[it];
+            for (int m = 0; m < members.Count; m = m + 1) {
+                owner[members[m]] = best;
+            }
+        }
+        return owner;
+    }
+
+    /// Returns true if work item a should come AFTER work item b in descending LPT order
+    /// (so heapsort places heavier items first, breaking ties by key ascending).
+    private static bool BalancedComesAfter(int a, int b, List<long> itemWeights, List<string> itemKeys) {
+        long wa = itemWeights[a];
+        long wb = itemWeights[b];
+        if (wa != wb) { return wa < wb; }
+        return string.CompareOrdinal(itemKeys[a], itemKeys[b]) > 0;
+    }
+
+    private static void SiftDownBalanced(int[] order, List<long> itemWeights, List<string> itemKeys, int root, int count) {
+        int cur = root;
+        while (true) {
+            int left = cur * 2 + 1;
+            if (left >= count) { break; }
+            int pick = left;
+            int right = left + 1;
+            if (right < count && ModuleSharder.BalancedComesAfter(order[right], order[left], itemWeights, itemKeys)) {
+                pick = right;
+            }
+            if (!ModuleSharder.BalancedComesAfter(order[pick], order[cur], itemWeights, itemKeys)) {
+                break;
+            }
+            int tmp = order[cur];
+            order[cur] = order[pick];
+            order[pick] = tmp;
+            cur = pick;
+        }
     }
 
     private static bool IsLocalLinkage(int linkage) {

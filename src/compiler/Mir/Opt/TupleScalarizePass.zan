@@ -16,41 +16,51 @@ public class TupleScalarizePass {
     public static int Run(MirModule mod) {
         if (mod == null || mod.Types == null || mod.Funcs == null) { return 0; }
         int nFuncs = mod.Funcs.Count;
-        int totalScalarized = 0;
-        if (nFuncs >= 64) {
-            int[] acc = new int[1];
-            Parallel.ForRange(0, nFuncs, (int start, int end) => {
-                int localTotal = 0;
-                for (int f = start; f < end; f = f + 1) {
-                    MirFunc fn = mod.Funcs[f];
-                    if (fn == null || fn.IsPruned || fn.IsExtern || fn.IsAsync || fn.Blocks.Count == 0) {
-                        continue;
-                    }
-                    for (int round = 0; round < 4; round = round + 1) {
-                        int r = TupleScalarizePass.RunOnFunc(mod, fn);
-                        if (r <= 0) { break; }
-                        localTotal = localTotal + r;
-                    }
-                }
-                if (localTotal != 0) {
-                    Atomic.FetchAdd<int>(ref acc[0], localTotal, MemoryOrder.Relaxed);
-                }
-            });
-            totalScalarized = acc[0];
-        } else {
-            for (int f = 0; f < nFuncs; f = f + 1) {
-                MirFunc fn = mod.Funcs[f];
-                if (fn == null || fn.IsPruned || fn.IsExtern || fn.IsAsync || fn.Blocks.Count == 0) {
-                    continue;
-                }
-                for (int round = 0; round < 4; round = round + 1) {
-                    int r = TupleScalarizePass.RunOnFunc(mod, fn);
-                    if (r <= 0) { break; }
-                    totalScalarized = totalScalarized + r;
-                }
+        if (nFuncs < 64) { return TupleScalarizePass.RunRange(mod, 0, nFuncs); }
+        int[] acc = new int[1];
+        Parallel.ForRange(0, nFuncs, (int start, int end) => {
+            int localTotal = TupleScalarizePass.RunRange(mod, start, end);
+            if (localTotal != 0) { Atomic.FetchAdd<int>(ref acc[0], localTotal, MemoryOrder.Relaxed); }
+        });
+        return acc[0];
+    }
+
+    private static int RunRange(MirModule mod, int start, int end) {
+        int total = 0;
+        for (int f = start; f < end; f = f + 1) {
+            MirFunc fn = mod.Funcs[f];
+            if (fn == null || fn.IsPruned || fn.IsExtern || fn.IsAsync || fn.Blocks.Count == 0) { continue; }
+            for (int round = 0; round < 4; round = round + 1) {
+                int r = TupleScalarizePass.RunOnFunc(mod, fn);
+                if (r <= 0) { break; }
+                total = total + r;
             }
         }
-        return totalScalarized;
+        return total;
+    }
+
+    private static bool IsSeedNewObj(in MirInst inst, int rawFlag, int nLoc) {
+        return inst.Op == MirOp.NewObj && inst.SymId == 0 && (inst.Flags & rawFlag) != 0 && inst.FieldIdx >= 0 &&
+               inst.IntVal > 0L && inst.IntVal <= 128L && inst.DstLocal >= 0 && inst.DstLocal < nLoc;
+    }
+
+    private static bool IsSameWebPhi(MirFunc fn, in MirInst inst, int nLoc, int[] parent, int rd) {
+        if (inst.Op != MirOp.Phi || inst.ArgLen < 2 || (inst.ArgLen & 1) != 0) { return false; }
+        for (int k = 1; k < inst.ArgLen; k = k + 2) {
+            int inc = fn.ArgPool[inst.ArgStart + k];
+            if (inc < 0 || inc >= nLoc || parent[inc] != rd) { return false; }
+        }
+        return true;
+    }
+
+    private static bool IsNullCmp(MirModule mod, MirFunc fn, in MirInst inst, int nLoc, bool[] isTupleWeb, int[] parent, bool[] soleConstNull, int otherSrc) {
+        return inst.Op == MirOp.Cmp && (inst.TokenOp == TokenKind.EqEq || inst.TokenOp == TokenKind.BangEq) &&
+               inst.DstLocal >= 0 && inst.DstLocal < nLoc && !isTupleWeb[parent[inst.DstLocal]] &&
+               fn.Locals[inst.DstLocal].TypeId == mod.Types.TypeBool && otherSrc >= 0 && otherSrc < nLoc && soleConstNull[otherSrc];
+    }
+
+    private static void MarkBadIfTuple(int loc, int nLoc, int[] parent, bool[] isTupleWeb, bool[] webBad) {
+        if (loc >= 0 && loc < nLoc && isTupleWeb[parent[loc]]) { webBad[parent[loc]] = true; }
     }
 
     private static int FindRoot(int[] parent, int x) {
@@ -133,17 +143,7 @@ public class TupleScalarizePass {
                         inst.SrcA >= 0 && inst.SrcA < nLoc && parent[inst.SrcA] == rd) {
                         continue;
                     }
-                    if (inst.Op == MirOp.Phi && inst.ArgLen >= 2 && (inst.ArgLen & 1) == 0) {
-                        bool allSamePhi = true;
-                        for (int k = 1; k < inst.ArgLen; k = k + 2) {
-                            int inc = fn.ArgPool[inst.ArgStart + k];
-                            if (inc < 0 || inc >= nLoc || parent[inc] != rd) {
-                                allSamePhi = false;
-                                break;
-                            }
-                        }
-                        if (allSamePhi) { continue; }
-                    }
+                    if (TupleScalarizePass.IsSameWebPhi(fn, inst, nLoc, parent, rd)) { continue; }
                     if (inst.Op == MirOp.ConstNull) { continue; }
                     if (inst.Op == MirOp.GetField && inst.SymId == 0 && (inst.Flags & rawFlag) != 0 &&
                         inst.TypeId == objTid && fn.Locals[d].TypeId == objTid &&
@@ -263,14 +263,7 @@ public class TupleScalarizePass {
         for (int b = 0; b < fn.Blocks.Count && !hasSeed; b = b + 1) {
             List<MirInst> insts = fn.Blocks[b].Insts;
             for (int i = 0; i < insts.Count; i = i + 1) {
-                MirInst inst = insts[i];
-                if (inst.Op == MirOp.NewObj && inst.SymId == 0 &&
-                    (inst.Flags & rawFlag) != 0 && inst.FieldIdx >= 0 &&
-                    inst.IntVal > 0L && inst.IntVal <= 128L &&
-                    inst.DstLocal >= 0 && inst.DstLocal < nLoc) {
-                    hasSeed = true;
-                    break;
-                }
+                if (TupleScalarizePass.IsSeedNewObj(insts[i], rawFlag, nLoc)) { hasSeed = true; break; }
             }
         }
         if (!hasSeed) { return 0; }
@@ -288,24 +281,17 @@ public class TupleScalarizePass {
             List<MirInst> insts = blk.Insts;
             for (int i = 0; i < insts.Count; i = i + 1) {
                 MirInst inst = insts[i];
-                if (inst.Op == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < nLoc) {
-                    addrTaken[inst.SrcA] = true;
-                }
+                if (inst.Op == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < nLoc) { addrTaken[inst.SrcA] = true; }
                 if (inst.DstLocal >= 0 && inst.DstLocal < nLoc) {
                     defCounts[inst.DstLocal] = defCounts[inst.DstLocal] + 1;
                     if (inst.Op == MirOp.ConstNull) { hasConstNullDef[inst.DstLocal] = true; }
                 }
-                if (inst.Op == MirOp.NewObj && inst.SymId == 0 &&
-                    (inst.Flags & rawFlag) != 0 && inst.FieldIdx >= 0 &&
-                    inst.IntVal > 0L && inst.IntVal <= 128L &&
-                    inst.DstLocal >= 0 && inst.DstLocal < nLoc) {
+                if (TupleScalarizePass.IsSeedNewObj(inst, rawFlag, nLoc)) {
                     isSeed[inst.DstLocal] = true;
                     seedBytes[inst.DstLocal] = (int)inst.IntVal;
-                    hasSeed = true;
                 }
             }
         }
-        if (!hasSeed) { return 0; }
 
         bool[] soleConstNull = new bool[nLoc];
         int[] parent = new int[nLoc];
@@ -385,16 +371,8 @@ public class TupleScalarizePass {
                             okDef = true;
                         } else if ((op == MirOp.Copy || op == MirOp.Move) && a >= 0 && a < nLoc && parent[a] == rd) {
                             okDef = true;
-                        } else if (op == MirOp.Phi && inst.ArgLen >= 2 && (inst.ArgLen & 1) == 0) {
-                            bool allSamePhi = true;
-                            for (int k = 1; k < inst.ArgLen; k = k + 2) {
-                                int inc = fn.ArgPool[inst.ArgStart + k];
-                                if (inc < 0 || inc >= nLoc || parent[inc] != rd) {
-                                    allSamePhi = false;
-                                    break;
-                                }
-                            }
-                            okDef = allSamePhi;
+                        } else if (TupleScalarizePass.IsSameWebPhi(fn, inst, nLoc, parent, rd)) {
+                            okDef = true;
                         } else if (op == MirOp.ConstNull) {
                             okDef = true;
                             webHasNullDef[rd] = true;
@@ -413,15 +391,9 @@ public class TupleScalarizePass {
                     if (isTupleWeb[ra] && !webBad[ra]) {
                         bool okUseA = false;
                         int boundBytes = webBytes[ra] > 0 ? webBytes[ra] : 128;
-                        if ((op == MirOp.Copy || op == MirOp.Move) && d >= 0 && d < nLoc && parent[d] == ra) {
-                            okUseA = true;
-                        } else if ((op == MirOp.Retain || op == MirOp.Release) && d < 0) {
-                            okUseA = true;
-                        } else if (op == MirOp.Cmp &&
-                                   (inst.TokenOp == TokenKind.EqEq || inst.TokenOp == TokenKind.BangEq) &&
-                                   d >= 0 && d < nLoc && !isTupleWeb[parent[d]] &&
-                                   fn.Locals[d].TypeId == mod.Types.TypeBool &&
-                                   sb >= 0 && sb < nLoc && soleConstNull[sb]) {
+                        if (((op == MirOp.Copy || op == MirOp.Move) && d >= 0 && d < nLoc && parent[d] == ra) ||
+                            ((op == MirOp.Retain || op == MirOp.Release) && d < 0) ||
+                            TupleScalarizePass.IsNullCmp(mod, fn, inst, nLoc, isTupleWeb, parent, soleConstNull, sb)) {
                             okUseA = true;
                         } else if (op == MirOp.SetField && d < 0 && inst.SymId == 0 &&
                                    (inst.Flags & rawFlag) != 0 && inst.FieldIdx >= 0 && inst.FieldIdx < boundBytes) {
@@ -432,25 +404,18 @@ public class TupleScalarizePass {
                             } else if (inst.TypeId == objTid && sb >= 0 && sb < nLoc &&
                                        isTupleWeb[parent[sb]] && parent[sb] != ra && fn.Locals[sb].TypeId == objTid) {
                                 okUseA = true;
-                                edgeOuter.Add(ra);
-                                edgeOff.Add(inst.FieldIdx);
-                                edgeInner.Add(parent[sb]);
-                                edgeIsStore.Add(true);
+                                edgeOuter.Add(ra); edgeOff.Add(inst.FieldIdx); edgeInner.Add(parent[sb]); edgeIsStore.Add(true);
                             }
                         } else if (op == MirOp.GetField && d >= 0 && d < nLoc && parent[d] != ra &&
                                    fn.Locals[d].TypeId == inst.TypeId &&
                                    inst.SymId == 0 && (inst.Flags & rawFlag) != 0 &&
                                    inst.FieldIdx >= 0 && inst.FieldIdx < boundBytes) {
                             int initK2 = 0;
-                            if (TupleScalarizePass.CanDefaultInitScalarSlot(mod.Types, inst.TypeId, out initK2) &&
-                                !isTupleWeb[parent[d]]) {
+                            if (TupleScalarizePass.CanDefaultInitScalarSlot(mod.Types, inst.TypeId, out initK2) && !isTupleWeb[parent[d]]) {
                                 okUseA = true;
                             } else if (inst.TypeId == objTid && isExtractedSubWeb[parent[d]]) {
                                 okUseA = true;
-                                edgeOuter.Add(ra);
-                                edgeOff.Add(inst.FieldIdx);
-                                edgeInner.Add(parent[d]);
-                                edgeIsStore.Add(false);
+                                edgeOuter.Add(ra); edgeOff.Add(inst.FieldIdx); edgeInner.Add(parent[d]); edgeIsStore.Add(false);
                             }
                         }
                         if (!okUseA) { webBad[ra] = true; }
@@ -458,58 +423,37 @@ public class TupleScalarizePass {
                 }
 
                 if (sb >= 0 && sb < nLoc && isTupleWeb[parent[sb]]) {
-                    bool okNullCmpB = op == MirOp.Cmp &&
-                        (inst.TokenOp == TokenKind.EqEq || inst.TokenOp == TokenKind.BangEq) &&
-                        d >= 0 && d < nLoc && !isTupleWeb[parent[d]] &&
-                        fn.Locals[d].TypeId == mod.Types.TypeBool &&
-                        a >= 0 && a < nLoc && soleConstNull[a];
                     bool okNestedSetB = op == MirOp.SetField && d < 0 && inst.SymId == 0 &&
-                        (inst.Flags & rawFlag) != 0 && inst.TypeId == objTid &&
-                        fn.Locals[sb].TypeId == objTid &&
+                        (inst.Flags & rawFlag) != 0 && inst.TypeId == objTid && fn.Locals[sb].TypeId == objTid &&
                         a >= 0 && a < nLoc && isTupleWeb[parent[a]] && !webBad[parent[a]] && parent[a] != parent[sb];
-                    if (!okNullCmpB && !okNestedSetB) {
+                    if (!okNestedSetB && !TupleScalarizePass.IsNullCmp(mod, fn, inst, nLoc, isTupleWeb, parent, soleConstNull, a)) {
                         webBad[parent[sb]] = true;
                     }
                 }
-                if (sc >= 0 && sc < nLoc && isTupleWeb[parent[sc]]) {
-                    webBad[parent[sc]] = true;
-                }
+                TupleScalarizePass.MarkBadIfTuple(sc, nLoc, parent, isTupleWeb, webBad);
                 if (op == MirOp.Phi) {
                     bool okPhiDst = d >= 0 && d < nLoc && inst.ArgLen >= 2 && (inst.ArgLen & 1) == 0 &&
                                     isTupleWeb[parent[d]] && !webBad[parent[d]];
                     int rdPhi = okPhiDst ? parent[d] : -1;
                     for (int k = 1; k < inst.ArgLen; k = k + 2) {
                         int al = fn.ArgPool[inst.ArgStart + k];
-                        if (al >= 0 && al < nLoc && isTupleWeb[parent[al]] &&
-                            (!okPhiDst || parent[al] != rdPhi)) {
+                        if (al >= 0 && al < nLoc && isTupleWeb[parent[al]] && (!okPhiDst || parent[al] != rdPhi)) {
                             webBad[parent[al]] = true;
                         }
                     }
-                } else if (inst.ArgLen > 0) {
+                } else {
                     for (int k = 0; k < inst.ArgLen; k = k + 1) {
-                        int al = fn.ArgPool[inst.ArgStart + k];
-                        if (al >= 0 && al < nLoc && isTupleWeb[parent[al]]) {
-                            webBad[parent[al]] = true;
-                        }
+                        TupleScalarizePass.MarkBadIfTuple(fn.ArgPool[inst.ArgStart + k], nLoc, parent, isTupleWeb, webBad);
                     }
                 }
             }
 
             if (blk.HasTerminator) {
                 MirTerm tm = blk.Term;
-                if (tm.CondLocal >= 0 && tm.CondLocal < nLoc && isTupleWeb[parent[tm.CondLocal]]) {
-                    webBad[parent[tm.CondLocal]] = true;
-                }
-                if (tm.RetLocal >= 0 && tm.RetLocal < nLoc && isTupleWeb[parent[tm.RetLocal]]) {
-                    webBad[parent[tm.RetLocal]] = true;
-                }
-                if (tm.ArgLen > 0) {
-                    for (int k = 0; k < tm.ArgLen; k = k + 1) {
-                        int al = fn.ArgPool[tm.ArgStart + k];
-                        if (al >= 0 && al < nLoc && isTupleWeb[parent[al]]) {
-                            webBad[parent[al]] = true;
-                        }
-                    }
+                TupleScalarizePass.MarkBadIfTuple(tm.CondLocal, nLoc, parent, isTupleWeb, webBad);
+                TupleScalarizePass.MarkBadIfTuple(tm.RetLocal, nLoc, parent, isTupleWeb, webBad);
+                for (int k = 0; k < tm.ArgLen; k = k + 1) {
+                    TupleScalarizePass.MarkBadIfTuple(fn.ArgPool[tm.ArgStart + k], nLoc, parent, isTupleWeb, webBad);
                 }
             }
         }

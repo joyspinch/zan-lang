@@ -18,8 +18,8 @@ public partial class EscapeAnalysisPass {
             !MirLowerHelper.IsAdtEnumSym(mod.Symbols, ti.SymId)) {
             return false;
         }
-        List<int> tpSyms = null;
-        List<int> tpArgs = null;
+        List<int>? tpSyms = null;
+        List<int>? tpArgs = null;
         if (ti.Kind == TypeKind.GenericInst) {
             tpSyms = mod.Symbols.GetTypeParamList(ti.SymId);
             tpArgs = mod.Types.GetTypeArgs(unwrapped);
@@ -36,7 +36,7 @@ public partial class EscapeAnalysisPass {
             for (int pi = 0; pi < pCount; pi = pi + 1) {
                 Symbol ps = mod.Symbols.GetSymbol(mod.Symbols.GetParam(mSym, pi));
                 int pType = ps.TypeId;
-                if (tpSyms != null) {
+                if (tpSyms != null && tpArgs != null) {
                     pType = mod.Types.SubstituteType(pType, tpSyms, tpArgs);
                 }
                 if (pType <= 0 ||
@@ -561,8 +561,8 @@ public partial class EscapeAnalysisPass {
             int tBytes = 0;
             int adtSym = 0;
             bool hasThrow = false;
-            int[] allocIdx = null;
-            bool[] nopMask = null;
+            int[] allocIdx;
+            bool[] nopMask;
             if (!EscapeAnalysisPass.CheckValueTupleReturnFunc(mod, fn, out pCount, out tBytes, out adtSym, out hasThrow, out allocIdx, out nopMask)) {
                 continue;
             }
@@ -588,77 +588,16 @@ public partial class EscapeAnalysisPass {
         int[] anySiteArr = new int[1];
         if (origCount >= 64) {
             Parallel.ForRange(0, origCount, (int start, int end) => {
-                bool localAny = false;
-                for (int f = start; f < end; f = f + 1) {
-                    MirFunc caller = mod.Funcs[f];
-                    if (caller == null || caller.IsPruned || caller.IsExtern || caller.Blocks.Count == 0 || caller.EhFrameCount > 0) {
-                        continue;
-                    }
-                    bool fnHasSite = false;
-                    for (int b = 0; b < caller.Blocks.Count; b = b + 1) {
-                        List<MirInst> insts = caller.Blocks[b].Insts;
-                        int ni = insts.Count;
-                        for (int i = 0; i < ni; i = i + 1) {
-                            MirInst inst = insts[i];
-                            if (inst.Op != MirOp.Call || inst.DstLocal < 0 || inst.EhCleanup != 0) { continue; }
-                            int targetFid = -1;
-                            if ((inst.Flags & directFlag) != 0) {
-                                if (inst.SymId >= 0 && inst.SymId < origCount && candTupleBytes[inst.SymId] > 0) {
-                                    targetFid = inst.SymId;
-                                }
-                            } else if (hasSymCands && inst.SymId > 0) {
-                                int mappedFid = -1;
-                                if (symToCandFid.TryGetValue(inst.SymId, out mappedFid)) { targetFid = mappedFid; }
-                            }
-                            if (targetFid >= 0 && inst.ArgLen == candParamCounts[targetFid] &&
-                                caller.Locals[inst.DstLocal].TypeId == candRetTypes[targetFid] &&
-                                (!candHasThrow[targetFid] || EscapeAnalysisPass.IsSimpleNonEscapingSretDest(caller, inst.DstLocal))) {
-                                if (Atomic.Load<int>(ref needSret[targetFid], MemoryOrder.Relaxed) == 0) {
-                                    Atomic.Store<int>(ref needSret[targetFid], 1, MemoryOrder.Relaxed);
-                                }
-                                fnHasSite = true;
-                            }
-                        }
-                    }
-                    if (fnHasSite) {
-                        callerHasSite[f] = true;
-                        localAny = true;
-                    }
-                }
-                if (localAny && Atomic.Load<int>(ref anySiteArr[0], MemoryOrder.Relaxed) == 0) {
-                    Atomic.Store<int>(ref anySiteArr[0], 1, MemoryOrder.Relaxed);
-                }
+                EscapeAnalysisPass.ScanSretSitesRange(
+                    mod, start, end, origCount, directFlag, hasSymCands, symToCandFid,
+                    candTupleBytes, candParamCounts, candRetTypes, candHasThrow, needSret, callerHasSite, anySiteArr
+                );
             });
         } else {
-            for (int f = 0; f < origCount; f = f + 1) {
-                MirFunc caller = mod.Funcs[f];
-                if (caller == null || caller.IsPruned || caller.IsExtern || caller.Blocks.Count == 0 || caller.EhFrameCount > 0) {
-                    continue;
-                }
-                for (int b = 0; b < caller.Blocks.Count; b = b + 1) {
-                    List<MirInst> insts = caller.Blocks[b].Insts;
-                    for (int i = 0; i < insts.Count; i = i + 1) {
-                        MirInst inst = insts[i];
-                        if (inst.Op != MirOp.Call || inst.DstLocal < 0 || inst.EhCleanup != 0) { continue; }
-                        int targetFid = -1;
-                        if ((inst.Flags & directFlag) != 0) {
-                            if (inst.SymId >= 0 && inst.SymId < origCount && candTupleBytes[inst.SymId] > 0) {
-                                targetFid = inst.SymId;
-                            }
-                        } else if (hasSymCands && inst.SymId > 0) {
-                            int mappedFid = -1;
-                            if (symToCandFid.TryGetValue(inst.SymId, out mappedFid)) { targetFid = mappedFid; }
-                        }
-                        if (targetFid >= 0 && inst.ArgLen == candParamCounts[targetFid] &&
-                            caller.Locals[inst.DstLocal].TypeId == candRetTypes[targetFid] &&
-                            (!candHasThrow[targetFid] || EscapeAnalysisPass.IsSimpleNonEscapingSretDest(caller, inst.DstLocal))) {
-                            needSret[targetFid] = 1;
-                            callerHasSite[f] = true;
-                            anySiteArr[0] = 1;
-                        }
-                    }
-                }
-            }
+            EscapeAnalysisPass.ScanSretSitesRange(
+                mod, 0, origCount, origCount, directFlag, hasSymCands, symToCandFid,
+                candTupleBytes, candParamCounts, candRetTypes, candHasThrow, needSret, callerHasSite, anySiteArr
+            );
         }
         if (anySiteArr[0] == 0) { return; }
 
@@ -687,129 +626,18 @@ public partial class EscapeAnalysisPass {
         int rwCount = rewriteCallers.Count;
         if (rwCount >= 64) {
             Parallel.ForRange(0, rwCount, (int start, int end) => {
-                for (int ri = start; ri < end; ri = ri + 1) {
-                    MirFunc caller = mod.Funcs[rewriteCallers[ri]];
-                    if (caller == null || caller.IsPruned || caller.IsExtern || caller.Blocks.Count == 0 || caller.EhFrameCount > 0) {
-                        continue;
-                    }
-                    for (int b = 0; b < caller.Blocks.Count; b = b + 1) {
-                        MirBlock blk = caller.Blocks[b];
-                        List<MirInst> insts = blk.Insts;
-                        int ni = insts.Count;
-                        List<MirInst> rewritten = null;
-                        for (int i = 0; i < ni; i = i + 1) {
-                            MirInst inst = insts[i];
-                            int targetFid = -1;
-                            if (inst.Op == MirOp.Call && inst.DstLocal >= 0 && inst.EhCleanup == 0) {
-                                if ((inst.Flags & directFlag) != 0) {
-                                    if (inst.SymId >= 0 && inst.SymId < origCount && candTupleBytes[inst.SymId] > 0) {
-                                        targetFid = inst.SymId;
-                                    }
-                                } else if (hasSymCands && inst.SymId > 0) {
-                                    int mappedFid = -1;
-                                    if (symToCandFid.TryGetValue(inst.SymId, out mappedFid)) { targetFid = mappedFid; }
-                                }
-                            }
-                            if (targetFid >= 0 && sretFuncIds[targetFid] >= 0 &&
-                                inst.ArgLen == candParamCounts[targetFid] &&
-                                caller.Locals[inst.DstLocal].TypeId == candRetTypes[targetFid] &&
-                                (!candHasThrow[targetFid] || EscapeAnalysisPass.IsSimpleNonEscapingSretDest(caller, inst.DstLocal))) {
-                                if (rewritten == null) {
-                                    rewritten = new List<MirInst>(ni + 2);
-                                    for (int k = 0; k < i; k = k + 1) { rewritten.Add(insts[k]); }
-                                }
-                                if (candAdtSyms[targetFid] > 0) {
-                                    MirInst bufAlloc = MirInst.MakeNewObj(inst.DstLocal, candRetTypes[targetFid], candAdtSyms[targetFid], inst.Span);
-                                    bufAlloc.Flags = adtObjFlag;
-                                    bufAlloc.FieldIdx = candTupleBytes[targetFid];
-                                    rewritten.Add(bufAlloc);
-                                } else {
-                                    MirInst bufAlloc = MirInst.MakeNewObj(inst.DstLocal, objType, 0, inst.Span);
-                                    bufAlloc.Flags = rawOffFlag;
-                                    bufAlloc.IntVal = (long)candTupleBytes[targetFid];
-                                    bufAlloc.FieldIdx = 0;
-                                    rewritten.Add(bufAlloc);
-                                }
-
-                                int newArgStart = caller.ArgPool.Count;
-                                for (int a = 0; a < inst.ArgLen; a = a + 1) {
-                                    caller.ArgPool.Add(caller.ArgPool[inst.ArgStart + a]);
-                                }
-                                caller.ArgPool.Add(inst.DstLocal);
-                                rewritten.Add(MirInst.MakeCallDirectFunc(
-                                    -1, voidType, sretFuncIds[targetFid], newArgStart, inst.ArgLen + 1, inst.Span
-                                ));
-                            } else if (rewritten != null) {
-                                rewritten.Add(inst);
-                            }
-                        }
-                        if (rewritten != null) {
-                            blk.Insts = rewritten;
-                        }
-                    }
-                }
+                EscapeAnalysisPass.RewriteSretCallersRange(
+                    mod, rewriteCallers, start, end, origCount, directFlag, hasSymCands, symToCandFid,
+                    candTupleBytes, candParamCounts, candRetTypes, candAdtSyms, candHasThrow, sretFuncIds,
+                    adtObjFlag, rawOffFlag, objType, voidType
+                );
             });
         } else {
-            for (int ri = 0; ri < rwCount; ri = ri + 1) {
-                MirFunc caller = mod.Funcs[rewriteCallers[ri]];
-                if (caller == null || caller.IsPruned || caller.IsExtern || caller.Blocks.Count == 0 || caller.EhFrameCount > 0) {
-                    continue;
-                }
-                for (int b = 0; b < caller.Blocks.Count; b = b + 1) {
-                    MirBlock blk = caller.Blocks[b];
-                    List<MirInst> insts = blk.Insts;
-                    List<MirInst> rewritten = null;
-                    for (int i = 0; i < insts.Count; i = i + 1) {
-                        MirInst inst = insts[i];
-                        int targetFid = -1;
-                        if (inst.Op == MirOp.Call && inst.DstLocal >= 0 && inst.EhCleanup == 0) {
-                            if ((inst.Flags & directFlag) != 0) {
-                                if (inst.SymId >= 0 && inst.SymId < origCount && candTupleBytes[inst.SymId] > 0) {
-                                    targetFid = inst.SymId;
-                                }
-                            } else if (hasSymCands && inst.SymId > 0) {
-                                int mappedFid = -1;
-                                if (symToCandFid.TryGetValue(inst.SymId, out mappedFid)) { targetFid = mappedFid; }
-                            }
-                        }
-                        if (targetFid >= 0 && sretFuncIds[targetFid] >= 0 &&
-                            inst.ArgLen == candParamCounts[targetFid] &&
-                            caller.Locals[inst.DstLocal].TypeId == candRetTypes[targetFid] &&
-                            (!candHasThrow[targetFid] || EscapeAnalysisPass.IsSimpleNonEscapingSretDest(caller, inst.DstLocal))) {
-                            if (rewritten == null) {
-                                rewritten = new List<MirInst>(insts.Count + 2);
-                                for (int k = 0; k < i; k = k + 1) { rewritten.Add(insts[k]); }
-                            }
-                            if (candAdtSyms[targetFid] > 0) {
-                                MirInst bufAlloc = MirInst.MakeNewObj(inst.DstLocal, candRetTypes[targetFid], candAdtSyms[targetFid], inst.Span);
-                                bufAlloc.Flags = adtObjFlag;
-                                bufAlloc.FieldIdx = candTupleBytes[targetFid];
-                                rewritten.Add(bufAlloc);
-                            } else {
-                                MirInst bufAlloc = MirInst.MakeNewObj(inst.DstLocal, objType, 0, inst.Span);
-                                bufAlloc.Flags = rawOffFlag;
-                                bufAlloc.IntVal = (long)candTupleBytes[targetFid];
-                                bufAlloc.FieldIdx = 0;
-                                rewritten.Add(bufAlloc);
-                            }
-
-                            int newArgStart = caller.ArgPool.Count;
-                            for (int a = 0; a < inst.ArgLen; a = a + 1) {
-                                caller.ArgPool.Add(caller.ArgPool[inst.ArgStart + a]);
-                            }
-                            caller.ArgPool.Add(inst.DstLocal);
-                            rewritten.Add(MirInst.MakeCallDirectFunc(
-                                -1, voidType, sretFuncIds[targetFid], newArgStart, inst.ArgLen + 1, inst.Span
-                            ));
-                        } else if (rewritten != null) {
-                            rewritten.Add(inst);
-                        }
-                    }
-                    if (rewritten != null) {
-                        blk.Insts = rewritten;
-                    }
-                }
-            }
+            EscapeAnalysisPass.RewriteSretCallersRange(
+                mod, rewriteCallers, 0, rwCount, origCount, directFlag, hasSymCands, symToCandFid,
+                candTupleBytes, candParamCounts, candRetTypes, candAdtSyms, candHasThrow, sretFuncIds,
+                adtObjFlag, rawOffFlag, objType, voidType
+            );
         }
 
         // Prune original heap-returning functions whose call sites were 100% migrated to sret companions.
@@ -817,80 +645,179 @@ public partial class EscapeAnalysisPass {
             int[] stillCalled = new int[origCount];
             if (totalFuncs >= 64) {
                 Parallel.ForRange(0, totalFuncs, (int start, int end) => {
-                    for (int f = start; f < end; f = f + 1) {
-                        MirFunc caller = mod.Funcs[f];
-                        if (caller == null || caller.IsPruned || caller.IsExtern || caller.Blocks.Count == 0) { continue; }
-                        for (int b = 0; b < caller.Blocks.Count; b = b + 1) {
-                            MirBlock blk = caller.Blocks[b];
-                            List<MirInst> insts = blk.Insts;
-                            int ni = insts.Count;
-                            for (int i = 0; i < ni; i = i + 1) {
-                                MirInst inst = insts[i];
-                                if (inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual) {
-                                    if ((inst.Flags & directFlag) != 0) {
-                                        if (inst.SymId >= 0 && inst.SymId < origCount && sretFuncIds[inst.SymId] >= 0 &&
-                                            Atomic.Load<int>(ref stillCalled[inst.SymId], MemoryOrder.Relaxed) == 0) {
-                                            Atomic.Store<int>(ref stillCalled[inst.SymId], 1, MemoryOrder.Relaxed);
-                                        }
-                                    } else if (hasSymCands && inst.SymId > 0) {
-                                        int mappedFid = -1;
-                                        if (symToCandFid.TryGetValue(inst.SymId, out mappedFid) && sretFuncIds[mappedFid] >= 0 &&
-                                            Atomic.Load<int>(ref stillCalled[mappedFid], MemoryOrder.Relaxed) == 0) {
-                                            Atomic.Store<int>(ref stillCalled[mappedFid], 1, MemoryOrder.Relaxed);
-                                        }
-                                    }
-                                }
-                            }
-                            MirTerm t = blk.Term;
-                            if (t.Kind == MirTermKind.Invoke) {
-                                if ((t.Flags & directFlag) != 0) {
-                                    if (t.CallSymId >= 0 && t.CallSymId < origCount && sretFuncIds[t.CallSymId] >= 0 &&
-                                        Atomic.Load<int>(ref stillCalled[t.CallSymId], MemoryOrder.Relaxed) == 0) {
-                                        Atomic.Store<int>(ref stillCalled[t.CallSymId], 1, MemoryOrder.Relaxed);
-                                    }
-                                } else if (hasSymCands && t.CallSymId > 0) {
-                                    int mappedFid = -1;
-                                    if (symToCandFid.TryGetValue(t.CallSymId, out mappedFid) && sretFuncIds[mappedFid] >= 0 &&
-                                        Atomic.Load<int>(ref stillCalled[mappedFid], MemoryOrder.Relaxed) == 0) {
-                                        Atomic.Store<int>(ref stillCalled[mappedFid], 1, MemoryOrder.Relaxed);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    EscapeAnalysisPass.ScanStillCalledRange(
+                        mod, start, end, origCount, directFlag, hasSymCands, symToCandFid, sretFuncIds, stillCalled
+                    );
                 });
             } else {
-                for (int f = 0; f < totalFuncs; f = f + 1) {
-                    MirFunc caller = mod.Funcs[f];
-                    if (caller == null || caller.IsPruned || caller.IsExtern || caller.Blocks.Count == 0) { continue; }
-                    for (int b = 0; b < caller.Blocks.Count; b = b + 1) {
-                        MirBlock blk = caller.Blocks[b];
-                        for (int i = 0; i < blk.Insts.Count; i = i + 1) {
-                            MirInst inst = blk.Insts[i];
-                            if (inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual) {
-                                if ((inst.Flags & directFlag) != 0) {
-                                    if (inst.SymId >= 0 && inst.SymId < origCount) { stillCalled[inst.SymId] = 1; }
-                                } else if (hasSymCands && inst.SymId > 0) {
-                                    int mappedFid = -1;
-                                    if (symToCandFid.TryGetValue(inst.SymId, out mappedFid)) { stillCalled[mappedFid] = 1; }
-                                }
-                            }
-                        }
-                        MirTerm t = blk.Term;
-                        if (t.Kind == MirTermKind.Invoke) {
-                            if ((t.Flags & directFlag) != 0) {
-                                if (t.CallSymId >= 0 && t.CallSymId < origCount) { stillCalled[t.CallSymId] = 1; }
-                            } else if (hasSymCands && t.CallSymId > 0) {
-                                int mappedFid = -1;
-                                if (symToCandFid.TryGetValue(t.CallSymId, out mappedFid)) { stillCalled[mappedFid] = 1; }
-                            }
-                        }
-                    }
-                }
+                EscapeAnalysisPass.ScanStillCalledRange(
+                    mod, 0, totalFuncs, origCount, directFlag, hasSymCands, symToCandFid, sretFuncIds, stillCalled
+                );
             }
             for (int f = 0; f < origCount; f = f + 1) {
                 if (sretFuncIds[f] >= 0 && stillCalled[f] == 0 && mod.Funcs[f] != null) {
                     mod.Funcs[f].IsPruned = true;
+                }
+            }
+        }
+    }
+
+    private static int ResolveSretTarget(
+        int flags, int symId, int directFlag, int origCount,
+        int[] candTupleBytes, bool hasSymCands, Dictionary<int, int> symToCandFid
+    ) {
+        if ((flags & directFlag) != 0) {
+            return (symId >= 0 && symId < origCount && candTupleBytes[symId] > 0) ? symId : -1;
+        }
+        if (hasSymCands && symId > 0) {
+            int mappedFid = -1;
+            if (symToCandFid.TryGetValue(symId, out mappedFid)) { return mappedFid; }
+        }
+        return -1;
+    }
+
+    private static void ScanSretSitesRange(
+        MirModule mod, int start, int end, int origCount, int directFlag,
+        bool hasSymCands, Dictionary<int, int> symToCandFid,
+        int[] candTupleBytes, int[] candParamCounts, int[] candRetTypes, bool[] candHasThrow,
+        int[] needSret, bool[] callerHasSite, int[] anySiteArr
+    ) {
+        bool localAny = false;
+        for (int f = start; f < end; f = f + 1) {
+            MirFunc caller = mod.Funcs[f];
+            if (caller == null || caller.IsPruned || caller.IsExtern || caller.Blocks.Count == 0 || caller.EhFrameCount > 0) {
+                continue;
+            }
+            bool fnHasSite = false;
+            for (int b = 0; b < caller.Blocks.Count; b = b + 1) {
+                List<MirInst> insts = caller.Blocks[b].Insts;
+                int ni = insts.Count;
+                for (int i = 0; i < ni; i = i + 1) {
+                    MirInst inst = insts[i];
+                    if (inst.Op != MirOp.Call || inst.DstLocal < 0 || inst.EhCleanup != 0) { continue; }
+                    int targetFid = EscapeAnalysisPass.ResolveSretTarget(
+                        inst.Flags, inst.SymId, directFlag, origCount, candTupleBytes, hasSymCands, symToCandFid
+                    );
+                    if (targetFid >= 0 && inst.ArgLen == candParamCounts[targetFid] &&
+                        caller.Locals[inst.DstLocal].TypeId == candRetTypes[targetFid] &&
+                        (!candHasThrow[targetFid] || EscapeAnalysisPass.IsSimpleNonEscapingSretDest(caller, inst.DstLocal))) {
+                        if (Atomic.Load<int>(ref needSret[targetFid], MemoryOrder.Relaxed) == 0) {
+                            Atomic.Store<int>(ref needSret[targetFid], 1, MemoryOrder.Relaxed);
+                        }
+                        fnHasSite = true;
+                    }
+                }
+            }
+            if (fnHasSite) {
+                callerHasSite[f] = true;
+                localAny = true;
+            }
+        }
+        if (localAny && Atomic.Load<int>(ref anySiteArr[0], MemoryOrder.Relaxed) == 0) {
+            Atomic.Store<int>(ref anySiteArr[0], 1, MemoryOrder.Relaxed);
+        }
+    }
+
+    private static void RewriteSretCallersRange(
+        MirModule mod, List<int> rewriteCallers, int start, int end, int origCount, int directFlag,
+        bool hasSymCands, Dictionary<int, int> symToCandFid,
+        int[] candTupleBytes, int[] candParamCounts, int[] candRetTypes, int[] candAdtSyms,
+        bool[] candHasThrow, int[] sretFuncIds, int adtObjFlag, int rawOffFlag, int objType, int voidType
+    ) {
+        for (int ri = start; ri < end; ri = ri + 1) {
+            MirFunc caller = mod.Funcs[rewriteCallers[ri]];
+            if (caller == null || caller.IsPruned || caller.IsExtern || caller.Blocks.Count == 0 || caller.EhFrameCount > 0) {
+                continue;
+            }
+            for (int b = 0; b < caller.Blocks.Count; b = b + 1) {
+                MirBlock blk = caller.Blocks[b];
+                List<MirInst> insts = blk.Insts;
+                int ni = insts.Count;
+                List<MirInst>? rewritten = null;
+                for (int i = 0; i < ni; i = i + 1) {
+                    MirInst inst = insts[i];
+                    int targetFid = (inst.Op == MirOp.Call && inst.DstLocal >= 0 && inst.EhCleanup == 0)
+                        ? EscapeAnalysisPass.ResolveSretTarget(
+                            inst.Flags, inst.SymId, directFlag, origCount, candTupleBytes, hasSymCands, symToCandFid)
+                        : -1;
+                    if (targetFid >= 0 && sretFuncIds[targetFid] >= 0 &&
+                        inst.ArgLen == candParamCounts[targetFid] &&
+                        caller.Locals[inst.DstLocal].TypeId == candRetTypes[targetFid] &&
+                        (!candHasThrow[targetFid] || EscapeAnalysisPass.IsSimpleNonEscapingSretDest(caller, inst.DstLocal))) {
+                        if (rewritten == null) {
+                            rewritten = new List<MirInst>(ni + 2);
+                            for (int k = 0; k < i; k = k + 1) { rewritten.Add(insts[k]); }
+                        }
+                        if (candAdtSyms[targetFid] > 0) {
+                            MirInst bufAlloc = MirInst.MakeNewObj(inst.DstLocal, candRetTypes[targetFid], candAdtSyms[targetFid], inst.Span);
+                            bufAlloc.Flags = adtObjFlag;
+                            bufAlloc.FieldIdx = candTupleBytes[targetFid];
+                            rewritten.Add(bufAlloc);
+                        } else {
+                            MirInst bufAlloc = MirInst.MakeNewObj(inst.DstLocal, objType, 0, inst.Span);
+                            bufAlloc.Flags = rawOffFlag;
+                            bufAlloc.IntVal = (long)candTupleBytes[targetFid];
+                            bufAlloc.FieldIdx = 0;
+                            rewritten.Add(bufAlloc);
+                        }
+                        int newArgStart = caller.ArgPool.Count;
+                        for (int a = 0; a < inst.ArgLen; a = a + 1) {
+                            caller.ArgPool.Add(caller.ArgPool[inst.ArgStart + a]);
+                        }
+                        caller.ArgPool.Add(inst.DstLocal);
+                        rewritten.Add(MirInst.MakeCallDirectFunc(
+                            -1, voidType, sretFuncIds[targetFid], newArgStart, inst.ArgLen + 1, inst.Span
+                        ));
+                    } else if (rewritten != null) {
+                        rewritten.Add(inst);
+                    }
+                }
+                if (rewritten != null) {
+                    blk.Insts = rewritten;
+                }
+            }
+        }
+    }
+
+    private static void MarkStillCalled(
+        int flags, int symId, int directFlag, int origCount,
+        bool hasSymCands, Dictionary<int, int> symToCandFid, int[] sretFuncIds, int[] stillCalled
+    ) {
+        int fid = -1;
+        if ((flags & directFlag) != 0) {
+            if (symId >= 0 && symId < origCount) { fid = symId; }
+        } else if (hasSymCands && symId > 0) {
+            symToCandFid.TryGetValue(symId, out fid);
+        }
+        if (fid >= 0 && sretFuncIds[fid] >= 0 && Atomic.Load<int>(ref stillCalled[fid], MemoryOrder.Relaxed) == 0) {
+            Atomic.Store<int>(ref stillCalled[fid], 1, MemoryOrder.Relaxed);
+        }
+    }
+
+    private static void ScanStillCalledRange(
+        MirModule mod, int start, int end, int origCount, int directFlag,
+        bool hasSymCands, Dictionary<int, int> symToCandFid, int[] sretFuncIds, int[] stillCalled
+    ) {
+        for (int f = start; f < end; f = f + 1) {
+            MirFunc caller = mod.Funcs[f];
+            if (caller == null || caller.IsPruned || caller.IsExtern || caller.Blocks.Count == 0) { continue; }
+            for (int b = 0; b < caller.Blocks.Count; b = b + 1) {
+                MirBlock blk = caller.Blocks[b];
+                List<MirInst> insts = blk.Insts;
+                int ni = insts.Count;
+                for (int i = 0; i < ni; i = i + 1) {
+                    MirInst inst = insts[i];
+                    if (inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual) {
+                        EscapeAnalysisPass.MarkStillCalled(
+                            inst.Flags, inst.SymId, directFlag, origCount, hasSymCands, symToCandFid, sretFuncIds, stillCalled
+                        );
+                    }
+                }
+                MirTerm t = blk.Term;
+                if (t.Kind == MirTermKind.Invoke) {
+                    EscapeAnalysisPass.MarkStillCalled(
+                        t.Flags, t.CallSymId, directFlag, origCount, hasSymCands, symToCandFid, sretFuncIds, stillCalled
+                    );
                 }
             }
         }

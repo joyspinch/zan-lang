@@ -193,8 +193,8 @@ public class NativeLinker {
         CompileOptions opts,
         string outputPath,
         TargetSpec target,
-        MirModule mir,
-        NativeDriverLinker driverPlan,
+        MirModule? mir,
+        NativeDriverLinker? driverPlan,
         out string error
     ) {
         error = "";
@@ -228,8 +228,8 @@ public class NativeLinker {
             error = "cannot build pure-Zan core runtime for " + effTarget.Alias + ", check runtime sources or --runtime-dir";
             return false;
         }
-        List<string> extraSysLibs = null;
-        RuntimeNeeds requirements = driverPlan != null ? driverPlan.RuntimeRequirements : null;
+        List<string> extraSysLibs = new List<string>();
+        RuntimeNeeds? requirements = driverPlan != null ? driverPlan.RuntimeRequirements : null;
         List<string> companionRt = RuntimeLocator.DiscoverCompanionArtifacts(rtObj, opts, effTarget, mir, requirements, out extraSysLibs);
         List<string> inputObjs = NativeLinker.CollectLinkObjects(objPath, rtObj, companionRt, opts, driverPlan);
 
@@ -425,7 +425,7 @@ public class NativeLinker {
         TargetSpec target,
         string emitKind,
         bool needsGlue,
-        NativeDriverLinker driverPlan,
+        NativeDriverLinker? driverPlan,
         List<string> extraSysLibs,
         out string error
     ) {
@@ -511,7 +511,7 @@ public class NativeLinker {
         string outputPath,
         TargetSpec target,
         string emitKind,
-        NativeDriverLinker driverPlan,
+        NativeDriverLinker? driverPlan,
         List<string> extraSysLibs,
         out string error
     ) {
@@ -590,7 +590,7 @@ public class NativeLinker {
     }
 
     /// <summary>True when the program defines (not imports) an exported native symbol <paramref name="symbol"/>.</summary>
-    private static bool DefinesExport(MirModule mir, string symbol) {
+    private static bool DefinesExport(MirModule? mir, string symbol) {
         if (mir == null || mir.Funcs == null || mir.Interner == null) { return false; }
         for (int i = 0; i < mir.Funcs.Count; i = i + 1) {
             MirFunc fn = mir.Funcs[i];
@@ -640,7 +640,7 @@ public class NativeLinker {
         string rtObj,
         List<string> companionRt,
         CompileOptions opts,
-        NativeDriverLinker driverPlan
+        NativeDriverLinker? driverPlan
     ) {
         List<string> objs = new List<string>();
         HashSet<string> seen = new HashSet<string>();
@@ -662,7 +662,7 @@ public class NativeLinker {
         string outputPath,
         TargetSpec target,
         string emitKind,
-        NativeDriverLinker driverPlan,
+        NativeDriverLinker? driverPlan,
         List<string> extraSysLibs,
         out string error
     ) {
@@ -751,7 +751,7 @@ public class NativeLinker {
         string outputPath,
         TargetSpec target,
         string emitKind,
-        NativeDriverLinker driverPlan,
+        NativeDriverLinker? driverPlan,
         List<string> extraSysLibs,
         out string error
     ) {
@@ -780,10 +780,13 @@ public class NativeLinker {
         string outputPath,
         TargetSpec target,
         string emitKind,
-        NativeDriverLinker driverPlan,
+        NativeDriverLinker? driverPlan,
         List<string> extraSysLibs,
         out string error
     ) {
+        if (!target.IsMusl && File.Exists(tcDir + "/libc.so.6")) {
+            return NativeLinker.LinkCrossLinuxGlibcLld(tcDir, objs, opts, outputPath, target, emitKind, driverPlan, extraSysLibs, out error);
+        }
         string driver = NativeLinker.FindTool("ld.lld", opts.ClangPath);
         List<string> args = new List<string>();
         NativeLinker.AppendExportMap(args, opts, target, outputPath);
@@ -825,6 +828,66 @@ public class NativeLinker {
         return NativeLinker.InvokeDriver(driver, args, opts.Verbose && !opts.IsStructuredDiag(), out error);
     }
 
+    private static bool LinkCrossLinuxGlibcLld(
+        string tcDir,
+        List<string> objs,
+        CompileOptions opts,
+        string outputPath,
+        TargetSpec target,
+        string emitKind,
+        NativeDriverLinker? driverPlan,
+        List<string> extraSysLibs,
+        out string error
+    ) {
+        string driver = NativeLinker.FindTool("ld.lld", opts.ClangPath);
+        List<string> args = new List<string>();
+        NativeLinker.AppendExportMap(args, opts, target, outputPath);
+        NativeLinker.AddElfEmulation(args, target);
+        bool isShared = emitKind == "dll";
+        if (isShared) {
+            args.Add("-shared");
+            args.Add("-soname");
+            args.Add(Path.GetFileName(outputPath));
+        } else {
+            args.Add("-pie");
+            args.Add(target.Arch == TargetArch.Arm64
+                ? "--dynamic-linker=/lib/ld-linux-aarch64.so.1"
+                : "--dynamic-linker=/lib64/ld-linux-x86-64.so.2");
+        }
+        NativeLinker.AppendElfHardeningFlags(args);
+        args.Add("--eh-frame-hdr");
+        args.Add("--gc-sections");
+        NativeLinker.AppendElfPublishOptFlags(args, opts);
+        if (driverPlan != null && driverPlan.HasStaticDriverArchives) { args.Add("--allow-multiple-definition"); }
+        if (NativeLinker.UseAllocatorWrapping(opts, target, objs)) { NativeLinker.AppendAllocatorWrapFlags(args, "", false); }
+        if (NativeLinker.IsReproducible(opts)) { args.Add("--build-id=none"); }
+        if (isShared || (driverPlan != null && driverPlan.SharedDriverNames.Count > 0)) {
+            args.Add("-rpath");
+            args.Add("$ORIGIN");
+        }
+        args.Add("-o");
+        args.Add(outputPath);
+
+        if (!isShared && File.Exists(tcDir + "/Scrt1.o")) {
+            args.Add(tcDir + "/Scrt1.o");
+        }
+
+        HashSet<string> seenDirs = new HashSet<string>();
+        NativeLinker.AppendLibSearchDirs(args, seenDirs, opts, driverPlan);
+        NativeLinker.AppendLibDir(args, seenDirs, tcDir, "-L");
+        NativeLinker.AppendAll(args, objs);
+
+        HashSet<string> addedLibs = new HashSet<string>();
+        NativeLinker.AddPredefinedLibs(addedLibs, new string[] { "c", "m", "dl", "pthread", "rt", "gcc_s" });
+        NativeLinker.AppendDriverAndUserPosixLibs(args, addedLibs, driverPlan, extraSysLibs, opts, "stdc++");
+
+        args.Add("--as-needed");
+        NativeLinker.AddFilesIfExist(args, tcDir, new string[] { "libm.so.6", "libdl.so.2", "libpthread.so.0", "librt.so.1", "libgcc_s.so.1", "libstdc++.so.6" });
+        args.Add("--no-as-needed");
+        args.Add(tcDir + "/libc.so.6");
+        return NativeLinker.InvokeDriver(driver, args, opts.Verbose && !opts.IsStructuredDiag(), out error);
+    }
+
     private static bool LinkCrossAppleLld(
         string tcDir,
         List<string> objs,
@@ -832,7 +895,7 @@ public class NativeLinker {
         string outputPath,
         TargetSpec target,
         string emitKind,
-        NativeDriverLinker driverPlan,
+        NativeDriverLinker? driverPlan,
         List<string> extraSysLibs,
         out string error
     ) {
@@ -897,7 +960,7 @@ public class NativeLinker {
         string outputPath,
         TargetSpec target,
         string emitKind,
-        NativeDriverLinker driverPlan,
+        NativeDriverLinker? driverPlan,
         List<string> extraSysLibs,
         out string error
     ) {
@@ -964,7 +1027,7 @@ public class NativeLinker {
         string outputPath,
         TargetSpec target,
         string emitKind,
-        NativeDriverLinker driverPlan,
+        NativeDriverLinker? driverPlan,
         List<string> extraSysLibs,
         out string error
     ) {
@@ -1015,7 +1078,7 @@ public class NativeLinker {
         string outputPath,
         TargetSpec target,
         string emitKind,
-        NativeDriverLinker driverPlan,
+        NativeDriverLinker? driverPlan,
         List<string> extraSysLibs,
         out string error
     ) {
@@ -1151,7 +1214,7 @@ public class NativeLinker {
         string outputPath,
         TargetSpec target,
         string emitKind,
-        NativeDriverLinker driverPlan,
+        NativeDriverLinker? driverPlan,
         List<string> extraSysLibs,
         out string error
     ) {
@@ -1268,7 +1331,7 @@ public class NativeLinker {
         string outputPath,
         TargetSpec target,
         string emitKind,
-        NativeDriverLinker driverPlan,
+        NativeDriverLinker? driverPlan,
         List<string> extraSysLibs,
         out string error
     ) {
@@ -1419,7 +1482,7 @@ public class NativeLinker {
     private static void AppendDriverAndUserPosixLibs(
         List<string> args,
         HashSet<string> addedLibs,
-        NativeDriverLinker driverPlan,
+        NativeDriverLinker? driverPlan,
         List<string> extraSysLibs,
         CompileOptions opts,
         string providedSystemLib = "",
@@ -1431,7 +1494,7 @@ public class NativeLinker {
     private static void AppendDriverAndUserLibs(
         List<string> args,
         HashSet<string> addedLibs,
-        NativeDriverLinker driverPlan,
+        NativeDriverLinker? driverPlan,
         List<string> extraSysLibs,
         CompileOptions opts,
         bool msvc,
@@ -1476,7 +1539,7 @@ public class NativeLinker {
         }
     }
 
-    private static void AppendLibSearchDirs(List<string> args, HashSet<string> seenDirs, CompileOptions opts, NativeDriverLinker driverPlan, string prefix = "-L") {
+    private static void AppendLibSearchDirs(List<string> args, HashSet<string> seenDirs, CompileOptions opts, NativeDriverLinker? driverPlan, string prefix = "-L") {
         for (int i = 0; i < opts.LibSearchDirs.Count; i = i + 1) {
             NativeLinker.AppendLibDir(args, seenDirs, opts.LibSearchDirs[i], prefix);
         }

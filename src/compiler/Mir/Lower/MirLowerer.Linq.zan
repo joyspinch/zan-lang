@@ -61,7 +61,7 @@ public partial class MirLowerer {
         listArgs.Add(elemType);
         int listDefType = this.Sema.Symbols.GetSymbol(listSymId).TypeId;
         outListType = this.Sema.Types.MakeGenericInst(listDefType, listArgs);
-        MirGenericSpec listSpec = MirGenericBuilder.EnsureGenericSpec(this.module, outListType);
+        MirGenericSpec? listSpec = MirGenericBuilder.EnsureGenericSpec(this.module, outListType);
         int resList = this.AllocTemp(outListType, sp);
         this.Emit(MirInst.MakeNewGenericObj(resList, outListType, listSymId, listSpec != null ? listSpec.SpecId : 0, sp));
         int ctorSym = 0;
@@ -239,41 +239,32 @@ public partial class MirLowerer {
         return true;
     }
 
+    private int EmitStructRecvOrSelf(int local, int typeId, bool isStruct, SourceSpan sp) {
+        if (!isStruct) { return local; }
+        int refTy = this.Sema.Types.MakeRef(typeId);
+        int refLoc = this.AllocTemp(refTy, sp);
+        this.Emit(MirInst.MakeAddrOfLocal(refLoc, refTy, local, sp));
+        return refLoc;
+    }
+
     private int EmitLinqGetEnumerator(int srcLocal, int unwrappedSrc, bool srcIsStruct, int getEnumSym, int ownerGen, int enumType, SourceSpan sp) {
         int enumLocal = this.AllocTemp(enumType, sp);
         List<int> geArgs = new List<int>();
-        if (srcIsStruct) {
-            int refSrc = this.AllocTemp(this.Sema.Types.MakeRef(unwrappedSrc), sp);
-            this.Emit(MirInst.MakeAddrOfLocal(refSrc, this.Sema.Types.MakeRef(unwrappedSrc), srcLocal, sp));
-            geArgs.Add(refSrc);
-        } else {
-            geArgs.Add(srcLocal);
-        }
+        geArgs.Add(this.EmitStructRecvOrSelf(srcLocal, unwrappedSrc, srcIsStruct, sp));
         this.EmitDirectOrVirtualCall(enumLocal, enumType, getEnumSym, ownerGen, geArgs, sp);
         return enumLocal;
     }
 
     private int EmitLinqEnumeratorMoveNext(int enumLocal, int enumType, bool enumIsStruct, int moveNextSym, int enumGen, SourceSpan sp) {
-        int recv = enumLocal;
-        if (enumIsStruct) {
-            int refEnum = this.AllocTemp(this.Sema.Types.MakeRef(enumType), sp);
-            this.Emit(MirInst.MakeAddrOfLocal(refEnum, this.Sema.Types.MakeRef(enumType), enumLocal, sp));
-            recv = refEnum;
-        }
         List<int> mnArgs = new List<int>();
-        mnArgs.Add(recv);
+        mnArgs.Add(this.EmitStructRecvOrSelf(enumLocal, enumType, enumIsStruct, sp));
         int hasMore = this.AllocTemp(this.Sema.Types.TypeBool, sp);
         this.EmitDirectOrVirtualCall(hasMore, this.Sema.Types.TypeBool, moveNextSym, enumGen, mnArgs, sp);
         return hasMore;
     }
 
     private int EmitLinqEnumeratorCurrent(int enumLocal, int enumType, bool enumIsStruct, int currentSym, int enumGen, int elemType, SourceSpan sp) {
-        int recv = enumLocal;
-        if (enumIsStruct) {
-            int refEnum = this.AllocTemp(this.Sema.Types.MakeRef(enumType), sp);
-            this.Emit(MirInst.MakeAddrOfLocal(refEnum, this.Sema.Types.MakeRef(enumType), enumLocal, sp));
-            recv = refEnum;
-        }
+        int recv = this.EmitStructRecvOrSelf(enumLocal, enumType, enumIsStruct, sp);
         Symbol curS = this.Sema.Symbols.GetSymbol(currentSym);
         if (curS.Kind == SymbolKind.Property) {
             return this.LowerPropertyRead(currentSym, recv, enumGen, elemType, sp);
@@ -542,32 +533,56 @@ public partial class MirLowerer {
         }
     }
 
+    private void QueryAllocColumnLists(int listSymId, List<int> colTypes, int capLocal, SourceSpan sp, out List<int> outLists, out List<int> outListTypes) {
+        outLists = new List<int>();
+        outListTypes = new List<int>();
+        for (int c = 0; c < colTypes.Count; c = c + 1) {
+            int lt = 0;
+            outLists.Add(capLocal >= 0
+                ? this.QueryNewListCap(listSymId, colTypes[c], capLocal, sp, out lt)
+                : this.QueryNewList(listSymId, colTypes[c], sp, out lt));
+            outListTypes.Add(lt);
+        }
+    }
+
+    private void QueryReplaceColumnLists(List<int> colLists, List<int> colListTypes, List<int> newLists, List<int> newListTypes) {
+        for (int c = 0; c < colLists.Count; c = c + 1) {
+            colLists[c] = newLists[c];
+            colListTypes[c] = newListTypes[c];
+        }
+    }
+
+    private int QueryEvalBoundExpr(
+        int listSymId, List<int> colSyms, List<int> colNames, List<int> colTypes, List<int> colLists, List<int> colListTypes,
+        int rowIdxLocal, int exprId, SourceSpan sp, List<int>? outRowVals
+    ) {
+        List<int> rowVals = outRowVals != null ? outRowVals : new List<int>();
+        List<bool> hadS = new List<bool>();
+        List<int> prevS = new List<int>();
+        List<bool> hadN = new List<bool>();
+        List<int> prevN = new List<int>();
+        this.QueryBindRow(listSymId, colSyms, colNames, colTypes, colLists, colListTypes, rowIdxLocal, sp, rowVals, hadS, prevS, hadN, prevN);
+        int val = this.LowerExpr(exprId);
+        this.QueryUnbindRow(colSyms, colNames, hadS, prevS, hadN, prevN);
+        return val;
+    }
+
     private void QueryLowerWhereClause(
         int listSymId, int predExprId, SourceSpan sp,
         List<int> colSyms, List<int> colNames, List<int> colTypes, List<int> colLists, List<int> colListTypes
     ) {
         int nCols = colLists.Count;
         int lenLoc = this.QueryListCount(listSymId, colLists[0], colListTypes[0], sp);
-        List<int> newLists = new List<int>();
-        List<int> newListTypes = new List<int>();
-        for (int c = 0; c < nCols; c = c + 1) {
-            int lt = 0;
-            newLists.Add(this.QueryNewListCap(listSymId, colTypes[c], lenLoc, sp, out lt));
-            newListTypes.Add(lt);
-        }
+        List<int> newLists;
+        List<int> newListTypes;
+        this.QueryAllocColumnLists(listSymId, colTypes, lenLoc, sp, out newLists, out newListTypes);
         int idxLoc = -1; int condBB = -1; int bodyBB = -1; int exitBB = -1;
         this.QueryStartIndexLoop(lenLoc, sp, out idxLoc, out condBB, out bodyBB, out exitBB);
         int passBB = this.curFunc.AddBlock();
         int stepBB = this.curFunc.AddBlock();
         List<int> savedTemps = this.SaveStmtTemps();
         List<int> rowVals = new List<int>();
-        List<bool> hadS = new List<bool>();
-        List<int> prevS = new List<int>();
-        List<bool> hadN = new List<bool>();
-        List<int> prevN = new List<int>();
-        this.QueryBindRow(listSymId, colSyms, colNames, colTypes, colLists, colListTypes, idxLoc, sp, rowVals, hadS, prevS, hadN, prevN);
-        int predVal = this.LowerExpr(predExprId);
-        this.QueryUnbindRow(colSyms, colNames, hadS, prevS, hadN, prevN);
+        int predVal = this.QueryEvalBoundExpr(listSymId, colSyms, colNames, colTypes, colLists, colListTypes, idxLoc, predExprId, sp, rowVals);
         this.Terminate(MirTerm.MakeBranch(predVal, passBB, stepBB, sp));
 
         this.SwitchToBlock(passBB);
@@ -581,10 +596,7 @@ public partial class MirLowerer {
         this.QueryEmitIncGoto(idxLoc, condBB, sp);
 
         this.SwitchToBlock(exitBB);
-        for (int c = 0; c < nCols; c = c + 1) {
-            colLists[c] = newLists[c];
-            colListTypes[c] = newListTypes[c];
-        }
+        this.QueryReplaceColumnLists(colLists, colListTypes, newLists, newListTypes);
     }
 
     private void QueryLowerLetClause(
@@ -600,14 +612,7 @@ public partial class MirLowerer {
         int idxLoc = -1; int condBB = -1; int bodyBB = -1; int exitBB = -1;
         this.QueryStartIndexLoop(lenLoc, clauseN.Span, out idxLoc, out condBB, out bodyBB, out exitBB);
         List<int> savedTemps = this.SaveStmtTemps();
-        List<int> rowVals = new List<int>();
-        List<bool> hadS = new List<bool>();
-        List<int> prevS = new List<int>();
-        List<bool> hadN = new List<bool>();
-        List<int> prevN = new List<int>();
-        this.QueryBindRow(listSymId, colSyms, colNames, colTypes, colLists, colListTypes, idxLoc, clauseN.Span, rowVals, hadS, prevS, hadN, prevN);
-        int valLoc = this.LowerExpr(clauseN.A);
-        this.QueryUnbindRow(colSyms, colNames, hadS, prevS, hadN, prevN);
+        int valLoc = this.QueryEvalBoundExpr(listSymId, colSyms, colNames, colTypes, colLists, colListTypes, idxLoc, clauseN.A, clauseN.Span, null);
         this.QueryListAdd(listSymId, letList, letListType, valLoc, clauseN.Span);
         this.RestoreStmtTemps(savedTemps, clauseN.Span);
         this.QueryEmitIncGoto(idxLoc, condBB, clauseN.Span);
@@ -628,13 +633,9 @@ public partial class MirLowerer {
         int subElemType = subSym > 0 ? this.SubstType(this.Sema.Symbols.GetSymbol(subSym).TypeId) : this.Sema.Types.TypeObject;
         if (subElemType <= 0 || this.Sema.Types.IsError(subElemType)) { subElemType = this.Sema.Types.TypeObject; }
         int nCols = colLists.Count;
-        List<int> newLists = new List<int>();
-        List<int> newListTypes = new List<int>();
-        for (int c = 0; c < nCols; c = c + 1) {
-            int lt = 0;
-            newLists.Add(this.QueryNewList(listSymId, colTypes[c], clauseN.Span, out lt));
-            newListTypes.Add(lt);
-        }
+        List<int> newLists;
+        List<int> newListTypes;
+        this.QueryAllocColumnLists(listSymId, colTypes, -1, clauseN.Span, out newLists, out newListTypes);
         int subListType = 0;
         int subOutList = this.QueryNewList(listSymId, subElemType, clauseN.Span, out subListType);
 
@@ -670,10 +671,7 @@ public partial class MirLowerer {
         this.QueryEmitIncGoto(idxLoc, condBB, clauseN.Span);
 
         this.SwitchToBlock(exitBB);
-        for (int c = 0; c < nCols; c = c + 1) {
-            colLists[c] = newLists[c];
-            colListTypes[c] = newListTypes[c];
-        }
+        this.QueryReplaceColumnLists(colLists, colListTypes, newLists, newListTypes);
         colSyms.Add(subSym);
         colNames.Add(clauseN.NameId);
         colTypes.Add(subElemType);
@@ -729,14 +727,7 @@ public partial class MirLowerer {
             this.QueryStartIndexLoop(nLoc, kn.Span, out ki, out kCond, out kBody, out kExit);
             List<int> savedTemps = this.SaveStmtTemps();
             int rowIdx = this.QueryListGet(listSymId, permList, permListType, this.Sema.Types.TypeI32, ki, kn.Span);
-            List<int> rowVals = new List<int>();
-            List<bool> hadS = new List<bool>();
-            List<int> prevS = new List<int>();
-            List<bool> hadN = new List<bool>();
-            List<int> prevN = new List<int>();
-            this.QueryBindRow(listSymId, colSyms, colNames, colTypes, colLists, colListTypes, rowIdx, kn.Span, rowVals, hadS, prevS, hadN, prevN);
-            int kv = this.LowerExpr(kn.A);
-            this.QueryUnbindRow(colSyms, colNames, hadS, prevS, hadN, prevN);
+            int kv = this.QueryEvalBoundExpr(listSymId, colSyms, colNames, colTypes, colLists, colListTypes, rowIdx, kn.A, kn.Span, null);
             if (rawKeyType != keyListElemTy && keyListElemTy != this.Sema.Types.TypeString) {
                 int castKv = this.AllocTemp(keyListElemTy, kn.Span);
                 this.Emit(MirInst.MakeCast(castKv, keyListElemTy, kv, kn.Span));
@@ -769,13 +760,9 @@ public partial class MirLowerer {
 
         // Permute all active columns according to final `permList`.
         int nCols = colLists.Count;
-        List<int> sortedLists = new List<int>();
-        List<int> sortedTypes = new List<int>();
-        for (int c = 0; c < nCols; c = c + 1) {
-            int lt = 0;
-            sortedLists.Add(this.QueryNewListCap(listSymId, colTypes[c], nLoc, clauseN.Span, out lt));
-            sortedTypes.Add(lt);
-        }
+        List<int> sortedLists;
+        List<int> sortedTypes;
+        this.QueryAllocColumnLists(listSymId, colTypes, nLoc, clauseN.Span, out sortedLists, out sortedTypes);
         int pi = -1; int aCond = -1; int aBody = -1; int aExit = -1;
         this.QueryStartIndexLoop(nLoc, clauseN.Span, out pi, out aCond, out aBody, out aExit);
         List<int> savedPerm = this.SaveStmtTemps();
@@ -788,10 +775,7 @@ public partial class MirLowerer {
         this.QueryEmitIncGoto(pi, aCond, clauseN.Span);
 
         this.SwitchToBlock(aExit);
-        for (int c = 0; c < nCols; c = c + 1) {
-            colLists[c] = sortedLists[c];
-            colListTypes[c] = sortedTypes[c];
-        }
+        this.QueryReplaceColumnLists(colLists, colListTypes, sortedLists, sortedTypes);
     }
 
     private int QueryLowerGroupClause(
@@ -882,14 +866,7 @@ public partial class MirLowerer {
         int iLoc = -1; int condBB = -1; int bodyBB = -1; int exitBB = -1;
         this.QueryStartIndexLoop(nLoc, sp, out iLoc, out condBB, out bodyBB, out exitBB);
         List<int> savedTemps = this.SaveStmtTemps();
-        List<int> rowVals = new List<int>();
-        List<bool> hadS = new List<bool>();
-        List<int> prevS = new List<int>();
-        List<bool> hadN = new List<bool>();
-        List<int> prevN = new List<int>();
-        this.QueryBindRow(listSymId, colSyms, colNames, colTypes, colLists, colListTypes, iLoc, sp, rowVals, hadS, prevS, hadN, prevN);
-        int projVal = this.LowerExpr(projExprId);
-        this.QueryUnbindRow(colSyms, colNames, hadS, prevS, hadN, prevN);
+        int projVal = this.QueryEvalBoundExpr(listSymId, colSyms, colNames, colTypes, colLists, colListTypes, iLoc, projExprId, sp, null);
         this.QueryListAdd(listSymId, resList, outListType, projVal, sp);
         this.RestoreStmtTemps(savedTemps, sp);
         this.QueryEmitIncGoto(iLoc, condBB, sp);
@@ -1638,28 +1615,27 @@ public partial class MirLowerer {
                 int glt = 0;
                 resultLocal = this.QueryLowerGroupClause(listSymId, cid, c, colSyms, colNames, colTypes, colLists, colListTypes, out ge, out glt);
                 if (c.NameId > 0) {
-                    colSyms.Clear(); colNames.Clear(); colTypes.Clear(); colLists.Clear(); colListTypes.Clear();
-                    colSyms.Add(this.Sema.GetNodeSymbol(cid));
-                    colNames.Add(c.NameId);
-                    colTypes.Add(ge);
-                    colLists.Add(resultLocal);
-                    colListTypes.Add(glt);
+                    this.QueryResetSingleColumn(colSyms, colNames, colTypes, colLists, colListTypes, this.Sema.GetNodeSymbol(cid), c.NameId, ge, resultLocal, glt);
                 }
             } else if (c.Flags == 6) {
                 int se = 0;
                 int slt = 0;
                 resultLocal = this.QueryLowerSelectClause(listSymId, c.A, c.Span, colSyms, colNames, colTypes, colLists, colListTypes, out se, out slt);
                 if (c.NameId > 0) {
-                    colSyms.Clear(); colNames.Clear(); colTypes.Clear(); colLists.Clear(); colListTypes.Clear();
-                    colSyms.Add(this.Sema.GetNodeSymbol(cid));
-                    colNames.Add(c.NameId);
-                    colTypes.Add(se);
-                    colLists.Add(resultLocal);
-                    colListTypes.Add(slt);
+                    this.QueryResetSingleColumn(colSyms, colNames, colTypes, colLists, colListTypes, this.Sema.GetNodeSymbol(cid), c.NameId, se, resultLocal, slt);
                 }
             }
         }
         return resultLocal;
+    }
+
+    private void QueryResetSingleColumn(List<int> colSyms, List<int> colNames, List<int> colTypes, List<int> colLists, List<int> colListTypes, int symId, int nameId, int elemType, int listLocal, int listType) {
+        colSyms.Clear(); colNames.Clear(); colTypes.Clear(); colLists.Clear(); colListTypes.Clear();
+        colSyms.Add(symId);
+        colNames.Add(nameId);
+        colTypes.Add(elemType);
+        colLists.Add(listLocal);
+        colListTypes.Add(listType);
     }
 
     // ---- B-ID65: Expression-Tree Lambda Lowering (`(ExprNode x) => ...` / `(Expr<T> x) => ...`) ----
@@ -2181,47 +2157,11 @@ public partial class MirLowerer {
         int foundLocal = (termKind == 5 || termKind == 6) ? this.AllocTemp(boolT, sp) : -1;
         this.EmitFusedTerminalInit(termKind, accLocal, foundLocal, exprType, sp);
 
-        int startBB = this.curFunc.AddBlock();
-        int condBB = this.curFunc.AddBlock();
-        int bodyBB = this.curFunc.AddBlock();
-        int stepBB = this.curFunc.AddBlock();
-        int exitBB = this.curFunc.AddBlock();
-        int srcNonNull = this.EmitIsNonNullCheck(srcLocal, rootListType, sp);
-        this.Terminate(MirTerm.MakeBranch(srcNonNull, startBB, exitBB, sp));
-
-        this.SwitchToBlock(startBB);
-        int srcArr = srcLocal;
-        int limitLoc = -1;
-        if (rootIsArray) {
-            limitLoc = this.AllocTemp(i32, sp);
-            this.Emit(MirInst.MakeGetField(limitLoc, i32, srcLocal, 0, -1, MirInstFlags.ArrayLength(), sp));
-        } else {
-            int rawCnt = this.EmitListField(srcLocal, rootListType, rawCountSym, i32, sp);
-            srcArr = this.EmitListField(srcLocal, rootListType, rawItemsSym, rootItemsType, sp);
-            limitLoc = this.EmitClampedListItemsLimit(rawCnt, srcArr, rootItemsType, sp);
-        }
-        int startIdxLoc = this.AllocTemp(i32, sp);
-        this.Emit(MirInst.MakeConstInt(startIdxLoc, i32, 0L, sp));
-        int[] stageCounters = this.PrepareFusedLinqWindowAndCounters(stageKinds, stageBodies, ref startIdxLoc, ref limitLoc, sp);
-        int idxLoc = this.AllocTemp(i32, sp);
-        this.Emit(MirInst.MakeCopy(idxLoc, i32, startIdxLoc, sp));
-        this.Terminate(MirTerm.MakeGoto(condBB, sp));
-
-        this.SwitchToBlock(condBB);
-        int moreCmp = this.AllocTemp(boolT, sp);
-        this.Emit(MirInst.MakeCmp(moreCmp, boolT, TokenKind.Less, idxLoc, limitLoc, MirInstFlags.None(), sp));
-        this.Terminate(MirTerm.MakeBranch(moreCmp, bodyBB, exitBB, sp));
-
-        this.SwitchToBlock(bodyBB);
-        int curVal = this.AllocTemp(rootElemType, sp);
-        this.Emit(MirInst.MakeGetElem(curVal, rootElemType, srcArr, idxLoc, sp));
-        int curType = rootElemType;
-
-        for (int s = stageKinds.Count - 1; s >= 0; s = s - 1) {
-            this.EmitFusedLinqStageStep(
-                stageKinds[s], stageParamSyms[s], stageParamNames[s], stageBodies[s],
-                stageOutElemTypes[s], stageCounters[s], ref curVal, ref curType, stepBB, exitBB, sp);
-        }
+        int idxLoc = -1; int condBB = -1; int stepBB = -1; int exitBB = -1; int curVal = -1; int curType = 0;
+        this.EmitFusedLinqLoopHeader(
+            srcLocal, rootListType, rootElemType, rootItemsType, rawItemsSym, rawCountSym, rootIsArray, true,
+            stageKinds, stageParamSyms, stageParamNames, stageBodies, stageOutElemTypes, sp,
+            out idxLoc, out condBB, out stepBB, out exitBB, out curVal, out curType);
 
         if (n.ListLen == 1) {
             int tOut = this.EvalInlinePureLinqStage(termPSym, termPName, curVal, termBody, sp);
@@ -2305,56 +2245,11 @@ public partial class MirLowerer {
         }
         this.FlushStmtTemps(sp);
 
-        int startBB = this.curFunc.AddBlock();
-        int condBB = this.curFunc.AddBlock();
-        int bodyBB = this.curFunc.AddBlock();
-        int stepBB = this.curFunc.AddBlock();
-        int exitBB = this.curFunc.AddBlock();
-        int srcNonNull = this.EmitIsNonNullCheck(srcLocal, rootListType, sp);
-        this.Terminate(MirTerm.MakeBranch(srcNonNull, startBB, exitBB, sp));
-
-        this.SwitchToBlock(startBB);
-        int srcArr = srcLocal;
-        int limitLoc = -1;
-        if (rootIsArray) {
-            limitLoc = this.AllocTemp(i32, sp);
-            this.Emit(MirInst.MakeGetField(limitLoc, i32, srcLocal, 0, -1, MirInstFlags.ArrayLength(), sp));
-        } else {
-            int rawCnt = this.EmitListField(srcLocal, rootListType, rawCountSym, i32, sp);
-            int loadedArr = this.EmitListField(srcLocal, rootListType, rawItemsSym, rootItemsType, sp);
-            if (borrowRoot) {
-                srcArr = loadedArr;
-            } else {
-                srcArr = this.AllocTemp(rootItemsType, sp);
-                this.Emit(MirInst.MakeCopy(srcArr, rootItemsType, loadedArr, sp));
-                if (this.NeedsArcType(rootItemsType)) {
-                    this.Emit(MirInst.MakeArcOp(MirOp.Retain, srcArr, rootItemsType, sp));
-                    this.RegisterArcLocal(srcArr);
-                }
-            }
-            limitLoc = this.EmitClampedListItemsLimit(rawCnt, srcArr, rootItemsType, sp);
-        }
-        int startIdxLoc = this.AllocTemp(i32, sp);
-        this.Emit(MirInst.MakeConstInt(startIdxLoc, i32, 0L, sp));
-        int[] stageCounters = this.PrepareFusedLinqWindowAndCounters(stageKinds, stageBodies, ref startIdxLoc, ref limitLoc, sp);
-        int idxLoc = this.AllocTemp(i32, sp);
-        this.Emit(MirInst.MakeCopy(idxLoc, i32, startIdxLoc, sp));
-        this.Terminate(MirTerm.MakeGoto(condBB, sp));
-
-        this.SwitchToBlock(condBB);
-        int moreCmp = this.AllocTemp(boolT, sp);
-        this.Emit(MirInst.MakeCmp(moreCmp, boolT, TokenKind.Less, idxLoc, limitLoc, MirInstFlags.None(), sp));
-        this.Terminate(MirTerm.MakeBranch(moreCmp, bodyBB, exitBB, sp));
-
-        this.SwitchToBlock(bodyBB);
-        int curVal = this.AllocTemp(rootElemType, sp);
-        this.Emit(MirInst.MakeGetElem(curVal, rootElemType, srcArr, idxLoc, sp));
-        int curType = rootElemType;
-        for (int s = stageKinds.Count - 1; s >= 0; s = s - 1) {
-            this.EmitFusedLinqStageStep(
-                stageKinds[s], stageParamSyms[s], stageParamNames[s], stageBodies[s],
-                stageOutElemTypes[s], stageCounters[s], ref curVal, ref curType, stepBB, exitBB, sp);
-        }
+        int idxLoc = -1; int condBB = -1; int stepBB = -1; int exitBB = -1; int curVal = -1; int curType = 0;
+        this.EmitFusedLinqLoopHeader(
+            srcLocal, rootListType, rootElemType, rootItemsType, rawItemsSym, rawCountSym, rootIsArray, borrowRoot,
+            stageKinds, stageParamSyms, stageParamNames, stageBodies, stageOutElemTypes, sp,
+            out idxLoc, out condBB, out stepBB, out exitBB, out curVal, out curType);
 
         int loopScopeDepth = this.scopes.Count;
         this.jumpStack.Add(new JumpTarget(exitBB, stepBB, loopScopeDepth, true));
@@ -2387,6 +2282,65 @@ public partial class MirLowerer {
 
         this.SwitchToBlock(exitBB);
         return true;
+    }
+
+    private void EmitFusedLinqLoopHeader(
+        int srcLocal, int rootListType, int rootElemType, int rootItemsType, int rawItemsSym, int rawCountSym, bool rootIsArray, bool borrowRoot,
+        List<int> stageKinds, List<int> stageParamSyms, List<int> stageParamNames, List<int> stageBodies, List<int> stageOutElemTypes, SourceSpan sp,
+        out int idxLoc, out int condBB, out int stepBB, out int exitBB, out int curVal, out int curType
+    ) {
+        int i32 = this.Sema.Types.TypeI32;
+        int boolT = this.Sema.Types.TypeBool;
+        int startBB = this.curFunc.AddBlock();
+        condBB = this.curFunc.AddBlock();
+        int bodyBB = this.curFunc.AddBlock();
+        stepBB = this.curFunc.AddBlock();
+        exitBB = this.curFunc.AddBlock();
+        int srcNonNull = this.EmitIsNonNullCheck(srcLocal, rootListType, sp);
+        this.Terminate(MirTerm.MakeBranch(srcNonNull, startBB, exitBB, sp));
+
+        this.SwitchToBlock(startBB);
+        int srcArr = srcLocal;
+        int limitLoc = -1;
+        if (rootIsArray) {
+            limitLoc = this.AllocTemp(i32, sp);
+            this.Emit(MirInst.MakeGetField(limitLoc, i32, srcLocal, 0, -1, MirInstFlags.ArrayLength(), sp));
+        } else {
+            int rawCnt = this.EmitListField(srcLocal, rootListType, rawCountSym, i32, sp);
+            int loadedArr = this.EmitListField(srcLocal, rootListType, rawItemsSym, rootItemsType, sp);
+            if (borrowRoot) {
+                srcArr = loadedArr;
+            } else {
+                srcArr = this.AllocTemp(rootItemsType, sp);
+                this.Emit(MirInst.MakeCopy(srcArr, rootItemsType, loadedArr, sp));
+                if (this.NeedsArcType(rootItemsType)) {
+                    this.Emit(MirInst.MakeArcOp(MirOp.Retain, srcArr, rootItemsType, sp));
+                    this.RegisterArcLocal(srcArr);
+                }
+            }
+            limitLoc = this.EmitClampedListItemsLimit(rawCnt, srcArr, rootItemsType, sp);
+        }
+        int startIdxLoc = this.AllocTemp(i32, sp);
+        this.Emit(MirInst.MakeConstInt(startIdxLoc, i32, 0L, sp));
+        int[] stageCounters = this.PrepareFusedLinqWindowAndCounters(stageKinds, stageBodies, ref startIdxLoc, ref limitLoc, sp);
+        idxLoc = this.AllocTemp(i32, sp);
+        this.Emit(MirInst.MakeCopy(idxLoc, i32, startIdxLoc, sp));
+        this.Terminate(MirTerm.MakeGoto(condBB, sp));
+
+        this.SwitchToBlock(condBB);
+        int moreCmp = this.AllocTemp(boolT, sp);
+        this.Emit(MirInst.MakeCmp(moreCmp, boolT, TokenKind.Less, idxLoc, limitLoc, MirInstFlags.None(), sp));
+        this.Terminate(MirTerm.MakeBranch(moreCmp, bodyBB, exitBB, sp));
+
+        this.SwitchToBlock(bodyBB);
+        curVal = this.AllocTemp(rootElemType, sp);
+        this.Emit(MirInst.MakeGetElem(curVal, rootElemType, srcArr, idxLoc, sp));
+        curType = rootElemType;
+        for (int s = stageKinds.Count - 1; s >= 0; s = s - 1) {
+            this.EmitFusedLinqStageStep(
+                stageKinds[s], stageParamSyms[s], stageParamNames[s], stageBodies[s],
+                stageOutElemTypes[s], stageCounters[s], ref curVal, ref curType, stepBB, exitBB, sp);
+        }
     }
 
     private bool TryClassifyMultiFromSrc(

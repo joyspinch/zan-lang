@@ -66,22 +66,61 @@ public partial class MirCodegen {
         this.builder.BuildCall2(this.arcFastTy, fn, ptr, "");
     }
 
+    private nint CreateArcFastHelperFn(string name, nint fnTy) {
+        nint fn = this.mod.AddFunction(name, fnTy);
+        this.mod.SetLinkage(fn, LlvmLinkage.Internal);
+        this.mod.AddFunctionAttr(fn, "nounwind");
+        this.mod.AddFunctionAttr(fn, "willreturn");
+        this.mod.AddFunctionAttr(fn, "noinline");
+        return fn;
+    }
+
+    private nint LoadArcHeader(nint p, bool singleThreaded, out nint hdrP) {
+        nint i64Ty = this.ctx.Int64Type();
+        hdrP = this.builder.BuildInBoundsGep2(this.ctx.Int8Type(), p, this.ctx.ConstInt(i64Ty, unchecked((ulong)(-8L)), true), "hdrp");
+        nint hdr = this.builder.BuildLoad2(i64Ty, hdrP, "hdr");
+        if (!singleThreaded) { this.builder.SetOrdering(hdr, LlvmAtomicOrdering.Monotonic); }
+        this.builder.SetAlignment(hdr, 8U);
+        return hdr;
+    }
+
+    private nint EmitArcNonAtomicStore(nint hdrP, nint rc, nint one, bool retain) {
+        nint newRc = retain ? this.builder.BuildAdd(rc, one, "narc") : this.builder.BuildSub(rc, one, "narc");
+        nint naStore = this.builder.BuildStore(newRc, hdrP);
+        this.builder.SetAlignment(naStore, 4U);
+        return newRc;
+    }
+
+    private void EmitArcFastUpdate(nint fn, bool singleThreaded, bool retain, nint hdrP, nint rc, nint one, nint p, nint elemFn, nint doneBb, nint lastTy, nint lastFn) {
+        if (singleThreaded) {
+            this.EmitArcNonAtomicStore(hdrP, rc, one, retain);
+            this.builder.BuildBr(doneBb);
+        } else if (retain) {
+            this.builder.BuildAtomicRmw(LlvmAtomicRmwBinOp.Add, hdrP, one, LlvmAtomicOrdering.Monotonic, false);
+            this.builder.BuildBr(doneBb);
+        } else {
+            nint old = this.builder.BuildAtomicRmw(LlvmAtomicRmwBinOp.Sub, hdrP, one, LlvmAtomicOrdering.Release, false);
+            nint last = this.builder.BuildICmp(LlvmIntPredicate.Eq, old, one, "last");
+            nint lastBb = this.mod.AppendBasicBlock(fn, "last");
+            this.MarkUnlikelyTrue(this.builder.BuildCondBr(last, lastBb, doneBb));
+            this.builder.PositionAtEnd(lastBb);
+            if (elemFn != 0) { this.builder.BuildCall2(lastTy, lastFn, p, elemFn, ""); }
+            else { this.builder.BuildCall2(lastTy, lastFn, p, ""); }
+            this.builder.BuildBr(doneBb);
+        }
+    }
+
     private nint GetArcFastFn(bool retain) {
         nint have = retain ? this.arcRetainFastFn : this.arcReleaseFastFn;
         if (have != 0) { return have; }
         nint ptrTy = this.ctx.PtrType();
-        nint i8Ty = this.ctx.Int8Type();
         nint i32Ty = this.ctx.Int32Type();
         nint i64Ty = this.ctx.Int64Type();
         nint slowTy = 0;
         nint slowFn = retain ? this.rt.GetArcRetain(out slowTy) : this.rt.GetArcRelease(out slowTy);
 
         this.arcFastTy = this.ctx.FunctionType(this.ctx.VoidType(), ptrTy, false);
-        nint fn = this.mod.AddFunction(retain ? "zan_arc_retain_fast" : "zan_arc_release_fast", this.arcFastTy);
-        this.mod.SetLinkage(fn, LlvmLinkage.Internal);
-        this.mod.AddFunctionAttr(fn, "nounwind");
-        this.mod.AddFunctionAttr(fn, "willreturn");
-        this.mod.AddFunctionAttr(fn, "noinline");
+        nint fn = this.CreateArcFastHelperFn(retain ? "zan_arc_retain_fast" : "zan_arc_release_fast", this.arcFastTy);
 
         nint savedBb = this.builder.GetInsertBlock();
         bool singleThreaded = this.mir != null && this.mir.IsSingleThreaded;
@@ -99,12 +138,8 @@ public partial class MirCodegen {
         this.MarkUnlikelyFalse(this.builder.BuildCondBr(nn, chkBb, doneBb));
 
         this.builder.PositionAtEnd(chkBb);
-        nint hdrP = this.builder.BuildInBoundsGep2(i8Ty, p, this.ctx.ConstInt(i64Ty, unchecked((ulong)(-8L)), true), "hdrp");
-        nint hdr = this.builder.BuildLoad2(i64Ty, hdrP, "hdr");
-        if (!singleThreaded) {
-            this.builder.SetOrdering(hdr, LlvmAtomicOrdering.Monotonic);
-        }
-        this.builder.SetAlignment(hdr, 8U);
+        nint hdrP = 0;
+        nint hdr = this.LoadArcHeader(p, singleThreaded, out hdrP);
         ulong effMask = singleThreaded ? ArcFastSingleThreadFlagMask : ArcFastFlagMask;
         nint masked = this.builder.BuildAnd(hdr, this.ctx.ConstInt(i64Ty, effMask << 32, false), "fmask");
         nint rc = this.builder.BuildTrunc(hdr, i32Ty, "rc");
@@ -117,7 +152,6 @@ public partial class MirCodegen {
             nint naOk = this.builder.BuildAnd(stFlagsOk, naRcOk, "naok");
             this.MarkUnlikelyFalse(this.builder.BuildCondBr(naOk, naFastBb, slowBb));
         } else {
-            // retain: rc in [1, sat); release: shared needs [2, sat), non-atomic handles [1, sat).
             ulong shLo = retain ? 1UL : 2UL;
             nint flagsOk = this.builder.BuildICmp(LlvmIntPredicate.Eq, masked, this.ctx.ConstInt(i64Ty, ArcFastFlagWant << 32, false), "flagsok");
             nint rcOff = this.builder.BuildSub(rc, this.ctx.ConstInt(i32Ty, shLo, false), "rcoff");
@@ -137,31 +171,13 @@ public partial class MirCodegen {
             this.MarkUnlikelyFalse(this.builder.BuildCondBr(naOk, naFastBb, slowBb));
 
             this.builder.PositionAtEnd(fastBb);
-            if (retain) {
-                this.builder.BuildAtomicRmw(LlvmAtomicRmwBinOp.Add, hdrP, one, LlvmAtomicOrdering.Monotonic, false);
-                this.builder.BuildBr(doneBb);
-            } else {
-                nint old = this.builder.BuildAtomicRmw(LlvmAtomicRmwBinOp.Sub, hdrP, one, LlvmAtomicOrdering.Release, false);
-                nint last = this.builder.BuildICmp(LlvmIntPredicate.Eq, old, one, "last");
-                nint lastBb = this.mod.AppendBasicBlock(fn, "last");
-                this.MarkUnlikelyTrue(this.builder.BuildCondBr(last, lastBb, doneBb));
-                this.builder.PositionAtEnd(lastBb);
-                nint lastTy = 0;
-                nint lastFn = this.rt.GetArcReleaseLast(out lastTy);
-                this.builder.BuildCall2(lastTy, lastFn, p, "");
-                this.builder.BuildBr(doneBb);
-            }
+            nint lastTy = 0;
+            nint lastFn = retain ? 0 : this.rt.GetArcReleaseLast(out lastTy);
+            this.EmitArcFastUpdate(fn, false, retain, hdrP, rc, one, p, 0, doneBb, lastTy, lastFn);
         }
 
-        // Thread-confined non-atomic fast path: no other thread can access this object.
-        // On release, handle both rc >= 2 and rc == 1 (final release) directly without
-        // falling into zan_arc_release's redundant header checks or Acquire fence.
         this.builder.PositionAtEnd(naFastBb);
-        nint newRc = retain
-            ? this.builder.BuildAdd(rc, one, "narc")
-            : this.builder.BuildSub(rc, one, "narc");
-        nint naStore = this.builder.BuildStore(newRc, hdrP);
-        this.builder.SetAlignment(naStore, 4U);
+        nint newRc = this.EmitArcNonAtomicStore(hdrP, rc, one, retain);
         if (retain) {
             this.builder.BuildBr(doneBb);
         } else {
@@ -226,18 +242,13 @@ public partial class MirCodegen {
         nint have = retain ? this.strRetainFastFn : this.strReleaseFastFn;
         if (have != 0) { return have; }
         nint ptrTy = this.ctx.PtrType();
-        nint i8Ty = this.ctx.Int8Type();
         nint i32Ty = this.ctx.Int32Type();
         nint i64Ty = this.ctx.Int64Type();
         nint slowTy = 0;
         nint slowFn = retain ? this.rt.GetStrRetain(out slowTy) : this.rt.GetStrRelease(out slowTy);
 
         this.arcFastTy = this.ctx.FunctionType(this.ctx.VoidType(), ptrTy, false);
-        nint fn = this.mod.AddFunction(retain ? "zan_str_retain_fast" : "zan_str_release_fast", this.arcFastTy);
-        this.mod.SetLinkage(fn, LlvmLinkage.Internal);
-        this.mod.AddFunctionAttr(fn, "nounwind");
-        this.mod.AddFunctionAttr(fn, "willreturn");
-        this.mod.AddFunctionAttr(fn, "noinline");
+        nint fn = this.CreateArcFastHelperFn(retain ? "zan_str_retain_fast" : "zan_str_release_fast", this.arcFastTy);
 
         nint savedBb = this.builder.GetInsertBlock();
         bool singleThreaded = this.mir != null && this.mir.IsSingleThreaded;
@@ -251,7 +262,6 @@ public partial class MirCodegen {
         this.builder.PositionAtEnd(entryBb);
         nint p = this.mod.GetParam(fn, 0U);
         nint addr = this.builder.BuildPtrToInt(p, i64Ty, "addr");
-        // null: addr & 4095 == 0 < 16, so it fails the probe test; route it to done explicitly.
         nint nn = this.builder.BuildICmp(LlvmIntPredicate.Ne, addr, this.ctx.ConstInt(i64Ty, 0UL, false), "nn");
         nint al = this.builder.BuildAnd(addr, this.ctx.ConstInt(i64Ty, 7UL, false), "al");
         nint aligned = this.builder.BuildICmp(LlvmIntPredicate.Eq, al, this.ctx.ConstInt(i64Ty, 0UL, false), "aligned");
@@ -264,12 +274,8 @@ public partial class MirCodegen {
         this.MarkUnlikelyFalse(this.builder.BuildCondBr(probe, chkBb, slowBb));
 
         this.builder.PositionAtEnd(chkBb);
-        nint hdrP = this.builder.BuildInBoundsGep2(i8Ty, p, this.ctx.ConstInt(i64Ty, unchecked((ulong)(-8L)), true), "hdrp");
-        nint hdr = this.builder.BuildLoad2(i64Ty, hdrP, "hdr");
-        if (!singleThreaded) {
-            this.builder.SetOrdering(hdr, LlvmAtomicOrdering.Monotonic);
-        }
-        this.builder.SetAlignment(hdr, 8U);
+        nint hdrP = 0;
+        nint hdr = this.LoadArcHeader(p, singleThreaded, out hdrP);
         nint tag = this.builder.BuildLShr(hdr, this.ctx.ConstInt(i64Ty, 32UL, false), "tag");
         nint isStr = this.builder.BuildICmp(LlvmIntPredicate.Eq, tag, this.ctx.ConstInt(i64Ty, StrTagU32, false), "isstr");
         nint rc = this.builder.BuildTrunc(hdr, i32Ty, "rc");
@@ -286,27 +292,9 @@ public partial class MirCodegen {
 
         this.builder.PositionAtEnd(fastBb);
         nint one = this.ctx.ConstInt(i32Ty, 1UL, false);
-        if (singleThreaded) {
-            nint newRc = retain
-                ? this.builder.BuildAdd(rc, one, "narc")
-                : this.builder.BuildSub(rc, one, "narc");
-            nint naStore = this.builder.BuildStore(newRc, hdrP);
-            this.builder.SetAlignment(naStore, 4U);
-            this.builder.BuildBr(doneBb);
-        } else if (retain) {
-            this.builder.BuildAtomicRmw(LlvmAtomicRmwBinOp.Add, hdrP, one, LlvmAtomicOrdering.Monotonic, false);
-            this.builder.BuildBr(doneBb);
-        } else {
-            nint old = this.builder.BuildAtomicRmw(LlvmAtomicRmwBinOp.Sub, hdrP, one, LlvmAtomicOrdering.Release, false);
-            nint last = this.builder.BuildICmp(LlvmIntPredicate.Eq, old, one, "last");
-            nint lastBb = this.mod.AppendBasicBlock(fn, "last");
-            this.MarkUnlikelyTrue(this.builder.BuildCondBr(last, lastBb, doneBb));
-            this.builder.PositionAtEnd(lastBb);
-            nint lastTy = 0;
-            nint lastFn = this.rt.GetStrReleaseLast(out lastTy);
-            this.builder.BuildCall2(lastTy, lastFn, p, "");
-            this.builder.BuildBr(doneBb);
-        }
+        nint lastTy = 0;
+        nint lastFn = (singleThreaded || retain) ? 0 : this.rt.GetStrReleaseLast(out lastTy);
+        this.EmitArcFastUpdate(fn, singleThreaded, retain, hdrP, rc, one, p, 0, doneBb, lastTy, lastFn);
 
         this.builder.PositionAtEnd(slowBb);
         this.builder.BuildCall2(slowTy, slowFn, p, "");
@@ -394,7 +382,6 @@ public partial class MirCodegen {
         nint have = retain ? this.arrRetainFastFn : this.arrReleaseFastFn;
         if (have != 0) { return have; }
         nint ptrTy = this.ctx.PtrType();
-        nint i8Ty = this.ctx.Int8Type();
         nint i32Ty = this.ctx.Int32Type();
         nint i64Ty = this.ctx.Int64Type();
         nint slowTy = 0;
@@ -405,11 +392,7 @@ public partial class MirCodegen {
         if (!retain) { parms[1] = ptrTy; }
         nint fnTy = this.ctx.FunctionType(this.ctx.VoidType(), parms, false);
         if (retain) { this.arrRetainFastTy = fnTy; } else { this.arrReleaseFastTy = fnTy; }
-        nint fn = this.mod.AddFunction(retain ? "zan_arr_retain_fast" : "zan_arr_release_fast", fnTy);
-        this.mod.SetLinkage(fn, LlvmLinkage.Internal);
-        this.mod.AddFunctionAttr(fn, "nounwind");
-        this.mod.AddFunctionAttr(fn, "willreturn");
-        this.mod.AddFunctionAttr(fn, "noinline");
+        nint fn = this.CreateArcFastHelperFn(retain ? "zan_arr_retain_fast" : "zan_arr_release_fast", fnTy);
 
         nint savedBb = this.builder.GetInsertBlock();
         bool singleThreaded = this.mir != null && this.mir.IsSingleThreaded;
@@ -427,12 +410,8 @@ public partial class MirCodegen {
         this.MarkUnlikelyFalse(this.builder.BuildCondBr(nn, chkBb, doneBb));
 
         this.builder.PositionAtEnd(chkBb);
-        nint hdrP = this.builder.BuildInBoundsGep2(i8Ty, p, this.ctx.ConstInt(i64Ty, unchecked((ulong)(-8L)), true), "hdrp");
-        nint hdr = this.builder.BuildLoad2(i64Ty, hdrP, "hdr");
-        if (!singleThreaded) {
-            this.builder.SetOrdering(hdr, LlvmAtomicOrdering.Monotonic);
-        }
-        this.builder.SetAlignment(hdr, 8U);
+        nint hdrP = 0;
+        nint hdr = this.LoadArcHeader(p, singleThreaded, out hdrP);
         nint notStack = this.builder.BuildICmp(LlvmIntPredicate.Sge, hdr, this.ctx.ConstInt(i64Ty, 0UL, false), "ns");
         nint rc = this.builder.BuildTrunc(hdr, i32Ty, "rc");
         ulong lo = retain ? 1UL : 2UL;
@@ -450,27 +429,9 @@ public partial class MirCodegen {
 
         this.builder.PositionAtEnd(fastBb);
         nint one = this.ctx.ConstInt(i32Ty, 1UL, false);
-        if (singleThreaded) {
-            nint newRc = retain
-                ? this.builder.BuildAdd(rc, one, "narc")
-                : this.builder.BuildSub(rc, one, "narc");
-            nint naStore = this.builder.BuildStore(newRc, hdrP);
-            this.builder.SetAlignment(naStore, 4U);
-            this.builder.BuildBr(doneBb);
-        } else if (retain) {
-            this.builder.BuildAtomicRmw(LlvmAtomicRmwBinOp.Add, hdrP, one, LlvmAtomicOrdering.Monotonic, false);
-            this.builder.BuildBr(doneBb);
-        } else {
-            nint old = this.builder.BuildAtomicRmw(LlvmAtomicRmwBinOp.Sub, hdrP, one, LlvmAtomicOrdering.Release, false);
-            nint last = this.builder.BuildICmp(LlvmIntPredicate.Eq, old, one, "last");
-            nint lastBb = this.mod.AppendBasicBlock(fn, "last");
-            this.MarkUnlikelyTrue(this.builder.BuildCondBr(last, lastBb, doneBb));
-            this.builder.PositionAtEnd(lastBb);
-            nint lastTy = 0;
-            nint lastFn = this.rt.GetArrReleaseLast(out lastTy);
-            this.builder.BuildCall2(lastTy, lastFn, p, elemFn, "");
-            this.builder.BuildBr(doneBb);
-        }
+        nint lastTy = 0;
+        nint lastFn = (singleThreaded || retain) ? 0 : this.rt.GetArrReleaseLast(out lastTy);
+        this.EmitArcFastUpdate(fn, singleThreaded, retain, hdrP, rc, one, p, elemFn, doneBb, lastTy, lastFn);
 
         this.builder.PositionAtEnd(slowBb);
         nint[] sa = new nint[retain ? 1 : 2];

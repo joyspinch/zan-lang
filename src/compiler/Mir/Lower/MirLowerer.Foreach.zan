@@ -17,40 +17,84 @@ namespace Zan.Compiler.Mir;
 // Recognised only when the type carries the prelude's private `items` / `count` / `version`
 // fields and the `EnumerationModified()` helper.
 public partial class MirLowerer {
+    private bool TryMatchGenericClass(int typeId, string className, out int unwrapped, out int ownerSym) {
+        unwrapped = 0; ownerSym = 0;
+        if (this.Interner == null) { return false; }
+        unwrapped = this.Sema.Types.UnwrapRef(typeId);
+        SemaType ti = this.Sema.Types.GetType(unwrapped);
+        if (ti.Kind != TypeKind.GenericInst || ti.SymId <= 0) { return false; }
+        ownerSym = ti.SymId;
+        Symbol os = this.Sema.Symbols.GetSymbol(ownerSym);
+        return os.Kind == SymbolKind.Class && this.Interner.Get(os.NameId) == className;
+    }
+
+    private int LookupMemberKind(int ownerSym, string name, SymbolKind kind) {
+        int sym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern(name));
+        return (sym > 0 && this.Sema.Symbols.GetSymbol(sym).Kind == kind) ? sym : 0;
+    }
+
+    private int SubstFieldType(int ownerSym, int instType, int fieldSym) {
+        List<int> tpS = this.Sema.Symbols.GetTypeParamList(ownerSym);
+        List<int> tpA = this.Sema.Types.GetTypeArgs(instType);
+        return this.SubstType(this.Sema.Types.SubstituteType(this.Sema.Symbols.GetSymbol(fieldSym).TypeId, tpS, tpA));
+    }
+
+    private bool TryResolveArrayField(int ownerSym, int instType, int arrSym, out int arrType, out int elemType) {
+        arrType = this.SubstFieldType(ownerSym, instType, arrSym);
+        SemaType ti = this.Sema.Types.GetType(arrType);
+        if (ti.Kind != TypeKind.Array || ti.ElemTypeId <= 0) { elemType = 0; return false; }
+        elemType = ti.ElemTypeId;
+        return true;
+    }
+
+    private bool TryResolveModOrThrow(int ownerSym, bool hasVersion, out int modSym, out int throwModSym) {
+        modSym = this.LookupMemberKind(ownerSym, "EnumerationModified", SymbolKind.Method);
+        throwModSym = (hasVersion && modSym <= 0) ? this.ResolveThrowEnumModSym() : 0;
+        return !hasVersion || modSym > 0 || throwModSym > 0;
+    }
+
+    private void EmitNonNullBranch(int local, int typeId, int nonNullBB, int nullBB, SourceSpan sp) {
+        int ok = this.EmitIsNonNullCheck(local, typeId, sp);
+        this.Terminate(MirTerm.MakeBranch(ok, nonNullBB, nullBB, sp));
+    }
+
+    private void EmitForeachBoundBranch(int boundBB, int idxLocal, TokenKind cmpOp, int limitLocal, int trueBB, int falseBB, SourceSpan sp) {
+        this.SwitchToBlock(boundBB);
+        int boolT = this.Sema.Types.TypeBool;
+        int more = this.AllocTemp(boolT, sp);
+        this.Emit(MirInst.MakeCmp(more, boolT, cmpOp, idxLocal, limitLocal, MirInstFlags.None(), sp));
+        this.Terminate(MirTerm.MakeBranch(more, trueBB, falseBB, sp));
+    }
+
+    private void EnterForeachBody(int bodyBB, int exitBB, int stepBB) {
+        this.SwitchToBlock(bodyBB);
+        this.jumpStack.Add(new JumpTarget(exitBB, stepBB, this.scopes.Count, true));
+        this.PushScope();
+    }
+
+    private int ResolveForeachVarType(int nodeId, int fallbackType, out int varSymId) {
+        varSymId = this.Sema.GetNodeSymbol(nodeId);
+        int varType = this.SubstType(this.Sema.GetNodeType(nodeId));
+        return varType > 0 ? varType : fallbackType;
+    }
+
     private bool TryResolveListLayout(
         int listType, bool requireVersionMod,
         out int itemsSym, out int countSym, out int versionSym, out int modSym,
         out int itemsType, out int elemType
     ) {
         itemsSym = 0; countSym = 0; versionSym = 0; modSym = 0; itemsType = 0; elemType = 0;
-        SemaType ti = this.Sema.Types.GetType(listType);
-        if (ti.Kind != TypeKind.GenericInst || ti.SymId <= 0) { return false; }
-        int ownerSym = ti.SymId;
-        Symbol os = this.Sema.Symbols.GetSymbol(ownerSym);
-        if (os.Kind != SymbolKind.Class || this.Interner.Get(os.NameId) != "List") { return false; }
-        itemsSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("items"));
-        countSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("count"));
-        if (itemsSym <= 0 || countSym <= 0 ||
-            this.Sema.Symbols.GetSymbol(itemsSym).Kind != SymbolKind.Field ||
-            this.Sema.Symbols.GetSymbol(countSym).Kind != SymbolKind.Field) {
-            return false;
-        }
+        int unwrapped = 0; int ownerSym = 0;
+        if (!this.TryMatchGenericClass(listType, "List", out unwrapped, out ownerSym)) { return false; }
+        itemsSym = this.LookupMemberKind(ownerSym, "items", SymbolKind.Field);
+        countSym = this.LookupMemberKind(ownerSym, "count", SymbolKind.Field);
+        if (itemsSym <= 0 || countSym <= 0) { return false; }
         if (requireVersionMod) {
-            versionSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("version"));
-            modSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("EnumerationModified"));
-            if (versionSym <= 0 || modSym <= 0 ||
-                this.Sema.Symbols.GetSymbol(versionSym).Kind != SymbolKind.Field ||
-                this.Sema.Symbols.GetSymbol(modSym).Kind != SymbolKind.Method) {
-                return false;
-            }
+            versionSym = this.LookupMemberKind(ownerSym, "version", SymbolKind.Field);
+            modSym = this.LookupMemberKind(ownerSym, "EnumerationModified", SymbolKind.Method);
+            if (versionSym <= 0 || modSym <= 0) { return false; }
         }
-        List<int> tpS = this.Sema.Symbols.GetTypeParamList(ownerSym);
-        List<int> tpA = this.Sema.Types.GetTypeArgs(listType);
-        itemsType = this.SubstType(this.Sema.Types.SubstituteType(this.Sema.Symbols.GetSymbol(itemsSym).TypeId, tpS, tpA));
-        SemaType itemsTi = this.Sema.Types.GetType(itemsType);
-        if (itemsTi.Kind != TypeKind.Array || itemsTi.ElemTypeId <= 0) { return false; }
-        elemType = itemsTi.ElemTypeId;
-        return true;
+        return this.TryResolveArrayField(ownerSym, listType, itemsSym, out itemsType, out elemType);
     }
 
     private bool TryResolveDictSlotLayout(
@@ -61,51 +105,25 @@ public partial class MirLowerer {
     ) {
         entriesSym = 0; entryEndSym = 0; versionSym = 0; modSym = 0;
         entriesType = 0; slotType = 0; hashSym = 0; keySym = 0; keyType = 0; valSym = 0; valType = 0;
-        SemaType ti = this.Sema.Types.GetType(dictType);
-        if (ti.Kind != TypeKind.GenericInst || ti.SymId <= 0) { return false; }
-        int ownerSym = ti.SymId;
-        Symbol os = this.Sema.Symbols.GetSymbol(ownerSym);
-        if (os.Kind != SymbolKind.Class || this.Interner.Get(os.NameId) != "Dictionary") { return false; }
-        entriesSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("entries"));
-        entryEndSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("entryEnd"));
-        if (entriesSym <= 0 || entryEndSym <= 0 ||
-            this.Sema.Symbols.GetSymbol(entriesSym).Kind != SymbolKind.Field ||
-            this.Sema.Symbols.GetSymbol(entryEndSym).Kind != SymbolKind.Field) {
-            return false;
-        }
+        int unwrapped = 0; int ownerSym = 0;
+        if (!this.TryMatchGenericClass(dictType, "Dictionary", out unwrapped, out ownerSym)) { return false; }
+        entriesSym = this.LookupMemberKind(ownerSym, "entries", SymbolKind.Field);
+        entryEndSym = this.LookupMemberKind(ownerSym, "entryEnd", SymbolKind.Field);
+        if (entriesSym <= 0 || entryEndSym <= 0) { return false; }
         if (requireVersionMod) {
-            versionSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("version"));
-            modSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("EnumerationModified"));
-            if (versionSym <= 0 || modSym <= 0 ||
-                this.Sema.Symbols.GetSymbol(versionSym).Kind != SymbolKind.Field ||
-                this.Sema.Symbols.GetSymbol(modSym).Kind != SymbolKind.Method) {
-                return false;
-            }
+            versionSym = this.LookupMemberKind(ownerSym, "version", SymbolKind.Field);
+            modSym = this.LookupMemberKind(ownerSym, "EnumerationModified", SymbolKind.Method);
+            if (versionSym <= 0 || modSym <= 0) { return false; }
         }
-        List<int> tpS = this.Sema.Symbols.GetTypeParamList(ownerSym);
-        List<int> tpA = this.Sema.Types.GetTypeArgs(dictType);
-        entriesType = this.SubstType(this.Sema.Types.SubstituteType(this.Sema.Symbols.GetSymbol(entriesSym).TypeId, tpS, tpA));
-        SemaType entriesTi = this.Sema.Types.GetType(entriesType);
-        if (entriesTi.Kind != TypeKind.Array || entriesTi.ElemTypeId <= 0) { return false; }
-        slotType = entriesTi.ElemTypeId;
+        if (!this.TryResolveArrayField(ownerSym, dictType, entriesSym, out entriesType, out slotType)) { return false; }
         SemaType slotTi = this.Sema.Types.GetType(slotType);
         if (slotTi.Kind != TypeKind.GenericInst || slotTi.SymId <= 0) { return false; }
-        hashSym = this.Sema.Symbols.LookupMember(slotTi.SymId, this.Interner.Intern("Hash"));
-        keySym = this.Sema.Symbols.LookupMember(slotTi.SymId, this.Interner.Intern("Key"));
-        if (hashSym <= 0 || keySym <= 0 ||
-            this.Sema.Symbols.GetSymbol(hashSym).Kind != SymbolKind.Field ||
-            this.Sema.Symbols.GetSymbol(keySym).Kind != SymbolKind.Field) {
-            return false;
-        }
-        List<int> slotTpS = this.Sema.Symbols.GetTypeParamList(slotTi.SymId);
-        List<int> slotTpA = this.Sema.Types.GetTypeArgs(slotType);
-        keyType = this.SubstType(this.Sema.Types.SubstituteType(this.Sema.Symbols.GetSymbol(keySym).TypeId, slotTpS, slotTpA));
-        valSym = this.Sema.Symbols.LookupMember(slotTi.SymId, this.Interner.Intern("Value"));
-        if (valSym > 0 && this.Sema.Symbols.GetSymbol(valSym).Kind == SymbolKind.Field) {
-            valType = this.SubstType(this.Sema.Types.SubstituteType(this.Sema.Symbols.GetSymbol(valSym).TypeId, slotTpS, slotTpA));
-        } else {
-            valSym = 0;
-        }
+        hashSym = this.LookupMemberKind(slotTi.SymId, "Hash", SymbolKind.Field);
+        keySym = this.LookupMemberKind(slotTi.SymId, "Key", SymbolKind.Field);
+        if (hashSym <= 0 || keySym <= 0) { return false; }
+        keyType = this.SubstFieldType(slotTi.SymId, slotType, keySym);
+        valSym = this.LookupMemberKind(slotTi.SymId, "Value", SymbolKind.Field);
+        if (valSym > 0) { valType = this.SubstFieldType(slotTi.SymId, slotType, valSym); }
         return true;
     }
 
@@ -179,8 +197,7 @@ public partial class MirLowerer {
         int startBB = this.curFunc.AddBlock();
         int exitBB = this.curFunc.AddBlock();
 
-        int nonNull = this.EmitIsNonNullCheck(iterLocal, unwrapped, sp);
-        this.Terminate(MirTerm.MakeBranch(nonNull, startBB, exitBB, sp));
+        this.EmitNonNullBranch(iterLocal, unwrapped, startBB, exitBB, sp);
 
         this.SwitchToBlock(startBB);
         this.EmitForeachListLoop(
@@ -208,18 +225,11 @@ public partial class MirLowerer {
             this.EmitForeachVersionCheck(condBB, listLocal, listType, versionSym, ver0, countBB, modBB, sp);
         }
 
-        this.SwitchToBlock(countBB);
-        int more = this.AllocTemp(boolT, sp);
-        this.Emit(MirInst.MakeCmp(more, boolT, TokenKind.Less, idxLocal, cnt, MirInstFlags.None(), sp));
-        this.Terminate(MirTerm.MakeBranch(more, bodyBB, exitBB, sp));
+        this.EmitForeachBoundBranch(countBB, idxLocal, TokenKind.Less, cnt, bodyBB, exitBB, sp);
+        this.EnterForeachBody(bodyBB, exitBB, stepBB);
 
-        this.SwitchToBlock(bodyBB);
-        this.jumpStack.Add(new JumpTarget(exitBB, stepBB, this.scopes.Count, true));
-        this.PushScope();
-
-        int varSymId = this.Sema.GetNodeSymbol(nodeId);
-        int varType = this.SubstType(this.Sema.GetNodeType(nodeId));
-        if (varType <= 0) { varType = elemType; }
+        int varSymId = 0;
+        int varType = this.ResolveForeachVarType(nodeId, elemType, out varSymId);
         int raw = this.AllocTemp(elemType, sp);
         this.Emit(MirInst.MakeGetElem(raw, elemType, arr, idxLocal, sp));
         this.EmitForeachBindBodyAndStep(n, varSymId, varType, raw, varType, !roBody, idxLocal, stepBB, condBB, false, sp);
@@ -227,22 +237,13 @@ public partial class MirLowerer {
     }
 
     private bool TryLowerForeachReadOnlyCollection(int nodeId, int iterLocal, int iterType) {
-        if (this.Interner == null) { return false; }
-        int unwrapped = this.Sema.Types.UnwrapRef(iterType);
-        SemaType ti = this.Sema.Types.GetType(unwrapped);
-        if (ti.Kind != TypeKind.GenericInst || ti.SymId <= 0) { return false; }
-        int ownerSym = ti.SymId;
-        Symbol os = this.Sema.Symbols.GetSymbol(ownerSym);
-        if (os.Kind != SymbolKind.Class || this.Interner.Get(os.NameId) != "ReadOnlyCollection") { return false; }
-        int listSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("list"));
-        if (listSym <= 0) { return false; }
-        Symbol listField = this.Sema.Symbols.GetSymbol(listSym);
-        if (listField.Kind != SymbolKind.Field || (listField.Flags & (AstFlags.Private() | AstFlags.Readonly())) == 0) {
+        int unwrapped = 0; int ownerSym = 0;
+        if (!this.TryMatchGenericClass(iterType, "ReadOnlyCollection", out unwrapped, out ownerSym)) { return false; }
+        int listSym = this.LookupMemberKind(ownerSym, "list", SymbolKind.Field);
+        if (listSym <= 0 || (this.Sema.Symbols.GetSymbol(listSym).Flags & (AstFlags.Private() | AstFlags.Readonly())) == 0) {
             return false;
         }
-        List<int> tpS = this.Sema.Symbols.GetTypeParamList(ownerSym);
-        List<int> tpA = this.Sema.Types.GetTypeArgs(unwrapped);
-        int listType = this.SubstType(this.Sema.Types.SubstituteType(listField.TypeId, tpS, tpA));
+        int listType = this.SubstFieldType(ownerSym, unwrapped, listSym);
         int itemsSym = 0; int countSym = 0; int versionSym = 0; int modSym = 0; int itemsType = 0; int elemType = 0;
         if (!this.TryResolveListLayout(listType, true, out itemsSym, out countSym, out versionSym, out modSym, out itemsType, out elemType)) {
             return false;
@@ -259,13 +260,11 @@ public partial class MirLowerer {
         int modBB = this.curFunc.AddBlock();
         int exitBB = this.curFunc.AddBlock();
 
-        int nonNull = this.EmitIsNonNullCheck(iterLocal, unwrapped, sp);
-        this.Terminate(MirTerm.MakeBranch(nonNull, startBB, exitBB, sp));
+        this.EmitNonNullBranch(iterLocal, unwrapped, startBB, exitBB, sp);
 
         this.SwitchToBlock(startBB);
         int list0 = this.EmitListField(iterLocal, unwrapped, listSym, listType, sp);
-        int listOk = this.EmitIsNonNullCheck(list0, listType, sp);
-        this.Terminate(MirTerm.MakeBranch(listOk, initListBB, exitBB, sp));
+        this.EmitNonNullBranch(list0, listType, initListBB, exitBB, sp);
 
         this.SwitchToBlock(initListBB);
         this.EmitForeachListLoop(
@@ -325,8 +324,7 @@ public partial class MirLowerer {
         int modBB = bodyCannotMutateDict ? -1 : this.curFunc.AddBlock();
         int exitBB = this.curFunc.AddBlock();
 
-        int nonNull = this.EmitIsNonNullCheck(iterLocal, unwrapped, sp);
-        this.Terminate(MirTerm.MakeBranch(nonNull, startBB, exitBB, sp));
+        this.EmitNonNullBranch(iterLocal, unwrapped, startBB, exitBB, sp);
 
         this.SwitchToBlock(startBB);
         int ver0 = bodyCannotMutateDict ? -1 : this.EmitListField(iterLocal, unwrapped, versionSym, i32, sp);
@@ -343,16 +341,9 @@ public partial class MirLowerer {
             this.EmitForeachVersionCheck(condBB, iterLocal, unwrapped, versionSym, ver0, boundBB, modBB, sp);
         }
 
-        this.SwitchToBlock(boundBB);
-        int more = this.AllocTemp(boolT, sp);
-        this.Emit(MirInst.MakeCmp(more, boolT, TokenKind.Less, idxLocal, endVal, MirInstFlags.None(), sp));
-        this.Terminate(MirTerm.MakeBranch(more, liveBB, exitBB, sp));
-
+        this.EmitForeachBoundBranch(boundBB, idxLocal, TokenKind.Less, endVal, liveBB, exitBB, sp);
         int slotRef = this.EmitForeachSlotHashCheck(liveBB, arr, idxLocal, slotRefType, slotType, hashSym, bodyBB, stepBB, sp);
-
-        this.SwitchToBlock(bodyBB);
-        this.jumpStack.Add(new JumpTarget(exitBB, stepBB, this.scopes.Count, true));
-        this.PushScope();
+        this.EnterForeachBody(bodyBB, exitBB, stepBB);
 
         int rawKey = this.EmitListField(slotRef, slotType, keySym, keyType, sp);
         bool pushedKvpFrame = false;
@@ -379,7 +370,7 @@ public partial class MirLowerer {
             bool varArc = this.NeedsArcType(varType);
             int elemLocal = this.curFunc.AddLocal(n.NameId, varType, false, false, false, false, varArc, sp);
             if (varSymId > 0) { this.symToLocal[varSymId] = elemLocal; }
-            MirGenericSpec kvpSpec = MirGenericBuilder.EnsureGenericSpec(this.module, varType);
+            MirGenericSpec? kvpSpec = MirGenericBuilder.EnsureGenericSpec(this.module, varType);
             int kvpSpecId = kvpSpec != null ? kvpSpec.SpecId : 0;
             this.Emit(MirInst.MakeNewGenericObj(elemLocal, varType, varTi.SymId, kvpSpecId, sp));
             int rawValKvp = this.EmitListField(slotRef, slotType, valSym, valType, sp);
@@ -511,7 +502,7 @@ public partial class MirLowerer {
     private void EmitForeachDeconFromElem(int deconListId, int elemLocal, int elemType, SourceSpan sp) {
         if (deconListId < 0 || elemLocal < 0) { return; }
         AstNode dl = this.Arena.GetNode(deconListId);
-        List<int> tupElems = this.TryGetTupleElemTypes(deconListId);
+        List<int>? tupElems = this.TryGetTupleElemTypes(deconListId);
         int unrefElem = this.UnwrapRefNullable(elemType);
         SemaType eti = this.Sema.Types.GetType(unrefElem);
         if (eti.Kind == TypeKind.Object && tupElems != null && tupElems.Count == dl.ListLen) {
@@ -656,8 +647,7 @@ public partial class MirLowerer {
         int modBB = roBody ? -1 : this.curFunc.AddBlock();
         int exitBB = this.curFunc.AddBlock();
 
-        int nonNull = this.EmitIsNonNullCheck(iterLocal, unwrapped, sp);
-        this.Terminate(MirTerm.MakeBranch(nonNull, startBB, exitBB, sp));
+        this.EmitNonNullBranch(iterLocal, unwrapped, startBB, exitBB, sp);
 
         this.SwitchToBlock(startBB);
         int ver0 = roBody ? -1 : this.EmitListField(iterLocal, unwrapped, versionSym, i32, sp);
@@ -674,16 +664,9 @@ public partial class MirLowerer {
             this.EmitForeachVersionCheck(condBB, iterLocal, unwrapped, versionSym, ver0, boundBB, modBB, sp);
         }
 
-        this.SwitchToBlock(boundBB);
-        int more = this.AllocTemp(boolT, sp);
-        this.Emit(MirInst.MakeCmp(more, boolT, TokenKind.Less, idxLocal, endVal, MirInstFlags.None(), sp));
-        this.Terminate(MirTerm.MakeBranch(more, liveBB, exitBB, sp));
-
+        this.EmitForeachBoundBranch(boundBB, idxLocal, TokenKind.Less, endVal, liveBB, exitBB, sp);
         int slotRef = this.EmitForeachSlotHashCheck(liveBB, arr, idxLocal, slotRefType, slotType, hashSym, bodyBB, stepBB, sp);
-
-        this.SwitchToBlock(bodyBB);
-        this.jumpStack.Add(new JumpTarget(exitBB, stepBB, this.scopes.Count, true));
-        this.PushScope();
+        this.EnterForeachBody(bodyBB, exitBB, stepBB);
 
         int rawElem = this.EmitListField(slotRef, slotType, fieldSym, fieldType, sp);
         this.EmitForeachBindBodyAndStep(n, varSymId, varType, rawElem, varType, !roBody, idxLocal, stepBB, condBB, false, sp);
@@ -692,39 +675,21 @@ public partial class MirLowerer {
     }
 
     private bool TryLowerForeachPreludeHashSet(int nodeId, int iterLocal, int iterType) {
-        if (this.Interner == null) { return false; }
-        int unwrapped = this.Sema.Types.UnwrapRef(iterType);
-        SemaType ti = this.Sema.Types.GetType(unwrapped);
-        if (ti.Kind != TypeKind.GenericInst || ti.SymId <= 0) { return false; }
-        int ownerSym = ti.SymId;
-        Symbol os = this.Sema.Symbols.GetSymbol(ownerSym);
-        if (os.Kind != SymbolKind.Class || this.Interner.Get(os.NameId) != "HashSet") { return false; }
-        int hashesSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("hashes"));
-        int keysSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("keys"));
-        int entryEndSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("entryEnd"));
-        int versionSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("version"));
-        int modSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("EnumerationModified"));
+        int unwrapped = 0; int ownerSym = 0;
+        if (!this.TryMatchGenericClass(iterType, "HashSet", out unwrapped, out ownerSym)) { return false; }
+        int hashesSym = this.LookupMemberKind(ownerSym, "hashes", SymbolKind.Field);
+        int keysSym = this.LookupMemberKind(ownerSym, "keys", SymbolKind.Field);
+        int entryEndSym = this.LookupMemberKind(ownerSym, "entryEnd", SymbolKind.Field);
+        int versionSym = this.LookupMemberKind(ownerSym, "version", SymbolKind.Field);
+        int modSym = this.LookupMemberKind(ownerSym, "EnumerationModified", SymbolKind.Method);
         if (hashesSym <= 0 || keysSym <= 0 || entryEndSym <= 0 || versionSym <= 0 || modSym <= 0) { return false; }
-        if (this.Sema.Symbols.GetSymbol(hashesSym).Kind != SymbolKind.Field ||
-            this.Sema.Symbols.GetSymbol(keysSym).Kind != SymbolKind.Field ||
-            this.Sema.Symbols.GetSymbol(entryEndSym).Kind != SymbolKind.Field ||
-            this.Sema.Symbols.GetSymbol(versionSym).Kind != SymbolKind.Field ||
-            this.Sema.Symbols.GetSymbol(modSym).Kind != SymbolKind.Method) {
-            return false;
-        }
-        List<int> tpS = this.Sema.Symbols.GetTypeParamList(ownerSym);
-        List<int> tpA = this.Sema.Types.GetTypeArgs(unwrapped);
-        int hashesType = this.SubstType(this.Sema.Types.SubstituteType(this.Sema.Symbols.GetSymbol(hashesSym).TypeId, tpS, tpA));
-        int keysType = this.SubstType(this.Sema.Types.SubstituteType(this.Sema.Symbols.GetSymbol(keysSym).TypeId, tpS, tpA));
-        SemaType keysTi = this.Sema.Types.GetType(keysType);
-        if (keysTi.Kind != TypeKind.Array || keysTi.ElemTypeId <= 0) { return false; }
-        int elemType = keysTi.ElemTypeId;
+        int hashesType = this.SubstFieldType(ownerSym, unwrapped, hashesSym);
+        int keysType = 0; int elemType = 0;
+        if (!this.TryResolveArrayField(ownerSym, unwrapped, keysSym, out keysType, out elemType)) { return false; }
 
         AstNode n = this.Arena.GetNode(nodeId);
         SourceSpan sp = n.Span;
         int i32 = this.Sema.Types.TypeI32;
-        int boolT = this.Sema.Types.TypeBool;
-
         bool roBody = this.curForeachReadOnlyBody;
         this.curForeachReadOnlyBody = false;
         int startBB = this.curFunc.AddBlock();
@@ -736,8 +701,7 @@ public partial class MirLowerer {
         int modBB = roBody ? -1 : this.curFunc.AddBlock();
         int exitBB = this.curFunc.AddBlock();
 
-        int nonNull = this.EmitIsNonNullCheck(iterLocal, unwrapped, sp);
-        this.Terminate(MirTerm.MakeBranch(nonNull, startBB, exitBB, sp));
+        this.EmitNonNullBranch(iterLocal, unwrapped, startBB, exitBB, sp);
 
         this.SwitchToBlock(startBB);
         int ver0 = roBody ? -1 : this.EmitListField(iterLocal, unwrapped, versionSym, i32, sp);
@@ -756,23 +720,16 @@ public partial class MirLowerer {
             this.EmitForeachVersionCheck(condBB, iterLocal, unwrapped, versionSym, ver0, boundBB, modBB, sp);
         }
 
-        this.SwitchToBlock(boundBB);
-        int more = this.AllocTemp(boolT, sp);
-        this.Emit(MirInst.MakeCmp(more, boolT, TokenKind.Less, idxLocal, endVal, MirInstFlags.None(), sp));
-        this.Terminate(MirTerm.MakeBranch(more, liveBB, exitBB, sp));
+        this.EmitForeachBoundBranch(boundBB, idxLocal, TokenKind.Less, endVal, liveBB, exitBB, sp);
 
         this.SwitchToBlock(liveBB);
         int slotHash = this.AllocTemp(i32, sp);
         this.Emit(MirInst.MakeGetElem(slotHash, i32, hArr, idxLocal, sp));
         this.EmitForeachHashLiveBranch(slotHash, bodyBB, stepBB, sp);
 
-        this.SwitchToBlock(bodyBB);
-        this.jumpStack.Add(new JumpTarget(exitBB, stepBB, this.scopes.Count, true));
-        this.PushScope();
-
-        int varSymId = this.Sema.GetNodeSymbol(nodeId);
-        int varType = this.SubstType(this.Sema.GetNodeType(nodeId));
-        if (varType <= 0) { varType = elemType; }
+        this.EnterForeachBody(bodyBB, exitBB, stepBB);
+        int varSymId = 0;
+        int varType = this.ResolveForeachVarType(nodeId, elemType, out varSymId);
         int raw = this.AllocTemp(elemType, sp);
         this.Emit(MirInst.MakeGetElem(raw, elemType, kArr, idxLocal, sp));
         this.EmitForeachBindBodyAndStep(n, varSymId, varType, raw, varType, !roBody, idxLocal, stepBB, condBB, false, sp);
@@ -802,28 +759,14 @@ public partial class MirLowerer {
     }
 
     private bool TryLowerForeachStdlibHashSet(int nodeId, int iterLocal, int iterType) {
-        if (this.Interner == null) { return false; }
-        int unwrapped = this.Sema.Types.UnwrapRef(iterType);
-        SemaType ti = this.Sema.Types.GetType(unwrapped);
-        if (ti.Kind != TypeKind.GenericInst || ti.SymId <= 0) { return false; }
-        int ownerSym = ti.SymId;
-        Symbol os = this.Sema.Symbols.GetSymbol(ownerSym);
-        if (os.Kind != SymbolKind.Class || this.Interner.Get(os.NameId) != "HashSet") { return false; }
-        int mapSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("map"));
-        int versionSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("version"));
-        if (mapSym <= 0 || versionSym <= 0 ||
-            this.Sema.Symbols.GetSymbol(mapSym).Kind != SymbolKind.Field ||
-            this.Sema.Symbols.GetSymbol(versionSym).Kind != SymbolKind.Field) {
-            return false;
-        }
-        int modSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("EnumerationModified"));
-        if (modSym > 0 && this.Sema.Symbols.GetSymbol(modSym).Kind != SymbolKind.Method) { modSym = 0; }
-        int throwModSym = modSym > 0 ? 0 : this.ResolveThrowEnumModSym();
-        if (modSym <= 0 && throwModSym <= 0) { return false; }
+        int unwrapped = 0; int ownerSym = 0;
+        if (!this.TryMatchGenericClass(iterType, "HashSet", out unwrapped, out ownerSym)) { return false; }
+        int mapSym = this.LookupMemberKind(ownerSym, "map", SymbolKind.Field);
+        int versionSym = this.LookupMemberKind(ownerSym, "version", SymbolKind.Field);
+        int modSym = 0; int throwModSym = 0;
+        if (mapSym <= 0 || versionSym <= 0 || !this.TryResolveModOrThrow(ownerSym, true, out modSym, out throwModSym)) { return false; }
 
-        List<int> tpS = this.Sema.Symbols.GetTypeParamList(ownerSym);
-        List<int> tpA = this.Sema.Types.GetTypeArgs(unwrapped);
-        int mapType = this.SubstType(this.Sema.Types.SubstituteType(this.Sema.Symbols.GetSymbol(mapSym).TypeId, tpS, tpA));
+        int mapType = this.SubstFieldType(ownerSym, unwrapped, mapSym);
         int entriesSym = 0; int entryEndSym = 0; int dVer = 0; int dMod = 0;
         int entriesType = 0; int slotType = 0; int hashSym = 0;
         int keySym = 0; int keyType = 0; int valSym = 0; int valType = 0;
@@ -835,7 +778,6 @@ public partial class MirLowerer {
         AstNode n = this.Arena.GetNode(nodeId);
         SourceSpan sp = n.Span;
         int i32 = this.Sema.Types.TypeI32;
-        int boolT = this.Sema.Types.TypeBool;
         int slotRefType = this.Sema.Types.MakeRef(slotType);
 
         bool roBody = this.curForeachReadOnlyBody;
@@ -850,16 +792,14 @@ public partial class MirLowerer {
         int modBB = roBody ? -1 : this.curFunc.AddBlock();
         int exitBB = this.curFunc.AddBlock();
 
-        int nonNull = this.EmitIsNonNullCheck(iterLocal, unwrapped, sp);
-        this.Terminate(MirTerm.MakeBranch(nonNull, startBB, exitBB, sp));
+        this.EmitNonNullBranch(iterLocal, unwrapped, startBB, exitBB, sp);
 
         this.SwitchToBlock(startBB);
         int ver0 = roBody ? -1 : this.EmitListField(iterLocal, unwrapped, versionSym, i32, sp);
         int map0 = this.EmitListField(iterLocal, unwrapped, mapSym, mapType, sp);
         int idxLocal = this.AllocTemp(i32, sp);
         this.Emit(MirInst.MakeConstInt(idxLocal, i32, 0L, sp));
-        int mapOk = this.EmitIsNonNullCheck(map0, mapType, sp);
-        this.Terminate(MirTerm.MakeBranch(mapOk, initMapBB, exitBB, sp));
+        this.EmitNonNullBranch(map0, mapType, initMapBB, exitBB, sp);
 
         this.SwitchToBlock(initMapBB);
         int endVal = this.EmitListField(map0, mapType, entryEndSym, i32, sp);
@@ -873,20 +813,12 @@ public partial class MirLowerer {
             this.EmitForeachVersionCheck(condBB, iterLocal, unwrapped, versionSym, ver0, boundBB, modBB, sp);
         }
 
-        this.SwitchToBlock(boundBB);
-        int more = this.AllocTemp(boolT, sp);
-        this.Emit(MirInst.MakeCmp(more, boolT, TokenKind.Less, idxLocal, endVal, MirInstFlags.None(), sp));
-        this.Terminate(MirTerm.MakeBranch(more, liveBB, exitBB, sp));
-
+        this.EmitForeachBoundBranch(boundBB, idxLocal, TokenKind.Less, endVal, liveBB, exitBB, sp);
         int slotRef = this.EmitForeachSlotHashCheck(liveBB, arr, idxLocal, slotRefType, slotType, hashSym, bodyBB, stepBB, sp);
+        this.EnterForeachBody(bodyBB, exitBB, stepBB);
 
-        this.SwitchToBlock(bodyBB);
-        this.jumpStack.Add(new JumpTarget(exitBB, stepBB, this.scopes.Count, true));
-        this.PushScope();
-
-        int varSymId = this.Sema.GetNodeSymbol(nodeId);
-        int varType = this.SubstType(this.Sema.GetNodeType(nodeId));
-        if (varType <= 0) { varType = keyType; }
+        int varSymId = 0;
+        int varType = this.ResolveForeachVarType(nodeId, keyType, out varSymId);
         int rawKey = this.EmitListField(slotRef, slotType, keySym, keyType, sp);
         this.EmitForeachBindBodyAndStep(n, varSymId, varType, rawKey, varType, !roBody, idxLocal, stepBB, condBB, false, sp);
         this.EmitForeachModAndExit(modBB, exitBB, iterLocal, unwrapped, modSym, throwModSym, sp);
@@ -894,46 +826,23 @@ public partial class MirLowerer {
     }
 
     private bool TryLowerForeachQueue(int nodeId, int iterLocal, int iterType) {
-        if (this.Interner == null) { return false; }
-        int unwrapped = this.Sema.Types.UnwrapRef(iterType);
-        SemaType ti = this.Sema.Types.GetType(unwrapped);
-        if (ti.Kind != TypeKind.GenericInst || ti.SymId <= 0) { return false; }
-        int ownerSym = ti.SymId;
-        Symbol os = this.Sema.Symbols.GetSymbol(ownerSym);
-        if (os.Kind != SymbolKind.Class || this.Interner.Get(os.NameId) != "Queue") { return false; }
-        int arrSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("elements"));
-        if (arrSym <= 0) {
-            arrSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("items"));
-        }
-        int headSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("head"));
-        int countSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("count"));
+        int unwrapped = 0; int ownerSym = 0;
+        if (!this.TryMatchGenericClass(iterType, "Queue", out unwrapped, out ownerSym)) { return false; }
+        int arrSym = this.LookupMemberKind(ownerSym, "elements", SymbolKind.Field);
+        if (arrSym <= 0) { arrSym = this.LookupMemberKind(ownerSym, "items", SymbolKind.Field); }
+        int headSym = this.LookupMemberKind(ownerSym, "head", SymbolKind.Field);
+        int countSym = this.LookupMemberKind(ownerSym, "count", SymbolKind.Field);
         if (arrSym <= 0 || headSym <= 0 || countSym <= 0) { return false; }
-        if (this.Sema.Symbols.GetSymbol(arrSym).Kind != SymbolKind.Field ||
-            this.Sema.Symbols.GetSymbol(headSym).Kind != SymbolKind.Field ||
-            this.Sema.Symbols.GetSymbol(countSym).Kind != SymbolKind.Field) {
-            return false;
-        }
-        int capSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("capacity"));
-        if (capSym > 0 && this.Sema.Symbols.GetSymbol(capSym).Kind != SymbolKind.Field) { capSym = 0; }
-        int versionSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("version"));
-        if (versionSym > 0 && this.Sema.Symbols.GetSymbol(versionSym).Kind != SymbolKind.Field) { versionSym = 0; }
-        int modSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("EnumerationModified"));
-        if (modSym > 0 && this.Sema.Symbols.GetSymbol(modSym).Kind != SymbolKind.Method) { modSym = 0; }
-        int throwModSym = (versionSym > 0 && modSym <= 0) ? this.ResolveThrowEnumModSym() : 0;
-        if (versionSym > 0 && modSym <= 0 && throwModSym <= 0) { return false; }
-
-        List<int> tpS = this.Sema.Symbols.GetTypeParamList(ownerSym);
-        List<int> tpA = this.Sema.Types.GetTypeArgs(unwrapped);
-        int arrType = this.SubstType(this.Sema.Types.SubstituteType(this.Sema.Symbols.GetSymbol(arrSym).TypeId, tpS, tpA));
-        SemaType arrTi = this.Sema.Types.GetType(arrType);
-        if (arrTi.Kind != TypeKind.Array || arrTi.ElemTypeId <= 0) { return false; }
-        int elemType = arrTi.ElemTypeId;
+        int capSym = this.LookupMemberKind(ownerSym, "capacity", SymbolKind.Field);
+        int versionSym = this.LookupMemberKind(ownerSym, "version", SymbolKind.Field);
+        int modSym = 0; int throwModSym = 0;
+        if (!this.TryResolveModOrThrow(ownerSym, versionSym > 0, out modSym, out throwModSym)) { return false; }
+        int arrType = 0; int elemType = 0;
+        if (!this.TryResolveArrayField(ownerSym, unwrapped, arrSym, out arrType, out elemType)) { return false; }
 
         AstNode n = this.Arena.GetNode(nodeId);
         SourceSpan sp = n.Span;
         int i32 = this.Sema.Types.TypeI32;
-        int boolT = this.Sema.Types.TypeBool;
-
         bool roBody = this.curForeachReadOnlyBody;
         this.curForeachReadOnlyBody = false;
         bool checkVer = versionSym > 0 && !roBody;
@@ -946,8 +855,7 @@ public partial class MirLowerer {
         int modBB = checkVer ? this.curFunc.AddBlock() : -1;
         int exitBB = this.curFunc.AddBlock();
 
-        int nonNull = this.EmitIsNonNullCheck(iterLocal, unwrapped, sp);
-        this.Terminate(MirTerm.MakeBranch(nonNull, startBB, exitBB, sp));
+        this.EmitNonNullBranch(iterLocal, unwrapped, startBB, exitBB, sp);
 
         this.SwitchToBlock(startBB);
         int ver0 = checkVer ? this.EmitListField(iterLocal, unwrapped, versionSym, i32, sp) : -1;
@@ -977,17 +885,11 @@ public partial class MirLowerer {
 
         this.SwitchToBlock(boundBB);
         int cnt = hoistedCnt >= 0 ? hoistedCnt : this.EmitListField(iterLocal, unwrapped, countSym, i32, sp);
-        int more = this.AllocTemp(boolT, sp);
-        this.Emit(MirInst.MakeCmp(more, boolT, TokenKind.Less, posLocal, cnt, MirInstFlags.None(), sp));
-        this.Terminate(MirTerm.MakeBranch(more, bodyBB, exitBB, sp));
+        this.EmitForeachBoundBranch(boundBB, posLocal, TokenKind.Less, cnt, bodyBB, exitBB, sp);
+        this.EnterForeachBody(bodyBB, exitBB, stepBB);
 
-        this.SwitchToBlock(bodyBB);
-        this.jumpStack.Add(new JumpTarget(exitBB, stepBB, this.scopes.Count, true));
-        this.PushScope();
-
-        int varSymId = this.Sema.GetNodeSymbol(nodeId);
-        int varType = this.SubstType(this.Sema.GetNodeType(nodeId));
-        if (varType <= 0) { varType = elemType; }
+        int varSymId = 0;
+        int varType = this.ResolveForeachVarType(nodeId, elemType, out varSymId);
         int headVal = hoistedHead >= 0 ? hoistedHead : this.EmitListField(iterLocal, unwrapped, headSym, i32, sp);
         int arr = hoistedArr >= 0 ? hoistedArr : this.EmitListField(iterLocal, unwrapped, arrSym, arrType, sp);
         int sumIdx = this.AllocTemp(i32, sp);
@@ -1018,9 +920,9 @@ public partial class MirLowerer {
         return true;
     }
 
-    private void EmitForeachBindBodyAndStep(
+    private void EmitForeachBindAndLowerBody(
         in AstNode n, int varSymId, int varType, int rawElem, int rawType,
-        bool retainIfArc, int idxLocal, int stepBB, int condBB, bool isDecrement, SourceSpan sp
+        bool retainIfArc, int stepBB, SourceSpan sp
     ) {
         bool typeArc = this.NeedsArcType(varType);
         int elemLocal = this.curFunc.AddLocal(n.NameId, varType, false, false, false, false, typeArc, sp);
@@ -1045,39 +947,35 @@ public partial class MirLowerer {
         if (!this.IsCurTerminated()) {
             this.Terminate(MirTerm.MakeGoto(stepBB, sp));
         }
+    }
+
+    private void EmitForeachBindBodyAndStep(
+        in AstNode n, int varSymId, int varType, int rawElem, int rawType,
+        bool retainIfArc, int idxLocal, int stepBB, int condBB, bool isDecrement, SourceSpan sp
+    ) {
+        this.EmitForeachBindAndLowerBody(n, varSymId, varType, rawElem, rawType, retainIfArc, stepBB, sp);
         this.EmitForeachStepIndex(stepBB, idxLocal, condBB, isDecrement, sp);
     }
 
     private bool TryLowerForeachStack(int nodeId, int iterLocal, int iterType) {
-        if (this.Interner == null) { return false; }
-        int unwrapped = this.Sema.Types.UnwrapRef(iterType);
-        SemaType ti = this.Sema.Types.GetType(unwrapped);
-        if (ti.Kind != TypeKind.GenericInst || ti.SymId <= 0) { return false; }
-        int ownerSym = ti.SymId;
-        Symbol os = this.Sema.Symbols.GetSymbol(ownerSym);
-        if (os.Kind != SymbolKind.Class || this.Interner.Get(os.NameId) != "Stack") { return false; }
-        int itemsSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("items"));
-        if (itemsSym <= 0 || this.Sema.Symbols.GetSymbol(itemsSym).Kind != SymbolKind.Field) { return false; }
-        int versionSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("version"));
-        if (versionSym > 0 && this.Sema.Symbols.GetSymbol(versionSym).Kind != SymbolKind.Field) { versionSym = 0; }
-        int modSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("EnumerationModified"));
-        if (modSym > 0 && this.Sema.Symbols.GetSymbol(modSym).Kind != SymbolKind.Method) { modSym = 0; }
-        int throwModSym = (versionSym > 0 && modSym <= 0) ? this.ResolveThrowEnumModSym() : 0;
-        if (versionSym > 0 && modSym <= 0 && throwModSym <= 0) { return false; }
+        int unwrapped = 0; int ownerSym = 0;
+        if (!this.TryMatchGenericClass(iterType, "Stack", out unwrapped, out ownerSym)) { return false; }
+        int itemsSym = this.LookupMemberKind(ownerSym, "items", SymbolKind.Field);
+        if (itemsSym <= 0) { return false; }
+        int versionSym = this.LookupMemberKind(ownerSym, "version", SymbolKind.Field);
+        int modSym = 0; int throwModSym = 0;
+        if (!this.TryResolveModOrThrow(ownerSym, versionSym > 0, out modSym, out throwModSym)) { return false; }
 
-        List<int> tpS = this.Sema.Symbols.GetTypeParamList(ownerSym);
-        List<int> tpA = this.Sema.Types.GetTypeArgs(unwrapped);
-        int itemsType = this.SubstType(this.Sema.Types.SubstituteType(this.Sema.Symbols.GetSymbol(itemsSym).TypeId, tpS, tpA));
+        int itemsType = this.SubstFieldType(ownerSym, unwrapped, itemsSym);
         SemaType itemsTi = this.Sema.Types.GetType(itemsType);
-
         bool backedByList = false;
         int listItemsSym = 0; int listCountSym = 0; int stackCountSym = 0; int arrType = 0; int elemType = 0;
         int dummyVer = 0; int dummyMod = 0;
         if (this.TryResolveListLayout(itemsType, false, out listItemsSym, out listCountSym, out dummyVer, out dummyMod, out arrType, out elemType)) {
             backedByList = true;
         } else if (itemsTi.Kind == TypeKind.Array && itemsTi.ElemTypeId > 0) {
-            stackCountSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("count"));
-            if (stackCountSym <= 0 || this.Sema.Symbols.GetSymbol(stackCountSym).Kind != SymbolKind.Field) { return false; }
+            stackCountSym = this.LookupMemberKind(ownerSym, "count", SymbolKind.Field);
+            if (stackCountSym <= 0) { return false; }
             arrType = itemsType;
             elemType = itemsTi.ElemTypeId;
         } else {
@@ -1087,8 +985,6 @@ public partial class MirLowerer {
         AstNode n = this.Arena.GetNode(nodeId);
         SourceSpan sp = n.Span;
         int i32 = this.Sema.Types.TypeI32;
-        int boolT = this.Sema.Types.TypeBool;
-
         bool roBody = this.curForeachReadOnlyBody;
         this.curForeachReadOnlyBody = false;
         bool checkVer = versionSym > 0 && !roBody;
@@ -1102,8 +998,7 @@ public partial class MirLowerer {
         int modBB = checkVer ? this.curFunc.AddBlock() : -1;
         int exitBB = this.curFunc.AddBlock();
 
-        int nonNull = this.EmitIsNonNullCheck(iterLocal, unwrapped, sp);
-        this.Terminate(MirTerm.MakeBranch(nonNull, startBB, exitBB, sp));
+        this.EmitNonNullBranch(iterLocal, unwrapped, startBB, exitBB, sp);
 
         this.SwitchToBlock(startBB);
         int ver0 = checkVer ? this.EmitListField(iterLocal, unwrapped, versionSym, i32, sp) : -1;
@@ -1112,8 +1007,7 @@ public partial class MirLowerer {
         int cnt0 = -1;
         if (backedByList) {
             int list0 = this.EmitListField(iterLocal, unwrapped, itemsSym, itemsType, sp);
-            int listOk = this.EmitIsNonNullCheck(list0, itemsType, sp);
-            this.Terminate(MirTerm.MakeBranch(listOk, initPosBB, exitBB, sp));
+            this.EmitNonNullBranch(list0, itemsType, initPosBB, exitBB, sp);
             this.SwitchToBlock(initPosBB);
             cnt0 = this.EmitListField(list0, itemsType, listCountSym, i32, sp);
             if (canHoistArr) { hoistedArr = this.EmitListField(list0, itemsType, listItemsSym, arrType, sp); }
@@ -1133,17 +1027,11 @@ public partial class MirLowerer {
         this.SwitchToBlock(boundBB);
         int zero = this.AllocTemp(i32, sp);
         this.Emit(MirInst.MakeConstInt(zero, i32, 0L, sp));
-        int more = this.AllocTemp(boolT, sp);
-        this.Emit(MirInst.MakeCmp(more, boolT, TokenKind.GreaterEq, posLocal, zero, MirInstFlags.None(), sp));
-        this.Terminate(MirTerm.MakeBranch(more, bodyBB, exitBB, sp));
+        this.EmitForeachBoundBranch(boundBB, posLocal, TokenKind.GreaterEq, zero, bodyBB, exitBB, sp);
+        this.EnterForeachBody(bodyBB, exitBB, stepBB);
 
-        this.SwitchToBlock(bodyBB);
-        this.jumpStack.Add(new JumpTarget(exitBB, stepBB, this.scopes.Count, true));
-        this.PushScope();
-
-        int varSymId = this.Sema.GetNodeSymbol(nodeId);
-        int varType = this.SubstType(this.Sema.GetNodeType(nodeId));
-        if (varType <= 0) { varType = elemType; }
+        int varSymId = 0;
+        int varType = this.ResolveForeachVarType(nodeId, elemType, out varSymId);
         int arr = hoistedArr;
         if (arr < 0) {
             if (backedByList) {
@@ -1226,19 +1114,11 @@ public partial class MirLowerer {
         this.Emit(MirInst.MakeCopy(basePtr, elemPtrTy, offBase, sp));
         this.Terminate(MirTerm.MakeGoto(condBB, sp));
 
-        this.SwitchToBlock(condBB);
-        int more = this.AllocTemp(boolT, sp);
-        this.Emit(MirInst.MakeCmp(more, boolT, TokenKind.Less, idxLocal, lenLocal, MirInstFlags.None(), sp));
-        this.Terminate(MirTerm.MakeBranch(more, bodyBB, exitBB, sp));
+        this.EmitForeachBoundBranch(condBB, idxLocal, TokenKind.Less, lenLocal, bodyBB, exitBB, sp);
+        this.EnterForeachBody(bodyBB, exitBB, stepBB);
 
-        this.SwitchToBlock(bodyBB);
-        int loopScopeDepth = this.scopes.Count;
-        this.jumpStack.Add(new JumpTarget(exitBB, stepBB, loopScopeDepth, true));
-        this.PushScope();
-
-        int varSymId = this.Sema.GetNodeSymbol(nodeId);
-        int varType = this.SubstType(this.Sema.GetNodeType(nodeId));
-        if (varType <= 0) { varType = elemType; }
+        int varSymId = 0;
+        int varType = this.ResolveForeachVarType(nodeId, elemType, out varSymId);
         int curAddr = this.AllocTemp(elemPtrTy, sp);
         this.Emit(MirInst.MakeBinary(curAddr, elemPtrTy, TokenKind.Plus, basePtr, idxLocal, MirInstFlags.None(), sp));
         int raw = this.AllocTemp(elemType, sp);
@@ -1251,46 +1131,24 @@ public partial class MirLowerer {
     }
 
     private bool TryLowerForeachLinkedList(int nodeId, int iterLocal, int iterType) {
-        if (this.Interner == null) { return false; }
-        int unwrapped = this.Sema.Types.UnwrapRef(iterType);
-        SemaType ti = this.Sema.Types.GetType(unwrapped);
-        if (ti.Kind != TypeKind.GenericInst || ti.SymId <= 0) { return false; }
-        int ownerSym = ti.SymId;
-        Symbol os = this.Sema.Symbols.GetSymbol(ownerSym);
-        if (os.Kind != SymbolKind.Class || this.Interner.Get(os.NameId) != "LinkedList") { return false; }
-        int headSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("head"));
-        int versionSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("version"));
-        if (headSym <= 0 || versionSym <= 0 ||
-            this.Sema.Symbols.GetSymbol(headSym).Kind != SymbolKind.Field ||
-            this.Sema.Symbols.GetSymbol(versionSym).Kind != SymbolKind.Field) {
-            return false;
-        }
-        int modSym = this.Sema.Symbols.LookupMember(ownerSym, this.Interner.Intern("EnumerationModified"));
-        if (modSym > 0 && this.Sema.Symbols.GetSymbol(modSym).Kind != SymbolKind.Method) { modSym = 0; }
-        int throwModSym = modSym > 0 ? 0 : this.ResolveThrowEnumModSym();
-        if (modSym <= 0 && throwModSym <= 0) { return false; }
+        int unwrapped = 0; int ownerSym = 0;
+        if (!this.TryMatchGenericClass(iterType, "LinkedList", out unwrapped, out ownerSym)) { return false; }
+        int headSym = this.LookupMemberKind(ownerSym, "head", SymbolKind.Field);
+        int versionSym = this.LookupMemberKind(ownerSym, "version", SymbolKind.Field);
+        int modSym = 0; int throwModSym = 0;
+        if (headSym <= 0 || versionSym <= 0 || !this.TryResolveModOrThrow(ownerSym, true, out modSym, out throwModSym)) { return false; }
 
-        List<int> tpS = this.Sema.Symbols.GetTypeParamList(ownerSym);
-        List<int> tpA = this.Sema.Types.GetTypeArgs(unwrapped);
-        int nodeType = this.SubstType(this.Sema.Types.SubstituteType(this.Sema.Symbols.GetSymbol(headSym).TypeId, tpS, tpA));
+        int nodeType = this.SubstFieldType(ownerSym, unwrapped, headSym);
         SemaType nodeTi = this.Sema.Types.GetType(nodeType);
         if (nodeTi.Kind != TypeKind.GenericInst || nodeTi.SymId <= 0) { return false; }
-        int itemSym = this.Sema.Symbols.LookupMember(nodeTi.SymId, this.Interner.Intern("item"));
-        int nextSym = this.Sema.Symbols.LookupMember(nodeTi.SymId, this.Interner.Intern("next"));
-        if (itemSym <= 0 || nextSym <= 0 ||
-            this.Sema.Symbols.GetSymbol(itemSym).Kind != SymbolKind.Field ||
-            this.Sema.Symbols.GetSymbol(nextSym).Kind != SymbolKind.Field) {
-            return false;
-        }
-        List<int> nTpS = this.Sema.Symbols.GetTypeParamList(nodeTi.SymId);
-        List<int> nTpA = this.Sema.Types.GetTypeArgs(nodeType);
-        int elemType = this.SubstType(this.Sema.Types.SubstituteType(this.Sema.Symbols.GetSymbol(itemSym).TypeId, nTpS, nTpA));
+        int itemSym = this.LookupMemberKind(nodeTi.SymId, "item", SymbolKind.Field);
+        int nextSym = this.LookupMemberKind(nodeTi.SymId, "next", SymbolKind.Field);
+        if (itemSym <= 0 || nextSym <= 0) { return false; }
+        int elemType = this.SubstFieldType(nodeTi.SymId, nodeType, itemSym);
 
         AstNode n = this.Arena.GetNode(nodeId);
         SourceSpan sp = n.Span;
         int i32 = this.Sema.Types.TypeI32;
-        int boolT = this.Sema.Types.TypeBool;
-
         int startBB = this.curFunc.AddBlock();
         int checkBB = this.curFunc.AddBlock();
         int bodyBB = this.curFunc.AddBlock();
@@ -1299,8 +1157,7 @@ public partial class MirLowerer {
         int modBB = this.curFunc.AddBlock();
         int exitBB = this.curFunc.AddBlock();
 
-        int nonNull = this.EmitIsNonNullCheck(iterLocal, unwrapped, sp);
-        this.Terminate(MirTerm.MakeBranch(nonNull, startBB, exitBB, sp));
+        this.EmitNonNullBranch(iterLocal, unwrapped, startBB, exitBB, sp);
 
         this.SwitchToBlock(startBB);
         int ver0 = this.EmitListField(iterLocal, unwrapped, versionSym, i32, sp);
@@ -1310,37 +1167,13 @@ public partial class MirLowerer {
         this.Terminate(MirTerm.MakeGoto(checkBB, sp));
 
         this.SwitchToBlock(checkBB);
-        int hasNode = this.EmitIsNonNullCheck(curNode, nodeType, sp);
-        this.Terminate(MirTerm.MakeBranch(hasNode, bodyBB, exitBB, sp));
+        this.EmitNonNullBranch(curNode, nodeType, bodyBB, exitBB, sp);
+        this.EnterForeachBody(bodyBB, exitBB, stepBB);
 
-        this.SwitchToBlock(bodyBB);
-        int loopScopeDepth = this.scopes.Count;
-        this.jumpStack.Add(new JumpTarget(exitBB, stepBB, loopScopeDepth, true));
-        this.PushScope();
-
-        int varSymId = this.Sema.GetNodeSymbol(nodeId);
-        int varType = this.SubstType(this.Sema.GetNodeType(nodeId));
-        if (varType <= 0) { varType = elemType; }
+        int varSymId = 0;
+        int varType = this.ResolveForeachVarType(nodeId, elemType, out varSymId);
         int raw = this.EmitListField(curNode, nodeType, itemSym, elemType, sp);
-        bool varArc = this.NeedsArcType(varType);
-        int elemLocal = this.curFunc.AddLocal(n.NameId, varType, false, false, false, false, varArc, sp);
-        if (varSymId > 0) {
-            this.symToLocal[varSymId] = elemLocal;
-        }
-        this.Emit(MirInst.MakeCopy(elemLocal, varType, raw, sp));
-        if (varArc) {
-            this.Emit(MirInst.MakeArcOp(MirOp.Retain, elemLocal, varType, sp));
-            this.RegisterArcLocal(elemLocal);
-        }
-        this.FlushStmtTemps(sp);
-        if (n.D >= 0) { this.EmitForeachDeconFromElem(n.D, elemLocal, varType, sp); }
-
-        this.LowerStmt(n.C);
-        this.PopScopeWithCleanup(sp);
-        this.jumpStack.RemoveAt(this.jumpStack.Count - 1);
-        if (!this.IsCurTerminated()) {
-            this.Terminate(MirTerm.MakeGoto(stepBB, sp));
-        }
+        this.EmitForeachBindAndLowerBody(n, varSymId, varType, raw, varType, true, stepBB, sp);
 
         // Check version before reading curNode.next so mutations during body never dereference a detached node.
         this.EmitForeachVersionCheck(stepBB, iterLocal, unwrapped, versionSym, ver0, advBB, modBB, sp);
@@ -1568,18 +1401,11 @@ public partial class MirLowerer {
         int exitBB = this.curFunc.AddBlock();
         this.Terminate(MirTerm.MakeGoto(condBB, sp));
 
-        this.SwitchToBlock(condBB);
-        int cmpLoc = this.AllocTemp(boolT, sp);
-        this.Emit(MirInst.MakeCmp(cmpLoc, boolT, TokenKind.Less, idxLocal, endLoc, MirInstFlags.None(), sp));
-        this.Terminate(MirTerm.MakeBranch(cmpLoc, bodyBB, exitBB, sp));
+        this.EmitForeachBoundBranch(condBB, idxLocal, TokenKind.Less, endLoc, bodyBB, exitBB, sp);
+        this.EnterForeachBody(bodyBB, exitBB, stepBB);
 
-        this.SwitchToBlock(bodyBB);
-        this.jumpStack.Add(new JumpTarget(exitBB, stepBB, this.scopes.Count, true));
-        this.PushScope();
-
-        int varSymId = this.Sema.GetNodeSymbol(foreachNodeId);
-        int varType = this.SubstType(this.Sema.GetNodeType(foreachNodeId));
-        if (varType <= 0) { varType = srcElemType; }
+        int varSymId = 0;
+        int varType = this.ResolveForeachVarType(foreachNodeId, srcElemType, out varSymId);
         bool varArc = this.NeedsArcType(varType);
         int elemLocal = this.curFunc.AddLocal(fn.NameId, varType, false, false, false, false, varArc, sp);
         if (varSymId > 0) {

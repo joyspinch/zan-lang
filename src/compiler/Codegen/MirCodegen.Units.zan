@@ -12,8 +12,8 @@ namespace Zan.Compiler.Codegen;
 // Parallel codegen units glue (see ModuleSharder for the split contract).
 public partial class MirCodegen {
     /// Non-null only inside a forked codegen-unit child.
-    private ModuleSharder unitSharder;
-    private ModuleSharder plannedSharder;
+    private ModuleSharder? unitSharder = null;
+    private ModuleSharder? plannedSharder = null;
 
     /// <summary>
     /// After every function is declared and before any body is lowered: plan
@@ -40,7 +40,8 @@ public partial class MirCodegen {
         }
         ModuleSharder sharder = new ModuleSharder();
         int reqUnits = isWorker ? this.opts.InternalUnitCount : this.opts.CodegenUnits;
-        int planned = sharder.Plan(this.mir, fnVals, names, reqUnits);
+        bool useStableHash = this.opts.CacheDir != null && this.opts.CacheDir.Length > 0;
+        int planned = sharder.Plan(this.mir, fnVals, names, reqUnits, useStableHash);
         if (planned < 2) {
             return -2;
         }
@@ -77,7 +78,9 @@ public partial class MirCodegen {
     /// Parent: report unit failures or hand the extra unit objects to the linker.
     private bool CollectUnitObjects(int rc) {
         string objPath = this.opts.EmitObjPath;
-        int units = this.plannedSharder.UnitCount;
+        ModuleSharder? sh = this.plannedSharder;
+        if (sh == null) { return false; }
+        int units = sh.UnitCount;
         if (rc != 0) {
             for (int k = 1; k < units; k = k + 1) {
                 string p = ModuleSharder.UnitObjPath(objPath, k);
@@ -95,6 +98,8 @@ public partial class MirCodegen {
     /// Executes the single codegen unit assigned to this worker and returns its exit code.
     private int RunCodegenUnit(string passPipeline) {
         int code = 1;
+        ModuleSharder? sh = this.unitSharder;
+        if (sh == null) { return 1; }
         bool prof = Environment.GetEnvironmentVariable("ZAN_CODEGEN_TIME") == "1";
         long t0 = prof ? Stopwatch.GetTimestamp() : 0L;
         // Non-owned bodies are dropped while lowering, so a unit cannot see every root.
@@ -105,19 +110,19 @@ public partial class MirCodegen {
                 this.ApplyPerFunctionSections();
                 this.ApplySanitizerAttributes();
                 this.ApplyDiagnosticBacktraceAttributes();
-                if (this.unitSharder.Unit == 0) {
+                if (sh.Unit == 0) {
                     this.EmitPgoProfileFilename();
                 }
-                code = this.unitSharder.FinishUnit(
+                code = sh.FinishUnit(
                     passPipeline,
-                    ModuleSharder.UnitObjPath(this.opts.EmitObjPath, this.unitSharder.Unit),
+                    ModuleSharder.UnitObjPath(this.opts.EmitObjPath, sh.Unit),
                     this.opts.IsLtoEnabled(),
                     msBodies);
             } else {
-                Console.ErrorWriteLine("zanc2: codegen unit " + this.unitSharder.Unit.ToString() + ": module construction failed");
+                Console.ErrorWriteLine("zanc2: codegen unit " + sh.Unit.ToString() + ": module construction failed");
             }
         } catch (Exception ex) {
-            Console.ErrorWriteLine("zanc2: codegen unit " + this.unitSharder.Unit.ToString() + ": " + ex.Message);
+            Console.ErrorWriteLine("zanc2: codegen unit " + sh.Unit.ToString() + ": " + ex.Message);
             code = 1;
         }
         return code;
@@ -145,14 +150,16 @@ public partial class MirCodegen {
         this.EmitBareResetTrampoline();
         this.InlineDarwinTsdGet();
 
-        if (this.unitSharder == null || this.unitSharder.Unit == 0) {
+        LibcAbi? rtLibc = this.rt.Libc;
+        ModuleSharder? us = this.unitSharder;
+        if ((us == null || us.Unit == 0) && rtLibc != null) {
             EmbedPacker embedPacker = new EmbedPacker(
                 this.ctx,
                 this.mod,
                 this.builder,
                 this.mapper.IntPtrType(),
                 this.diag,
-                this.rt.Libc);
+                rtLibc);
             bool compressEmbeds = (this.opts.Publish ||
                 (!this.opts.EmitDebugInfo && !this.opts.EmitLib && !this.opts.EmitArchive &&
                  (this.opts.OptLevel > 0 || this.opts.OptimizeForSize))) &&
@@ -207,7 +214,8 @@ public partial class MirCodegen {
     /// True when any function carries [Alias(...)]; aliases bind two symbols to
     /// one body, which the unit split does not model, so such programs stay single-unit.
     private bool HasAliasAttrs() {
-        if (this.mir == null || this.mir.Arena == null || this.mir.Symbols == null || this.mir.Interner == null) {
+        AstArena? arena = this.mir != null ? this.mir.Arena : null;
+        if (this.mir == null || arena == null || this.mir.Symbols == null || this.mir.Interner == null) {
             return false;
         }
         for (int f = 0; f < this.mir.Funcs.Count; f = f + 1) {
@@ -215,12 +223,12 @@ public partial class MirCodegen {
             if (fn == null || fn.IsPruned || fn.SymId <= 0) { continue; }
             Symbol fs = this.mir.Symbols.GetSymbol(fn.SymId);
             if (!fs.IsValid() || fs.AstNodeId < 0) { continue; }
-            AstNode dn = this.mir.Arena.GetNode(fs.AstNodeId);
+            AstNode dn = arena.GetNode(fs.AstNodeId);
             int attrSlot = dn.Kind == AstKind.MethodDecl || dn.Kind == AstKind.CtorDecl || dn.Kind == AstKind.DtorDecl ? dn.D : dn.C;
             if (attrSlot < 0) { continue; }
-            AstNode attrList = this.mir.Arena.GetNode(attrSlot);
+            AstNode attrList = arena.GetNode(attrSlot);
             for (int i = 0; i < attrList.ListLen; i = i + 1) {
-                AstNode an = this.mir.Arena.GetNode(this.mir.Arena.GetChild(attrSlot, i));
+                AstNode an = arena.GetNode(arena.GetChild(attrSlot, i));
                 if (an.Kind != AstKind.AttrNode || an.NameId <= 0) { continue; }
                 string aname = this.mir.Interner.Get(an.NameId);
                 if (aname == "Alias" || aname.EndsWith(".Alias")) { return true; }

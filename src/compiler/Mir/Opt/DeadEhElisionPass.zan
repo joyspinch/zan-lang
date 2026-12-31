@@ -12,7 +12,7 @@ namespace Zan.Compiler.Mir;
 // closure inlining, and ARC optimizations apply transparently.
 public class DeadEhElisionPass {
     public static int Run(MirModule mod) {
-        return DeadEhElisionPass.Run(mod, null);
+        return DeadEhElisionPass.Run(mod, new bool[0]);
     }
 
     internal static int Run(MirModule mod, bool[] modifiedFuncs) {
@@ -131,13 +131,14 @@ public class DeadEhElisionPass {
     }
 
     private static bool HasBlockingAttr(MirModule mod, int astNodeId) {
-        if (mod.Arena == null || mod.Interner == null || astNodeId < 0) { return false; }
-        AstNode dn = mod.Arena.GetNode(astNodeId);
+        AstArena? arena = mod.Arena;
+        if (arena == null || mod.Interner == null || astNodeId < 0) { return false; }
+        AstNode dn = arena.GetNode(astNodeId);
         int attrSlot = (dn.Kind == AstKind.MethodDecl || dn.Kind == AstKind.CtorDecl || dn.Kind == AstKind.DtorDecl) ? dn.D : dn.C;
         if (attrSlot < 0) { return false; }
-        AstNode al = mod.Arena.GetNode(attrSlot);
+        AstNode al = arena.GetNode(attrSlot);
         for (int i = 0; i < al.ListLen; i = i + 1) {
-            AstNode an = mod.Arena.GetNode(mod.Arena.GetChild(attrSlot, i));
+            AstNode an = arena.GetNode(arena.GetChild(attrSlot, i));
             if (an.Kind == AstKind.AttrNode && an.NameId > 0) {
                 string nm = mod.Interner.Get(an.NameId);
                 if (nm == "Init" || nm == "Fini" || nm == "Weak" || nm == "Alias" ||
@@ -194,10 +195,7 @@ public class DeadEhElisionPass {
                     for (int a = 1; a < inst.ArgLen; a = a + 2) {
                         DeadEhElisionPass.MarkDeadNullUse(deadState, deadFirstBlk, nl, b, d, fn.ArgPool[inst.ArgStart + a]);
                     }
-                } else if (inst.ArgLen > 0 &&
-                           (inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect ||
-                            inst.Op == MirOp.MakeClosure || inst.Op == MirOp.BlockingStart || inst.Op == MirOp.NewArray ||
-                            inst.Op == MirOp.GetElem || inst.Op == MirOp.SetElem || inst.Op == MirOp.IndexAddr || inst.Op == MirOp.StrConcat)) {
+                } else if (inst.ArgLen > 0 && DeadEhElisionPass.HasArgPoolOperands(inst.Op)) {
                     for (int a = 0; a < inst.ArgLen; a = a + 1) {
                         DeadEhElisionPass.MarkDeadNullUse(deadState, deadFirstBlk, nl, b, d, fn.ArgPool[inst.ArgStart + a]);
                     }
@@ -209,13 +207,64 @@ public class DeadEhElisionPass {
         }
     }
 
+    private static bool HasArgPoolOperands(MirOp op) =>
+        op == MirOp.Call || op == MirOp.CallVirtual || op == MirOp.CallIndirect ||
+        op == MirOp.MakeClosure || op == MirOp.BlockingStart || op == MirOp.NewArray ||
+        op == MirOp.GetElem || op == MirOp.SetElem || op == MirOp.IndexAddr || op == MirOp.StrConcat;
+
+    private static int ResolveCalleeFid(MirModule mod, int[] symToFid, int flags, int directId, int symId) =>
+        (flags & MirInstFlags.DirectFuncId()) != 0 ? directId : DeadEhElisionPass.LookupFidCached(mod, symToFid, symId);
+
+    private static void ScanCallerRange(
+        MirModule mod, int[] symToFid, bool[] blocked, int start, int end, int nFuncs,
+        out List<int> eCallee, out List<int> eCaller, out List<int> invBad, out List<int> blkList
+    ) {
+        int[] localLastCaller = new int[nFuncs];
+        eCallee = new List<int>();
+        eCaller = new List<int>();
+        invBad = null;
+        blkList = null;
+        for (int callerId = start; callerId < end; callerId = callerId + 1) {
+            MirFunc caller = mod.Funcs[callerId];
+            if (caller == null || caller.IsPruned || caller.IsExtern || caller.Blocks.Count == 0) { continue; }
+            int cTag = callerId + 1;
+            for (int b = 0; b < caller.Blocks.Count; b = b + 1) {
+                MirBlock blk = caller.Blocks[b];
+                if (blk.Term.Kind == MirTermKind.Invoke) {
+                    int tf = DeadEhElisionPass.ResolveCalleeFid(mod, symToFid, blk.Term.Flags, blk.Term.CallSymId, blk.Term.CallSymId);
+                    if (tf >= 0 && tf < nFuncs) {
+                        if (invBad == null) { invBad = new List<int>(); }
+                        invBad.Add(tf);
+                    }
+                }
+                List<MirInst> insts = blk.Insts;
+                for (int i = 0; i < insts.Count; i = i + 1) {
+                    MirInst inst = insts[i];
+                    MirOp op = inst.Op;
+                    if (op == MirOp.Call) {
+                        int tf = DeadEhElisionPass.ResolveCalleeFid(mod, symToFid, inst.Flags, inst.SymId, inst.SymId);
+                        if (tf >= 0 && tf < nFuncs && !blocked[tf] && localLastCaller[tf] != cTag) {
+                            localLastCaller[tf] = cTag;
+                            eCallee.Add(tf);
+                            eCaller.Add(callerId);
+                        }
+                    } else if (op == MirOp.BlockingStart || op == MirOp.CallVirtual) {
+                        int tf = DeadEhElisionPass.ResolveCalleeFid(mod, symToFid, inst.Flags, inst.FieldIdx, inst.SymId);
+                        if (tf >= 0 && tf < nFuncs) {
+                            if (blkList == null) { blkList = new List<int>(); }
+                            blkList.Add(tf);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private static void MarkObjEscaped(bool[] objEscaped, int[] rootNewObj, int nl, int loc) {
         if (loc < 0 || loc >= nl) { return; }
         objEscaped[loc] = true;
         int r = rootNewObj[loc];
-        if (r >= 0 && r < nl) {
-            objEscaped[r] = true;
-        }
+        if (r >= 0 && r < nl) { objEscaped[r] = true; }
     }
 
     private static bool[][] ComputeGuaranteedNonNull(MirModule mod, List<int> ehFuncs) {
@@ -224,8 +273,8 @@ public class DeadEhElisionPass {
 
         bool allowInterproc = mod.EntryFuncId >= 0 && !mod.KeepUserDeclarations &&
                               !mod.UsesReflectCreateInstance && !mod.UsesReflectCreateInstanceDynamic;
-        List<int> seedDirect = null;
-        bool[] blocked = null;
+        List<int>? seedDirect = null;
+        bool[] blocked = new bool[0];
         if (allowInterproc) {
             for (int i = 0; i < ehFuncs.Count; i = i + 1) {
                 int f = ehFuncs[i];
@@ -257,137 +306,50 @@ public class DeadEhElisionPass {
             }
         }
 
-        int[] symToFid = null;
+        int[] symToFid = new int[0];
         List<int> activeFuncs = ehFuncs;
-        List<int> paramTargets = null;
-        List<int> paramCallers = null;
+        List<int>? paramTargets = null;
+        List<int>? paramCallers = null;
         if (seedDirect != null) {
             int symCap = (mod.Symbols != null) ? mod.Symbols.SymbolCount() : 0;
-            symToFid = symCap > 0 ? new int[symCap + 1] : null;
+            symToFid = symCap > 0 ? new int[symCap + 1] : new int[0];
             bool[] invokeBad = new bool[nFuncs];
             List<int>[] callersOf = new List<int>[nFuncs];
+            List<int>[] chunkEdgeCallee = new List<int>[nFuncs];
+            List<int>[] chunkEdgeCaller = new List<int>[nFuncs];
+            List<int>[] chunkInvokeBad = new List<int>[nFuncs];
+            List<int>[] chunkBlocked = new List<int>[nFuncs];
             if (nFuncs >= 64) {
-                List<int>[] chunkEdgeCallee = new List<int>[nFuncs];
-                List<int>[] chunkEdgeCaller = new List<int>[nFuncs];
-                List<int>[] chunkInvokeBad = new List<int>[nFuncs];
-                List<int>[] chunkBlocked = new List<int>[nFuncs];
                 Parallel.ForRange(0, nFuncs, (int start, int end) => {
-                    int[] localLastCaller = new int[nFuncs];
-                    List<int> eCallee = new List<int>();
-                    List<int> eCaller = new List<int>();
-                    List<int> invBad = null;
-                    List<int> blkList = null;
-                    for (int callerId = start; callerId < end; callerId = callerId + 1) {
-                        MirFunc caller = mod.Funcs[callerId];
-                        if (caller == null || caller.IsPruned || caller.IsExtern || caller.Blocks.Count == 0) { continue; }
-                        int cTag = callerId + 1;
-                        for (int b = 0; b < caller.Blocks.Count; b = b + 1) {
-                            MirBlock blk = caller.Blocks[b];
-                            if (blk.Term.Kind == MirTermKind.Invoke) {
-                                int tf = (blk.Term.Flags & MirInstFlags.DirectFuncId()) != 0
-                                    ? blk.Term.CallSymId
-                                    : DeadEhElisionPass.LookupFidCached(mod, symToFid, blk.Term.CallSymId);
-                                if (tf >= 0 && tf < nFuncs) {
-                                    if (invBad == null) { invBad = new List<int>(); }
-                                    invBad.Add(tf);
-                                }
-                            }
-                            List<MirInst> insts = blk.Insts;
-                            for (int i = 0; i < insts.Count; i = i + 1) {
-                                MirInst inst = insts[i];
-                                MirOp op = inst.Op;
-                                if (op == MirOp.Call) {
-                                    int tf = (inst.Flags & MirInstFlags.DirectFuncId()) != 0
-                                        ? inst.SymId
-                                        : DeadEhElisionPass.LookupFidCached(mod, symToFid, inst.SymId);
-                                    if (tf >= 0 && tf < nFuncs && !blocked[tf] && localLastCaller[tf] != cTag) {
-                                        localLastCaller[tf] = cTag;
-                                        eCallee.Add(tf);
-                                        eCaller.Add(callerId);
-                                    }
-                                } else if (op == MirOp.BlockingStart || op == MirOp.CallVirtual) {
-                                    int tf = (inst.Flags & MirInstFlags.DirectFuncId()) != 0
-                                        ? inst.FieldIdx
-                                        : DeadEhElisionPass.LookupFidCached(mod, symToFid, inst.SymId);
-                                    if (tf >= 0 && tf < nFuncs) {
-                                        if (blkList == null) { blkList = new List<int>(); }
-                                        blkList.Add(tf);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if (eCallee.Count > 0) {
-                        chunkEdgeCallee[start] = eCallee;
-                        chunkEdgeCaller[start] = eCaller;
-                    }
+                    List<int> eCallee; List<int> eCaller; List<int> invBad; List<int> blkList;
+                    DeadEhElisionPass.ScanCallerRange(mod, symToFid, blocked, start, end, nFuncs, out eCallee, out eCaller, out invBad, out blkList);
+                    if (eCallee.Count > 0) { chunkEdgeCallee[start] = eCallee; chunkEdgeCaller[start] = eCaller; }
                     if (invBad != null) { chunkInvokeBad[start] = invBad; }
                     if (blkList != null) { chunkBlocked[start] = blkList; }
                 });
-                for (int s = 0; s < nFuncs; s = s + 1) {
-                    List<int> invBad = chunkInvokeBad[s];
-                    if (invBad != null) {
-                        for (int k = 0; k < invBad.Count; k = k + 1) { invokeBad[invBad[k]] = true; }
-                    }
-                    List<int> blkList = chunkBlocked[s];
-                    if (blkList != null) {
-                        for (int k = 0; k < blkList.Count; k = k + 1) { blocked[blkList[k]] = true; }
-                    }
-                }
-                for (int s = 0; s < nFuncs; s = s + 1) {
-                    List<int> eCallee = chunkEdgeCallee[s];
-                    if (eCallee == null) { continue; }
-                    List<int> eCaller = chunkEdgeCaller[s];
-                    for (int k = 0; k < eCallee.Count; k = k + 1) {
-                        int tf = eCallee[k];
-                        if (blocked[tf]) { continue; }
-                        List<int> cl = callersOf[tf];
-                        if (cl == null) {
-                            cl = new List<int>();
-                            callersOf[tf] = cl;
-                        }
-                        cl.Add(eCaller[k]);
-                    }
-                }
             } else {
-                int[] lastCallerPlus1 = new int[nFuncs];
-                for (int callerId = 0; callerId < nFuncs; callerId = callerId + 1) {
-                    MirFunc caller = mod.Funcs[callerId];
-                    if (caller == null || caller.IsPruned || caller.IsExtern || caller.Blocks.Count == 0) { continue; }
-                    int cTag = callerId + 1;
-                    for (int b = 0; b < caller.Blocks.Count; b = b + 1) {
-                        MirBlock blk = caller.Blocks[b];
-                        if (blk.Term.Kind == MirTermKind.Invoke) {
-                            int tf = (blk.Term.Flags & MirInstFlags.DirectFuncId()) != 0
-                                ? blk.Term.CallSymId
-                                : DeadEhElisionPass.LookupFidCached(mod, symToFid, blk.Term.CallSymId);
-                            if (tf >= 0 && tf < nFuncs) { invokeBad[tf] = true; }
-                        }
-                        List<MirInst> insts = blk.Insts;
-                        for (int i = 0; i < insts.Count; i = i + 1) {
-                            MirInst inst = insts[i];
-                            MirOp op = inst.Op;
-                            if (op == MirOp.Call) {
-                                int tf = (inst.Flags & MirInstFlags.DirectFuncId()) != 0
-                                    ? inst.SymId
-                                    : DeadEhElisionPass.LookupFidCached(mod, symToFid, inst.SymId);
-                                if (tf >= 0 && tf < nFuncs && !blocked[tf] && lastCallerPlus1[tf] != cTag) {
-                                    lastCallerPlus1[tf] = cTag;
-                                    List<int> cl = callersOf[tf];
-                                    if (cl == null) {
-                                        cl = new List<int>();
-                                        callersOf[tf] = cl;
-                                    }
-                                    cl.Add(callerId);
-                                }
-                            } else if (op == MirOp.BlockingStart || op == MirOp.CallVirtual) {
-                                int tf = (inst.Flags & MirInstFlags.DirectFuncId()) != 0
-                                    ? inst.FieldIdx
-                                    : DeadEhElisionPass.LookupFidCached(mod, symToFid, inst.SymId);
-                                if (tf >= 0 && tf < nFuncs) { blocked[tf] = true; }
-                            }
-                        }
-                    }
+                List<int> eCallee; List<int> eCaller; List<int> invBad; List<int> blkList;
+                DeadEhElisionPass.ScanCallerRange(mod, symToFid, blocked, 0, nFuncs, nFuncs, out eCallee, out eCaller, out invBad, out blkList);
+                if (eCallee.Count > 0) { chunkEdgeCallee[0] = eCallee; chunkEdgeCaller[0] = eCaller; }
+                if (invBad != null) { chunkInvokeBad[0] = invBad; }
+                if (blkList != null) { chunkBlocked[0] = blkList; }
+            }
+            for (int s = 0; s < nFuncs; s = s + 1) {
+                List<int> invBad = chunkInvokeBad[s];
+                if (invBad != null) { for (int k = 0; k < invBad.Count; k = k + 1) { invokeBad[invBad[k]] = true; } }
+                List<int> blkList = chunkBlocked[s];
+                if (blkList != null) { for (int k = 0; k < blkList.Count; k = k + 1) { blocked[blkList[k]] = true; } }
+            }
+            for (int s = 0; s < nFuncs; s = s + 1) {
+                List<int> eCallee = chunkEdgeCallee[s];
+                if (eCallee == null) { continue; }
+                List<int> eCaller = chunkEdgeCaller[s];
+                for (int k = 0; k < eCallee.Count; k = k + 1) {
+                    int tf = eCallee[k];
+                    if (blocked[tf]) { continue; }
+                    List<int> cl = callersOf[tf];
+                    if (cl == null) { cl = new List<int>(); callersOf[tf] = cl; }
+                    cl.Add(eCaller[k]);
                 }
             }
 
@@ -492,10 +454,10 @@ public class DeadEhElisionPass {
             }
         }
 
-        List<int>[] paramLocIds = null;
-        bool[][] paramCand = null;
-        int[] callCount = null;
-        bool[] hasBadCall = null;
+        List<int>[] paramLocIds = new List<int>[0];
+        bool[][] paramCand = new bool[0][];
+        int[] callCount = new int[0];
+        bool[] hasBadCall = new bool[0];
         if (paramTargets != null) {
             paramLocIds = new List<int>[nFuncs];
             paramCand = new bool[nFuncs][];
@@ -530,16 +492,16 @@ public class DeadEhElisionPass {
             if (nActive >= 64) {
                 anyChanged[0] = 0;
                 Parallel.ForRange(0, nActive, (int start, int end) => {
-                    int[] skipGen = null;
-                    int[] skipGenState = null;
-                    int[] rootNewObj = null;
-                    bool[] objEscaped = null;
+                    int[] skipGen = new int[0];
+                    int[] skipGenState = new int[0];
+                    int[] rootNewObj = new int[0];
+                    bool[] objEscaped = new bool[0];
                     bool localChanged = false;
                     for (int ai = start; ai < end; ai = ai + 1) {
                         int f = activeFuncs[ai];
                         if (!funcDirty[f]) { continue; }
                         funcDirty[f] = false;
-                        if (skipGen == null) {
+                        if (skipGen.Length == 0) {
                             skipGen = new int[maxLocals];
                             skipGenState = new int[1];
                             rootNewObj = new int[maxLocals];
@@ -570,7 +532,7 @@ public class DeadEhElisionPass {
                     }
                 }
             }
-            if (paramTargets != null && DeadEhElisionPass.PropagateDirectParamNonNull(
+            if (paramTargets != null && paramCallers != null && DeadEhElisionPass.PropagateDirectParamNonNull(
                 mod, symToFid, paramTargets, paramCallers, nn, realDefs, addrTaken,
                 paramLocIds, paramCand, callCount, hasBadCall, funcDirty)) {
                 changed = true;
@@ -732,10 +694,7 @@ public class DeadEhElisionPass {
                         for (int a = 1; a < inst.ArgLen; a = a + 2) {
                             DeadEhElisionPass.MarkObjEscaped(objEscaped, rootNewObj, nl, fn.ArgPool[inst.ArgStart + a]);
                         }
-                    } else if (inst.ArgLen > 0 &&
-                               (inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect ||
-                                inst.Op == MirOp.MakeClosure || inst.Op == MirOp.BlockingStart || inst.Op == MirOp.NewArray ||
-                                inst.Op == MirOp.GetElem || inst.Op == MirOp.SetElem || inst.Op == MirOp.IndexAddr || inst.Op == MirOp.StrConcat)) {
+                    } else if (inst.ArgLen > 0 && DeadEhElisionPass.HasArgPoolOperands(inst.Op)) {
                         for (int a = 0; a < inst.ArgLen; a = a + 1) {
                             DeadEhElisionPass.MarkObjEscaped(objEscaped, rootNewObj, nl, fn.ArgPool[inst.ArgStart + a]);
                         }
@@ -848,7 +807,7 @@ public class DeadEhElisionPass {
                 for (int i = 0; i < insts.Count; i = i + 1) {
                     MirInst inst = insts[i];
                     if (inst.Op != MirOp.Call) { continue; }
-                    int tf = (inst.Flags & MirInstFlags.DirectFuncId()) != 0 ? inst.SymId : DeadEhElisionPass.LookupFidCached(mod, symToFid, inst.SymId);
+                    int tf = DeadEhElisionPass.ResolveCalleeFid(mod, symToFid, inst.Flags, inst.SymId, inst.SymId);
                     if (tf < 0 || tf >= nFuncs || paramCand[tf] == null) { continue; }
                     List<int> pIds = paramLocIds[tf];
                     if (inst.ArgLen != pIds.Count) { hasBadCall[tf] = true; continue; }
@@ -884,8 +843,8 @@ public class DeadEhElisionPass {
 
     private static int ElideInFunc(MirModule mod, MirFunc fn, bool[] nonNull) {
         int elided = 0;
-        int[] visGen = null;
-        int[] queue = null;
+        int[] visGen = new int[0];
+        int[] queue = new int[0];
         int gen = 0;
         bool progress = true;
         while (progress) {
@@ -897,7 +856,7 @@ public class DeadEhElisionPass {
                 int tryBodyBB = enterTerm.TargetA;
                 int slot = enterTerm.CallSymId;
                 if (tryBodyBB < 0 || tryBodyBB >= fn.Blocks.Count) { continue; }
-                if (visGen == null) {
+                if (visGen.Length == 0) {
                     int nb = fn.Blocks.Count;
                     visGen = new int[nb];
                     queue = new int[nb];
@@ -1154,12 +1113,32 @@ public class DeadEhElisionPass {
         return false;
     }
 
+    private static bool EnqueueTermSuccs(MirFunc fn, in MirTerm tm, int nb, bool[] vis, int[] q, ref int tail) {
+        if (tm.Kind == MirTermKind.Goto) {
+            int t = tm.TargetA;
+            if (t >= 0 && t < nb && !vis[t]) { vis[t] = true; q[tail] = t; tail = tail + 1; }
+            return true;
+        }
+        if (tm.Kind == MirTermKind.Branch) {
+            int ta = tm.TargetA; int tb = tm.TargetB;
+            if (ta >= 0 && ta < nb && !vis[ta]) { vis[ta] = true; q[tail] = ta; tail = tail + 1; }
+            if (tb >= 0 && tb < nb && !vis[tb]) { vis[tb] = true; q[tail] = tb; tail = tail + 1; }
+            return true;
+        }
+        if (tm.Kind == MirTermKind.Switch) {
+            int td = tm.TargetA;
+            if (td >= 0 && td < nb && !vis[td]) { vis[td] = true; q[tail] = td; tail = tail + 1; }
+            for (int c = 0; c < tm.CaseLen; c = c + 1) {
+                int tc = fn.SwitchCases[tm.CaseStart + c].TargetBlock;
+                if (tc >= 0 && tc < nb && !vis[tc]) { vis[tc] = true; q[tail] = tc; tail = tail + 1; }
+            }
+            return true;
+        }
+        return tm.Kind == MirTermKind.Return || tm.Kind == MirTermKind.Unreachable;
+    }
+
     private static bool CanReachTargetOrReturnWithout(
-        MirFunc fn,
-        int startBlk,
-        int blockedBlk,
-        int targetBlk,
-        bool stopOnReturn
+        MirFunc fn, int startBlk, int blockedBlk, int targetBlk, bool stopOnReturn
     ) {
         int nb = fn.Blocks.Count;
         if (startBlk < 0 || startBlk >= nb) { return true; }
@@ -1167,51 +1146,19 @@ public class DeadEhElisionPass {
         int[] q = new int[nb];
         int head = 0;
         int tail = 0;
-
         MirTerm st = fn.Blocks[startBlk].Term;
-        if (stopOnReturn && startBlk != blockedBlk && st.Kind == MirTermKind.Return) {
+        if ((stopOnReturn && startBlk != blockedBlk && st.Kind == MirTermKind.Return) ||
+            !DeadEhElisionPass.EnqueueTermSuccs(fn, in st, nb, vis, q, ref tail)) {
             return true;
         }
-        if (st.Kind == MirTermKind.Goto) {
-            int t = st.TargetA;
-            if (t >= 0 && t < nb && !vis[t]) { vis[t] = true; q[tail] = t; tail = tail + 1; }
-        } else if (st.Kind == MirTermKind.Branch) {
-            int ta = st.TargetA; int tb = st.TargetB;
-            if (ta >= 0 && ta < nb && !vis[ta]) { vis[ta] = true; q[tail] = ta; tail = tail + 1; }
-            if (tb >= 0 && tb < nb && !vis[tb]) { vis[tb] = true; q[tail] = tb; tail = tail + 1; }
-        } else if (st.Kind == MirTermKind.Switch) {
-            int td = st.TargetA;
-            if (td >= 0 && td < nb && !vis[td]) { vis[td] = true; q[tail] = td; tail = tail + 1; }
-            for (int c = 0; c < st.CaseLen; c = c + 1) {
-                int tc = fn.SwitchCases[st.CaseStart + c].TargetBlock;
-                if (tc >= 0 && tc < nb && !vis[tc]) { vis[tc] = true; q[tail] = tc; tail = tail + 1; }
-            }
-        } else if (st.Kind != MirTermKind.Return && st.Kind != MirTermKind.Unreachable) {
-            return true;
-        }
-
         while (head < tail) {
             int b = q[head];
             head = head + 1;
             if (b == targetBlk) { return true; }
             if (b == blockedBlk) { continue; }
             MirTerm tm = fn.Blocks[b].Term;
-            if (stopOnReturn && tm.Kind == MirTermKind.Return) { return true; }
-            if (tm.Kind == MirTermKind.Goto) {
-                int t = tm.TargetA;
-                if (t >= 0 && t < nb && !vis[t]) { vis[t] = true; q[tail] = t; tail = tail + 1; }
-            } else if (tm.Kind == MirTermKind.Branch) {
-                int ta = tm.TargetA; int tb = tm.TargetB;
-                if (ta >= 0 && ta < nb && !vis[ta]) { vis[ta] = true; q[tail] = ta; tail = tail + 1; }
-                if (tb >= 0 && tb < nb && !vis[tb]) { vis[tb] = true; q[tail] = tb; tail = tail + 1; }
-            } else if (tm.Kind == MirTermKind.Switch) {
-                int td = tm.TargetA;
-                if (td >= 0 && td < nb && !vis[td]) { vis[td] = true; q[tail] = td; tail = tail + 1; }
-                for (int c = 0; c < tm.CaseLen; c = c + 1) {
-                    int tc = fn.SwitchCases[tm.CaseStart + c].TargetBlock;
-                    if (tc >= 0 && tc < nb && !vis[tc]) { vis[tc] = true; q[tail] = tc; tail = tail + 1; }
-                }
-            } else if (tm.Kind != MirTermKind.Return && tm.Kind != MirTermKind.Unreachable) {
+            if ((stopOnReturn && tm.Kind == MirTermKind.Return) ||
+                !DeadEhElisionPass.EnqueueTermSuccs(fn, in tm, nb, vis, q, ref tail)) {
                 return true;
             }
         }
@@ -1344,10 +1291,7 @@ public class DeadEhElisionPass {
                         int al = fn.ArgPool[inst.ArgStart + a];
                         if (al >= 0 && al < nl && rootOf[al] >= 0) { bad[rootOf[al]] = true; }
                     }
-                } else if (inst.ArgLen > 0 &&
-                           (inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect ||
-                            inst.Op == MirOp.MakeClosure || inst.Op == MirOp.BlockingStart || inst.Op == MirOp.NewArray ||
-                            inst.Op == MirOp.GetElem || inst.Op == MirOp.SetElem || inst.Op == MirOp.IndexAddr || inst.Op == MirOp.StrConcat)) {
+                } else if (inst.ArgLen > 0 && DeadEhElisionPass.HasArgPoolOperands(inst.Op)) {
                     for (int a = 0; a < inst.ArgLen; a = a + 1) {
                         int al = fn.ArgPool[inst.ArgStart + a];
                         if (al >= 0 && al < nl && rootOf[al] >= 0) { bad[rootOf[al]] = true; }
