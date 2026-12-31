@@ -19,6 +19,9 @@ namespace Zan.Compiler.Sema;
 /// - W2244: Append-only unbounded static collection (Dictionary/List/HashSet with writes but no Remove/Clear/reset)
 /// - W2246: Implicit value-type boxing to object/interface inside a loop (global, no [NoAlloc] needed)
 /// - W2247: External/static event '+=' subscription capturing 'this' without matching '-=' in the class
+/// - W2248: `foreach` over `Dictionary.Values` allocating a temporary snapshot list
+/// - W2249: Loop case-folding string comparison (`ToLower()`/`ToUpper()` with `==`/`!=`/`.Equals`/`.StartsWith`/`.EndsWith`/`.Contains`)
+/// - W2250: Blocking `.Result` or `.Wait()` inside an `async` method
 /// Suppressed automatically under `--strictness learn`.
 /// </summary>
 public class PerfLintChecker {
@@ -45,6 +48,7 @@ public class PerfLintChecker {
     private Dictionary<int, SourceSpan> loopTempAllocLocals;
     private HashSet<int> escapedLocals;
     private int curOwnerClassSym;
+    private bool curIsAsync;
     private Dictionary<long, SourceSpan> eventSubSpans;
     private Dictionary<long, string> eventSubNames;
     private HashSet<long> eventUnsubKeys;
@@ -67,6 +71,7 @@ public class PerfLintChecker {
         this.loopTempAllocLocals = new Dictionary<int, SourceSpan>();
         this.escapedLocals = new HashSet<int>();
         this.curOwnerClassSym = 0;
+        this.curIsAsync = false;
         this.eventSubSpans = new Dictionary<long, SourceSpan>();
         this.eventSubNames = new Dictionary<long, string>();
         this.eventUnsubKeys = new HashSet<long>();
@@ -122,6 +127,7 @@ public class PerfLintChecker {
             this.CheckLargeStructSignature(sid, s, decl);
             this.CheckAsyncStateMachine(s, decl);
 
+            this.curIsAsync = (s.Flags & AstFlags.Async()) != 0;
             this.curOwnerClassSym = 0;
             if (!s.IsStatic() && s.ParentSymId > 0) {
                 Symbol owner = this.sema.Symbols.GetSymbol(s.ParentSymId);
@@ -218,6 +224,22 @@ public class PerfLintChecker {
                     sp,
                     "pass by 'in " + tName + "' or 'ref " + tName + "' to avoid copying > " + LargeStructBytes.ToString() + " bytes per call"
                 );
+            }
+        }
+        if (s.Kind == SymbolKind.Method && s.TypeId > 0) {
+            int retTid = this.sema.Types.UnwrapNullable(s.TypeId);
+            if (retTid > 0) {
+                SemaType rst = this.sema.Types.GetType(retTid);
+                if (rst.Kind == TypeKind.Struct && rst.SizeBytes > LargeStructBytes) {
+                    string rtName = this.sema.Types.FormatType(retTid, this.sema.Symbols, this.interner);
+                    string mName = s.NameId > 0 ? this.interner.Get(s.NameId) : "<anonymous>";
+                    this.diag.Warning(
+                        "W2240",
+                        "method '" + mName + "' returns large struct '" + rtName + "' (" + rst.SizeBytes.ToString() + " bytes) by value",
+                        decl.Span,
+                        "write into an 'out " + rtName + "' / 'ref " + rtName + "' parameter or return a reference type to avoid copying > " + LargeStructBytes.ToString() + " bytes per call"
+                    );
+                }
             }
         }
     }
@@ -425,7 +447,22 @@ public class PerfLintChecker {
                 }
                 this.WalkChildren(nodeId, n, loopDepth);
                 return;
+            case AstKind.Binary:
+                if (loopDepth > 0 && (n.Op == TokenKind.EqEq || n.Op == TokenKind.BangEq)) {
+                    this.CheckLoopCaseFoldCompare(n);
+                }
+                this.WalkChildren(nodeId, n, loopDepth);
+                return;
+            case AstKind.MemberAccess:
+                if (this.curIsAsync) {
+                    this.CheckAsyncBlockingMember(n);
+                }
+                this.WalkChildren(nodeId, n, loopDepth);
+                return;
             case AstKind.Call:
+                if (this.curIsAsync) {
+                    this.CheckAsyncBlockingCall(n);
+                }
                 if (this.staticCollectionFields.Count > 0) {
                     this.TrackStaticCollectionCall(nodeId, n);
                 }
@@ -472,6 +509,17 @@ public class PerfLintChecker {
                 "chained string allocation '." + meth + "(...)' inside a loop creates multiple intermediate strings per iteration",
                 n.Span,
                 "hoist invariant normalization out of the loop or use span/index-based parsing"
+            );
+        }
+
+        // Case-folding string comparison in loop (W2249): e.g. s.ToLower().StartsWith(...)
+        if ((meth == "Equals" || meth == "StartsWith" || meth == "EndsWith" || meth == "Contains") &&
+            this.IsCaseFoldStringCall(callee.A)) {
+            this.diag.Warning(
+                "W2249",
+                "calling ToLower()/ToUpper() before '." + meth + "(...)' inside a loop allocates on every iteration",
+                n.Span,
+                "hoist case normalization outside the loop or use a StringComparison ordinal ignore-case overload"
             );
         }
 
@@ -765,18 +813,94 @@ public class PerfLintChecker {
         if (n.B < 0 || n.B >= this.arena.NodeCount()) { return; }
         AstNode iter = this.arena.GetNode(n.B);
         if (iter.Kind != AstKind.MemberAccess || iter.A < 0 || iter.NameId < 0) { return; }
-        if (this.interner.Get(iter.NameId) != "Keys") { return; }
+        string propName = this.interner.Get(iter.NameId);
+        if (propName != "Keys" && propName != "Values") { return; }
         int recvTypeId = this.sema.GetNodeType(iter.A);
         if (recvTypeId <= 0) { return; }
         SemaType st = this.sema.Types.GetType(recvTypeId);
         if (st.Kind != TypeKind.GenericInst || st.SymId <= 0) { return; }
         Symbol sym = this.sema.Symbols.GetSymbol(st.SymId);
         if (sym.NameId >= 0 && this.interner.Get(sym.NameId) == "Dictionary") {
+            if (propName == "Keys") {
+                this.diag.Warning(
+                    "W2218",
+                    "foreach over Dictionary.Keys allocates a temporary snapshot list",
+                    iter.Span,
+                    "iterate the dictionary directly ('foreach (var kv in dict)') or use TryGetValue to avoid allocating a Keys copy"
+                );
+            } else {
+                this.diag.Warning(
+                    "W2248",
+                    "foreach over Dictionary.Values allocates a temporary snapshot list",
+                    iter.Span,
+                    "iterate the dictionary directly ('foreach (var k in dict)') and read dict[k] or TryGetValue to avoid allocating a Values copy"
+                );
+            }
+        }
+    }
+
+    // ---- W2249: Loop case-folding string comparison -------------------------
+
+    private bool IsCaseFoldStringCall(int exprId) {
+        if (exprId < 0 || exprId >= this.arena.NodeCount()) { return false; }
+        AstNode e = this.arena.GetNode(exprId);
+        if (e.Kind != AstKind.Call || e.A < 0 || e.ListLen != 0) { return false; }
+        AstNode callee = this.arena.GetNode(e.A);
+        if (callee.Kind != AstKind.MemberAccess || callee.A < 0 || callee.NameId <= 0) { return false; }
+        string meth = this.interner.Get(callee.NameId);
+        if (meth != "ToLower" && meth != "ToUpper") { return false; }
+        return this.IsStringNode(callee.A);
+    }
+
+    private void CheckLoopCaseFoldCompare(in AstNode n) {
+        if (this.IsCaseFoldStringCall(n.A) || this.IsCaseFoldStringCall(n.B)) {
             this.diag.Warning(
-                "W2218",
-                "foreach over Dictionary.Keys allocates a temporary snapshot list",
-                iter.Span,
-                "iterate the dictionary directly ('foreach (var kv in dict)') or use TryGetValue to avoid allocating a Keys copy"
+                "W2249",
+                "calling ToLower()/ToUpper() for string comparison inside a loop allocates on every iteration",
+                n.Span,
+                "hoist case normalization outside the loop or use a StringComparison ordinal ignore-case comparison"
+            );
+        }
+    }
+
+    // ---- W2250: Blocking Task.Result / Task.Wait() in async method ----------
+
+    private bool IsTaskNode(int nodeId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return false; }
+        int tId = this.sema.GetNodeType(nodeId);
+        if (tId <= 0) { return false; }
+        int u = this.sema.Types.UnwrapNullable(this.sema.Types.UnwrapRef(tId));
+        if (u <= 0) { return false; }
+        SemaType st = this.sema.Types.GetType(u);
+        if (st.SymId <= 0) { return false; }
+        string name = this.interner.Get(this.sema.Symbols.GetSymbol(st.SymId).NameId);
+        return name == "Task" || name == "ValueTask";
+    }
+
+    private void CheckAsyncBlockingMember(in AstNode n) {
+        if (n.A < 0 || n.NameId <= 0) { return; }
+        if (this.interner.Get(n.NameId) != "Result") { return; }
+        if (this.IsTaskNode(n.A)) {
+            this.diag.Warning(
+                "W2250",
+                "blocking '.Result' access inside an async method risks thread-pool starvation or deadlock",
+                n.Span,
+                "use 'await' instead of synchronously accessing '.Result'"
+            );
+        }
+    }
+
+    private void CheckAsyncBlockingCall(in AstNode n) {
+        if (n.A < 0) { return; }
+        AstNode callee = this.arena.GetNode(n.A);
+        if (callee.Kind != AstKind.MemberAccess || callee.A < 0 || callee.NameId <= 0) { return; }
+        if (this.interner.Get(callee.NameId) != "Wait") { return; }
+        if (this.IsTaskNode(callee.A)) {
+            this.diag.Warning(
+                "W2250",
+                "blocking '.Wait()' call inside an async method risks thread-pool starvation or deadlock",
+                n.Span,
+                "use 'await' instead of synchronously calling '.Wait()'"
             );
         }
     }

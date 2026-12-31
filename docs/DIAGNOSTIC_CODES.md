@@ -572,6 +572,9 @@ N 节点互引，报文为 "mutual strong-reference cycle detected"）；纯 Zan
 | W2245 | W | 在循环内使用 `stackalloc`（降级模式）或在循环外执行超过 64 KB 的大块常量 `stackalloc`，存在栈溢出风险；请将 `stackalloc` 提到循环外或改用堆/池化缓冲。 |
 | W2246 | W | 循环体内存在值类型向 `object`/接口的隐式装箱，每次迭代都会产生堆分配（无需标注 `[NoAlloc]` 全局默认检查）；建议改用泛型约束或具体值类型避免装箱。 |
 | W2247 | W | 实例方法或构造函数向外部对象或 `static` 事件订阅了捕获 `this` 的委托（`+=`），但所属类内未找到对应的取消订阅（`-=`），在 ARC 下可能导致对象长期滞留泄漏。 |
+| W2248 | W | `foreach` 遍历 `Dictionary.Values` 会分配临时快照列表；建议直接遍历字典并通过键索引或 `TryGetValue` 读取值。 |
+| W2249 | W | 循环体内调用 `ToLower()`/`ToUpper()` 后直接用于字符串比较（`==`/`!=`/`.Equals`/`.StartsWith`/`.EndsWith`/`.Contains`），每次迭代都会分配新字符串；建议在循环外归一化或改用 `StringComparison` 忽略大小写比较。 |
+| W2250 | W | `async` 方法内直接调用阻塞的 `.Result` 或 `.Wait()`，易导致线程池饥饿或同步上下文死锁；建议改用 `await`。 |
 | E3107 | E | W2210 在严格模式（默认与 `--publish`/`--release` 启用，`--strictness learn` 或 `--no-strict-sendable` 关闭）下的错误形态：非 Sendable 值跨线程共享 / 被捕获变量交接后仍被写 |
 | E3108 | E | 严格空值检查（默认与 `--publish`/`--release` 启用，`--strictness learn` 或 `--no-strict-null` 关闭）在用户代码中拒绝可能为空的引用流入非空目标或被解引用。局部变量和可空参数在 `if` 合流后须在每条可达路径上均非空。支持 `if (x == null) { x = new T(); }`，分支内重新置空或传给可写 `ref` / `out` 后需再次判空。关闭时分别报 S0203、S0202。`stdlib` 与 `packages` 中未标注的参数、字段、属性按 oblivious 处理。 |
 | E3109 | E | W2211 under strict sendable checking (default on; disable via `--strictness learn` or `--no-strict-sendable`): UI thread ownership violation from a background thread |
