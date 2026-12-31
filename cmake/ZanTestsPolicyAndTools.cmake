@@ -1078,7 +1078,7 @@ add_test(NAME diag_null_flow_stdlib_strict
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_error.cmake)
 set_tests_properties(diag_null_flow_stdlib_strict PROPERTIES TIMEOUT 60)
 
-# Default-on compile-time performance & bloat lints (PerfLintChecker: W2217-W2220).
+# Default-on compile-time performance & bloat lints (PerfLintChecker: W2217-W2220, W2240, W2248-W2257).
 # Enabled in both default and `-g` debug builds; suppressed in `--strictness learn`.
 add_test(NAME diag_perf_lint_default
   COMMAND ${CMAKE_COMMAND}
@@ -1086,8 +1086,8 @@ add_test(NAME diag_perf_lint_default
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/perf_lint.zan
     "-DZANC_ARGS=--auto-stdlib;--check-only"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_perf_lint_default${_exe_ext}
-    "-DEXPECT_REGEX=warning: \\[(W221[789]|W2220)\\]"
-    "-DEXPECT_WARN_LINES=10;16;21;27"
+    "-DEXPECT_REGEX=warning: \\[(W221[789]|W2220|W2240|W224[89]|W225[1-7])\\]"
+    "-DEXPECT_WARN_LINES=11;17;22;25;30;33;36;39;42;42;45;52;58;59;60;70;76"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_warning.cmake)
 set_tests_properties(diag_perf_lint_default PROPERTIES TIMEOUT 60)
 add_test(NAME diag_perf_lint_debug
@@ -1096,8 +1096,8 @@ add_test(NAME diag_perf_lint_debug
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/perf_lint.zan
     "-DZANC_ARGS=-g;--auto-stdlib;--check-only"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_perf_lint_debug${_exe_ext}
-    "-DEXPECT_REGEX=warning: \\[(W221[789]|W2220)\\]"
-    "-DEXPECT_WARN_LINES=10;16;21;27"
+    "-DEXPECT_REGEX=warning: \\[(W221[789]|W2220|W2240|W224[89]|W225[1-7])\\]"
+    "-DEXPECT_WARN_LINES=11;17;22;25;30;33;36;39;42;42;45;52;58;59;60;70;76"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_warning.cmake)
 set_tests_properties(diag_perf_lint_debug PROPERTIES TIMEOUT 60)
 add_test(NAME diag_perf_lint_learn
@@ -1106,10 +1106,20 @@ add_test(NAME diag_perf_lint_learn
     -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/perf_lint.zan
     "-DZANC_ARGS=--strictness;learn;--auto-stdlib;--check-only"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_perf_lint_learn${_exe_ext}
-    "-DEXPECT_REGEX=warning: \\[(W221[789]|W2220)\\]"
+    "-DEXPECT_REGEX=warning: \\[(W221[789]|W2220|W2240|W224[89]|W225[1-7])\\]"
     "-DEXPECT_WARN_LINES="
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_warning.cmake)
 set_tests_properties(diag_perf_lint_learn PROPERTIES TIMEOUT 60)
+add_test(NAME diag_perf_lint_async
+  COMMAND ${CMAKE_COMMAND}
+    -DZANC=${_zanc2_tool_compiler}
+    -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/perf_lint_async.zan
+    "-DZANC_ARGS=--auto-stdlib;--check-only"
+    -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_perf_lint_async${_exe_ext}
+    "-DEXPECT_REGEX=warning: \\[W2250\\]"
+    "-DEXPECT_WARN_LINES=8;13"
+    -P ${CMAKE_SOURCE_DIR}/tests/run_compile_warning.cmake)
+set_tests_properties(diag_perf_lint_async PROPERTIES TIMEOUT 60)
 
 # Compound TypeError in expected delegate return (e.g. Task<MissingType> / MissingType[])
 # must not overwrite the lambda body's inferred return type (731e661b).
