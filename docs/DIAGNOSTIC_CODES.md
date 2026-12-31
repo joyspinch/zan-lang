@@ -579,7 +579,7 @@ N 节点互引，报文为 "mutual strong-reference cycle detected"）；纯 Zan
 | W2252 | W | 循环体内调用 `StringBuilder.Append`/`AppendLine` 并传入字符串 `+` 拼接表达式，每次迭代都会额外分配临时字符串再拷贝入缓冲；建议拆分为多次 `Append` 调用。 |
 | W2253 | W | 循环体内调用 `Substring(...)` 后直接用于 `==`/`!=` 字符串比较，每次迭代都会分配临时子串；建议改为按索引字符比较或无分配切片/前缀匹配。 |
 | W2254 | W | 循环体内调用 `StringBuilder.Append(s.Substring(...))`，每次迭代都会额外分配临时子串再拷贝入缓冲；建议改用 `Append(s, startIndex, length)` 原地切片追加。 |
-| W2255 | W | 循环体内调用 `StartsWith`/`EndsWith`/`Contains`/`IndexOf`/`LastIndexOf`/`StringBuilder.Append` 或双参 `Replace` 并传入单字符字符串字面量（如 `"a"`）；建议改用 `char` 重载（如 `'a'`）以走单字节快路径。 |
+| W2255 | W | 循环体内调用 `StartsWith`/`EndsWith`/`Contains`/`IndexOf`/`LastIndexOf`/`Split`/`StringBuilder.Append` 或双参 `Replace` 并传入单字符字符串字面量（如 `"a"`）；建议改用 `char` 重载（如 `'a'`）以走单字节快路径。 |
 | W2256 | W | 循环体内调用 `StringBuilder.Append(Convert.ToString(x))` 或 `StringBuilder.Append(x.ToString())`（`x` 为数值/布尔/字符等基本类型），会额外分配临时字符串；建议直接调用 `sb.Append(x)` 原地格式化。 |
 | W2257 | W | 循环体内将字符串与空字面量 `""` 做 `==`/`!=` 比较；非空字符串建议改用 `.Length == 0` / `.Length > 0`，可空字符串建议改用 `string.IsNullOrEmpty(s)`。 |
 | W2258 | W | 调用 `Trim()`/`TrimStart()`/`TrimEnd()` 仅用于判空（`.Length == 0` / `.Length != 0` / `.Length > 0` 或 `== ""` / `!= ""`），会额外分配临时子串；建议改用 `string.IsNullOrWhiteSpace(s)` / `!string.IsNullOrWhiteSpace(s)`。 |

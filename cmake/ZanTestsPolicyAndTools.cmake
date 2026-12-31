@@ -1087,7 +1087,7 @@ add_test(NAME diag_perf_lint_default
     "-DZANC_ARGS=--auto-stdlib;--check-only"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_perf_lint_default${_exe_ext}
     "-DEXPECT_REGEX=warning: \\[(W221[789]|W2220|W2240|W224[89]|W225[1-8])\\]"
-    "-DEXPECT_WARN_LINES=11;17;22;25;30;33;36;39;42;42;45;49;53;59;60;61;71;77"
+    "-DEXPECT_WARN_LINES=11;17;22;25;30;33;36;39;42;42;45;48;52;56;62;63;64;74;80"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_warning.cmake)
 set_tests_properties(diag_perf_lint_default PROPERTIES TIMEOUT 60)
 add_test(NAME diag_perf_lint_debug
@@ -1097,7 +1097,7 @@ add_test(NAME diag_perf_lint_debug
     "-DZANC_ARGS=-g;--auto-stdlib;--check-only"
     -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/diag_perf_lint_debug${_exe_ext}
     "-DEXPECT_REGEX=warning: \\[(W221[789]|W2220|W2240|W224[89]|W225[1-8])\\]"
-    "-DEXPECT_WARN_LINES=11;17;22;25;30;33;36;39;42;42;45;49;53;59;60;61;71;77"
+    "-DEXPECT_WARN_LINES=11;17;22;25;30;33;36;39;42;42;45;48;52;56;62;63;64;74;80"
     -P ${CMAKE_SOURCE_DIR}/tests/run_compile_warning.cmake)
 set_tests_properties(diag_perf_lint_debug PROPERTIES TIMEOUT 60)
 add_test(NAME diag_perf_lint_learn
