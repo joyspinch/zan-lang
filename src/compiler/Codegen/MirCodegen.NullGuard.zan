@@ -270,6 +270,7 @@ public partial class MirCodegen {
 
     private bool ModuleCallsReflectIntrinsic() {
         if (this.mir == null || this.mir.Funcs == null) { return false; }
+        if (this.mir.HasReachabilityInfo && !this.mir.UsesAnyReflection) { return false; }
         for (int f = 0; f < this.mir.Funcs.Count; f = f + 1) {
             MirFunc fn = this.mir.Funcs[f];
             if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
@@ -776,9 +777,7 @@ public partial class MirCodegen {
                 out candFieldWriteLocals,
                 out candFieldWriteBlks,
                 out candFieldWriteInstIdxs,
-                out candFieldReaderFuncs);
-            this.PrepareWholeProgramStaticFieldFacts(
-                liveFunc,
+                out candFieldReaderFuncs,
                 out candStaticFieldSyms,
                 out candStaticWriteFuncs,
                 out candStaticWriteLocals,
@@ -964,6 +963,37 @@ public partial class MirCodegen {
                     roundCopySrc[f] = copySrc;
                 }
             }
+            if (allowParamSummaries) {
+                needCsCallers.Clear();
+                for (int di = 0; di < nDirty; di = di + 1) {
+                    int f = dirtyList[di];
+                    if (!candRet[f] || this.funcReturnsNonNull[f] || this.csSingleDef[f] != null || seenCsCaller[f]) { continue; }
+                    MirFunc fn = this.mir.Funcs[f];
+                    bool[] nonNull = roundNonNull[f];
+                    for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                        MirTerm t = fn.Blocks[b].Term;
+                        if (t.Kind == MirTermKind.Return && t.RetLocal >= 0 && t.RetLocal < nonNull.Length && !nonNull[t.RetLocal]) {
+                            seenCsCaller[f] = true;
+                            needCsCallers.Add(f);
+                            break;
+                        }
+                    }
+                }
+                int nRetCs = needCsCallers.Count;
+                if (nRetCs >= 4) {
+                    int nWorkers = MirCfgUtil.ParallelWorkerCount();
+                    if (nWorkers > nRetCs) { nWorkers = nRetCs; }
+                    workCursor[0] = 0;
+                    Parallel.ForRange(0, nWorkers, (int ws, int we) => {
+                        while (true) {
+                            int ci = Atomic.FetchAdd<int>(ref workCursor[0], 1, MemoryOrder.Relaxed);
+                            if (ci >= nRetCs) { break; }
+                            int cFid = needCsCallers[ci];
+                            this.EnsureCallSiteCallerCache(cFid, this.mir.Funcs[cFid], roundAddrTaken[cFid], roundCopySrc[cFid]);
+                        }
+                    });
+                }
+            }
             for (int di = 0; di < nDirty; di = di + 1) {
                 int f = dirtyList[di];
                 MirFunc fn = this.mir.Funcs[f];
@@ -1035,15 +1065,15 @@ public partial class MirCodegen {
             if (prof) { msParam = msParam + Stopwatch.GetElapsedTimeMilliseconds(tPar0); }
             long tFld0 = prof ? Stopwatch.GetTimestamp() : 0L;
             if (allowParamSummaries && this.UpdateNonNullFields(
-                    n, candFieldSyms, candFieldWriteFuncs, candFieldWriteLocals,
+                    n, round, dirty, candFieldSyms, candFieldWriteFuncs, candFieldWriteLocals,
                     candFieldWriteBlks, candFieldWriteInstIdxs, candFieldReaderFuncs,
-                    roundNonNull, roundAddrTaken, roundCopySrc, nextDirty, false)) {
+                    roundNonNull, roundAddrTaken, roundCopySrc, needCsCallers, seenCsCaller, workCursor, nextDirty, false)) {
                 changed = true;
             }
             if (allowParamSummaries && this.UpdateNonNullFields(
-                    n, candStaticFieldSyms, candStaticWriteFuncs, candStaticWriteLocals,
+                    n, round, dirty, candStaticFieldSyms, candStaticWriteFuncs, candStaticWriteLocals,
                     candStaticWriteBlks, candStaticWriteInstIdxs, candStaticReaderFuncs,
-                    roundNonNull, roundAddrTaken, roundCopySrc, nextDirty, true)) {
+                    roundNonNull, roundAddrTaken, roundCopySrc, needCsCallers, seenCsCaller, workCursor, nextDirty, true)) {
                 changed = true;
             }
             if (prof) { msFields = msFields + Stopwatch.GetElapsedTimeMilliseconds(tFld0); }
@@ -1089,6 +1119,9 @@ public partial class MirCodegen {
         this.ClearWholeProgramSummaryScratch();
         if (!changed) {
             this.StoreConvergedNullFacts(n, roundNonNull, roundCopySrc, roundAddrTaken);
+            this.funcParamPreservesElemNonNull = new bool[0][];
+            this.funcReturnsElemNonNull = new bool[0];
+            this.funcParamElemNonNull = new bool[0][];
         }
     }
 
@@ -1261,6 +1294,92 @@ public partial class MirCodegen {
         int[] lastParamCaller,
         List<int>[] paramCalleesOf
     ) {
+        if (n >= 64) {
+            int nWorkers = MirCfgUtil.ParallelWorkerCount();
+            int nSlices = nWorkers * 4;
+            if (nSlices > n) { nSlices = n; }
+            if (nSlices < 1) { nSlices = 1; }
+            List<int>[] sliceEdges = new List<int>[nSlices];
+            int[] sliceCursor = new int[1];
+            int directMask = MirInstFlags.DirectFuncId();
+            Parallel.ForRange(0, nWorkers, (int ws, int we) => {
+                while (true) {
+                    int s = Atomic.FetchAdd<int>(ref sliceCursor[0], 1, MemoryOrder.Relaxed);
+                    if (s >= nSlices) { break; }
+                    int start = (s * n) / nSlices;
+                    int end = ((s + 1) * n) / nSlices;
+                    List<int> edges = new List<int>();
+                    for (int caller = start; caller < end; caller = caller + 1) {
+                        if (liveFunc != null && !liveFunc[caller]) { continue; }
+                        MirFunc cfn = this.mir.Funcs[caller];
+                        if (cfn == null || cfn.IsPruned || cfn.IsExtern || cfn.Blocks.Count == 0) { continue; }
+                        if (!allowParamSummaries && !candRet[caller]) { continue; }
+                        for (int b = 0; b < cfn.Blocks.Count; b = b + 1) {
+                            MirBlock blk = cfn.Blocks[b];
+                            List<MirInst> insts = blk.Insts;
+                            for (int k = 0; k < insts.Count; k = k + 1) {
+                                MirInst inst = insts[k];
+                                if (inst.Op != MirOp.Call) { continue; }
+                                int cf = this.ResolveCalleeFid(inst.SymId, (inst.Flags & directMask) != 0);
+                                if (cf < 0 || cf >= n) { continue; }
+                                if (candRet[cf] || (allowParamSummaries && callCallers[cf] != null)) {
+                                    edges.Add(caller);
+                                    edges.Add(cf);
+                                    edges.Add(inst.ArgStart);
+                                    edges.Add(inst.ArgLen);
+                                    edges.Add(b);
+                                    edges.Add(k);
+                                }
+                            }
+                            MirTerm t = blk.Term;
+                            if (t.Kind == MirTermKind.Invoke) {
+                                int cf = this.ResolveCalleeFid(t.CallSymId, (t.Flags & directMask) != 0);
+                                if (cf >= 0 && cf < n && (candRet[cf] || (allowParamSummaries && callCallers[cf] != null))) {
+                                    edges.Add(caller);
+                                    edges.Add(cf);
+                                    edges.Add(t.ArgStart);
+                                    edges.Add(t.ArgLen);
+                                    edges.Add(b);
+                                    edges.Add(-1);
+                                }
+                            }
+                        }
+                    }
+                    sliceEdges[s] = edges;
+                }
+            });
+            for (int s = 0; s < nSlices; s = s + 1) {
+                List<int> edges = sliceEdges[s];
+                if (edges == null) { continue; }
+                for (int e = 0; e < edges.Count; e = e + 6) {
+                    int caller = edges[e];
+                    int cf = edges[e + 1];
+                    int argStart = edges[e + 2];
+                    int argLen = edges[e + 3];
+                    int b = edges[e + 4];
+                    int k = edges[e + 5];
+                    if (candRet[cf] && lastRetCaller[cf] != caller) {
+                        lastRetCaller[cf] = caller;
+                        if (retCallers[cf] == null) { retCallers[cf] = new List<int>(); }
+                        retCallers[cf].Add(caller);
+                    }
+                    if (allowParamSummaries && callCallers[cf] != null) {
+                        callCallers[cf].Add(caller);
+                        callArgStarts[cf].Add(argStart);
+                        callArgLens[cf].Add(argLen);
+                        callBlks[cf].Add(b);
+                        callInstIdxs[cf].Add(k);
+                        if (caller != cf) { extCallCount[cf] = extCallCount[cf] + 1; }
+                        if (lastParamCaller[cf] != caller) {
+                            lastParamCaller[cf] = caller;
+                            if (paramCalleesOf[caller] == null) { paramCalleesOf[caller] = new List<int>(); }
+                            paramCalleesOf[caller].Add(cf);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         for (int caller = 0; caller < n; caller = caller + 1) {
             if (liveFunc != null && !liveFunc[caller]) { continue; }
             MirFunc cfn = this.mir.Funcs[caller];
@@ -1336,6 +1455,8 @@ public partial class MirCodegen {
 
     private bool UpdateNonNullFields(
         int n,
+        int round,
+        bool[] dirty,
         List<int> candFieldSyms,
         Dictionary<int, List<int>> candFieldWriteFuncs,
         Dictionary<int, List<int>> candFieldWriteLocals,
@@ -1345,11 +1466,48 @@ public partial class MirCodegen {
         bool[][] roundNonNull,
         bool[][] roundAddrTaken,
         int[][] roundCopySrc,
+        List<int> needCsCallers,
+        bool[] seenCsCaller,
+        int[] workCursor,
         bool[] nextDirty,
         bool isStatic
     ) {
         if (candFieldSyms == null || candFieldSyms.Count == 0) { return false; }
         HashSet<int> targetSet = isStatic ? this.nonNullStaticFields : this.nonNullFields;
+        if (round == 1 && needCsCallers != null && seenCsCaller != null && workCursor != null) {
+            needCsCallers.Clear();
+            for (int fi = 0; fi < candFieldSyms.Count; fi = fi + 1) {
+                int fSym = candFieldSyms[fi];
+                if (targetSet != null && targetSet.Contains(fSym)) { continue; }
+                List<int> wFuncs;
+                if (!candFieldWriteFuncs.TryGetValue(fSym, out wFuncs) || wFuncs.Count == 0) { continue; }
+                List<int> wLocs;
+                if (!candFieldWriteLocals.TryGetValue(fSym, out wLocs)) { continue; }
+                for (int wi = 0; wi < wFuncs.Count; wi = wi + 1) {
+                    int wf = wFuncs[wi];
+                    int wl = wLocs[wi];
+                    if (wf < 0 || wf >= n || roundNonNull[wf] == null || wl < 0 || wl >= roundNonNull[wf].Length) { break; }
+                    if (!roundNonNull[wf][wl] && this.csSingleDef[wf] == null && !seenCsCaller[wf]) {
+                        seenCsCaller[wf] = true;
+                        needCsCallers.Add(wf);
+                    }
+                }
+            }
+            int nNeed = needCsCallers.Count;
+            if (nNeed >= 4) {
+                int nWorkers = MirCfgUtil.ParallelWorkerCount();
+                if (nWorkers > nNeed) { nWorkers = nNeed; }
+                workCursor[0] = 0;
+                Parallel.ForRange(0, nWorkers, (int ws, int we) => {
+                    while (true) {
+                        int ci = Atomic.FetchAdd<int>(ref workCursor[0], 1, MemoryOrder.Relaxed);
+                        if (ci >= nNeed) { break; }
+                        int cFid = needCsCallers[ci];
+                        this.EnsureCallSiteCallerCache(cFid, this.mir.Funcs[cFid], roundAddrTaken[cFid], roundCopySrc[cFid]);
+                    }
+                });
+            }
+        }
         bool anyAdded = false;
         for (int fi = 0; fi < candFieldSyms.Count; fi = fi + 1) {
             int fSym = candFieldSyms[fi];
@@ -1357,6 +1515,17 @@ public partial class MirCodegen {
             List<int> wFuncs;
             if (!candFieldWriteFuncs.TryGetValue(fSym, out wFuncs) || wFuncs.Count == 0) {
                 continue;
+            }
+            if (round > 1) {
+                bool anyWriterDirty = false;
+                for (int wi = 0; wi < wFuncs.Count; wi = wi + 1) {
+                    int wf = wFuncs[wi];
+                    if (wf >= 0 && wf < n && (dirty[wf] || nextDirty[wf])) {
+                        anyWriterDirty = true;
+                        break;
+                    }
+                }
+                if (!anyWriterDirty) { continue; }
             }
             List<int> wLocs;
             if (!candFieldWriteLocals.TryGetValue(fSym, out wLocs)) {
@@ -1536,13 +1705,25 @@ public partial class MirCodegen {
         out Dictionary<int, List<int>> candFieldWriteLocals,
         out Dictionary<int, List<int>> candFieldWriteBlks,
         out Dictionary<int, List<int>> candFieldWriteInstIdxs,
-        out Dictionary<int, List<int>> candFieldReaderFuncs) {
+        out Dictionary<int, List<int>> candFieldReaderFuncs,
+        out List<int> candStaticFieldSyms,
+        out Dictionary<int, List<int>> staticWriteFuncs,
+        out Dictionary<int, List<int>> staticWriteLocals,
+        out Dictionary<int, List<int>> staticWriteBlks,
+        out Dictionary<int, List<int>> staticWriteInstIdxs,
+        out Dictionary<int, List<int>> staticReaderFuncs) {
         candFieldSyms = new List<int>();
         candFieldWriteFuncs = new Dictionary<int, List<int>>();
         candFieldWriteLocals = new Dictionary<int, List<int>>();
         candFieldWriteBlks = new Dictionary<int, List<int>>();
         candFieldWriteInstIdxs = new Dictionary<int, List<int>>();
         candFieldReaderFuncs = new Dictionary<int, List<int>>();
+        candStaticFieldSyms = new List<int>();
+        staticWriteFuncs = new Dictionary<int, List<int>>();
+        staticWriteLocals = new Dictionary<int, List<int>>();
+        staticWriteBlks = new Dictionary<int, List<int>>();
+        staticWriteInstIdxs = new Dictionary<int, List<int>>();
+        staticReaderFuncs = new Dictionary<int, List<int>>();
         if (this.mir == null || this.mir.Funcs == null || this.mir.Symbols == null || this.mir.Types == null) {
             return;
         }
@@ -1577,6 +1758,7 @@ public partial class MirCodegen {
 
         HashSet<int> addrTakenFields = new HashSet<int>();
         HashSet<int> badNonNullFields = new HashSet<int>();
+        HashSet<int> badStaticFields = new HashSet<int>();
         Dictionary<int, List<int>> fieldWriters = new Dictionary<int, List<int>>();
         Dictionary<int, List<int>> fieldWriteFuncs = new Dictionary<int, List<int>>();
         Dictionary<int, List<int>> fieldWriteLocals = new Dictionary<int, List<int>>();
@@ -1587,6 +1769,10 @@ public partial class MirCodegen {
         int[] lastCaller = new int[n];
         for (int i = 0; i < n; i = i + 1) { lastCaller[i] = -1; }
 
+        int rtInit = this.mir.RuntimeStaticInitFuncId;
+        int stInit = this.mir.StaticInitFuncId;
+        bool trackStatic = (rtInit >= 0 || stInit >= 0) && !(this.mir.AstMetadataFrozen && this.mir.FrozenInitFids.Count > 0);
+        bool checkAstInitAttr = trackStatic && !this.mir.AstMetadataFrozen && this.mir.Arena != null && this.mir.Interner != null;
         bool hasLayoutAttrs = this.mir.Types.HasLayoutAttributes();
         int[] emptyFnDefs = new int[0];
         bool[] emptyFnFlags = new bool[0];
@@ -1603,13 +1789,33 @@ public partial class MirCodegen {
             int ctorThisLoc = -1;
             if (fn.SymId > 0) {
                 Symbol fSymInfo = this.mir.Symbols.GetSymbol(fn.SymId);
-                if (fSymInfo.IsValid() && fSymInfo.Kind == SymbolKind.Ctor && fSymInfo.ParentSymId > 0 &&
-                    !hasDerivedClass.Contains(fSymInfo.ParentSymId)) {
-                    for (int li = 0; li < lc; li = li + 1) {
-                        if (fn.Locals[li].IsParam) {
-                            ctorThisLoc = li;
-                            ctorOwnerSym = fSymInfo.ParentSymId;
-                            break;
+                if (fSymInfo.IsValid()) {
+                    if (checkAstInitAttr && trackStatic && fSymInfo.AstNodeId >= 0) {
+                        AstArena arena = this.mir.Arena!;
+                        AstNode dn = arena.GetNode(fSymInfo.AstNodeId);
+                        int attrSlot = (dn.Kind == AstKind.MethodDecl || dn.Kind == AstKind.CtorDecl || dn.Kind == AstKind.DtorDecl) ? dn.D : dn.C;
+                        if (attrSlot >= 0) {
+                            AstNode attrList = arena.GetNode(attrSlot);
+                            for (int ai = 0; ai < attrList.ListLen; ai = ai + 1) {
+                                AstNode an = arena.GetNode(arena.GetChild(attrSlot, ai));
+                                if (an.Kind == AstKind.AttrNode && an.NameId > 0) {
+                                    string aname = this.mir.Interner.Get(an.NameId);
+                                    if (aname == "Init" || aname.EndsWith(".Init")) {
+                                        trackStatic = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (fSymInfo.Kind == SymbolKind.Ctor && fSymInfo.ParentSymId > 0 &&
+                        !hasDerivedClass.Contains(fSymInfo.ParentSymId)) {
+                        for (int li = 0; li < lc; li = li + 1) {
+                            if (fn.Locals[li].IsParam) {
+                                ctorThisLoc = li;
+                                ctorOwnerSym = fSymInfo.ParentSymId;
+                                break;
+                            }
                         }
                     }
                 }
@@ -1623,8 +1829,44 @@ public partial class MirCodegen {
                     if (op == MirOp.FieldAddr && inst.SymId > 0) {
                         addrTakenFields.Add(inst.SymId);
                     } else if (op == MirOp.SetField && inst.SymId > 0) {
-                        if (!this.IsNonNullRefType(inst.TypeId)) { continue; }
                         int fSym = inst.SymId;
+                        bool isRefType = this.IsNonNullRefType(inst.TypeId);
+                        if (trackStatic) {
+                            if ((inst.Flags & MirInstFlags.StaticField()) != 0) {
+                                if (!MirCodegen.IsNullGuardStaticFieldFlags(inst.Flags) || inst.SrcB < 0 || inst.SrcB >= lc) {
+                                    badStaticFields.Add(fSym);
+                                } else if (isRefType) {
+                                    List<int> swf;
+                                    List<int> swloc;
+                                    List<int> swb;
+                                    List<int> swi;
+                                    if (!staticWriteFuncs.TryGetValue(fSym, out swf)) {
+                                        swf = new List<int>();
+                                        swloc = new List<int>();
+                                        swb = new List<int>();
+                                        swi = new List<int>();
+                                        staticWriteFuncs[fSym] = swf;
+                                        staticWriteLocals[fSym] = swloc;
+                                        staticWriteBlks[fSym] = swb;
+                                        staticWriteInstIdxs[fSym] = swi;
+                                    } else {
+                                        swloc = staticWriteLocals[fSym];
+                                        swb = staticWriteBlks[fSym];
+                                        swi = staticWriteInstIdxs[fSym];
+                                    }
+                                    swf.Add(f);
+                                    swloc.Add(inst.SrcB);
+                                    swb.Add(b);
+                                    swi.Add(k);
+                                }
+                            } else if (isRefType) {
+                                Symbol fsym = this.mir.Symbols.GetSymbol(fSym);
+                                if (fsym.IsValid() && fsym.IsStatic()) {
+                                    badStaticFields.Add(fSym);
+                                }
+                            }
+                        }
+                        if (!isRefType) { continue; }
                         if (!MirCodegen.IsNullGuardFieldFlags(inst.Flags)) {
                             addrTakenFields.Add(fSym);
                             badNonNullFields.Add(fSym);
@@ -1668,15 +1910,26 @@ public partial class MirCodegen {
                                 wi.Add(k);
                             }
                         }
-                    } else if (op == MirOp.GetField && inst.SymId > 0 && MirCodegen.IsNullGuardFieldFlags(inst.Flags)) {
-                        if (!this.IsNonNullRefType(inst.TypeId)) { continue; }
-                        List<int> rl;
-                        if (!fieldReaders.TryGetValue(inst.SymId, out rl)) {
-                            rl = new List<int>();
-                            fieldReaders[inst.SymId] = rl;
-                        }
-                        if (rl.Count == 0 || rl[rl.Count - 1] != f) {
-                            rl.Add(f);
+                    } else if (op == MirOp.GetField && inst.SymId > 0) {
+                        if (MirCodegen.IsNullGuardFieldFlags(inst.Flags)) {
+                            if (!this.IsNonNullRefType(inst.TypeId)) { continue; }
+                            List<int> rl;
+                            if (!fieldReaders.TryGetValue(inst.SymId, out rl)) {
+                                rl = new List<int>();
+                                fieldReaders[inst.SymId] = rl;
+                            }
+                            if (rl.Count == 0 || rl[rl.Count - 1] != f) {
+                                rl.Add(f);
+                            }
+                        } else if (trackStatic && MirCodegen.IsNullGuardStaticFieldFlags(inst.Flags) && this.IsNonNullRefType(inst.TypeId)) {
+                            List<int> srl;
+                            if (!staticReaderFuncs.TryGetValue(inst.SymId, out srl)) {
+                                srl = new List<int>();
+                                staticReaderFuncs[inst.SymId] = srl;
+                            }
+                            if (srl.Count == 0 || srl[srl.Count - 1] != f) {
+                                srl.Add(f);
+                            }
                         }
                     } else if (op == MirOp.NewObj && (inst.Flags & (MirInstFlags.AdtObj() | MirInstFlags.RawByteOffset())) == 0) {
                         int objTid = inst.TypeId > 0 ? inst.TypeId : (inst.DstLocal >= 0 && inst.DstLocal < lc ? fn.Locals[inst.DstLocal].TypeId : 0);
@@ -1790,118 +2043,21 @@ public partial class MirCodegen {
             }
         }
         this.InitThisFieldFlowTables(hasDerivedClass, addrTakenFields, hasLayoutAttrs, fieldReaders);
+        if (trackStatic && staticWriteFuncs.Count > 0) {
+            this.FinalizeWholeProgramStaticFieldFacts(
+                rtInit, stInit, addrTakenFields, badStaticFields, staticReaderFuncs, candStaticFieldSyms);
+        }
     }
 
-    private void PrepareWholeProgramStaticFieldFacts(
-        bool[]? liveFunc,
-        out List<int> candStaticFieldSyms,
-        out Dictionary<int, List<int>> staticWriteFuncs,
-        out Dictionary<int, List<int>> staticWriteLocals,
-        out Dictionary<int, List<int>> staticWriteBlks,
-        out Dictionary<int, List<int>> staticWriteInstIdxs,
-        out Dictionary<int, List<int>> staticReaderFuncs
+    private void FinalizeWholeProgramStaticFieldFacts(
+        int rtInit,
+        int stInit,
+        HashSet<int> addrTakenFields,
+        HashSet<int> badStaticFields,
+        Dictionary<int, List<int>> staticReaderFuncs,
+        List<int> candStaticFieldSyms
     ) {
-        candStaticFieldSyms = new List<int>();
-        staticWriteFuncs = new Dictionary<int, List<int>>();
-        staticWriteLocals = new Dictionary<int, List<int>>();
-        staticWriteBlks = new Dictionary<int, List<int>>();
-        staticWriteInstIdxs = new Dictionary<int, List<int>>();
-        staticReaderFuncs = new Dictionary<int, List<int>>();
-        if (this.mir == null || this.mir.Funcs == null || this.mir.Symbols == null || this.mir.Types == null) {
-            return;
-        }
-        int rtInit = this.mir.RuntimeStaticInitFuncId;
-        int stInit = this.mir.StaticInitFuncId;
-        if (rtInit < 0 && stInit < 0) { return; }
         int n = this.mir.Funcs.Count;
-        if (n == 0) { return; }
-
-        if (this.mir.AstMetadataFrozen && this.mir.FrozenInitFids.Count > 0) {
-            return;
-        }
-        HashSet<int> badStaticFields = new HashSet<int>();
-        for (int f = 0; f < n; f = f + 1) {
-            if (liveFunc != null && !liveFunc[f]) { continue; }
-            MirFunc fn = this.mir.Funcs[f];
-            if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
-            AstArena? arena = this.mir.Arena;
-            if (fn.SymId > 0 && arena != null && this.mir.Interner != null) {
-                Symbol fs = this.mir.Symbols.GetSymbol(fn.SymId);
-                if (fs.IsValid() && fs.AstNodeId >= 0) {
-                    AstNode dn = arena.GetNode(fs.AstNodeId);
-                    int attrSlot = (dn.Kind == AstKind.MethodDecl || dn.Kind == AstKind.CtorDecl || dn.Kind == AstKind.DtorDecl) ? dn.D : dn.C;
-                    if (attrSlot >= 0) {
-                        AstNode attrList = arena.GetNode(attrSlot);
-                        for (int ai = 0; ai < attrList.ListLen; ai = ai + 1) {
-                            AstNode an = arena.GetNode(arena.GetChild(attrSlot, ai));
-                            if (an.Kind == AstKind.AttrNode && an.NameId > 0) {
-                                string aname = this.mir.Interner.Get(an.NameId);
-                                if (aname == "Init" || aname.EndsWith(".Init")) {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            int lc = fn.Locals.Count;
-            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
-                List<MirInst> insts = fn.Blocks[b].Insts;
-                for (int k = 0; k < insts.Count; k = k + 1) {
-                    MirInst inst = insts[k];
-                    MirOp op = inst.Op;
-                    if (op == MirOp.FieldAddr && inst.SymId > 0) {
-                        badStaticFields.Add(inst.SymId);
-                    } else if (op == MirOp.SetField && inst.SymId > 0) {
-                        int fSym = inst.SymId;
-                        if ((inst.Flags & MirInstFlags.StaticField()) != 0) {
-                            if (!MirCodegen.IsNullGuardStaticFieldFlags(inst.Flags) || inst.SrcB < 0 || inst.SrcB >= lc) {
-                                badStaticFields.Add(fSym);
-                            } else if (this.IsNonNullRefType(inst.TypeId)) {
-                                List<int> wf;
-                                List<int> wloc;
-                                List<int> wb;
-                                List<int> wi;
-                                if (!staticWriteFuncs.TryGetValue(fSym, out wf)) {
-                                    wf = new List<int>();
-                                    wloc = new List<int>();
-                                    wb = new List<int>();
-                                    wi = new List<int>();
-                                    staticWriteFuncs[fSym] = wf;
-                                    staticWriteLocals[fSym] = wloc;
-                                    staticWriteBlks[fSym] = wb;
-                                    staticWriteInstIdxs[fSym] = wi;
-                                } else {
-                                    wloc = staticWriteLocals[fSym];
-                                    wb = staticWriteBlks[fSym];
-                                    wi = staticWriteInstIdxs[fSym];
-                                }
-                                wf.Add(f);
-                                wloc.Add(inst.SrcB);
-                                wb.Add(b);
-                                wi.Add(k);
-                            }
-                        } else {
-                            Symbol fsym = this.mir.Symbols.GetSymbol(fSym);
-                            if (fsym.IsValid() && fsym.IsStatic()) {
-                                badStaticFields.Add(fSym);
-                            }
-                        }
-                    } else if (op == MirOp.GetField && inst.SymId > 0 && MirCodegen.IsNullGuardStaticFieldFlags(inst.Flags)) {
-                        List<int> rl;
-                        if (!staticReaderFuncs.TryGetValue(inst.SymId, out rl)) {
-                            rl = new List<int>();
-                            staticReaderFuncs[inst.SymId] = rl;
-                        }
-                        if (rl.Count == 0 || rl[rl.Count - 1] != f) {
-                            rl.Add(f);
-                        }
-                    }
-                }
-            }
-        }
-        if (staticWriteFuncs.Count == 0) { return; }
-
         int[] firstInitStep = new int[n];
         for (int i = 0; i < n; i = i + 1) { firstInitStep[i] = 2147483647; }
         int earliestOpaqueStep = 2147483647;
@@ -1925,7 +2081,7 @@ public partial class MirCodegen {
 
         foreach (int fSym in initStep) {
             int s = initStep[fSym];
-            if (s > earliestOpaqueStep || badStaticFields.Contains(fSym)) {
+            if (s > earliestOpaqueStep || addrTakenFields.Contains(fSym) || badStaticFields.Contains(fSym)) {
                 continue;
             }
             Symbol fs = this.mir.Symbols.GetSymbol(fSym);

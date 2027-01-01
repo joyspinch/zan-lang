@@ -33,7 +33,7 @@ public class DeadEhElisionPass {
                     break;
                 }
             }
-            if (hasTryEnter) {
+            if (hasTryEnter && DeadEhElisionPass.FuncHasPotentiallyElidableTry(mod, fn)) {
                 ehFuncs.Add(f);
             }
         }
@@ -220,13 +220,8 @@ public class DeadEhElisionPass {
 
     private static void ScanCallerRange(
         MirModule mod, int[] symToFid, bool[] blocked, int start, int end, int nFuncs,
-        out List<int> eCallee, out List<int> eCaller, out List<int> invBad, out List<int> blkList
+        int[] localLastCaller, List<int> eCallee, List<int> eCaller, List<int> invBad, List<int> blkList
     ) {
-        int[] localLastCaller = new int[nFuncs];
-        eCallee = new List<int>();
-        eCaller = new List<int>();
-        invBad = null;
-        blkList = null;
         for (int callerId = start; callerId < end; callerId = callerId + 1) {
             MirFunc caller = mod.Funcs[callerId];
             if (caller == null || caller.IsPruned || caller.IsExtern || caller.Blocks.Count == 0) { continue; }
@@ -236,7 +231,6 @@ public class DeadEhElisionPass {
                 if (blk.Term.Kind == MirTermKind.Invoke) {
                     int tf = DeadEhElisionPass.ResolveCalleeFid(mod, symToFid, blk.Term.Flags, blk.Term.CallSymId, blk.Term.CallSymId);
                     if (tf >= 0 && tf < nFuncs) {
-                        if (invBad == null) { invBad = new List<int>(); }
                         invBad.Add(tf);
                     }
                 }
@@ -254,7 +248,6 @@ public class DeadEhElisionPass {
                     } else if (op == MirOp.BlockingStart || op == MirOp.CallVirtual) {
                         int tf = DeadEhElisionPass.ResolveCalleeFid(mod, symToFid, inst.Flags, inst.FieldIdx, inst.SymId);
                         if (tf >= 0 && tf < nFuncs) {
-                            if (blkList == null) { blkList = new List<int>(); }
                             blkList.Add(tf);
                         }
                     }
@@ -318,35 +311,51 @@ public class DeadEhElisionPass {
             symToFid = symCap > 0 ? new int[symCap + 1] : new int[0];
             bool[] invokeBad = new bool[nFuncs];
             List<int>[] callersOf = new List<int>[nFuncs];
-            List<int>[] chunkEdgeCallee = new List<int>[nFuncs];
-            List<int>[] chunkEdgeCaller = new List<int>[nFuncs];
-            List<int>[] chunkInvokeBad = new List<int>[nFuncs];
-            List<int>[] chunkBlocked = new List<int>[nFuncs];
-            if (nFuncs >= 64) {
-                Parallel.ForRange(0, nFuncs, (int start, int end) => {
-                    List<int> eCallee; List<int> eCaller; List<int> invBad; List<int> blkList;
-                    DeadEhElisionPass.ScanCallerRange(mod, symToFid, blocked, start, end, nFuncs, out eCallee, out eCaller, out invBad, out blkList);
-                    if (eCallee.Count > 0) { chunkEdgeCallee[start] = eCallee; chunkEdgeCaller[start] = eCaller; }
-                    if (invBad != null) { chunkInvokeBad[start] = invBad; }
-                    if (blkList != null) { chunkBlocked[start] = blkList; }
+            int nWorkers = nFuncs >= 64 ? MirCfgUtil.ParallelWorkerCount() : 1;
+            List<int>[] chunkEdgeCallee = new List<int>[nWorkers];
+            List<int>[] chunkEdgeCaller = new List<int>[nWorkers];
+            List<int>[] chunkInvokeBad = new List<int>[nWorkers];
+            List<int>[] chunkBlocked = new List<int>[nWorkers];
+            if (nWorkers > 1) {
+                int[] cursor = new int[1];
+                Parallel.ForRange(0, nWorkers, (int ws, int we) => {
+                    int[] localLastCaller = new int[nFuncs];
+                    List<int> eCallee = new List<int>();
+                    List<int> eCaller = new List<int>();
+                    List<int> invBad = new List<int>();
+                    List<int> blkList = new List<int>();
+                    while (true) {
+                        int lo = Atomic.FetchAdd<int>(ref cursor[0], 32, MemoryOrder.Relaxed);
+                        if (lo >= nFuncs) { break; }
+                        int hi = lo + 32;
+                        if (hi > nFuncs) { hi = nFuncs; }
+                        DeadEhElisionPass.ScanCallerRange(mod, symToFid, blocked, lo, hi, nFuncs, localLastCaller, eCallee, eCaller, invBad, blkList);
+                    }
+                    if (eCallee.Count > 0) { chunkEdgeCallee[ws] = eCallee; chunkEdgeCaller[ws] = eCaller; }
+                    if (invBad.Count > 0) { chunkInvokeBad[ws] = invBad; }
+                    if (blkList.Count > 0) { chunkBlocked[ws] = blkList; }
                 });
             } else {
-                List<int> eCallee; List<int> eCaller; List<int> invBad; List<int> blkList;
-                DeadEhElisionPass.ScanCallerRange(mod, symToFid, blocked, 0, nFuncs, nFuncs, out eCallee, out eCaller, out invBad, out blkList);
+                int[] localLastCaller = new int[nFuncs];
+                List<int> eCallee = new List<int>();
+                List<int> eCaller = new List<int>();
+                List<int> invBad = new List<int>();
+                List<int> blkList = new List<int>();
+                DeadEhElisionPass.ScanCallerRange(mod, symToFid, blocked, 0, nFuncs, nFuncs, localLastCaller, eCallee, eCaller, invBad, blkList);
                 if (eCallee.Count > 0) { chunkEdgeCallee[0] = eCallee; chunkEdgeCaller[0] = eCaller; }
-                if (invBad != null) { chunkInvokeBad[0] = invBad; }
-                if (blkList != null) { chunkBlocked[0] = blkList; }
+                if (invBad.Count > 0) { chunkInvokeBad[0] = invBad; }
+                if (blkList.Count > 0) { chunkBlocked[0] = blkList; }
             }
-            for (int s = 0; s < nFuncs; s = s + 1) {
-                List<int> invBad = chunkInvokeBad[s];
+            for (int w = 0; w < nWorkers; w = w + 1) {
+                List<int> invBad = chunkInvokeBad[w];
                 if (invBad != null) { for (int k = 0; k < invBad.Count; k = k + 1) { invokeBad[invBad[k]] = true; } }
-                List<int> blkList = chunkBlocked[s];
+                List<int> blkList = chunkBlocked[w];
                 if (blkList != null) { for (int k = 0; k < blkList.Count; k = k + 1) { blocked[blkList[k]] = true; } }
             }
-            for (int s = 0; s < nFuncs; s = s + 1) {
-                List<int> eCallee = chunkEdgeCallee[s];
+            for (int w = 0; w < nWorkers; w = w + 1) {
+                List<int> eCallee = chunkEdgeCallee[w];
                 if (eCallee == null) { continue; }
-                List<int> eCaller = chunkEdgeCaller[s];
+                List<int> eCaller = chunkEdgeCaller[w];
                 for (int k = 0; k < eCallee.Count; k = k + 1) {
                     int tf = eCallee[k];
                     if (blocked[tf]) { continue; }
@@ -865,7 +874,7 @@ public class DeadEhElisionPass {
                     queue = new int[nb];
                 }
                 gen = gen + 1;
-                if (!DeadEhElisionPass.IsTryFrameGuaranteedNoThrow(mod, fn, tryBodyBB, slot, nonNull, visGen, gen, queue)) {
+                if (!DeadEhElisionPass.IsTryFrameGuaranteedNoThrow(mod, fn, tryBodyBB, slot, nonNull, false, visGen, gen, queue)) {
                     continue;
                 }
                 fn.Blocks[b].SetTerm(MirTerm.MakeGoto(tryBodyBB, enterTerm.Span));
@@ -910,7 +919,35 @@ public class DeadEhElisionPass {
         return elided;
     }
 
-    private static bool IsTryFrameGuaranteedNoThrow(MirModule mod, MirFunc fn, int tryBodyBB, int slot, bool[] nonNull, int[] visGen, int gen, int[] queue) {
+    // Optimistic pre-filter: checks whether any reachable TryEnter frame in `fn` could possibly
+    // be elided even if every reference receiver were proven non-null. Avoids running whole-program
+    // non-null analysis when every try body contains an unconditional thrower (Call/Invoke/Throw/etc.).
+    private static bool FuncHasPotentiallyElidableTry(MirModule mod, MirFunc fn) {
+        int nb = fn.Blocks.Count;
+        bool[] reach = MirCfgUtil.ComputeReachability(fn);
+        int[] visGen = new int[0];
+        int[] queue = new int[0];
+        bool[] emptyNn = new bool[0];
+        int gen = 0;
+        for (int b = 0; b < nb; b = b + 1) {
+            if (!reach[b] || fn.Blocks[b].Term.Kind != MirTermKind.TryEnter) { continue; }
+            MirTerm enterTerm = fn.Blocks[b].Term;
+            int tryBodyBB = enterTerm.TargetA;
+            int slot = enterTerm.CallSymId;
+            if (tryBodyBB < 0 || tryBodyBB >= nb) { continue; }
+            if (visGen.Length == 0) {
+                visGen = new int[nb];
+                queue = new int[nb];
+            }
+            gen = gen + 1;
+            if (DeadEhElisionPass.IsTryFrameGuaranteedNoThrow(mod, fn, tryBodyBB, slot, emptyNn, true, visGen, gen, queue)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsTryFrameGuaranteedNoThrow(MirModule mod, MirFunc fn, int tryBodyBB, int slot, bool[] nonNull, bool assumeAllNonNull, int[] visGen, int gen, int[] queue) {
         int nb = fn.Blocks.Count;
         visGen[tryBodyBB] = gen;
         queue[0] = tryBodyBB;
@@ -932,7 +969,7 @@ public class DeadEhElisionPass {
                     sawPop = true;
                     break;
                 }
-                if (DeadEhElisionPass.InstMayThrowInTry(mod, fn, inst, nonNull)) {
+                if (DeadEhElisionPass.InstMayThrowInTry(mod, fn, inst, nonNull, assumeAllNonNull)) {
                     return false;
                 }
             }
@@ -961,7 +998,7 @@ public class DeadEhElisionPass {
         return sawPop;
     }
 
-    private static bool InstMayThrowInTry(MirModule mod, MirFunc fn, in MirInst inst, bool[] nonNull) {
+    private static bool InstMayThrowInTry(MirModule mod, MirFunc fn, in MirInst inst, bool[] nonNull, bool assumeAllNonNull) {
         if ((inst.Flags & (MirInstFlags.Checked() | MirInstFlags.SoftBoundsCheck())) != 0) {
             return true;
         }
@@ -1016,6 +1053,7 @@ public class DeadEhElisionPass {
                 if (inst.SrcA < 0 || inst.SrcA >= fn.Locals.Count) { return true; }
                 int recvTid = mod.Types.UnwrapNullable(fn.Locals[inst.SrcA].TypeId);
                 if (!mod.Types.IsReferenceType(recvTid)) { return false; }
+                if (assumeAllNonNull) { return false; }
                 return nonNull == null || inst.SrcA >= nonNull.Length || !nonNull[inst.SrcA];
             }
             default:

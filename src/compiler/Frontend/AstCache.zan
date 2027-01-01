@@ -8,8 +8,8 @@ using Zan.Compiler.Base;
 namespace Zan.Compiler.Frontend;
 
 /// <summary>
-/// Stage 3.2 per-file relocatable AST cache (ZAST v5 delta-encoded bitmask + varint + LZ4).
-/// Stores a file's relocatable AstNode slice, ChildPool slice, and local string table
+/// Stage 3.2 per-file relocatable AST cache (ZAST v8 compact palette + split span stream + 8-way delta/child elision + freq-sorted strings + LZ4/Huffman).
+/// Stores a file's relocatable AstNode slice, ChildPool slice, and frequency-sorted local string table
 /// keyed by (compiler binary sig, target triple, sorted preprocessor defines, file text).
 /// </summary>
 public class AstCache {
@@ -17,9 +17,33 @@ public class AstCache {
     private const int Magic1 = 65; // 'A'
     private const int Magic2 = 83; // 'S'
     private const int Magic3 = 84; // 'T'
-    private const int FormatVersion = 5;
-    private const int HeaderBytes = 24;
-    public const int MinCacheSourceBytes = 4096;
+    private const int FormatVersion = 8;
+    private const int HeaderBytes = 28;
+    public const int MinCacheSourceBytes = 24576;
+
+    // Bitmask layout (22 bits):
+    //   bit  0 (      1): relA >= 0
+    //   bit  1 (      2): relB >= 0
+    //   bit  2 (      4): localName != 0
+    //   bit  3 (      8): listLen > 0
+    //   bit  4 (     16): flags != 0
+    //   bit  5 (     32): op != 0 (folded into 1-byte descriptor palette)
+    //   bit  6 (     64): noSpan (inverted: 0 = spanStart/spanLen present, 1 = both zero)
+    //   bit  7 (    128): relC >= 0
+    //   bit  8 (    256): relD >= 0
+    //   bit  9 (    512): intVal != 0 (varint zigzag)
+    //   bit 10 (   1024): isFloatBits (raw 8-byte intVal)
+    //   bit 11 (   2048): spanFileNeg (inverted: 0 = fileId, 1 = -1)
+    //   bit 12 (   4096): spanLenEqName (spanLen equals localStrings[localName].Length; spanLen omitted)
+    //   bit 13 (   8192): listStartDeltaZero (listStart == prevListEnd; lsDelta omitted)
+    //   bit 14 (  16384): spanStartEqA (spanStart == node[relA].Span.Start; spanStart omitted)
+    //   bit 15 (  32768): spanStartEqPrev (spanStart == prevSpanStart; spanStart omitted)
+    //   bit 16 (  65536): spanLenEqBEnd (spanLen == node[relB].Span.End - spanStart; spanLen omitted)
+    //   bit 17 ( 131072): relAEqPrev1 (relA == i - 1; relA omitted)
+    //   bit 18 ( 262144): relBEqPrev1 (relB == i - 1; relB omitted)
+    //   bit 19 ( 524288): listLenEq1 (listLen == 1; listLen omitted)
+    //   bit 20 (1048576): relAEqPrev2 (relA == i - 2; relA omitted)
+    //   bit 21 (2097152): spanLenEqA (spanLen == node[relA].Span.Length; spanLen omitted)
 
     public static bool ShouldCache(string text) {
         return text != null && text.Length >= AstCache.MinCacheSourceBytes;
@@ -75,7 +99,7 @@ public class AstCache {
     ) {
         ulong hA = CompilerHash.FnvOffsetA;
         ulong hB = CompilerHash.FnvOffsetB;
-        CompilerHash.MixString(ref hA, ref hB, "ZAN_AST_V5");
+        CompilerHash.MixString(ref hA, ref hB, "ZAN_AST_V8");
         CompilerHash.MixString(ref hA, ref hB, compilerSig != null ? compilerSig : "");
         CompilerHash.MixString(ref hA, ref hB, targetTriple != null ? targetTriple : "");
         int defCount = (defines != null ? defines.Count : 0) + ((extraDefine != null && extraDefine.Length > 0) ? 1 : 0);
@@ -120,17 +144,9 @@ public class AstCache {
         return norm + "/frontend/ast/" + key + ".zast";
     }
 
-    public static bool TryLoadUnit(
-        string cacheDir,
-        string key,
-        int fileId,
-        AstArena arena,
-        StringInterner interner,
-        out int outUnitId
-    ) {
-        outUnitId = -1;
+    public static bool TryReadAndDecompress(string cacheDir, string key, out byte[] rawData) {
+        rawData = new byte[0];
         if (cacheDir == null || cacheDir.Length == 0 || key == null || key.Length == 0) { return false; }
-        if (arena == null || interner == null) { return false; }
         string path = AstCache.CacheFilePath(cacheDir, key);
         if (!File.Exists(path)) { return false; }
         byte[]? fileBytes = null;
@@ -140,13 +156,42 @@ public class AstCache {
             return false;
         }
         if (fileBytes == null || fileBytes.Length < 8) { return false; }
-        byte[] data = fileBytes;
         if (CompilerLz4.IsCompressed(fileBytes)) {
             byte[] raw = new byte[0];
             if (!CompilerLz4.TryDecompress(fileBytes, out raw)) { return false; }
-            data = raw;
+            if (raw == null || raw.Length < HeaderBytes) { return false; }
+            rawData = raw;
+            return true;
         }
-        if (data == null || data.Length < HeaderBytes) { return false; }
+        if (fileBytes.Length < HeaderBytes) { return false; }
+        rawData = fileBytes;
+        return true;
+    }
+
+    public static bool TryLoadUnit(
+        string cacheDir,
+        string key,
+        int fileId,
+        AstArena arena,
+        StringInterner interner,
+        out int outUnitId
+    ) {
+        outUnitId = -1;
+        if (arena == null || interner == null) { return false; }
+        byte[] data = new byte[0];
+        if (!AstCache.TryReadAndDecompress(cacheDir, key, out data)) { return false; }
+        return AstCache.TryDecodeUnit(data, fileId, arena, interner, out outUnitId);
+    }
+
+    public static bool TryDecodeUnit(
+        byte[] data,
+        int fileId,
+        AstArena arena,
+        StringInterner interner,
+        out int outUnitId
+    ) {
+        outUnitId = -1;
+        if (arena == null || interner == null || data == null || data.Length < HeaderBytes) { return false; }
         if ((data[0] & 255) != Magic0 || (data[1] & 255) != Magic1 ||
             (data[2] & 255) != Magic2 || (data[3] & 255) != Magic3) {
             return false;
@@ -157,20 +202,25 @@ public class AstCache {
         int nodeCount = NativeMemory.ReadUnaligned<int>(basePtr + (nint)12);
         int childCount = NativeMemory.ReadUnaligned<int>(basePtr + (nint)16);
         int strCount = NativeMemory.ReadUnaligned<int>(basePtr + (nint)20);
+        int treeStreamLen = NativeMemory.ReadUnaligned<int>(basePtr + (nint)24);
         if (ver != FormatVersion || nodeCount <= 0 || rootRel < 0 || rootRel >= nodeCount ||
-            childCount < 0 || strCount < 0 || nodeCount > 4194304 || childCount > 8388608 || strCount > 2097152) {
+            childCount < 0 || strCount < 0 || treeStreamLen < 0 ||
+            nodeCount > 4194304 || childCount > 8388608 || strCount > 2097152) {
             return false;
         }
 
         int pos = HeaderBytes;
         int dataLen = data.Length;
         int[] strMap = new int[strCount + 1];
+        int[] strLens = new int[strCount + 1];
         strMap[0] = 0;
+        strLens[0] = 0;
         for (int s = 1; s <= strCount; s = s + 1) {
             ulong slenU = 0UL;
             if (!AstCache.TryReadVarUInt(data, dataLen, ref pos, out slenU)) { return false; }
             int slen = (int)slenU;
             if (slen < 0 || pos + slen > dataLen) { return false; }
+            strLens[s] = slen;
             strMap[s] = slen > 0 ? interner.Intern(data.ToStr(pos, slen)) : 0;
             pos = pos + slen;
         }
@@ -191,96 +241,172 @@ public class AstCache {
             }
         }
 
+        ulong palCountU = 0UL;
+        if (!AstCache.TryReadVarUInt(data, dataLen, ref pos, out palCountU)) { return false; }
+        int palCount = (int)palCountU;
+        if (palCount < 0 || palCount > 255) { return false; }
+        AstKind[] palKind = new AstKind[palCount];
+        int[] palMask = new int[palCount];
+        TokenKind[] palOp = new TokenKind[palCount];
+        for (int p = 0; p < palCount; p = p + 1) {
+            ulong pkU = 0UL;
+            ulong pmU = 0UL;
+            if (!AstCache.TryReadVarUInt(data, dataLen, ref pos, out pkU) ||
+                !AstCache.TryReadVarUInt(data, dataLen, ref pos, out pmU)) {
+                return false;
+            }
+            palKind[p] = (AstKind)(int)pkU;
+            int pm = (int)pmU;
+            palMask[p] = pm;
+            if ((pm & 32) != 0) {
+                ulong poU = 0UL;
+                if (!AstCache.TryReadVarUInt(data, dataLen, ref pos, out poU)) { return false; }
+                palOp[p] = (TokenKind)(int)poU;
+            } else {
+                palOp[p] = (TokenKind)0;
+            }
+        }
+
+        int treeEnd = pos + treeStreamLen;
+        if (treeEnd < pos || treeEnd > dataLen) { return false; }
+        int spanPos = treeEnd;
         int prevSpanStart = 0;
         int prevListEnd = 0;
         for (int i = 0; i < nodeCount; i = i + 1) {
-            ulong kindU = 0UL;
-            ulong maskU = 0UL;
-            if (!AstCache.TryReadVarUInt(data, dataLen, ref pos, out kindU) ||
-                !AstCache.TryReadVarUInt(data, dataLen, ref pos, out maskU)) {
-                return false;
-            }
-            AstKind kind = (AstKind)(int)kindU;
-            int mask = (int)maskU;
-            int spanFile = (mask & 1) != 0 ? fileId : -1;
-            int spanStart = 0;
-            int spanLen = 0;
-            if ((mask & 2) != 0) {
-                ulong dsU = 0UL;
-                ulong slU = 0UL;
-                if (!AstCache.TryReadVarUInt(data, dataLen, ref pos, out dsU) ||
-                    !AstCache.TryReadVarUInt(data, dataLen, ref pos, out slU)) {
+            if (pos >= treeEnd) { return false; }
+            int tag = data[pos] & 255;
+            pos = pos + 1;
+            AstKind kind = (AstKind)0;
+            int mask = 0;
+            TokenKind op = (TokenKind)0;
+            if (tag < palCount) {
+                kind = palKind[tag];
+                mask = palMask[tag];
+                op = palOp[tag];
+            } else if (tag == 255) {
+                ulong kindU = 0UL;
+                ulong maskU = 0UL;
+                if (!AstCache.TryReadVarUInt(data, treeEnd, ref pos, out kindU) ||
+                    !AstCache.TryReadVarUInt(data, treeEnd, ref pos, out maskU)) {
                     return false;
                 }
-                spanStart = prevSpanStart + (int)AstCache.ZigZagDecode(dsU);
-                prevSpanStart = spanStart;
-                spanLen = (int)AstCache.ZigZagDecode(slU);
+                kind = (AstKind)(int)kindU;
+                mask = (int)maskU;
+                if ((mask & 32) != 0) {
+                    ulong opU = 0UL;
+                    if (!AstCache.TryReadVarUInt(data, treeEnd, ref pos, out opU)) { return false; }
+                    op = (TokenKind)(int)opU;
+                }
+            } else {
+                return false;
             }
+
             int flags = 0;
-            if ((mask & 4) != 0) {
+            if ((mask & 16) != 0) {
                 ulong flU = 0UL;
-                if (!AstCache.TryReadVarUInt(data, dataLen, ref pos, out flU)) { return false; }
+                if (!AstCache.TryReadVarUInt(data, treeEnd, ref pos, out flU)) { return false; }
                 flags = (int)(uint)flU;
             }
             int localName = 0;
-            if ((mask & 8) != 0) {
+            if ((mask & 4) != 0) {
                 ulong nmU = 0UL;
-                if (!AstCache.TryReadVarUInt(data, dataLen, ref pos, out nmU)) { return false; }
+                if (!AstCache.TryReadVarUInt(data, treeEnd, ref pos, out nmU)) { return false; }
                 localName = (int)nmU;
             }
-            TokenKind op = (TokenKind)0;
-            if ((mask & 16) != 0) {
-                ulong opU = 0UL;
-                if (!AstCache.TryReadVarUInt(data, dataLen, ref pos, out opU)) { return false; }
-                op = (TokenKind)(int)opU;
-            }
             long intVal = 0L;
-            if ((mask & 32) != 0) {
+            if ((mask & 512) != 0) {
                 ulong ivU = 0UL;
-                if (!AstCache.TryReadVarUInt(data, dataLen, ref pos, out ivU)) { return false; }
+                if (!AstCache.TryReadVarUInt(data, treeEnd, ref pos, out ivU)) { return false; }
                 intVal = AstCache.ZigZagDecode(ivU);
             }
-            if ((mask & 64) != 0) {
-                if (pos + 8 > dataLen) { return false; }
+            if ((mask & 1024) != 0) {
+                if (pos + 8 > treeEnd) { return false; }
                 intVal = NativeMemory.ReadUnaligned<long>(basePtr + (nint)pos);
                 pos = pos + 8;
             }
             int relA = -1;
-            if ((mask & 128) != 0) {
-                ulong aU = 0UL;
-                if (!AstCache.TryReadVarUInt(data, dataLen, ref pos, out aU)) { return false; }
-                relA = i - (int)AstCache.ZigZagDecode(aU);
+            if ((mask & 1) != 0) {
+                if ((mask & 131072) != 0) {
+                    relA = i - 1;
+                } else if ((mask & 1048576) != 0) {
+                    relA = i - 2;
+                } else {
+                    ulong aU = 0UL;
+                    if (!AstCache.TryReadVarUInt(data, treeEnd, ref pos, out aU)) { return false; }
+                    relA = i - (int)AstCache.ZigZagDecode(aU);
+                }
             }
             int relB = -1;
-            if ((mask & 256) != 0) {
-                ulong bU = 0UL;
-                if (!AstCache.TryReadVarUInt(data, dataLen, ref pos, out bU)) { return false; }
-                relB = i - (int)AstCache.ZigZagDecode(bU);
+            if ((mask & 2) != 0) {
+                if ((mask & 262144) != 0) {
+                    relB = i - 1;
+                } else {
+                    ulong bU = 0UL;
+                    if (!AstCache.TryReadVarUInt(data, treeEnd, ref pos, out bU)) { return false; }
+                    relB = i - (int)AstCache.ZigZagDecode(bU);
+                }
             }
             int relC = -1;
-            if ((mask & 512) != 0) {
+            if ((mask & 128) != 0) {
                 ulong cU = 0UL;
-                if (!AstCache.TryReadVarUInt(data, dataLen, ref pos, out cU)) { return false; }
+                if (!AstCache.TryReadVarUInt(data, treeEnd, ref pos, out cU)) { return false; }
                 relC = i - (int)AstCache.ZigZagDecode(cU);
             }
             int relD = -1;
-            if ((mask & 1024) != 0) {
+            if ((mask & 256) != 0) {
                 ulong dU = 0UL;
-                if (!AstCache.TryReadVarUInt(data, dataLen, ref pos, out dU)) { return false; }
+                if (!AstCache.TryReadVarUInt(data, treeEnd, ref pos, out dU)) { return false; }
                 relD = i - (int)AstCache.ZigZagDecode(dU);
             }
             int relListStart = 0;
             int listLen = 0;
-            if ((mask & 2048) != 0) {
-                ulong lsU = 0UL;
-                ulong llU = 0UL;
-                if (!AstCache.TryReadVarUInt(data, dataLen, ref pos, out lsU) ||
-                    !AstCache.TryReadVarUInt(data, dataLen, ref pos, out llU)) {
-                    return false;
+            if ((mask & 8) != 0) {
+                int lsDelta = 0;
+                if ((mask & 8192) == 0) {
+                    ulong lsU = 0UL;
+                    if (!AstCache.TryReadVarUInt(data, treeEnd, ref pos, out lsU)) { return false; }
+                    lsDelta = (int)AstCache.ZigZagDecode(lsU);
                 }
-                relListStart = prevListEnd + (int)AstCache.ZigZagDecode(lsU);
-                listLen = (int)llU;
+                if ((mask & 524288) != 0) {
+                    listLen = 1;
+                } else {
+                    ulong llU = 0UL;
+                    if (!AstCache.TryReadVarUInt(data, treeEnd, ref pos, out llU)) { return false; }
+                    listLen = (int)llU;
+                }
+                relListStart = prevListEnd + lsDelta;
                 prevListEnd = relListStart + listLen;
+            }
+
+            int spanFile = (mask & 2048) != 0 ? -1 : fileId;
+            int spanStart = 0;
+            int spanLen = 0;
+            if ((mask & 64) == 0) {
+                if ((mask & 16384) != 0) {
+                    if (relA < 0 || relA >= i) { return false; }
+                    spanStart = arena.Nodes[nodeBase + relA].Span.Start;
+                } else if ((mask & 32768) != 0) {
+                    spanStart = prevSpanStart;
+                } else {
+                    ulong dsU = 0UL;
+                    if (!AstCache.TryReadVarUInt(data, dataLen, ref spanPos, out dsU)) { return false; }
+                    spanStart = prevSpanStart + (int)AstCache.ZigZagDecode(dsU);
+                }
+                prevSpanStart = spanStart;
+                if ((mask & 4096) != 0) {
+                    spanLen = (localName > 0 && localName <= strCount) ? strLens[localName] : 0;
+                } else if ((mask & 65536) != 0) {
+                    if (relB < 0 || relB >= i) { return false; }
+                    SourceSpan bSpan = arena.Nodes[nodeBase + relB].Span;
+                    spanLen = (bSpan.Start + bSpan.Length) - spanStart;
+                } else if ((mask & 2097152) != 0) {
+                    if (relA < 0 || relA >= i) { return false; }
+                    spanLen = arena.Nodes[nodeBase + relA].Span.Length;
+                } else {
+                    ulong slU = 0UL;
+                    if (!AstCache.TryReadVarUInt(data, dataLen, ref spanPos, out slU)) { return false; }
+                    spanLen = (int)slU;
+                }
             }
 
             AstNode node = new AstNode(kind, new SourceSpan(spanFile, spanStart, spanLen));
@@ -300,23 +426,72 @@ public class AstCache {
             arena.AllocNode(node);
         }
 
-        if (pos != dataLen) { return false; }
+        if (pos != treeEnd || spanPos != dataLen) { return false; }
         outUnitId = nodeBase + rootRel;
         return true;
     }
 
     private static bool CollectSymbol(
-        int id, StringInterner interner, Dictionary<int, int> globalToLocalStr,
-        List<string> localStrings, ref int strPayloadBytes
+        int id, StringInterner interner, Dictionary<int, int> globalToLocalIdx,
+        List<int> localGlobalIds, List<string> localStrings, List<int> localFreqs,
+        ref int strPayloadBytes
     ) {
-        if (globalToLocalStr.ContainsKey(id)) { return true; }
+        int idx = 0;
+        if (globalToLocalIdx.TryGetValue(id, out idx)) {
+            localFreqs[idx] = localFreqs[idx] + 1;
+            return true;
+        }
         string text = interner.Get(id);
         // Synthesized anonymous names embed the fileId and cannot be relocated.
         if (text == null || text.Length == 0 || text.StartsWith("$Anonymous")) { return false; }
-        globalToLocalStr[id] = localStrings.Count + 1;
+        int newIdx = localStrings.Count;
+        globalToLocalIdx[id] = newIdx;
+        localGlobalIds.Add(id);
         localStrings.Add(text);
+        localFreqs.Add(1);
         strPayloadBytes = strPayloadBytes + AstCache.VarUIntSize((ulong)text.Length) + text.Length;
         return true;
+    }
+
+    private static void SortStringOrderDesc(int[] order, List<int> freqs, int lo, int hi) {
+        while (lo < hi) {
+            if (hi - lo <= 16) {
+                for (int i = lo + 1; i <= hi; i = i + 1) {
+                    int k = order[i];
+                    int fk = freqs[k];
+                    int j = i - 1;
+                    while (j >= lo && (freqs[order[j]] < fk || (freqs[order[j]] == fk && order[j] > k))) {
+                        order[j + 1] = order[j];
+                        j = j - 1;
+                    }
+                    order[j + 1] = k;
+                }
+                return;
+            }
+            int mid = lo + ((hi - lo) >> 1);
+            int pIdx = order[mid];
+            int pFreq = freqs[pIdx];
+            int i = lo;
+            int j = hi;
+            while (i <= j) {
+                while (freqs[order[i]] > pFreq || (freqs[order[i]] == pFreq && order[i] < pIdx)) { i = i + 1; }
+                while (freqs[order[j]] < pFreq || (freqs[order[j]] == pFreq && order[j] > pIdx)) { j = j - 1; }
+                if (i <= j) {
+                    int tmp = order[i];
+                    order[i] = order[j];
+                    order[j] = tmp;
+                    i = i + 1;
+                    j = j - 1;
+                }
+            }
+            if (j - lo < hi - i) {
+                if (lo < j) { AstCache.SortStringOrderDesc(order, freqs, lo, j); }
+                lo = i;
+            } else {
+                if (i < hi) { AstCache.SortStringOrderDesc(order, freqs, i, hi); }
+                hi = j;
+            }
+        }
     }
 
     public static void StorePendingUnits(
@@ -376,14 +551,17 @@ public class AstCache {
         int childCount = childEnd - childBase;
         if (nodeCount <= 0 || childCount < 0 || unitId < nodeBase || unitId >= nodeEnd) { return; }
 
-        // Soundness pass: ensure every reference is strictly relocatable and collect local string table.
-        Dictionary<int, int> globalToLocalStr = new Dictionary<int, int>();
+        // Soundness pass: ensure every reference is strictly relocatable and collect local string frequencies.
+        Dictionary<int, int> globalToLocalIdx = new Dictionary<int, int>();
+        List<int> localGlobalIds = new List<int>();
         List<string> localStrings = new List<string>();
+        List<int> localFreqs = new List<int>();
         int strPayloadBytes = 0;
 
         for (int i = nodeBase; i < nodeEnd; i = i + 1) {
             AstNode n = arena.Nodes[i];
             if (n.Span.FileId != -1 && n.Span.FileId != fileId) { return; }
+            if (n.Span.Length < 0) { return; }
             if (n.Kind == AstKind.Unit) {
                 if (n.A != fileId) { return; }
             } else {
@@ -395,10 +573,25 @@ public class AstCache {
             if (n.ListLen < 0) { return; }
             if (n.ListLen > 0 && (n.ListStart < childBase || n.ListStart + n.ListLen > childEnd)) { return; }
             if (n.NameId > 0 && !AstCache.CollectSymbol(n.NameId, interner,
-                globalToLocalStr, localStrings, ref strPayloadBytes)) { return; }
+                globalToLocalIdx, localGlobalIds, localStrings, localFreqs, ref strPayloadBytes)) { return; }
             if (n.Kind == AstKind.Using && n.IntVal > 0L && !AstCache.CollectSymbol(
-                (int)n.IntVal, interner, globalToLocalStr, localStrings, ref strPayloadBytes)) { return; }
+                (int)n.IntVal, interner, globalToLocalIdx, localGlobalIds, localStrings, localFreqs, ref strPayloadBytes)) { return; }
         }
+
+        // Assign 1-based local string IDs ordered by descending frequency so top-127 symbols use 1-byte VarUInt.
+        int strCount = localStrings.Count;
+        int[] strOrder = new int[strCount];
+        for (int s = 0; s < strCount; s = s + 1) { strOrder[s] = s; }
+        if (strCount > 1) {
+            AstCache.SortStringOrderDesc(strOrder, localFreqs, 0, strCount - 1);
+        }
+        int[] localStrLens = new int[strCount + 1];
+        for (int s = 0; s < strCount; s = s + 1) {
+            int origIdx = strOrder[s];
+            globalToLocalIdx[localGlobalIds[origIdx]] = s + 1;
+            localStrLens[s + 1] = localStrings[origIdx].Length;
+        }
+
         long childBytes = 0L;
         int prevChild = 0;
         for (int c = childBase; c < childEnd; c = c + 1) {
@@ -413,63 +606,159 @@ public class AstCache {
             }
         }
 
-        // Exact size pass for compact ZAST v4 payload (delta-encoded child indices & list offsets).
-        long nodeBytes = 0L;
+        // Pass 1: build per-node masks/localNames/encodedIntVals, collect (kind, mask, op) descriptor palette, and count payload bytes.
+        int[] masks = new int[nodeCount];
+        int[] localNames = new int[nodeCount];
+        long[] encodedIntVals = new long[nodeCount];
+        long[] descKeys = new long[nodeCount];
+        Dictionary<long, int> descToRawIdx = new Dictionary<long, int>();
+        List<long> descList = new List<long>();
+        List<int> descFreqs = new List<int>();
+
+        long treeFieldBytes = 0L;
+        long spanBytes = 0L;
         int prevSpanStart = 0;
         int prevListEnd = 0;
         for (int i = nodeBase; i < nodeEnd; i = i + 1) {
             AstNode n = arena.Nodes[i];
             int relIdx = i - nodeBase;
             int localName = 0;
-            if (n.NameId > 0) { globalToLocalStr.TryGetValue(n.NameId, out localName); }
+            if (n.NameId > 0) { globalToLocalIdx.TryGetValue(n.NameId, out localName); }
             long intVal = n.IntVal;
-            if (n.Kind == AstKind.Using && intVal > 0L) { intVal = (long)globalToLocalStr[(int)intVal]; }
+            if (n.Kind == AstKind.Using && intVal > 0L) { intVal = (long)globalToLocalIdx[(int)intVal]; }
             bool isFloatBits = n.Kind == AstKind.LitFloat && intVal != 0L;
             int relA = n.Kind == AstKind.Unit ? -1 : (n.A < 0 ? -1 : (n.A - nodeBase));
             int relB = n.B < 0 ? -1 : (n.B - nodeBase);
             int relC = n.C < 0 ? -1 : (n.C - nodeBase);
             int relD = n.D < 0 ? -1 : (n.D - nodeBase);
             int mask = 0;
-            if (n.Span.FileId >= 0) { mask = mask | 1; }
-            if (n.Span.Start != 0 || n.Span.Length != 0) { mask = mask | 2; }
-            if (n.Flags != 0) { mask = mask | 4; }
-            if (localName != 0) { mask = mask | 8; }
-            if ((int)n.Op != 0) { mask = mask | 16; }
-            if (isFloatBits) { mask = mask | 64; }
-            else if (intVal != 0L) { mask = mask | 32; }
-            if (relA >= 0) { mask = mask | 128; }
-            if (relB >= 0) { mask = mask | 256; }
-            if (relC >= 0) { mask = mask | 512; }
-            if (relD >= 0) { mask = mask | 1024; }
-            if (n.ListLen > 0) { mask = mask | 2048; }
-
-            nodeBytes = nodeBytes + (long)AstCache.VarUIntSize((ulong)(int)n.Kind) + (long)AstCache.VarUIntSize((ulong)mask);
-            if ((mask & 2) != 0) {
-                int delta = n.Span.Start - prevSpanStart;
-                prevSpanStart = n.Span.Start;
-                nodeBytes = nodeBytes + (long)AstCache.VarUIntSize(AstCache.ZigZagEncode((long)delta)) +
-                    (long)AstCache.VarUIntSize(AstCache.ZigZagEncode((long)n.Span.Length));
+            if (relA >= 0) {
+                mask = mask | 1;
+                if (relA == relIdx - 1) { mask = mask | 131072; }
+                else if (relA == relIdx - 2) { mask = mask | 1048576; }
             }
-            if ((mask & 4) != 0) { nodeBytes = nodeBytes + (long)AstCache.VarUIntSize((ulong)(uint)n.Flags); }
-            if ((mask & 8) != 0) { nodeBytes = nodeBytes + (long)AstCache.VarUIntSize((ulong)localName); }
-            if ((mask & 16) != 0) { nodeBytes = nodeBytes + (long)AstCache.VarUIntSize((ulong)(int)n.Op); }
-            if ((mask & 32) != 0) { nodeBytes = nodeBytes + (long)AstCache.VarUIntSize(AstCache.ZigZagEncode(intVal)); }
-            if ((mask & 64) != 0) { nodeBytes = nodeBytes + 8L; }
-            if ((mask & 128) != 0) { nodeBytes = nodeBytes + (long)AstCache.VarUIntSize(AstCache.ZigZagEncode((long)(relIdx - relA))); }
-            if ((mask & 256) != 0) { nodeBytes = nodeBytes + (long)AstCache.VarUIntSize(AstCache.ZigZagEncode((long)(relIdx - relB))); }
-            if ((mask & 512) != 0) { nodeBytes = nodeBytes + (long)AstCache.VarUIntSize(AstCache.ZigZagEncode((long)(relIdx - relC))); }
-            if ((mask & 1024) != 0) { nodeBytes = nodeBytes + (long)AstCache.VarUIntSize(AstCache.ZigZagEncode((long)(relIdx - relD))); }
-            if ((mask & 2048) != 0) {
+            if (relB >= 0) {
+                mask = mask | 2;
+                if (relB == relIdx - 1) { mask = mask | 262144; }
+            }
+            if (localName != 0) { mask = mask | 4; }
+            if (n.ListLen > 0) {
+                mask = mask | 8;
+                if (n.ListLen == 1) { mask = mask | 524288; }
+            }
+            if (n.Flags != 0) { mask = mask | 16; }
+            if ((int)n.Op != 0) { mask = mask | 32; }
+            if (n.Span.Start == 0 && n.Span.Length == 0) { mask = mask | 64; }
+            if (relC >= 0) { mask = mask | 128; }
+            if (relD >= 0) { mask = mask | 256; }
+            if (isFloatBits) { mask = mask | 1024; }
+            else if (intVal != 0L) { mask = mask | 512; }
+            if (n.Span.FileId < 0) { mask = mask | 2048; }
+            if ((mask & 64) == 0) {
+                if (relA >= 0 && relA < relIdx && n.Span.Start == arena.Nodes[nodeBase + relA].Span.Start) {
+                    mask = mask | 16384;
+                } else if (n.Span.Start == prevSpanStart) {
+                    mask = mask | 32768;
+                }
+                if (localName > 0 && n.Span.Length == localStrLens[localName]) {
+                    mask = mask | 4096;
+                } else if (relB >= 0 && relB < relIdx) {
+                    SourceSpan bSpan = arena.Nodes[nodeBase + relB].Span;
+                    if (n.Span.Length == (bSpan.Start + bSpan.Length) - n.Span.Start) {
+                        mask = mask | 65536;
+                    } else if (relA >= 0 && relA < relIdx && n.Span.Length == arena.Nodes[nodeBase + relA].Span.Length) {
+                        mask = mask | 2097152;
+                    }
+                } else if (relA >= 0 && relA < relIdx && n.Span.Length == arena.Nodes[nodeBase + relA].Span.Length) {
+                    mask = mask | 2097152;
+                }
+            }
+            int lsDelta = 0;
+            if ((mask & 8) != 0) {
                 int relLs = n.ListStart - childBase;
-                int lsDelta = relLs - prevListEnd;
+                lsDelta = relLs - prevListEnd;
                 prevListEnd = relLs + n.ListLen;
-                nodeBytes = nodeBytes + (long)AstCache.VarUIntSize(AstCache.ZigZagEncode((long)lsDelta)) +
-                    (long)AstCache.VarUIntSize((ulong)n.ListLen);
+                if (lsDelta == 0) { mask = mask | 8192; }
+            }
+
+            masks[relIdx] = mask;
+            localNames[relIdx] = localName;
+            encodedIntVals[relIdx] = intVal;
+
+            long dKey = ((long)(int)n.Kind & 65535L) | (((long)mask & 16777215L) << 16) | (((long)(int)n.Op & 65535L) << 40);
+            descKeys[relIdx] = dKey;
+            int dIdx = 0;
+            if (descToRawIdx.TryGetValue(dKey, out dIdx)) {
+                descFreqs[dIdx] = descFreqs[dIdx] + 1;
+            } else {
+                descToRawIdx[dKey] = descList.Count;
+                descList.Add(dKey);
+                descFreqs.Add(1);
+            }
+
+            if ((mask & 64) == 0) {
+                if ((mask & (16384 | 32768)) == 0) {
+                    int delta = n.Span.Start - prevSpanStart;
+                    spanBytes = spanBytes + (long)AstCache.VarUIntSize(AstCache.ZigZagEncode((long)delta));
+                }
+                prevSpanStart = n.Span.Start;
+                if ((mask & (4096 | 65536 | 2097152)) == 0) {
+                    spanBytes = spanBytes + (long)AstCache.VarUIntSize((ulong)n.Span.Length);
+                }
+            }
+            if ((mask & 16) != 0) { treeFieldBytes = treeFieldBytes + (long)AstCache.VarUIntSize((ulong)(uint)n.Flags); }
+            if ((mask & 4) != 0) { treeFieldBytes = treeFieldBytes + (long)AstCache.VarUIntSize((ulong)localName); }
+            if ((mask & 512) != 0) { treeFieldBytes = treeFieldBytes + (long)AstCache.VarUIntSize(AstCache.ZigZagEncode(intVal)); }
+            if ((mask & 1024) != 0) { treeFieldBytes = treeFieldBytes + 8L; }
+            if ((mask & 1) != 0 && (mask & (131072 | 1048576)) == 0) { treeFieldBytes = treeFieldBytes + (long)AstCache.VarUIntSize(AstCache.ZigZagEncode((long)(relIdx - relA))); }
+            if ((mask & 2) != 0 && (mask & 262144) == 0) { treeFieldBytes = treeFieldBytes + (long)AstCache.VarUIntSize(AstCache.ZigZagEncode((long)(relIdx - relB))); }
+            if ((mask & 128) != 0) { treeFieldBytes = treeFieldBytes + (long)AstCache.VarUIntSize(AstCache.ZigZagEncode((long)(relIdx - relC))); }
+            if ((mask & 256) != 0) { treeFieldBytes = treeFieldBytes + (long)AstCache.VarUIntSize(AstCache.ZigZagEncode((long)(relIdx - relD))); }
+            if ((mask & 8) != 0) {
+                if ((mask & 8192) == 0) {
+                    treeFieldBytes = treeFieldBytes + (long)AstCache.VarUIntSize(AstCache.ZigZagEncode((long)lsDelta));
+                }
+                if ((mask & 524288) == 0) {
+                    treeFieldBytes = treeFieldBytes + (long)AstCache.VarUIntSize((ulong)n.ListLen);
+                }
             }
         }
 
-        long totalLong = (long)HeaderBytes + (long)strPayloadBytes + childBytes + nodeBytes;
-        if (totalLong <= 0L || totalLong > 67108864L) { return; }
+        // Order descriptors by descending frequency and keep top 255 in the 1-byte palette.
+        int totalDesc = descList.Count;
+        int[] descOrder = new int[totalDesc];
+        for (int d = 0; d < totalDesc; d = d + 1) { descOrder[d] = d; }
+        if (totalDesc > 1) {
+            AstCache.SortStringOrderDesc(descOrder, descFreqs, 0, totalDesc - 1);
+        }
+        int palCount = totalDesc < 255 ? totalDesc : 255;
+        Dictionary<long, int> descToTag = new Dictionary<long, int>();
+        long palBytes = (long)AstCache.VarUIntSize((ulong)palCount);
+        for (int p = 0; p < palCount; p = p + 1) {
+            long dk = descList[descOrder[p]];
+            descToTag[dk] = p;
+            int pk = (int)(dk & 65535L);
+            int pm = (int)((dk >> 16) & 16777215L);
+            int po = (int)((dk >> 40) & 65535L);
+            palBytes = palBytes + (long)AstCache.VarUIntSize((ulong)pk) + (long)AstCache.VarUIntSize((ulong)pm);
+            if ((pm & 32) != 0) { palBytes = palBytes + (long)AstCache.VarUIntSize((ulong)po); }
+        }
+        long tagBytes = (long)nodeCount;
+        for (int d = palCount; d < totalDesc; d = d + 1) {
+            int rawIdx = descOrder[d];
+            long dk = descList[rawIdx];
+            int freq = descFreqs[rawIdx];
+            int pk = (int)(dk & 65535L);
+            int pm = (int)((dk >> 16) & 16777215L);
+            int po = (int)((dk >> 40) & 65535L);
+            long escBytes = (long)AstCache.VarUIntSize((ulong)pk) + (long)AstCache.VarUIntSize((ulong)pm);
+            if ((pm & 32) != 0) { escBytes = escBytes + (long)AstCache.VarUIntSize((ulong)po); }
+            tagBytes = tagBytes + escBytes * (long)freq;
+        }
+
+        long treeBytes = tagBytes + treeFieldBytes;
+        long totalLong = (long)HeaderBytes + (long)strPayloadBytes + childBytes + palBytes + treeBytes + spanBytes;
+        if (totalLong <= 0L || totalLong > 67108864L || treeBytes > 67108864L) { return; }
         byte[] buf = new byte[(int)totalLong];
         nint basePtr = (nint)buf;
         buf[0] = (byte)Magic0;
@@ -480,11 +769,12 @@ public class AstCache {
         NativeMemory.WriteUnaligned<int>(basePtr + (nint)8, unitId - nodeBase);
         NativeMemory.WriteUnaligned<int>(basePtr + (nint)12, nodeCount);
         NativeMemory.WriteUnaligned<int>(basePtr + (nint)16, childCount);
-        NativeMemory.WriteUnaligned<int>(basePtr + (nint)20, localStrings.Count);
+        NativeMemory.WriteUnaligned<int>(basePtr + (nint)20, strCount);
+        NativeMemory.WriteUnaligned<int>(basePtr + (nint)24, (int)treeBytes);
 
         int pos = HeaderBytes;
-        for (int s = 0; s < localStrings.Count; s = s + 1) {
-            string str = localStrings[s];
+        for (int s = 0; s < strCount; s = s + 1) {
+            string str = localStrings[strOrder[s]];
             int slen = str.Length;
             AstCache.WriteVarUInt(buf, ref pos, (ulong)slen);
             if (slen > 0) {
@@ -505,60 +795,66 @@ public class AstCache {
             }
         }
 
+        AstCache.WriteVarUInt(buf, ref pos, (ulong)palCount);
+        for (int p = 0; p < palCount; p = p + 1) {
+            long dk = descList[descOrder[p]];
+            int pk = (int)(dk & 65535L);
+            int pm = (int)((dk >> 16) & 16777215L);
+            int po = (int)((dk >> 40) & 65535L);
+            AstCache.WriteVarUInt(buf, ref pos, (ulong)pk);
+            AstCache.WriteVarUInt(buf, ref pos, (ulong)pm);
+            if ((pm & 32) != 0) { AstCache.WriteVarUInt(buf, ref pos, (ulong)po); }
+        }
+
+        int spanPos = pos + (int)treeBytes;
         prevSpanStart = 0;
         prevListEnd = 0;
         for (int i = nodeBase; i < nodeEnd; i = i + 1) {
             AstNode n = arena.Nodes[i];
             int relIdx = i - nodeBase;
-            int localName = 0;
-            if (n.NameId > 0) { globalToLocalStr.TryGetValue(n.NameId, out localName); }
-            long intVal = n.IntVal;
-            if (n.Kind == AstKind.Using && intVal > 0L) { intVal = (long)globalToLocalStr[(int)intVal]; }
-            bool isFloatBits = n.Kind == AstKind.LitFloat && intVal != 0L;
-            int relA = n.Kind == AstKind.Unit ? -1 : (n.A < 0 ? -1 : (n.A - nodeBase));
-            int relB = n.B < 0 ? -1 : (n.B - nodeBase);
-            int relC = n.C < 0 ? -1 : (n.C - nodeBase);
-            int relD = n.D < 0 ? -1 : (n.D - nodeBase);
-            int mask = 0;
-            if (n.Span.FileId >= 0) { mask = mask | 1; }
-            if (n.Span.Start != 0 || n.Span.Length != 0) { mask = mask | 2; }
-            if (n.Flags != 0) { mask = mask | 4; }
-            if (localName != 0) { mask = mask | 8; }
-            if ((int)n.Op != 0) { mask = mask | 16; }
-            if (isFloatBits) { mask = mask | 64; }
-            else if (intVal != 0L) { mask = mask | 32; }
-            if (relA >= 0) { mask = mask | 128; }
-            if (relB >= 0) { mask = mask | 256; }
-            if (relC >= 0) { mask = mask | 512; }
-            if (relD >= 0) { mask = mask | 1024; }
-            if (n.ListLen > 0) { mask = mask | 2048; }
-
-            AstCache.WriteVarUInt(buf, ref pos, (ulong)(int)n.Kind);
-            AstCache.WriteVarUInt(buf, ref pos, (ulong)mask);
-            if ((mask & 2) != 0) {
-                int delta = n.Span.Start - prevSpanStart;
-                prevSpanStart = n.Span.Start;
-                AstCache.WriteVarUInt(buf, ref pos, AstCache.ZigZagEncode((long)delta));
-                AstCache.WriteVarUInt(buf, ref pos, AstCache.ZigZagEncode((long)n.Span.Length));
+            int mask = masks[relIdx];
+            int localName = localNames[relIdx];
+            long intVal = encodedIntVals[relIdx];
+            int tag = 255;
+            if (!descToTag.TryGetValue(descKeys[relIdx], out tag)) { tag = 255; }
+            buf[pos] = (byte)tag;
+            pos = pos + 1;
+            if (tag == 255) {
+                AstCache.WriteVarUInt(buf, ref pos, (ulong)(int)n.Kind);
+                AstCache.WriteVarUInt(buf, ref pos, (ulong)mask);
+                if ((mask & 32) != 0) { AstCache.WriteVarUInt(buf, ref pos, (ulong)(int)n.Op); }
             }
-            if ((mask & 4) != 0) { AstCache.WriteVarUInt(buf, ref pos, (ulong)(uint)n.Flags); }
-            if ((mask & 8) != 0) { AstCache.WriteVarUInt(buf, ref pos, (ulong)localName); }
-            if ((mask & 16) != 0) { AstCache.WriteVarUInt(buf, ref pos, (ulong)(int)n.Op); }
-            if ((mask & 32) != 0) { AstCache.WriteVarUInt(buf, ref pos, AstCache.ZigZagEncode(intVal)); }
-            if ((mask & 64) != 0) {
+            if ((mask & 16) != 0) { AstCache.WriteVarUInt(buf, ref pos, (ulong)(uint)n.Flags); }
+            if ((mask & 4) != 0) { AstCache.WriteVarUInt(buf, ref pos, (ulong)localName); }
+            if ((mask & 512) != 0) { AstCache.WriteVarUInt(buf, ref pos, AstCache.ZigZagEncode(intVal)); }
+            if ((mask & 1024) != 0) {
                 NativeMemory.WriteUnaligned<long>(basePtr + (nint)pos, intVal);
                 pos = pos + 8;
             }
-            if ((mask & 128) != 0) { AstCache.WriteVarUInt(buf, ref pos, AstCache.ZigZagEncode((long)(relIdx - relA))); }
-            if ((mask & 256) != 0) { AstCache.WriteVarUInt(buf, ref pos, AstCache.ZigZagEncode((long)(relIdx - relB))); }
-            if ((mask & 512) != 0) { AstCache.WriteVarUInt(buf, ref pos, AstCache.ZigZagEncode((long)(relIdx - relC))); }
-            if ((mask & 1024) != 0) { AstCache.WriteVarUInt(buf, ref pos, AstCache.ZigZagEncode((long)(relIdx - relD))); }
-            if ((mask & 2048) != 0) {
+            if ((mask & 1) != 0 && (mask & (131072 | 1048576)) == 0) { AstCache.WriteVarUInt(buf, ref pos, AstCache.ZigZagEncode((long)(relIdx - (n.A - nodeBase)))); }
+            if ((mask & 2) != 0 && (mask & 262144) == 0) { AstCache.WriteVarUInt(buf, ref pos, AstCache.ZigZagEncode((long)(relIdx - (n.B - nodeBase)))); }
+            if ((mask & 128) != 0) { AstCache.WriteVarUInt(buf, ref pos, AstCache.ZigZagEncode((long)(relIdx - (n.C - nodeBase)))); }
+            if ((mask & 256) != 0) { AstCache.WriteVarUInt(buf, ref pos, AstCache.ZigZagEncode((long)(relIdx - (n.D - nodeBase)))); }
+            if ((mask & 8) != 0) {
                 int relLs = n.ListStart - childBase;
                 int lsDelta = relLs - prevListEnd;
                 prevListEnd = relLs + n.ListLen;
-                AstCache.WriteVarUInt(buf, ref pos, AstCache.ZigZagEncode((long)lsDelta));
-                AstCache.WriteVarUInt(buf, ref pos, (ulong)n.ListLen);
+                if ((mask & 8192) == 0) {
+                    AstCache.WriteVarUInt(buf, ref pos, AstCache.ZigZagEncode((long)lsDelta));
+                }
+                if ((mask & 524288) == 0) {
+                    AstCache.WriteVarUInt(buf, ref pos, (ulong)n.ListLen);
+                }
+            }
+            if ((mask & 64) == 0) {
+                if ((mask & (16384 | 32768)) == 0) {
+                    int delta = n.Span.Start - prevSpanStart;
+                    AstCache.WriteVarUInt(buf, ref spanPos, AstCache.ZigZagEncode((long)delta));
+                }
+                prevSpanStart = n.Span.Start;
+                if ((mask & (4096 | 65536 | 2097152)) == 0) {
+                    AstCache.WriteVarUInt(buf, ref spanPos, (ulong)n.Span.Length);
+                }
             }
         }
 

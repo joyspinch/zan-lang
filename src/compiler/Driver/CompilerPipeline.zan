@@ -636,14 +636,56 @@ public class CompilerPipeline {
         List<int> pendingAstNodeEnds = new List<int>();
         List<int> pendingAstChildBases = new List<int>();
         List<int> pendingAstChildEnds = new List<int>();
+        bool canParallelPreload = this.frontendCacheDir.Length > 0 && !opts.DumpTokens && programFileCount >= 4;
+        bool[] preExists = canParallelPreload ? new bool[programFileCount] : new bool[0];
+        string[] preTexts = canParallelPreload ? new string[programFileCount] : new string[0];
+        string[] preAstKeys = canParallelPreload ? new string[programFileCount] : new string[0];
+        List<byte[]> preAstRaw = new List<byte[]>();
+        byte[] emptyBytes = new byte[0];
+        if (canParallelPreload) {
+            for (int pi = 0; pi < programFileCount; pi = pi + 1) { preAstRaw.Add(emptyBytes); }
+            List<string> pSrcFiles = this.sourceFiles;
+            string pFeDir = this.frontendCacheDir;
+            string pFeSig = this.frontendCompilerSig;
+            string pTriple = this.target.Triple;
+            List<string> pDefs = opts.Defines;
+            int[] pCursor = new int[1];
+            Parallel.ForRange(0, 64, (int ws, int we) => {
+                while (true) {
+                    int idx = Atomic.FetchAdd<int>(ref pCursor[0], 1, MemoryOrder.Relaxed);
+                    if (idx >= programFileCount) { break; }
+                    string p = pSrcFiles[idx];
+                    if (!File.Exists(p)) { continue; }
+                    preExists[idx] = true;
+                    string rawP = idx < indexedTexts.Count ? indexedTexts[idx] : null;
+                    string txt = CompilerPipeline.SanitizeUtf8(rawP != null ? rawP : File.ReadAllText(p));
+                    preTexts[idx] = txt;
+                    if (AstCache.ShouldCache(txt)) {
+                        string ak = AstCache.ComputeKey(pFeSig, pTriple, pDefs, "", txt);
+                        preAstKeys[idx] = ak;
+                        byte[] rawAst = new byte[0];
+                        if (AstCache.TryReadAndDecompress(pFeDir, ak, out rawAst)) {
+                            preAstRaw[idx] = rawAst;
+                        }
+                    }
+                }
+            });
+        }
         for (int i = 0; i < programFileCount; i = i + 1) {
             string path = this.sourceFiles[i];
-            if (!File.Exists(path)) {
+            bool exists = canParallelPreload ? preExists[i] : File.Exists(path);
+            if (!exists) {
                 this.diag.Error("D0001", "input file not found: " + path, SourceSpan.Invalid());
                 continue;
             }
-            string raw = i < indexedTexts.Count ? indexedTexts[i] : null;
-            string text = CompilerPipeline.SanitizeUtf8(raw != null ? raw : File.ReadAllText(path));
+            string text = "";
+            if (canParallelPreload) {
+                text = preTexts[i] != null ? preTexts[i] : "";
+                preTexts[i] = "";
+            } else {
+                string raw = i < indexedTexts.Count ? indexedTexts[i] : null;
+                text = CompilerPipeline.SanitizeUtf8(raw != null ? raw : File.ReadAllText(path));
+            }
             string dispPath = path;
             string rawDisp = "";
             if (displayPaths.TryGetValue(CompilerPipeline.CanonicalPathKey(path), out rawDisp) && rawDisp.Length > 0) {
@@ -670,14 +712,27 @@ public class CompilerPipeline {
                 }
             }
             bool useAstCache = this.frontendCacheDir.Length > 0 && !opts.DumpTokens && AstCache.ShouldCache(text);
-            string astKey = useAstCache
-                ? AstCache.ComputeKey(this.frontendCompilerSig, this.target.Triple, opts.Defines, "", text)
-                : "";
+            string astKey = "";
+            if (useAstCache) {
+                astKey = (canParallelPreload && preAstKeys[i] != null) ? preAstKeys[i] : AstCache.ComputeKey(this.frontendCompilerSig, this.target.Triple, opts.Defines, "", text);
+            }
             int unitId = -1;
-            if (useAstCache && AstCache.TryLoadUnit(this.frontendCacheDir, astKey, fileId, this.arena, this.interner, out unitId)) {
-                this.astCacheHits = this.astCacheHits + 1;
-                this.unitRoots.Add(unitId);
-                continue;
+            if (useAstCache) {
+                bool loaded = false;
+                if (canParallelPreload) {
+                    byte[] preBytes = preAstRaw[i];
+                    preAstRaw[i] = emptyBytes;
+                    if (preBytes != null && preBytes.Length > 0) {
+                        loaded = AstCache.TryDecodeUnit(preBytes, fileId, this.arena, this.interner, out unitId);
+                    }
+                } else {
+                    loaded = AstCache.TryLoadUnit(this.frontendCacheDir, astKey, fileId, this.arena, this.interner, out unitId);
+                }
+                if (loaded) {
+                    this.astCacheHits = this.astCacheHits + 1;
+                    this.unitRoots.Add(unitId);
+                    continue;
+                }
             }
             int nodeBase = this.arena.Nodes.Count;
             int childBase = this.arena.ChildPool.Count;
@@ -839,75 +894,137 @@ public class CompilerPipeline {
         //     the highest ids (symbol-indexed tables such as zan_rtti_direct stay as short as
         //     the program's), and prelude injection only sees the program's own type names.
         if (this.sourceFiles.Count > programFileCount) {
-            List<int> rtUnits = new List<int>();
-            for (int i = programFileCount; i < this.sourceFiles.Count; i = i + 1) {
-                string path = this.sourceFiles[i];
-                string text = File.ReadAllText(path);
-                int fileId = this.sourceMap.AddFile(path, text);
-                SourceFile? rtSf = this.sourceMap.GetFile(fileId);
-                if (rtSf != null) { rtSf.IsRuntimeSource = true; }
-                int rf = rtFlags[i - programFileCount];
-                rtFileFlags[fileId] = rf;
-                if ((rf & RuntimeSourceFlags.NoChecks) != 0) { noCheckFileIds.Add(fileId); }
-                string rd = rtDefines[i - programFileCount];
-                bool useAstCache = this.frontendCacheDir.Length > 0 && AstCache.ShouldCache(text);
-                string astKey = useAstCache
-                    ? AstCache.ComputeKey(this.frontendCompilerSig, this.target.Triple, opts.Defines, rd, text)
-                    : "";
-                int rtUnitId = -1;
-                if (useAstCache && AstCache.TryLoadUnit(this.frontendCacheDir, astKey, fileId, this.arena, this.interner, out rtUnitId)) {
+            CompileResult? rtErr = this.ParseRuntimeSources(parser, programFileCount, rtFlags, rtDefines,
+                rtFileFlags, noCheckFileIds, pendingAstKeys, pendingAstFileIds, pendingAstUnitIds,
+                pendingAstNodeBases, pendingAstNodeEnds, pendingAstChildBases, pendingAstChildEnds,
+                emptyBytes, phaseStart);
+            if (rtErr != null) { return rtErr; }
+        }
+        this.metrics.ParseMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
+        return null;
+    }
+
+    private CompileResult? ParseRuntimeSources(
+        Parser parser, int programFileCount, List<int> rtFlags, List<string> rtDefines,
+        Dictionary<int, int> rtFileFlags, HashSet<int> noCheckFileIds,
+        List<string> pendingAstKeys, List<int> pendingAstFileIds, List<int> pendingAstUnitIds,
+        List<int> pendingAstNodeBases, List<int> pendingAstNodeEnds,
+        List<int> pendingAstChildBases, List<int> pendingAstChildEnds,
+        byte[] emptyBytes, long phaseStart
+    ) {
+        CompileOptions opts = this.opts;
+        List<int> rtUnits = new List<int>();
+        int rtCount = this.sourceFiles.Count - programFileCount;
+        bool canParallelRt = this.frontendCacheDir.Length > 0 && rtCount >= 4;
+        string[] preRtTexts = canParallelRt ? new string[rtCount] : new string[0];
+        string[] preRtKeys = canParallelRt ? new string[rtCount] : new string[0];
+        List<byte[]> preRtRaw = new List<byte[]>();
+        if (canParallelRt) {
+            for (int ri = 0; ri < rtCount; ri = ri + 1) { preRtRaw.Add(emptyBytes); }
+            List<string> pRtFiles = this.sourceFiles;
+            string pFeDir = this.frontendCacheDir;
+            string pFeSig = this.frontendCompilerSig;
+            string pTriple = this.target.Triple;
+            List<string> pDefs = opts.Defines;
+            int[] rCursor = new int[1];
+            Parallel.ForRange(0, 64, (int ws, int we) => {
+                while (true) {
+                    int rIdx = Atomic.FetchAdd<int>(ref rCursor[0], 1, MemoryOrder.Relaxed);
+                    if (rIdx >= rtCount) { break; }
+                    string txt = File.ReadAllText(pRtFiles[programFileCount + rIdx]);
+                    preRtTexts[rIdx] = txt;
+                    if (AstCache.ShouldCache(txt)) {
+                        string ak = AstCache.ComputeKey(pFeSig, pTriple, pDefs, rtDefines[rIdx], txt);
+                        preRtKeys[rIdx] = ak;
+                        byte[] rawAst = new byte[0];
+                        if (AstCache.TryReadAndDecompress(pFeDir, ak, out rawAst)) {
+                            preRtRaw[rIdx] = rawAst;
+                        }
+                    }
+                }
+            });
+        }
+        for (int i = programFileCount; i < this.sourceFiles.Count; i = i + 1) {
+            int rIdx = i - programFileCount;
+            string path = this.sourceFiles[i];
+            string text = canParallelRt ? (preRtTexts[rIdx] != null ? preRtTexts[rIdx] : "") : File.ReadAllText(path);
+            if (canParallelRt) { preRtTexts[rIdx] = ""; }
+            int fileId = this.sourceMap.AddFile(path, text);
+            SourceFile? rtSf = this.sourceMap.GetFile(fileId);
+            if (rtSf != null) { rtSf.IsRuntimeSource = true; }
+            int rf = rtFlags[rIdx];
+            rtFileFlags[fileId] = rf;
+            if ((rf & RuntimeSourceFlags.NoChecks) != 0) { noCheckFileIds.Add(fileId); }
+            string rd = rtDefines[rIdx];
+            bool useAstCache = this.frontendCacheDir.Length > 0 && AstCache.ShouldCache(text);
+            string astKey = "";
+            if (useAstCache) {
+                astKey = (canParallelRt && preRtKeys[rIdx] != null) ? preRtKeys[rIdx] : AstCache.ComputeKey(this.frontendCompilerSig, this.target.Triple, opts.Defines, rd, text);
+            }
+            int rtUnitId = -1;
+            if (useAstCache) {
+                bool loaded = false;
+                if (canParallelRt) {
+                    byte[] preBytes = preRtRaw[rIdx];
+                    preRtRaw[rIdx] = emptyBytes;
+                    if (preBytes != null && preBytes.Length > 0) {
+                        loaded = AstCache.TryDecodeUnit(preBytes, fileId, this.arena, this.interner, out rtUnitId);
+                    }
+                } else {
+                    loaded = AstCache.TryLoadUnit(this.frontendCacheDir, astKey, fileId, this.arena, this.interner, out rtUnitId);
+                }
+                if (loaded) {
                     this.astCacheHits = this.astCacheHits + 1;
                     rtUnits.Add(rtUnitId);
                     continue;
                 }
-                int nodeBase = this.arena.Nodes.Count;
-                int childBase = this.arena.ChildPool.Count;
-                int errBefore = this.diag.ErrorCount();
-                int warnBefore = this.diag.WarningCount();
-                Lexer lexer = new Lexer(fileId, text, this.interner, this.diag, this.target);
-                if (opts.Defines != null) {
-                    for (int d = 0; d < opts.Defines.Count; d = d + 1) {
-                        lexer.Define(opts.Defines[d]);
-                    }
+            }
+            int nodeBase = this.arena.Nodes.Count;
+            int childBase = this.arena.ChildPool.Count;
+            int errBefore = this.diag.ErrorCount();
+            int warnBefore = this.diag.WarningCount();
+            Lexer lexer = new Lexer(fileId, text, this.interner, this.diag, this.target);
+            if (opts.Defines != null) {
+                for (int d = 0; d < opts.Defines.Count; d = d + 1) {
+                    lexer.Define(opts.Defines[d]);
                 }
-                if (rd.Length > 0) { lexer.Define(rd); }
-                List<Token> tokens = lexer.Tokenize();
-                rtUnitId = parser.ParseUnit(fileId, tokens);
-                if (useAstCache) {
-                    this.astCacheMisses = this.astCacheMisses + 1;
-                    if (this.diag.ErrorCount() == errBefore && this.diag.WarningCount() == warnBefore) {
-                        pendingAstKeys.Add(astKey);
-                        pendingAstFileIds.Add(fileId);
-                        pendingAstUnitIds.Add(rtUnitId);
-                        pendingAstNodeBases.Add(nodeBase);
-                        pendingAstNodeEnds.Add(this.arena.Nodes.Count);
-                        pendingAstChildBases.Add(childBase);
-                        pendingAstChildEnds.Add(this.arena.ChildPool.Count);
-                    }
+            }
+            if (rd.Length > 0) { lexer.Define(rd); }
+            List<Token> tokens = lexer.Tokenize();
+            rtUnitId = parser.ParseUnit(fileId, tokens);
+            if (useAstCache) {
+                this.astCacheMisses = this.astCacheMisses + 1;
+                if (this.diag.ErrorCount() == errBefore && this.diag.WarningCount() == warnBefore) {
+                    pendingAstKeys.Add(astKey);
+                    pendingAstFileIds.Add(fileId);
+                    pendingAstUnitIds.Add(rtUnitId);
+                    pendingAstNodeBases.Add(nodeBase);
+                    pendingAstNodeEnds.Add(this.arena.Nodes.Count);
+                    pendingAstChildBases.Add(childBase);
+                    pendingAstChildEnds.Add(this.arena.ChildPool.Count);
                 }
-                rtUnits.Add(rtUnitId);
             }
-            if (pendingAstKeys.Count > 0) {
-                AstCache.StorePendingUnits(this.frontendCacheDir, pendingAstKeys, pendingAstFileIds, pendingAstUnitIds,
-                    pendingAstNodeBases, pendingAstNodeEnds, pendingAstChildBases, pendingAstChildEnds, this.arena, this.interner);
-                pendingAstKeys.Clear();
-                pendingAstFileIds.Clear();
-                pendingAstUnitIds.Clear();
-                pendingAstNodeBases.Clear();
-                pendingAstNodeEnds.Clear();
-                pendingAstChildBases.Clear();
-                pendingAstChildEnds.Clear();
-            }
-            MacroExpander.ExpandAll(this.arena, this.interner, this.diag, this.target, this.sourceMap, parser, rtUnits);
-            for (int i = 0; i < rtUnits.Count; i = i + 1) {
-                this.unitRoots.Add(rtUnits[i]);
-            }
-            if (this.diag.HasErrors()) {
-                this.metrics.ParseMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
-                return this.Fail(1);
-            }
+            rtUnits.Add(rtUnitId);
         }
-        this.metrics.ParseMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
+        if (pendingAstKeys.Count > 0) {
+            AstCache.StorePendingUnits(this.frontendCacheDir, pendingAstKeys, pendingAstFileIds, pendingAstUnitIds,
+                pendingAstNodeBases, pendingAstNodeEnds, pendingAstChildBases, pendingAstChildEnds, this.arena, this.interner);
+            pendingAstKeys.Clear();
+            pendingAstFileIds.Clear();
+            pendingAstUnitIds.Clear();
+            pendingAstNodeBases.Clear();
+            pendingAstNodeEnds.Clear();
+            pendingAstChildBases.Clear();
+            pendingAstChildEnds.Clear();
+        }
+        MacroExpander.ExpandAll(this.arena, this.interner, this.diag, this.target, this.sourceMap, parser, rtUnits);
+        for (int i = 0; i < rtUnits.Count; i = i + 1) {
+            this.unitRoots.Add(rtUnits[i]);
+        }
+        if (this.diag.HasErrors()) {
+            this.metrics.ParseMs = Stopwatch.GetElapsedTimeMilliseconds(phaseStart);
+            return this.Fail(1);
+        }
         return null;
     }
 
@@ -1216,8 +1333,14 @@ public class CompilerPipeline {
             if (!emitZmodOnly) {
                 this.arena = new AstArena();
                 this.unitRoots.Clear();
-                if (!this.diag.HasErrors() && this.diag.WarningCount() == 0) {
-                    this.sourceMap.ReleaseSourceTexts();
+                if (!this.diag.HasErrors() && !opts.EmitDebugInfo) {
+                    if (this.diag.WarningCount() == 0) {
+                        this.sourceMap.ReleaseSourceTexts();
+                    } else {
+                        HashSet<int> keepIds = new HashSet<int>();
+                        this.diag.CollectReferencedFileIds(keepIds);
+                        this.sourceMap.ReleaseSourceTextsExcept(keepIds);
+                    }
                 }
                 if (cgOpts.CodegenUnits == 1) {
                     // Capture after pruning and runtime initializer rewrites. The earlier

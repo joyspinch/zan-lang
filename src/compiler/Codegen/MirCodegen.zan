@@ -744,6 +744,53 @@ public partial class MirCodegen {
         this.ehVirtualFuncsByName.Clear();
         this.fieldMayMutateFuncs.Clear();
         this.mutatedFields.Clear();
+        this.curLocalPtrs = new nint[0];
+        this.curLocalDirectSsa = new bool[0];
+        this.curLocalSsaVals = new nint[0];
+        this.curLocalI1Vals = new nint[0];
+        this.curLocalBoolI1Only = new bool[0];
+        this.curLocalBoolI1UseCount = new int[0];
+        this.cgSsaDefBlk = new int[0];
+        this.cgSsaDefIdx = new int[0];
+        this.cgSsaDefCount = new int[0];
+        this.cgSsaBad = new bool[0];
+        this.curStackObjBufs = new nint[0];
+        this.curStackArrBufs = new nint[0];
+        this.curStackArrLens = new long[0];
+        this.curStackArrElemTids = new int[0];
+        this.curLocalIsNoDtorStackOnly = new bool[0];
+        this.curLocalInlineStackDtorRoot = new int[0];
+        this.curLocalSingleClosureId = new int[0];
+        this.cgStackObjHasDtor = new bool[0];
+        this.cgStackObjBytes = new int[0];
+        this.cgIsSpanLocal = new bool[0];
+        this.cgAddrTaken = new bool[0];
+        this.cgAddrEscaped = new bool[0];
+        this.cgAddrSrc = new int[0];
+        this.cgNonNullDefCount = new int[0];
+        this.cgCopySrc = new int[0];
+        this.cgPendingPhiBlocks.Clear();
+        this.cgPendingPhiInsts.Clear();
+        this.cgPendingPhiNodes.Clear();
+        this.cgPhiInVals.Clear();
+        this.cgPhiInBbs.Clear();
+        this.curLocalMdShapeRank = new int[0];
+        this.curLocalMdDimConsts = new long[0];
+        this.curLocalMdDimVars = new int[0];
+        this.curBlockHandles = new nint[0];
+        this.curBlockExitBlocks = new nint[0];
+        this.cgFuseLivePreds = new int[0];
+        this.cgFusePred = new int[0];
+        this.cgFuseNext = new int[0];
+        this.cgFuseSelJoin = new int[0];
+        this.cgFuseSelTruePred = new int[0];
+        this.cgFuseSelFalsePred = new int[0];
+        this.cgFuseSkipBlock = new bool[0];
+        this.curGuardedVal = new nint[0];
+        this.curGuardedEpoch = new int[0];
+        this.curGuardedClsSym = new int[0];
+        this.ResetNullDomCaches();
+        this.ClearNullDomScratch();
     }
 
     private void DisposeLlvmHandles() {
@@ -1217,35 +1264,113 @@ public partial class MirCodegen {
         if (this.opts == null || this.opts.EmitLib || this.opts.EmitArchive || this.mir.EntryFuncId < 0) {
             return;
         }
+        int n = this.mir.Funcs.Count;
         int staticOrRaw = MirInstFlags.StaticField() | MirInstFlags.RawByteOffset();
-        int[]? newObjState = null;
-        for (int f = 0; f < this.mir.Funcs.Count; f = f + 1) {
+        if (n >= 64) {
+            int nWorkers = MirCfgUtil.ParallelWorkerCount();
+            int chunk = 32;
+            int nTasks = (n + chunk - 1) / chunk;
+            if (nWorkers > nTasks) { nWorkers = nTasks; }
+            List<int>[] perWorker = new List<int>[nWorkers];
+            for (int w = 0; w < nWorkers; w = w + 1) { perWorker[w] = new List<int>(); }
+            int[] cursor = new int[1];
+            Parallel.ForRange(0, nWorkers, (int ws, int we) => {
+                List<int> localMut = perWorker[ws];
+                int[]? newObjState = null;
+                while (true) {
+                    int baseIdx = Atomic.FetchAdd<int>(ref cursor[0], chunk, MemoryOrder.Relaxed);
+                    if (baseIdx >= n) { break; }
+                    int lim = baseIdx + chunk;
+                    if (lim > n) { lim = n; }
+                    for (int f = baseIdx; f < lim; f = f + 1) {
+                        MirFunc fn = this.mir.Funcs[f];
+                        if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+                        bool isCtor = fn.SymId > 0 && this.mir.Symbols.GetSymbol(fn.SymId).Kind == SymbolKind.Ctor;
+                        int lc = fn.Locals.Count;
+                        if (!isCtor && lc > 0) {
+                            if (newObjState == null || newObjState.Length < lc) {
+                                int cap = newObjState == null ? 64 : newObjState.Length;
+                                while (cap < lc) { cap = cap * 2; }
+                                newObjState = new int[cap];
+                            } else {
+                                for (int z = 0; z < lc; z = z + 1) { newObjState[z] = 0; }
+                            }
+                            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                                List<MirInst> insts = fn.Blocks[b].Insts;
+                                for (int i = 0; i < insts.Count; i = i + 1) {
+                                    MirInst inst = insts[i];
+                                    if (inst.Op == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < lc) {
+                                        newObjState[inst.SrcA] = 2;
+                                    }
+                                    int d = inst.DstLocal;
+                                    if (d >= 0 && d < lc) {
+                                        if (inst.Op == MirOp.NewObj && newObjState[d] == 0) {
+                                            newObjState[d] = 1;
+                                        } else {
+                                            newObjState[d] = 2;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
+                            List<MirInst> insts = fn.Blocks[b].Insts;
+                            for (int i = 0; i < insts.Count; i = i + 1) {
+                                MirInst inst = insts[i];
+                                if (inst.Op == MirOp.FieldAddr && inst.SymId > 0) {
+                                    localMut.Add(inst.SymId);
+                                } else if (inst.Op == MirOp.SetField && inst.SymId > 0) {
+                                    if ((inst.Flags & staticOrRaw) != 0) {
+                                        localMut.Add(inst.SymId);
+                                    } else if (!isCtor) {
+                                        bool isFreshObj = newObjState != null && inst.SrcA >= 0 && inst.SrcA < lc && newObjState[inst.SrcA] == 1;
+                                        if (!isFreshObj) {
+                                            localMut.Add(inst.SymId);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            for (int w = 0; w < nWorkers; w = w + 1) {
+                List<int> lm = perWorker[w];
+                for (int i = 0; i < lm.Count; i = i + 1) {
+                    this.mutatedFields.Add(lm[i]);
+                }
+            }
+            this.wholeProgramReadOnlyFields = true;
+            return;
+        }
+        int[]? seqNewObjState = null;
+        for (int f = 0; f < n; f = f + 1) {
             MirFunc fn = this.mir.Funcs[f];
             if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
             bool isCtor = fn.SymId > 0 && this.mir.Symbols.GetSymbol(fn.SymId).Kind == SymbolKind.Ctor;
             int lc = fn.Locals.Count;
             if (!isCtor && lc > 0) {
                 // 0 = unseen, 1 = sole def is NewObj (init-only), 2 = other/multiple def or addr-taken
-                if (newObjState == null || newObjState.Length < lc) {
-                    int cap = newObjState == null ? 64 : newObjState.Length;
+                if (seqNewObjState == null || seqNewObjState.Length < lc) {
+                    int cap = seqNewObjState == null ? 64 : seqNewObjState.Length;
                     while (cap < lc) { cap = cap * 2; }
-                    newObjState = new int[cap];
+                    seqNewObjState = new int[cap];
                 } else {
-                    for (int z = 0; z < lc; z = z + 1) { newObjState[z] = 0; }
+                    for (int z = 0; z < lc; z = z + 1) { seqNewObjState[z] = 0; }
                 }
                 for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
                     List<MirInst> insts = fn.Blocks[b].Insts;
                     for (int i = 0; i < insts.Count; i = i + 1) {
                         MirInst inst = insts[i];
                         if (inst.Op == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < lc) {
-                            newObjState[inst.SrcA] = 2;
+                            seqNewObjState[inst.SrcA] = 2;
                         }
                         int d = inst.DstLocal;
                         if (d >= 0 && d < lc) {
-                            if (inst.Op == MirOp.NewObj && newObjState[d] == 0) {
-                                newObjState[d] = 1;
+                            if (inst.Op == MirOp.NewObj && seqNewObjState[d] == 0) {
+                                seqNewObjState[d] = 1;
                             } else {
-                                newObjState[d] = 2;
+                                seqNewObjState[d] = 2;
                             }
                         }
                     }
@@ -1261,7 +1386,7 @@ public partial class MirCodegen {
                         if ((inst.Flags & staticOrRaw) != 0) {
                             this.mutatedFields.Add(inst.SymId);
                         } else if (!isCtor) {
-                            bool isFreshObj = newObjState != null && inst.SrcA >= 0 && inst.SrcA < lc && newObjState[inst.SrcA] == 1;
+                            bool isFreshObj = seqNewObjState != null && inst.SrcA >= 0 && inst.SrcA < lc && seqNewObjState[inst.SrcA] == 1;
                             if (!isFreshObj) {
                                 this.mutatedFields.Add(inst.SymId);
                             }
@@ -1542,7 +1667,8 @@ public partial class MirCodegen {
                 nint paramVal = this.mod.GetParam(this.curLlvmFn, (uint)paramIdx);
                 if (decl.AllowIndirectParams && this.IsStructIndirectParam(loc.TypeId)) {
                     long copyBytes = this.LargeAggregateBytes(loc.TypeId);
-                    this.builder.BuildMemCpy(slot, 1U, paramVal, 1U,
+                    uint aggAlign = this.LargeAggregateAlign(loc.TypeId);
+                    this.builder.BuildMemCpy(slot, aggAlign, paramVal, aggAlign,
                         this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)copyBytes, false));
                 } else {
                     this.builder.BuildStore(paramVal, slot);
@@ -2006,8 +2132,9 @@ public partial class MirCodegen {
                             fn.Locals[inLoc].TypeId == dstTid &&
                             !this.curLocalDirectSsa[inLoc] && this.curLocalPtrs[inLoc] != 0) {
                             if (inLoc != dst) {
-                                this.builder.BuildMemMove(
-                                    this.curLocalPtrs[dst], 1U, this.curLocalPtrs[inLoc], 1U,
+                                uint aggAlign = this.LargeAggregateAlign(dstTid);
+                                this.builder.BuildMemCpy(
+                                    this.curLocalPtrs[dst], aggAlign, this.curLocalPtrs[inLoc], aggAlign,
                                     this.ctx.ConstInt(this.ctx.Int64Type(), (ulong)copyBytes, false));
                             }
                             this.NoteNullGuardDef(dst);

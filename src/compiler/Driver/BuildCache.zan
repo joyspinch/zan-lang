@@ -152,13 +152,37 @@ public class BuildCache {
 
         if (sourceMap != null) {
             int count = sourceMap.FileCount();
+            if (count >= 8) {
+                int[] cursor = new int[1];
+                Parallel.ForRange(0, 64, (int ws, int we) => {
+                    while (true) {
+                        int idx = Atomic.FetchAdd<int>(ref cursor[0], 1, MemoryOrder.Relaxed);
+                        if (idx >= count) { break; }
+                        SourceFile? sf = sourceMap.GetFile(idx);
+                        if (sf != null && !sf.TextReleased && (sf.ContentHash == null || sf.ContentHash.Length == 0)) {
+                            sf.ContentHash = BuildCache.HashFileText(sf.Text);
+                        }
+                    }
+                });
+            } else {
+                for (int i = 0; i < count; i = i + 1) {
+                    SourceFile? sf = sourceMap.GetFile(i);
+                    if (sf != null && !sf.TextReleased && (sf.ContentHash == null || sf.ContentHash.Length == 0)) {
+                        sf.ContentHash = BuildCache.HashFileText(sf.Text);
+                    }
+                }
+            }
             CompilerHash.MixInt(ref hA, ref hB, count);
             for (int i = 0; i < count; i = i + 1) {
                 SourceFile? sf = sourceMap.GetFile(i);
                 if (sf == null) { continue; }
                 CompilerHash.MixString(ref hA, ref hB, sf.Path);
-                CompilerHash.MixInt(ref hA, ref hB, sf.Text.Length);
-                CompilerHash.MixString(ref hA, ref hB, sf.Text);
+                CompilerHash.MixInt(ref hA, ref hB, sf.TextLength);
+                if (sf.ContentHash != null && sf.ContentHash.Length > 0) {
+                    CompilerHash.MixString(ref hA, ref hB, sf.ContentHash);
+                } else {
+                    CompilerHash.MixString(ref hA, ref hB, sf.Text);
+                }
             }
         }
 
@@ -284,7 +308,15 @@ public class BuildCache {
         long manifestMtime = FileInfo.GetLastWriteTime(mpath);
         string raw = "";
         try {
-            raw = File.ReadAllText(mpath);
+            byte[] mBytes = File.ReadAllBytes(mpath);
+            if (mBytes == null || mBytes.Length == 0) { return false; }
+            if (CompilerLz4.IsCompressed(mBytes)) {
+                byte[] mRaw = new byte[0];
+                if (!CompilerLz4.TryDecompress(mBytes, out mRaw) || mRaw == null || mRaw.Length == 0) { return false; }
+                raw = mRaw.ToStr(0, mRaw.Length);
+            } else {
+                raw = mBytes.ToStr(0, mBytes.Length);
+            }
         } catch (Exception) {
             return false;
         }
@@ -371,13 +403,19 @@ public class BuildCache {
         long outSz = FileInfo.GetLength(canonOutPath);
         long outMt = FileInfo.GetLastWriteTime(canonOutPath);
         if (outSz <= 0L) { return; }
-        Dictionary<string, string> loadedTexts = new Dictionary<string, string>();
+        Dictionary<string, string> cachedHashes = new Dictionary<string, string>();
         if (sourceMap != null) {
             int sc = sourceMap.FileCount();
             for (int i = 0; i < sc; i = i + 1) {
                 SourceFile? sf = sourceMap.GetFile(i);
-                if (sf != null && !sf.TextReleased && sf.Path != null && !sf.Path.StartsWith('<')) {
-                    loadedTexts[sf.Path] = sf.Text != null ? sf.Text : "";
+                if (sf != null && sf.Path != null && !sf.Path.StartsWith('<')) {
+                    if (sf.ContentHash != null && sf.ContentHash.Length > 0) {
+                        cachedHashes[sf.Path] = sf.ContentHash;
+                    } else if (!sf.TextReleased) {
+                        string h = BuildCache.HashFileText(sf.Text != null ? sf.Text : "");
+                        sf.ContentHash = h;
+                        cachedHashes[sf.Path] = h;
+                    }
                 }
             }
         }
@@ -397,20 +435,22 @@ public class BuildCache {
             }
             long fsz = FileInfo.GetLength(fpath);
             long fmt = FileInfo.GetLastWriteTime(fpath);
-            string ftxt = "";
-            if (!loadedTexts.TryGetValue(fpath, out ftxt)) {
+            string fhash = "";
+            if (!cachedHashes.TryGetValue(fpath, out fhash)) {
+                string ftxt = "";
                 try {
                     ftxt = File.ReadAllText(fpath);
                 } catch (Exception) {
                     return;
                 }
+                fhash = BuildCache.HashFileText(ftxt);
             }
             sb.Append("FILE|");
             sb.Append(fsz);
             sb.Append('|');
             sb.Append(fmt);
             sb.Append('|');
-            sb.Append(BuildCache.HashFileText(ftxt));
+            sb.Append(fhash);
             sb.Append('|');
             sb.Append(fpath);
             sb.Append("\n");
@@ -422,7 +462,13 @@ public class BuildCache {
         }
         string tmp = mpath + ".tmp." + Convert.ToString(Environment.ProcessId);
         try {
-            File.WriteAllText(tmp, sb.ToString());
+            byte[] rawBytes = sb.ToString().ToBytes();
+            byte[] comp = new byte[0];
+            if (CompilerLz4.TryCompress(rawBytes, out comp)) {
+                File.WriteAllBytes(tmp, comp);
+            } else {
+                File.WriteAllBytes(tmp, rawBytes);
+            }
             File.Move(tmp, mpath, true);
         } catch (Exception) {
             if (File.Exists(tmp)) { File.Delete(tmp); }

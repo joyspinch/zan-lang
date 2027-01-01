@@ -60,7 +60,7 @@ public static class ClosureInliner {
         nint f = NativeMemory.Invoke<nint>(LlvmLib.Sym.FnGetFirstFunction, m);
         while (f != 0) {
             if (NativeMemory.Invoke<int>(LlvmLib.Sym.FnIsDeclaration, f) == 0 &&
-                ClosureInliner.ValueName(f).StartsWith("zan_closure_") &&
+                ClosureInliner.ValueNameHasPrefix(f, "zan_closure_") &&
                 ClosureInliner.CountInsts(f, MaxWrapperInsts) <= MaxWrapperInsts) {
                 small.Add((long)f);
                 smallCount = smallCount + 1;
@@ -173,10 +173,7 @@ public static class ClosureInliner {
             bool erasedInFn = false;
             int bbCount = 0;
             if (NativeMemory.Invoke<int>(LlvmLib.Sym.FnIsDeclaration, f) == 0 && !small.Contains((long)f)) {
-                string fnName = ClosureInliner.ValueName(f);
-                bool coldSynthetic = fnName.StartsWith("zan_dtor_") || fnName.StartsWith("zan_sdrop_") ||
-                    fnName.StartsWith("zan_arr_rel") || fnName.StartsWith("zan_refl_") ||
-                    fnName.IndexOf("_zan_type_cctor_") >= 0;
+                bool coldSynthetic = ClosureInliner.IsColdSyntheticFn(f);
                 tlsProbeSites.Clear();
                 strProbeSites.Clear();
                 litEqSites.Clear();
@@ -186,9 +183,7 @@ public static class ClosureInliner {
                 nint bb = NativeMemory.Invoke<nint>(LlvmLib.Sym.FnGetFirstBasicBlock, f);
                 while (bb != 0) {
                     bbCount = bbCount + 1;
-                    string bbName = ClosureInliner.BasicBlockName(bb);
-                    bool isColdEhBb = bbName.StartsWith("eh.cleanup") || bbName.StartsWith("eh.prop") ||
-                        bbName.StartsWith("eh.catch") || bbName.StartsWith("unwind") || bbName.StartsWith("nat.lp");
+                    bool isColdEhBb = ClosureInliner.IsColdEhBb(bb);
                     nint ins = NativeMemory.Invoke<nint>(LlvmLib.Sym.FnGetFirstInstruction, bb);
                     while (ins != 0) {
                         nint nextIns = NativeMemory.Invoke<nint>(LlvmLib.Sym.FnGetNextInstruction, ins);
@@ -336,7 +331,7 @@ public static class ClosureInliner {
             depth = depth + 1;
         }
         if (cur == 0 || NativeMemory.Invoke<nint>(LlvmLib.Sym.FnIsAGlobalVariable, cur) == 0 ||
-            !ClosureInliner.ValueName(cur).StartsWith("zan_strlit_")) {
+            !ClosureInliner.ValueNameHasPrefix(cur, "zan_strlit_")) {
             return false;
         }
         if (requireImmutable) {
@@ -408,17 +403,79 @@ public static class ClosureInliner {
         return n;
     }
 
-    private static string BasicBlockName(nint bb) {
-        if (bb == 0 || LlvmLib.Sym.FnGetBasicBlockName == 0) { return ""; }
-        nint p = NativeMemory.Invoke<nint>(LlvmLib.Sym.FnGetBasicBlockName, bb);
-        if (p == 0) { return ""; }
-        return LlvmLib.ReadCString(p);
+    private static bool BytesHasPrefix(nint p, int len, string prefix) {
+        int plen = prefix.Length;
+        if (len < plen) { return false; }
+        for (int i = 0; i < plen; i = i + 1) {
+            if ((int)Marshal.ReadByte(p, i) != (prefix[i] & 255)) { return false; }
+        }
+        return true;
     }
 
-    private static string ValueName(nint v) {
+    private static bool BytesContains(nint p, int len, string needle) {
+        int nlen = needle.Length;
+        if (nlen == 0) { return true; }
+        if (len < nlen) { return false; }
+        int first = needle[0] & 255;
+        int limit = len - nlen;
+        for (int i = 0; i <= limit; i = i + 1) {
+            if ((int)Marshal.ReadByte(p, i) != first) { continue; }
+            bool ok = true;
+            for (int j = 1; j < nlen; j = j + 1) {
+                if ((int)Marshal.ReadByte(p, i + j) != (needle[j] & 255)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) { return true; }
+        }
+        return false;
+    }
+
+    private static bool CStrHasPrefix(nint p, string prefix) {
+        int plen = prefix.Length;
+        for (int i = 0; i < plen; i = i + 1) {
+            int b = (int)Marshal.ReadByte(p, i);
+            if (b == 0 || b != (prefix[i] & 255)) { return false; }
+        }
+        return true;
+    }
+
+    private static bool ValueNameHasPrefix(nint v, string prefix) {
         ulong len = 0UL;
         nint p = NativeMemory.Invoke<nint>(LlvmLib.Sym.FnGetValueName2, v, ref len);
-        if (p == 0 || len == 0UL) { return ""; }
-        return LlvmLib.ReadCString(p);
+        if (p == 0 || len == 0UL) { return false; }
+        return ClosureInliner.BytesHasPrefix(p, (int)len, prefix);
+    }
+
+    private static bool IsColdSyntheticFn(nint f) {
+        ulong len = 0UL;
+        nint p = NativeMemory.Invoke<nint>(LlvmLib.Sym.FnGetValueName2, f, ref len);
+        if (p == 0 || len == 0UL) { return false; }
+        int n = (int)len;
+        if (ClosureInliner.BytesHasPrefix(p, n, "zan_")) {
+            if (ClosureInliner.BytesHasPrefix(p, n, "zan_dtor_") ||
+                ClosureInliner.BytesHasPrefix(p, n, "zan_sdrop_") ||
+                ClosureInliner.BytesHasPrefix(p, n, "zan_arr_rel") ||
+                ClosureInliner.BytesHasPrefix(p, n, "zan_refl_")) {
+                return true;
+            }
+        }
+        return ClosureInliner.BytesContains(p, n, "_zan_type_cctor_");
+    }
+
+    private static bool IsColdEhBb(nint bb) {
+        if (bb == 0 || LlvmLib.Sym.FnGetBasicBlockName == 0) { return false; }
+        nint p = NativeMemory.Invoke<nint>(LlvmLib.Sym.FnGetBasicBlockName, bb);
+        if (p == 0) { return false; }
+        int c0 = (int)Marshal.ReadByte(p, 0);
+        if (c0 == 101) {
+            return ClosureInliner.CStrHasPrefix(p, "eh.cleanup") ||
+                ClosureInliner.CStrHasPrefix(p, "eh.prop") ||
+                ClosureInliner.CStrHasPrefix(p, "eh.catch");
+        }
+        if (c0 == 117) { return ClosureInliner.CStrHasPrefix(p, "unwind"); }
+        if (c0 == 110) { return ClosureInliner.CStrHasPrefix(p, "nat.lp"); }
+        return false;
     }
 }

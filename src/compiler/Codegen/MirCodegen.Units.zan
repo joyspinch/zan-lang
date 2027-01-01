@@ -39,13 +39,6 @@ public partial class MirCodegen {
             names[f] = this.funcDecls[f].MangledName;
         }
         ModuleSharder sharder = new ModuleSharder();
-        int reqUnits = isWorker ? this.opts.InternalUnitCount : this.opts.CodegenUnits;
-        bool useStableHash = this.opts.CacheDir != null && this.opts.CacheDir.Length > 0;
-        int planned = sharder.Plan(this.mir, fnVals, names, reqUnits, useStableHash);
-        if (planned < 2) {
-            return -2;
-        }
-        sharder.ExternalizeDecls(fnVals);
         sharder.SetUnitCache(
             this.opts.CacheDir,
             this.opts.CacheSchemaVersion,
@@ -53,6 +46,13 @@ public partial class MirCodegen {
             this.ResolveTargetCpu(),
             this.ResolveTargetFeatures()
         );
+        int reqUnits = isWorker ? this.opts.InternalUnitCount : this.opts.CodegenUnits;
+        bool useStableHash = this.opts.CacheDir != null && this.opts.CacheDir.Length > 0;
+        int planned = sharder.Plan(this.mir, fnVals, names, reqUnits, useStableHash);
+        if (planned < 2) {
+            return -2;
+        }
+        sharder.ExternalizeDecls(fnVals);
         this.plannedSharder = sharder;
         bool keepInlineCopies = this.opts.OptLevel > 0 || this.opts.OptimizeForSize;
         if (isWorker) {
@@ -68,6 +68,7 @@ public partial class MirCodegen {
         if (!this.isWindowsTarget && !this.opts.ObfuscateStrings && !usesReflect) {
             this.PrepareShardedModuleState();
             sharder.EnableSkipNonOwned(true);
+            sharder.RecordPreForkHelpers(this.mod);
         }
         if (!usesReflect && this.mir.Arena != null && this.mir.RuntimeSourceFiles.Count == 0) {
             this.PrecollectLifecycleAttrs();
@@ -154,7 +155,9 @@ public partial class MirCodegen {
         ModuleSharder? us = this.unitSharder;
         bool emitUnit0Only = us == null || !us.SkipNonOwned || us.Unit == 0;
         if (emitUnit0Only) {
-            this.BuildClassDestructorTable();
+            if (!this.dtorTableBuilt) {
+                this.BuildClassDestructorTable();
+            }
             this.EmitLifecycleAndAliasAttrs();
             if (this.opts.PreferHighPerformanceGpu) {
                 if (!this.EmitGpuPreference("NvOptimusEnablement") ||
@@ -284,6 +287,12 @@ public partial class MirCodegen {
         if (this.mir == null || this.mir.Funcs == null) { return; }
         int genStaticMask = MirInstFlags.StaticField() | MirInstFlags.GenericSpecObj();
         bool usesAsync = false;
+        bool usesNullGuard = false;
+        bool usesArrayIdx = false;
+        bool usesDiv = false;
+        bool usesRem = false;
+        bool usesFp2Int = false;
+        bool usesNewArr = false;
         for (int f = 0; f < this.mir.Funcs.Count; f = f + 1) {
             MirFunc fn = this.mir.Funcs[f];
             if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
@@ -299,6 +308,8 @@ public partial class MirCodegen {
                     this.vtables.ExtraSiteId(lTid);
                 } else if (lk == TypeKind.Task) {
                     usesAsync = true;
+                } else if (lk == TypeKind.Array) {
+                    this.PreCreateArrayReleaseHelper(lTid);
                 }
             }
             for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
@@ -306,22 +317,43 @@ public partial class MirCodegen {
                 for (int k = 0; k < insts.Count; k = k + 1) {
                     MirInst inst = insts[k];
                     MirOp op = inst.Op;
-                    if ((op == MirOp.GetField || op == MirOp.SetField || op == MirOp.FieldAddr) &&
-                        (inst.Flags & genStaticMask) == genStaticMask && inst.FieldIdx > 0) {
-                        int fTid = inst.TypeId;
-                        if (op == MirOp.FieldAddr) {
-                            SemaType ptrTi = this.mir.Types.GetType(inst.TypeId);
-                            fTid = ptrTi.ElemTypeId > 0 ? ptrTi.ElemTypeId : inst.TypeId;
+                    if (op == MirOp.GetField || op == MirOp.SetField || op == MirOp.FieldAddr) {
+                        usesNullGuard = true;
+                        if ((inst.Flags & genStaticMask) == genStaticMask && inst.FieldIdx > 0) {
+                            int fTid = inst.TypeId;
+                            if (op == MirOp.FieldAddr) {
+                                SemaType ptrTi = this.mir.Types.GetType(inst.TypeId);
+                                fTid = ptrTi.ElemTypeId > 0 ? ptrTi.ElemTypeId : inst.TypeId;
+                            }
+                            this.GetOrCreateGenericStaticGlobal(inst.FieldIdx, inst.SymId, fTid);
                         }
-                        this.GetOrCreateGenericStaticGlobal(inst.FieldIdx, inst.SymId, fTid);
+                    } else if (op == MirOp.CallVirtual || op == MirOp.CallIndirect || op == MirOp.MakeClosure) {
+                        usesNullGuard = true;
+                    } else if (op == MirOp.GetElem || op == MirOp.SetElem || op == MirOp.IndexAddr) {
+                        usesArrayIdx = true;
+                    } else if (op == MirOp.Binary) {
+                        if (inst.TokenOp == TokenKind.Slash) { usesDiv = true; }
+                        else if (inst.TokenOp == TokenKind.Percent) { usesRem = true; }
+                    } else if (op == MirOp.Cast) {
+                        if (!usesFp2Int && inst.SrcA >= 0 && inst.SrcA < fn.Locals.Count &&
+                            this.mapper.IsFloatType(fn.Locals[inst.SrcA].TypeId) && this.mapper.IsIntLikeType(inst.TypeId)) {
+                            usesFp2Int = true;
+                        }
+                    } else if (op == MirOp.NewArray) {
+                        usesNewArr = true;
                     } else if (op == MirOp.NewObj && (inst.Flags & MirInstFlags.AdtObj()) != 0 && inst.SymId > 0) {
                         this.AdtSiteIdFor(inst.TypeId, inst.SymId);
                     } else if (op == MirOp.AsyncFrameAlloc || op == MirOp.AsyncSuspend || op == MirOp.AsyncComplete ||
                                op == MirOp.Await || op == MirOp.AsyncWait || op == MirOp.BlockingStart) {
                         usesAsync = true;
                     }
-                    if (inst.TypeId > 0 && this.mir.Types.GetType(inst.TypeId).Kind == TypeKind.InlineArray) {
-                        this.vtables.ExtraSiteId(inst.TypeId);
+                    if (inst.TypeId > 0) {
+                        TypeKind itk = this.mir.Types.GetType(this.mir.Types.UnwrapNullable(inst.TypeId)).Kind;
+                        if (itk == TypeKind.InlineArray) {
+                            this.vtables.ExtraSiteId(inst.TypeId);
+                        } else if (itk == TypeKind.Array) {
+                            this.PreCreateArrayReleaseHelper(inst.TypeId);
+                        }
                     }
                     if ((op == MirOp.IsInst || op == MirOp.Cast || op == MirOp.AsInst) &&
                         inst.FieldIdx > 0 && this.mir.Types.GetType(inst.FieldIdx).Kind == TypeKind.InlineArray) {
@@ -333,5 +365,32 @@ public partial class MirCodegen {
         if (usesAsync && this.asyncCg != null) {
             this.asyncCg.PreCreateShardedGlobals(this.builder);
         }
+        if (usesNullGuard) {
+            this.GetOrCreateNullRecvSoftFn();
+            this.GetOrCreateNullFieldSoftFn();
+            this.GetOrCreateNullFieldSoft0Fn();
+            this.GetOrCreateNullRecvSoft0Fn();
+        }
+        if (usesArrayIdx) {
+            this.GetOrCreateOobCheckThrowFn();
+            this.GetOrCreateIndexAddrSoftFn();
+        }
+        if (usesDiv) {
+            this.GetOrCreateZeroArgGuardThrowFn("zan_rt_div_zero_check_throw", "System.DivideByZeroException",
+                "division by zero", ref this.fnDivZeroCheckThrow, ref this.fnDivZeroCheckThrowTy, "division by zero");
+        }
+        if (usesRem) {
+            this.GetOrCreateZeroArgGuardThrowFn("zan_rt_rem_zero_check_throw", "System.DivideByZeroException",
+                "division by zero (modulo)", ref this.fnRemZeroCheckThrow, ref this.fnRemZeroCheckThrowTy, "division by zero (modulo)");
+        }
+        if (usesFp2Int) {
+            this.GetOrCreateZeroArgGuardThrowFn("zan_rt_fp2int_ovf_check_throw", "System.OverflowException",
+                "Arithmetic operation resulted in an overflow.", ref this.fnFp2IntOvfCheckThrow, ref this.fnFp2IntOvfCheckThrowTy);
+        }
+        if (usesNewArr) {
+            this.GetOrCreateZeroArgGuardThrowFn("zan_rt_negative_array_length", "System.Exception",
+                "negative array length", ref this.fnNegativeArrayLength, ref this.fnNegativeArrayLengthTy, "negative array length");
+        }
+        this.BuildClassDestructorTable();
     }
 }

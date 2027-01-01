@@ -822,7 +822,7 @@ foreach(_mode IN ITEMS default opt_out publish strict)
     add_test(NAME ${_case} COMMAND ${CMAKE_COMMAND}
       -DZANC=${_zanc2_tool_compiler} -DSRC=${CMAKE_SOURCE_DIR}/tests/diag/object_throw_risk.zan
       "-DZANC_ARGS=${_args}" -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/${_case}${_exe_ext}
-      "-DEXPECT_REGEX=warning: \\[W2216\\]" "-DEXPECT_WARN_LINES=6;9;12;13;23;25;26;30;31;32;39;45;58;61;16;62"
+      "-DEXPECT_REGEX=warning: \\[W2216\\]" "-DEXPECT_WARN_LINES=6;9;12;13;16;23;25;26;30;31;32;39;45;58;61;62"
       -P ${CMAKE_SOURCE_DIR}/tests/run_compile_warning.cmake)
   endif()
   set_tests_properties(${_case} PROPERTIES TIMEOUT 60)

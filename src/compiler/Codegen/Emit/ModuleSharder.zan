@@ -47,7 +47,7 @@ public class ModuleSharder {
     private const long AutoHighMirInsts = 160000L;
     private const int AutoMaxUnits = 12;
     /// Classes with more than this many methods shard per-method to avoid single-unit bottlenecks.
-    private const int LargeGroupSplitThreshold = 12;
+    private const int LargeGroupSplitThreshold = 6;
     /// Non-owned functions at or below this LLVM instruction count keep an inlinable copy.
     private const int InlineCopyMaxInsts = 12;
     /// Non-owned MIR functions strictly above this non-Nop MIR instruction count are
@@ -68,6 +68,7 @@ public class ModuleSharder {
     private int[] mirOwner = new int[0];
     private bool[]? unitNeededMir;
     private Dictionary<long, int> ownerByFn = new Dictionary<long, int>();
+    private Dictionary<long, int> preForkHelperOwner = new Dictionary<long, int>();
     private List<nint> smallCopies = new List<nint>();
     private int pendingDrops;
     private string cacheDir = "";
@@ -240,12 +241,12 @@ public class ModuleSharder {
             if (!useStableHash) {
                 int cpus = Parallel.ProcessorCount;
                 if (cpus >= 2) {
-                    int maxCold = cpus;
-                    if (maxCold > 24) { maxCold = 24; }
+                    int maxCold = cpus + (cpus / 3);
+                    if (maxCold > 20) { maxCold = 20; }
                     if (totalMir >= AutoHighMirInsts) {
                         u = maxCold;
                     } else if (totalMir >= AutoMidMirInsts) {
-                        int midCold = maxCold < AutoMaxUnits ? maxCold : AutoMaxUnits;
+                        int midCold = cpus < AutoMaxUnits ? cpus : AutoMaxUnits;
                         if (u < midCold) { u = midCold; }
                     } else if (u > cpus) {
                         u = cpus;
@@ -258,7 +259,7 @@ public class ModuleSharder {
         this.units = u;
         this.plannedMir = mir;
         int[] owner = useStableHash
-            ? ModuleSharder.PartitionStable(keys, stableNames, u)
+            ? ModuleSharder.PartitionStableBalanced(stableNames, weights, u, this.cacheDir)
             : ModuleSharder.PartitionBalanced(keys, stableNames, weights, u);
         this.mirOwner = new int[nf];
         for (int f = 0; f < nf; f = f + 1) { this.mirOwner[f] = -1; }
@@ -282,6 +283,38 @@ public class ModuleSharder {
     }
 
     /// <summary>
+    /// Parent, before forking: externalize local-linkage codegen helpers that already
+    /// exist in the module (RTTI/VTable helpers, etc.) and assign each a single owner
+    /// unit so non-owning children drop them instead of emitting duplicate LinkOnceOdr
+    /// copies into every unit object.
+    /// </summary>
+    public void RecordPreForkHelpers(LlvmModule mod) {
+        if (mod == null || this.units < 2) { return; }
+        nint m = mod.Handle;
+        int idx = 0;
+        int nonZeroUnits = this.units - 1;
+        nint fv = NativeMemory.Invoke<nint>(LlvmLib.Sym.FnGetFirstFunction, m);
+        while (fv != 0) {
+            if (NativeMemory.Invoke<int>(LlvmLib.Sym.FnIsDeclaration, fv) == 0 && !this.ownerByFn.ContainsKey((long)fv)) {
+                int fnLink = NativeMemory.Invoke<int>(LlvmLib.Sym.FnGetLinkage, fv);
+                if (ModuleSharder.IsLocalLinkage(fnLink)) {
+                    string fnName = ModuleSharder.ValueName(fv);
+                    if (!fnName.StartsWith("zan_embed_") && !fnName.StartsWith("zan.embed.") &&
+                        fnName != "zan_cg_delegate_retain" && fnName != "zan_cg_delegate_release" &&
+                        !fnName.EndsWith("_fast")) {
+                        ModuleSharder.ExternalizeValue(fv, "zan.cu.ph" + idx.ToString());
+                        // Spread across units 1..N-1 to avoid adding load to unit 0 (globals + dtors).
+                        int owner = 1 + (idx % nonZeroUnits);
+                        this.preForkHelperOwner[(long)fv] = owner;
+                        idx = idx + 1;
+                    }
+                }
+            }
+            fv = NativeMemory.Invoke<nint>(LlvmLib.Sym.FnGetNextFunction, fv);
+        }
+    }
+
+    /// <summary>
     /// Forks one child per unit. Returns the unit index (&gt;= 0) inside a child, which
     /// must go on to lower the module and finish via FinishUnit + ShardProcess.Exit.
     /// In the parent it waits for every child and returns -1, setting
@@ -295,7 +328,6 @@ public class ModuleSharder {
         int cpus = Parallel.ProcessorCount;
         if (cpus < 1) { cpus = 1; }
         int maxWorkers = (this.units <= cpus + (cpus / 2)) ? this.units : cpus;
-        if (maxWorkers < 1) { maxWorkers = 1; }
         if (maxWorkers > this.units) { maxWorkers = this.units; }
         int inFlight = 0;
         for (int k = 0; k < this.units; k = k + 1) {
@@ -407,6 +439,19 @@ public class ModuleSharder {
             nint f = defs[i];
             int owner = 0;
             if (this.ownerByFn.TryGetValue((long)f, out owner)) { continue; }
+            if (this.preForkHelperOwner.TryGetValue((long)f, out owner)) {
+                if (owner == this.unit) { continue; }
+                string phName = ModuleSharder.ValueName(f);
+                bool isColdHelper = phName.StartsWith("zan_rt_") || phName.StartsWith("zan_dtor_") ||
+                    phName.StartsWith("zan_arr_rel_") || phName.StartsWith("zan_sdrop_");
+                if (!isColdHelper && this.keepCopies && ModuleSharder.CountInsts(f) <= InlineCopyMaxInsts) {
+                    this.smallCopies.Add(f);
+                } else {
+                    NativeMemory.InvokeVoid(LlvmLib.Sym.FnSetLinkage, f, LinkAvailableExternally);
+                    this.pendingDrops = this.pendingDrops + 1;
+                }
+                continue;
+            }
             string fnName = ModuleSharder.ValueName(f);
             if (fnName.StartsWith("zan_embed_") || fnName.StartsWith("zan.embed.")) {
                 // EmbedPacker emits only into unit 0; keep its helpers in unit 0
@@ -670,25 +715,177 @@ public class ModuleSharder {
         return h;
     }
 
-    /// Content-stable hash partition of class groups (or per-method for very large
-    /// classes). Independent of function body sizes so editing one function never
-    /// reshuffles unrelated units and invalidates their ZmodArtifact object cache.
-    private static int[] PartitionStable(List<string> keys, List<string> stableNames, int units) {
-        int nf = keys.Count;
+    private const int StableHeavyPinLimit = 384;
+
+    private static string LayoutMapPath(string cacheDir, int units) {
+        string norm = CompilerPath.TrimTrailingSlash(cacheDir.Replace("\\", "/"));
+        return norm + "/units/layout_u" + units.ToString() + ".zpm";
+    }
+
+    private static Dictionary<ulong, int>? TryLoadStableLayout(string cacheDir, int units) {
+        if (cacheDir == null || cacheDir.Length == 0) { return null; }
+        string path = ModuleSharder.LayoutMapPath(cacheDir, units);
+        if (!File.Exists(path)) { return null; }
+        byte[]? data = null;
+        try {
+            data = File.ReadAllBytes(path);
+        } catch (Exception) {
+            return null;
+        }
+        if (data == null || data.Length < 8) { return null; }
+        if ((data[0] & 255) != 90 || (data[1] & 255) != 80 || (data[2] & 255) != 77 || (data[3] & 255) != 49) {
+            return null;
+        }
+        if ((data[4] & 255) != units) { return null; }
+        int count = (data[6] & 255) | ((data[7] & 255) << 8);
+        if (count <= 0 || data.Length != 8 + count * 9) { return null; }
+        Dictionary<ulong, int> map = new Dictionary<ulong, int>();
+        int pos = 8;
+        for (int i = 0; i < count; i = i + 1) {
+            ulong h = (ulong)(data[pos] & 255) |
+                ((ulong)(data[pos + 1] & 255) << 8) |
+                ((ulong)(data[pos + 2] & 255) << 16) |
+                ((ulong)(data[pos + 3] & 255) << 24) |
+                ((ulong)(data[pos + 4] & 255) << 32) |
+                ((ulong)(data[pos + 5] & 255) << 40) |
+                ((ulong)(data[pos + 6] & 255) << 48) |
+                ((ulong)(data[pos + 7] & 255) << 56);
+            int u = data[pos + 8] & 255;
+            if (u >= 0 && u < units) {
+                map[h] = u;
+            }
+            pos = pos + 9;
+        }
+        return map;
+    }
+
+    private static void SaveStableLayout(string cacheDir, int units, List<ulong> hashes, List<int> owners) {
+        if (cacheDir == null || cacheDir.Length == 0 || hashes.Count == 0 || hashes.Count > 65535) { return; }
+        string norm = CompilerPath.TrimTrailingSlash(cacheDir.Replace("\\", "/"));
+        string unitsDir = norm + "/units";
+        string path = unitsDir + "/layout_u" + units.ToString() + ".zpm";
+        string tmp = path + ".tmp." + Environment.ProcessId.ToString();
+        int count = hashes.Count;
+        byte[] buf = new byte[8 + count * 9];
+        buf[0] = (byte)90; // 'Z'
+        buf[1] = (byte)80; // 'P'
+        buf[2] = (byte)77; // 'M'
+        buf[3] = (byte)49; // '1'
+        buf[4] = (byte)units;
+        buf[5] = (byte)0;
+        buf[6] = (byte)(count & 255);
+        buf[7] = (byte)((count >> 8) & 255);
+        int pos = 8;
+        for (int i = 0; i < count; i = i + 1) {
+            ulong h = hashes[i];
+            buf[pos] = (byte)(h & 255UL);
+            buf[pos + 1] = (byte)((h >> 8) & 255UL);
+            buf[pos + 2] = (byte)((h >> 16) & 255UL);
+            buf[pos + 3] = (byte)((h >> 24) & 255UL);
+            buf[pos + 4] = (byte)((h >> 32) & 255UL);
+            buf[pos + 5] = (byte)((h >> 40) & 255UL);
+            buf[pos + 6] = (byte)((h >> 48) & 255UL);
+            buf[pos + 7] = (byte)((h >> 56) & 255UL);
+            buf[pos + 8] = (byte)owners[i];
+            pos = pos + 9;
+        }
+        try {
+            if (!Directory.Exists(unitsDir)) {
+                Directory.CreateDirectory(unitsDir);
+            }
+            File.WriteAllBytes(tmp, buf);
+            File.Move(tmp, path, true);
+        } catch (Exception) {
+            if (File.Exists(tmp)) { File.Delete(tmp); }
+        }
+    }
+
+    /// Content-stable, load-balanced per-function partition for cached builds:
+    /// small functions stay on HashKey64(name) % units; the heaviest functions are
+    /// LPT-balanced once on a cold cache and pinned in a tiny ~3 KB layout map so
+    /// incremental edits never reshuffle unrelated units while cold builds avoid
+    /// heavy-function hash collisions and straggler codegen units.
+    private static int[] PartitionStableBalanced(List<string> stableNames, List<long> weights, int units, string cacheDir) {
+        int nf = stableNames.Count;
         int[] owner = new int[nf];
-        Dictionary<string, int> groupCount = new Dictionary<string, int>();
-        for (int i = 0; i < nf; i = i + 1) {
-            int cnt = 0;
-            groupCount.TryGetValue(keys[i], out cnt);
-            groupCount[keys[i]] = cnt + 1;
-        }
+        ulong[] hashes = new ulong[nf];
         ulong uMod = (ulong)units;
+        long totalWeight = 0L;
         for (int i = 0; i < nf; i = i + 1) {
-            int cnt = 0;
-            groupCount.TryGetValue(keys[i], out cnt);
-            string hk = cnt > LargeGroupSplitThreshold ? stableNames[i] : keys[i];
-            owner[i] = (int)(ModuleSharder.HashKey64(hk) % uMod);
+            ulong h = ModuleSharder.HashKey64(stableNames[i]);
+            hashes[i] = h;
+            owner[i] = (int)(h % uMod);
+            totalWeight = totalWeight + weights[i];
         }
+        if (nf <= 1) { return owner; }
+
+        int[] order = new int[nf];
+        for (int i = 0; i < nf; i = i + 1) { order[i] = i; }
+        for (int start = nf / 2 - 1; start >= 0; start = start - 1) {
+            ModuleSharder.SiftDownBalanced(order, weights, stableNames, start, nf);
+        }
+        for (int end = nf - 1; end > 0; end = end - 1) {
+            int tmp = order[0];
+            order[0] = order[end];
+            order[end] = tmp;
+            ModuleSharder.SiftDownBalanced(order, weights, stableNames, 0, end);
+        }
+
+        Dictionary<ulong, int>? pinned = ModuleSharder.TryLoadStableLayout(cacheDir, units);
+        if (pinned != null && pinned.Count > 0) {
+            int probe = nf < 16 ? nf : 16;
+            int matched = 0;
+            for (int p = 0; p < probe; p = p + 1) {
+                if (pinned.ContainsKey(hashes[order[p]])) {
+                    matched = matched + 1;
+                }
+            }
+            if (matched * 4 >= probe) {
+                for (int i = 0; i < nf; i = i + 1) {
+                    int pu = 0;
+                    if (pinned.TryGetValue(hashes[i], out pu) && pu >= 0 && pu < units) {
+                        owner[i] = pu;
+                    }
+                }
+                return owner;
+            }
+        }
+
+        int topK = nf < StableHeavyPinLimit ? nf : StableHeavyPinLimit;
+        bool[] isHeavy = new bool[nf];
+        for (int p = 0; p < topK; p = p + 1) {
+            isHeavy[order[p]] = true;
+        }
+        long[] unitLoad = new long[units];
+        if (units > 1 && totalWeight > 0L) {
+            unitLoad[0] = totalWeight / (long)(units * 64);
+        }
+        for (int i = 0; i < nf; i = i + 1) {
+            if (!isHeavy[i]) {
+                unitLoad[owner[i]] = unitLoad[owner[i]] + weights[i];
+            }
+        }
+        List<ulong> saveHashes = new List<ulong>();
+        List<int> saveOwners = new List<int>();
+        HashSet<ulong> seenHashes = new HashSet<ulong>();
+        for (int p = 0; p < topK; p = p + 1) {
+            int i = order[p];
+            int best = 0;
+            long bestLoad = unitLoad[0];
+            for (int u = 1; u < units; u = u + 1) {
+                if (unitLoad[u] < bestLoad) {
+                    bestLoad = unitLoad[u];
+                    best = u;
+                }
+            }
+            owner[i] = best;
+            unitLoad[best] = unitLoad[best] + weights[i];
+            if (seenHashes.Add(hashes[i])) {
+                saveHashes.Add(hashes[i]);
+                saveOwners.Add(best);
+            }
+        }
+        ModuleSharder.SaveStableLayout(cacheDir, units, saveHashes, saveOwners);
         return owner;
     }
 
@@ -758,9 +955,9 @@ public class ModuleSharder {
         }
 
         long[] unitLoad = new long[units];
-        // Unit 0 owns module globals and the class destructor table (~6% of an average unit).
+        // Unit 0 owns module globals and the entry wrapper (~1.5% of an average unit; dtors are sharded).
         if (units > 1 && totalWeight > 0L) {
-            unitLoad[0] = totalWeight / (long)(units * 16);
+            unitLoad[0] = totalWeight / (long)(units * 64);
         }
         for (int p = 0; p < ni; p = p + 1) {
             int it = order[p];

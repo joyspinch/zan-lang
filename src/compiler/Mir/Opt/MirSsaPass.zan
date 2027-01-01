@@ -116,7 +116,7 @@ internal class SsaWorkState {
 
     public void EnsureMultiWordCapacity(int totalWords, int stride) {
         if (this.UseBitsN.Length < totalWords) {
-            int cap = this.UseBitsN.Length > 0 ? this.UseBitsN.Length * 2 : 256;
+            int cap = totalWords > 2048 ? totalWords : (this.UseBitsN.Length > 0 ? this.UseBitsN.Length * 2 : 256);
             if (cap < totalWords) { cap = totalWords; }
             this.UseBitsN = new ulong[cap];
             this.DefBitsN = new ulong[cap];
@@ -149,7 +149,7 @@ internal class SsaWorkState {
 
     public void EnsureLocalCapacity(int nLocals) {
         if (this.DefCount.Length >= nLocals) { return; }
-        int cap = this.DefCount.Length > 0 ? this.DefCount.Length * 2 : 128;
+        int cap = nLocals > 1024 ? nLocals : (this.DefCount.Length > 0 ? this.DefCount.Length * 2 : 128);
         if (cap < nLocals) { cap = nLocals; }
         this.DefCount = new int[cap];
         this.HasOwnedProducer = new bool[cap];
@@ -160,7 +160,7 @@ internal class SsaWorkState {
 
     public void EnsureBlockCapacity(int nBlocks) {
         if (this.Reachable.Length >= nBlocks) { return; }
-        int cap = this.Reachable.Length > 0 ? this.Reachable.Length * 2 : 64;
+        int cap = nBlocks > 256 ? nBlocks : (this.Reachable.Length > 0 ? this.Reachable.Length * 2 : 64);
         if (cap < nBlocks) { cap = nBlocks; }
         this.Reachable = new bool[cap];
         this.InUnwind = new bool[cap];
@@ -273,6 +273,48 @@ internal class SsaWorkState {
             this.DfStamp[b] = 0;
         }
     }
+
+    public void TrimOversized() {
+        if (this.UseBitsN.Length > 4096) {
+            this.UseBitsN = new ulong[0];
+            this.DefBitsN = new ulong[0];
+            this.LiveInBitsN = new ulong[0];
+        }
+        if (this.DefCount.Length > 2048) {
+            this.DefCount = new int[0];
+            this.HasOwnedProducer = new bool[0];
+            this.HasInstDef = new bool[0];
+            this.Pinned = new bool[0];
+            this.CandIdx = new int[0];
+        }
+        if (this.Reachable.Length > 512) {
+            this.Reachable = new bool[0];
+            this.InUnwind = new bool[0];
+            this.PostOrder = new int[0];
+            this.RpoOrder = new int[0];
+            this.RpoNum = new int[0];
+            this.PredHead = new int[0];
+            this.LastPred = new int[0];
+            this.Idom = new int[0];
+            this.DomHead = new int[0];
+            this.DomNext = new int[0];
+            this.DfHead = new int[0];
+            this.DfStamp = new int[0];
+            this.UseBits1 = new ulong[0];
+            this.DefBits1 = new ulong[0];
+            this.LiveInBits1 = new ulong[0];
+            this.PhiStamp = new int[0];
+            this.WorkStamp = new int[0];
+            this.WorkQueue = new int[0];
+            this.UwQueue = new int[0];
+            this.PhisByBlock = new List<PhiPlacement>[0];
+            this.PhiDirtyBlocks = new int[0];
+        }
+        if (this.PhiPool.Count > 512) {
+            this.PhiPool.Clear();
+            this.PhiPoolUsed = 0;
+        }
+    }
 }
 
 /// <summary>
@@ -332,9 +374,13 @@ public class MirSsaPass {
         }
 
         int[] symToFid = new int[0];
+        ulong[] symRefParamMask = new ulong[0];
         if (mod.Symbols != null) {
             int symCap = mod.Symbols.SymbolCount();
-            if (symCap > 0) { symToFid = new int[symCap]; }
+            if (symCap > 0) {
+                symToFid = new int[symCap];
+                symRefParamMask = new ulong[symCap];
+            }
         }
         bool[] fnHasCall;
         int[] fnEffects = MirSsaPass.ComputeModuleEffects(mod, symToFid, out fnHasCall);
@@ -348,6 +394,7 @@ public class MirSsaPass {
                 if (Atomic.Load<int>(ref cursor[0], MemoryOrder.Relaxed) >= totalActive) { return; }
                 SsaWorkState ws = new SsaWorkState();
                 ws.SymToFid = symToFid;
+                ws.SymRefParamMask = symRefParamMask;
                 while (true) {
                     int cur = Atomic.Load<int>(ref cursor[0], MemoryOrder.Relaxed);
                     if (cur >= totalActive) { break; }
@@ -362,12 +409,16 @@ public class MirSsaPass {
                         MirSsaPass.ProcessFunc(
                             mod, fn, fnEffects, fnHasCall[f],
                             typeIsStruct, typeIsRef, fnRefParamMask, emitDebugInfo, ws);
+                        if (ws.UseBitsN.Length > 4096 || ws.DefCount.Length > 2048 || ws.Reachable.Length > 512 || ws.PhiPool.Count > 512) {
+                            ws.TrimOversized();
+                        }
                     }
                 }
             });
         } else {
             SsaWorkState ws = new SsaWorkState();
             ws.SymToFid = symToFid;
+            ws.SymRefParamMask = symRefParamMask;
             for (int f = 0; f < nFuncs; f = f + 1) {
                 MirFunc fn = mod.Funcs[f];
                 if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) {
@@ -1171,15 +1222,8 @@ public class MirSsaPass {
         }
         if ((op == MirOp.Call || op == MirOp.CallVirtual) && symId > 0 && mod.Symbols != null) {
             ulong[] symRefParamMask = ws.SymRefParamMask;
-            if (symRefParamMask.Length == 0) {
-                int symCap = mod.Symbols.SymbolCount();
-                if (symCap > 0) {
-                    symRefParamMask = new ulong[symCap];
-                    ws.SymRefParamMask = symRefParamMask;
-                }
-            }
             if (symRefParamMask != null && symId < symRefParamMask.Length) {
-                ulong entry = symRefParamMask[symId];
+                ulong entry = Atomic.Load<ulong>(ref symRefParamMask[symId], MemoryOrder.Relaxed);
                 if ((entry & MirSsaPass.SymCacheComputedBit) == 0UL) {
                     ulong sm = MirSsaPass.SymCacheComputedBit;
                     Symbol cs = mod.Symbols.GetSymbol(symId);
@@ -1199,7 +1243,7 @@ public class MirSsaPass {
                             }
                         }
                     }
-                    symRefParamMask[symId] = sm;
+                    Atomic.Store<ulong>(ref symRefParamMask[symId], sm, MemoryOrder.Relaxed);
                     entry = sm;
                 }
                 ulong body = entry & (~MirSsaPass.SymCacheComputedBit);

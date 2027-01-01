@@ -168,12 +168,14 @@ def main():
         "namespace MyLib;\npublic class Helper {\n    public static int Value() { return 100; }\n}\n",
         encoding="utf-8",
     )
+    fe_pad = ("// ast cache threshold padding line 0123456789abcdef0123456789abcdef\n" * 400)
     fe_main.write_text(
         # The alias lives in Using.IntVal and must resolve across compiler processes.
         "using System;\nusing MyLib;\nusing CachedAlias = MyLib.Helper;\n"
-        "class App {\n    CachedAlias item;\n    static int Main() {\n"
+        "class App {\n    CachedAlias? item;\n    static int Main() {\n"
         "#if EXTRA_ONE\n        Console.WriteLine(Helper.Value() + 1);\n"
-        "#else\n        Console.WriteLine(Helper.Value());\n#endif\n        return 0;\n    }\n}\n",
+        "#else\n        Console.WriteLine(Helper.Value());\n#endif\n        return 0;\n    }\n}\n"
+        + fe_pad,
         encoding="utf-8",
     )
 

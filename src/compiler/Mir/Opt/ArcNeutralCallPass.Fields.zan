@@ -260,48 +260,131 @@ public partial class ArcNeutralCallPass {
             }
         }
         List<int>[] callersOf = new List<int>[nFuncs];
-        int[] lastCaller = new int[nFuncs];
-        for (int i = 0; i < nFuncs; i = i + 1) { lastCaller[i] = -1; }
-        for (int f = 0; f < nFuncs; f = f + 1) {
-            if (writesAny[f]) { continue; }
-            MirFunc fn = mod.Funcs[f];
-            if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
-            bool any = false;
-            for (int b = 0; b < fn.Blocks.Count && !any; b = b + 1) {
-                List<MirInst> insts = fn.Blocks[b].Insts;
-                for (int i = 0; i < insts.Count && !any; i = i + 1) {
-                    MirInst inst = insts[i];
-                    if (inst.Op == MirOp.Call) {
-                        int cid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0 ? inst.SymId : work.LookupFid(inst.SymId);
-                        if (cid >= 0 && cid < nFuncs && cid != f) {
-                            if (writesAny[cid]) {
-                                any = true;
-                            } else if (lastCaller[cid] != f) {
-                                lastCaller[cid] = f;
-                                if (callersOf[cid] == null) { callersOf[cid] = new List<int>(); }
-                                callersOf[cid].Add(f);
+        if (nFuncs >= 64) {
+            int nWorkers = MirCfgUtil.ParallelWorkerCount();
+            int[] cursor = new int[1];
+            List<int>[] wCallee = new List<int>[nWorkers];
+            List<int>[] wCaller = new List<int>[nWorkers];
+            List<int>[] wAny = new List<int>[nWorkers];
+            Parallel.ForRange(0, nWorkers, (int ws, int we) => {
+                int[] localLastCaller = new int[nFuncs];
+                List<int> locCallee = new List<int>();
+                List<int> locCaller = new List<int>();
+                List<int> locAny = new List<int>();
+                while (true) {
+                    int lo = Atomic.FetchAdd<int>(ref cursor[0], 16, MemoryOrder.Relaxed);
+                    if (lo >= nFuncs) { break; }
+                    int hi = lo + 16;
+                    if (hi > nFuncs) { hi = nFuncs; }
+                    for (int f = lo; f < hi; f = f + 1) {
+                        if (writesAny[f]) { continue; }
+                        MirFunc fn = mod.Funcs[f];
+                        if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+                        int fTag = f + 1;
+                        bool any = false;
+                        for (int b = 0; b < fn.Blocks.Count && !any; b = b + 1) {
+                            List<MirInst> insts = fn.Blocks[b].Insts;
+                            for (int i = 0; i < insts.Count && !any; i = i + 1) {
+                                MirInst inst = insts[i];
+                                if (inst.Op == MirOp.Call) {
+                                    int cid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0 ? inst.SymId : work.LookupFid(inst.SymId);
+                                    if (cid >= 0 && cid < nFuncs && cid != f) {
+                                        if (writesAny[cid]) {
+                                            any = true;
+                                        } else if (localLastCaller[cid] != fTag) {
+                                            localLastCaller[cid] = fTag;
+                                            locCallee.Add(cid);
+                                            locCaller.Add(f);
+                                        }
+                                    }
+                                } else if (inst.Op == MirOp.CallVirtual) {
+                                    int[] impls = work.GetVCallImpls(inst.SymId);
+                                    if (impls != null) {
+                                        for (int k = 0; k < impls.Length; k = k + 1) {
+                                            int cid = impls[k];
+                                            if (cid < 0 || cid >= nFuncs || writesAny[cid]) {
+                                                any = true;
+                                                break;
+                                            }
+                                            if (cid != f && localLastCaller[cid] != fTag) {
+                                                localLastCaller[cid] = fTag;
+                                                locCallee.Add(cid);
+                                                locCaller.Add(f);
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
-                    } else if (inst.Op == MirOp.CallVirtual) {
-                        int[] impls = work.GetVCallImpls(inst.SymId);
-                        if (impls != null) {
-                            for (int k = 0; k < impls.Length; k = k + 1) {
-                                int cid = impls[k];
-                                if (cid < 0 || cid >= nFuncs || writesAny[cid]) {
+                        if (any) { locAny.Add(f); }
+                    }
+                }
+                wCallee[ws] = locCallee;
+                wCaller[ws] = locCaller;
+                wAny[ws] = locAny;
+            });
+            for (int w = 0; w < nWorkers; w = w + 1) {
+                List<int> la = wAny[w];
+                if (la != null) {
+                    for (int i = 0; i < la.Count; i = i + 1) { writesAny[la[i]] = true; }
+                }
+            }
+            for (int w = 0; w < nWorkers; w = w + 1) {
+                List<int> lce = wCallee[w];
+                if (lce == null) { continue; }
+                List<int> lcr = wCaller[w];
+                for (int i = 0; i < lce.Count; i = i + 1) {
+                    int caller = lcr[i];
+                    if (writesAny[caller]) { continue; }
+                    int cid = lce[i];
+                    if (callersOf[cid] == null) { callersOf[cid] = new List<int>(); }
+                    callersOf[cid].Add(caller);
+                }
+            }
+        } else {
+            int[] lastCaller = new int[nFuncs];
+            for (int i = 0; i < nFuncs; i = i + 1) { lastCaller[i] = -1; }
+            for (int f = 0; f < nFuncs; f = f + 1) {
+                if (writesAny[f]) { continue; }
+                MirFunc fn = mod.Funcs[f];
+                if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
+                bool any = false;
+                for (int b = 0; b < fn.Blocks.Count && !any; b = b + 1) {
+                    List<MirInst> insts = fn.Blocks[b].Insts;
+                    for (int i = 0; i < insts.Count && !any; i = i + 1) {
+                        MirInst inst = insts[i];
+                        if (inst.Op == MirOp.Call) {
+                            int cid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0 ? inst.SymId : work.LookupFid(inst.SymId);
+                            if (cid >= 0 && cid < nFuncs && cid != f) {
+                                if (writesAny[cid]) {
                                     any = true;
-                                    break;
-                                }
-                                if (cid != f && lastCaller[cid] != f) {
+                                } else if (lastCaller[cid] != f) {
                                     lastCaller[cid] = f;
                                     if (callersOf[cid] == null) { callersOf[cid] = new List<int>(); }
                                     callersOf[cid].Add(f);
                                 }
                             }
+                        } else if (inst.Op == MirOp.CallVirtual) {
+                            int[] impls = work.GetVCallImpls(inst.SymId);
+                            if (impls != null) {
+                                for (int k = 0; k < impls.Length; k = k + 1) {
+                                    int cid = impls[k];
+                                    if (cid < 0 || cid >= nFuncs || writesAny[cid]) {
+                                        any = true;
+                                        break;
+                                    }
+                                    if (cid != f && lastCaller[cid] != f) {
+                                        lastCaller[cid] = f;
+                                        if (callersOf[cid] == null) { callersOf[cid] = new List<int>(); }
+                                        callersOf[cid].Add(f);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
+                if (any) { writesAny[f] = true; }
             }
-            if (any) { writesAny[f] = true; }
         }
         int[] ring = new int[nFuncs];
         bool[] inQueue = new bool[nFuncs];
@@ -702,7 +785,7 @@ public partial class ArcNeutralCallPass {
     // class field whose base object is pinned alive (immortal = -2, or local owner >= 0).
     private static void ComputePinOwners(MirFunc fn, int funcIdx, ArcNeutralWork work) {
         int nLocals = fn.Locals.Count;
-        work.EnsureLocals(nLocals);
+        work.EnsurePinLocals(nLocals);
         int[] pinOwner = work.PinOwner;
         int[] pinDefBlk = work.PinDefBlk;
         int[] pinDefIdx = work.PinDefIdx;
@@ -720,26 +803,40 @@ public partial class ArcNeutralCallPass {
         if (fn.IsAsync) {
             return;
         }
-        int[] defs = new int[nLocals];
-        bool[] addrTaken = new bool[nLocals];
-        bool[] consumed = new bool[nLocals];
-        bool[] hasNonPureDef = new bool[nLocals];
-        int[] retainBlk = new int[nLocals];
-        int[] retainIdx = new int[nLocals];
-        int[] defBlk = new int[nLocals];
-        int[] defIdx = new int[nLocals];
-        MirOp[] defOp = new MirOp[nLocals];
-        int[] defSrcA = new int[nLocals];
-        int[] defSym = new int[nLocals];
-        int[] defFlags = new int[nLocals];
+        int[] defs = work.PinDefs;
+        bool[] addrTaken = work.PinAddrTaken;
+        bool[] consumed = work.PinConsumed;
+        bool[] hasNonPureDef = work.PinHasNonPureDef;
+        int[] retainBlk = work.PinRetainBlk;
+        int[] retainIdx = work.PinRetainIdx;
+        int[] defBlk = work.PinDefBlkTmp;
+        int[] defIdx = work.PinDefIdxTmp;
+        MirOp[] defOp = work.PinDefOp;
+        int[] defSrcA = work.PinDefSrcA;
+        int[] defSym = work.PinDefSym;
+        int[] defFlags = work.PinDefFlags;
+        bool[] immortal = work.PinImmortal;
+        bool[] owned = work.PinOwned;
+        bool[] ownedByRetain = work.PinOwnedByRetain;
         for (int l = 0; l < nLocals; l = l + 1) {
+            defs[l] = 0;
+            addrTaken[l] = false;
+            consumed[l] = false;
+            hasNonPureDef[l] = false;
             defBlk[l] = -1;
             defIdx[l] = -1;
             defSrcA[l] = -1;
+            defSym[l] = 0;
+            defFlags[l] = 0;
             retainBlk[l] = -1;
             retainIdx[l] = -1;
+            immortal[l] = false;
+            owned[l] = false;
+            ownedByRetain[l] = false;
         }
-        HashSet<int>? fnWritten = null;
+        HashSet<int> fnWritten = work.PinFnWritten;
+        fnWritten.Clear();
+        bool hasFnWritten = false;
         for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
             MirBlock blk = fn.Blocks[b];
             if (blk.Term.Kind == MirTermKind.Invoke && blk.Term.RetLocal >= 0 && blk.Term.RetLocal < nLocals) {
@@ -751,8 +848,8 @@ public partial class ArcNeutralCallPass {
                 if (inst.Op == MirOp.SetField) {
                     if ((inst.Flags & MirInstFlags.RawByteOffset()) != 0) { continue; }
                     if (inst.SymId > 0) {
-                        if (fnWritten == null) { fnWritten = new HashSet<int>(); }
                         fnWritten.Add(inst.SymId);
+                        hasFnWritten = true;
                     }
                 } else if (inst.Op == MirOp.AddrOfLocal && inst.SrcA >= 0 && inst.SrcA < nLocals) {
                     addrTaken[inst.SrcA] = true;
@@ -784,7 +881,6 @@ public partial class ArcNeutralCallPass {
             }
         }
         int badFieldFlags = MirInstFlags.StaticField() | MirInstFlags.RawByteOffset();
-        bool[] immortal = new bool[nLocals];
         for (int l = 0; l < nLocals; l = l + 1) {
             MirLocal loc = fn.Locals[l];
             if (loc.IsParam && !loc.IsRef && loc.NeedsArc && defs[l] == 0 && !addrTaken[l] && !consumed[l]) {
@@ -807,7 +903,7 @@ public partial class ArcNeutralCallPass {
                     changed = true;
                 } else if (defOp[l] == MirOp.GetField && (defFlags[l] & badFieldFlags) == 0) {
                     int mutBit = work.GetMutFieldBit(defSym[l]);
-                    bool isEffImm = (work.IsImmutableField(defSym[l]) && (fnWritten == null || !fnWritten.Contains(defSym[l]))) ||
+                    bool isEffImm = (work.IsImmutableField(defSym[l]) && (!hasFnWritten || !fnWritten.Contains(defSym[l]))) ||
                                     (mutBit >= 0 && !work.FuncMayWriteField(funcIdx, mutBit));
                     if (isEffImm) {
                         immortal[l] = true;
@@ -816,8 +912,6 @@ public partial class ArcNeutralCallPass {
                 }
             }
         }
-        bool[] owned = new bool[nLocals];
-        bool[] ownedByRetain = new bool[nLocals];
         for (int l = 0; l < nLocals; l = l + 1) {
             if (defs[l] == 0 || addrTaken[l]) { continue; }
             MirLocal loc = fn.Locals[l];
@@ -841,7 +935,7 @@ public partial class ArcNeutralCallPass {
             if (!loc.NeedsArc || loc.IsParam || loc.IsRef || loc.AsyncFrameOffset >= 0 || loc.DropFlag >= 0) { continue; }
             int mutBit = (defOp[l] == MirOp.GetField && (defFlags[l] & badFieldFlags) == 0) ? work.GetMutFieldBit(defSym[l]) : -1;
             bool isImmField = defOp[l] == MirOp.GetField && (defFlags[l] & badFieldFlags) == 0 &&
-                              ((work.IsImmutableField(defSym[l]) && (fnWritten == null || !fnWritten.Contains(defSym[l]))) ||
+                              ((work.IsImmutableField(defSym[l]) && (!hasFnWritten || !fnWritten.Contains(defSym[l]))) ||
                                (mutBit >= 0 && !work.FuncMayWriteField(funcIdx, mutBit)));
             bool isTrackedMutField = !isImmField && defOp[l] == MirOp.GetField &&
                                      (defFlags[l] & badFieldFlags) == 0 &&
@@ -881,7 +975,7 @@ public partial class ArcNeutralCallPass {
                 bool canProp = defOp[l] == MirOp.Copy || defOp[l] == MirOp.Move;
                 if (!canProp && defOp[l] == MirOp.GetField && (defFlags[l] & badFieldFlags) == 0) {
                     int mutBit = work.GetMutFieldBit(defSym[l]);
-                    canProp = (work.IsImmutableField(defSym[l]) && (fnWritten == null || !fnWritten.Contains(defSym[l]))) ||
+                    canProp = (work.IsImmutableField(defSym[l]) && (!hasFnWritten || !fnWritten.Contains(defSym[l]))) ||
                               (mutBit >= 0 && !work.FuncMayWriteField(funcIdx, mutBit));
                 }
                 if (canProp) {

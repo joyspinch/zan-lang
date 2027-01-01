@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Interop;
 using System.IO;
+using System.Threading;
 using Zan.Compiler.Base;
 using Zan.Compiler.Frontend;
 
@@ -179,57 +180,149 @@ public class ModuleLoader {
             cacheLoaded = HeaderCache.TryLoadDirectory(this.HeaderCacheDir, dirKey, cached, out cacheMtime);
             if (!cacheLoaded) { dirty = true; }
         }
+        List<string> workPaths = new List<string>();
+        List<string> workNorms = new List<string>();
+        List<string> workCanons = new List<string>();
         for (int i = 0; i < files.Count; i = i + 1) {
             string norm = ModuleLoader.NormalizePath(files[i]);
             string canon = ModuleLoader.CanonicalPathKey(norm);
             if (!seenFiles.Add(canon)) { continue; }
-            if (useCache && cached != null && nextEntries != null) {
-                long curSize = FileInfo.GetLength(files[i]);
-                long curMtime = FileInfo.GetLastWriteTime(files[i]);
-                if (cacheLoaded) {
-                CachedHeaderEntry ce;
-                if (cached.TryGetValue(canon, out ce)) {
-                    if (ce.Size == curSize && ce.Mtime == curMtime) {
-                        if (curMtime < cacheMtime - 2L) {
-                            ModuleLoader.RegisterHeader(index, rootKey, ce.ToFileHeaderInfo(norm));
-                            nextEntries.Add(ce);
-                            this.HeaderCacheHits = this.HeaderCacheHits + 1;
-                            continue;
-                        }
-                        string? recentText = ModuleLoader.ReadTextIfPresent(files[i]);
-                        if (recentText != null && HeaderCache.HashText(recentText) == ce.ContentHash) {
-                            FileHeaderInfo hi = ce.ToFileHeaderInfo(norm);
-                            if (this.RemainingSourceBytes > 0 && recentText.Length <= this.RemainingSourceBytes) {
-                                hi.SourceText = recentText;
-                                this.RemainingSourceBytes -= recentText.Length;
+            workPaths.Add(files[i]);
+            workNorms.Add(norm);
+            workCanons.Add(canon);
+        }
+        int workCount = workPaths.Count;
+        if (workCount >= 16 && Parallel.ProcessorCount > 1) {
+            FileHeaderInfo?[] infos = new FileHeaderInfo?[workCount];
+            string?[] texts = new string?[workCount];
+            CachedHeaderEntry?[] entries = useCache ? new CachedHeaderEntry?[workCount] : new CachedHeaderEntry?[0];
+            int[] statuses = new int[workCount];
+            bool keepSource = this.RemainingSourceBytes > 0;
+            HashSet<string> bDefs = this.baseDefines;
+            List<string> aDefs = this.activeDefinesList;
+            Parallel.ForRange(0, workCount, (int start, int end) => {
+                for (int i = start; i < end; i = i + 1) {
+                    string fpath = workPaths[i];
+                    string norm = workNorms[i];
+                    if (useCache && cached != null) {
+                        long curSize = FileInfo.GetLength(fpath);
+                        long curMtime = FileInfo.GetLastWriteTime(fpath);
+                        if (cacheLoaded) {
+                            CachedHeaderEntry ce;
+                            if (cached.TryGetValue(workCanons[i], out ce) && ce.Size == curSize && ce.Mtime == curMtime) {
+                                if (curMtime < cacheMtime - 2L) {
+                                    infos[i] = ce.ToFileHeaderInfo(norm);
+                                    entries[i] = ce;
+                                    statuses[i] = 1;
+                                    continue;
+                                }
+                                string? recentText = ModuleLoader.ReadTextIfPresent(fpath);
+                                if (recentText == null) { continue; }
+                                string rHash = HeaderCache.HashText(recentText);
+                                if (rHash == ce.ContentHash) {
+                                    infos[i] = ce.ToFileHeaderInfo(norm);
+                                    if (keepSource) { texts[i] = recentText; }
+                                    entries[i] = ce;
+                                    statuses[i] = 1;
+                                    continue;
+                                }
+                                FileHeaderInfo freshInfo = ModuleLoader.ExtractFileHeaderWithDefines(norm, recentText, bDefs, aDefs);
+                                infos[i] = freshInfo;
+                                if (keepSource) { texts[i] = recentText; }
+                                entries[i] = CachedHeaderEntry.FromFileHeaderInfo(freshInfo, curSize, curMtime, rHash);
+                                statuses[i] = 2;
+                                continue;
                             }
-                            ModuleLoader.RegisterHeader(index, rootKey, hi);
-                            nextEntries.Add(ce);
-                            this.HeaderCacheHits = this.HeaderCacheHits + 1;
-                            continue;
                         }
-                        if (recentText == null) { continue; }
-                        FileHeaderInfo freshInfo = this.ExtractHeader(norm, recentText);
-                        ModuleLoader.RegisterHeader(index, rootKey, freshInfo);
-                        nextEntries.Add(CachedHeaderEntry.FromFileHeaderInfo(freshInfo, curSize, curMtime, HeaderCache.HashText(recentText)));
-                        this.HeaderCacheMisses = this.HeaderCacheMisses + 1;
-                        dirty = true;
+                        string? text = ModuleLoader.ReadTextIfPresent(fpath);
+                        if (text == null) { continue; }
+                        FileHeaderInfo info = ModuleLoader.ExtractFileHeaderWithDefines(norm, text, bDefs, aDefs);
+                        infos[i] = info;
+                        if (keepSource) { texts[i] = text; }
+                        entries[i] = CachedHeaderEntry.FromFileHeaderInfo(info, curSize, curMtime, HeaderCache.HashText(text));
+                        statuses[i] = 2;
                         continue;
                     }
+                    string? rawText = ModuleLoader.ReadTextIfPresent(fpath);
+                    if (rawText == null) { continue; }
+                    infos[i] = ModuleLoader.ExtractFileHeaderWithDefines(norm, rawText, bDefs, aDefs);
+                    if (keepSource) { texts[i] = rawText; }
+                    statuses[i] = 2;
                 }
+            });
+            for (int i = 0; i < workCount; i = i + 1) {
+                FileHeaderInfo? hi = infos[i];
+                if (hi == null) { continue; }
+                string? srcText = texts[i];
+                if (srcText != null && this.RemainingSourceBytes > 0 && srcText.Length <= this.RemainingSourceBytes) {
+                    hi.SourceText = srcText;
+                    this.RemainingSourceBytes -= srcText.Length;
                 }
-                string? text = ModuleLoader.ReadTextIfPresent(files[i]);
-                if (text == null) { continue; }
-                FileHeaderInfo info = this.ExtractHeader(norm, text);
-                ModuleLoader.RegisterHeader(index, rootKey, info);
-                nextEntries.Add(CachedHeaderEntry.FromFileHeaderInfo(info, curSize, curMtime, HeaderCache.HashText(text)));
-                this.HeaderCacheMisses = this.HeaderCacheMisses + 1;
-                dirty = true;
-                continue;
+                ModuleLoader.RegisterHeader(index, rootKey, hi);
+                if (useCache && nextEntries != null) {
+                    CachedHeaderEntry? ent = entries[i];
+                    if (ent != null) { nextEntries.Add(ent); }
+                    if (statuses[i] == 1) {
+                        this.HeaderCacheHits = this.HeaderCacheHits + 1;
+                    } else if (statuses[i] == 2) {
+                        this.HeaderCacheMisses = this.HeaderCacheMisses + 1;
+                        dirty = true;
+                    }
+                }
             }
-            string? rawText = ModuleLoader.ReadTextIfPresent(files[i]);
-            if (rawText == null) { continue; }
-            ModuleLoader.RegisterHeader(index, rootKey, this.ExtractHeader(norm, rawText));
+        } else {
+            for (int i = 0; i < workCount; i = i + 1) {
+                string fpath = workPaths[i];
+                string norm = workNorms[i];
+                string canon = workCanons[i];
+                if (useCache && cached != null && nextEntries != null) {
+                    long curSize = FileInfo.GetLength(fpath);
+                    long curMtime = FileInfo.GetLastWriteTime(fpath);
+                    if (cacheLoaded) {
+                        CachedHeaderEntry ce;
+                        if (cached.TryGetValue(canon, out ce)) {
+                            if (ce.Size == curSize && ce.Mtime == curMtime) {
+                                if (curMtime < cacheMtime - 2L) {
+                                    ModuleLoader.RegisterHeader(index, rootKey, ce.ToFileHeaderInfo(norm));
+                                    nextEntries.Add(ce);
+                                    this.HeaderCacheHits = this.HeaderCacheHits + 1;
+                                    continue;
+                                }
+                                string? recentText = ModuleLoader.ReadTextIfPresent(fpath);
+                                if (recentText != null && HeaderCache.HashText(recentText) == ce.ContentHash) {
+                                    FileHeaderInfo hi = ce.ToFileHeaderInfo(norm);
+                                    if (this.RemainingSourceBytes > 0 && recentText.Length <= this.RemainingSourceBytes) {
+                                        hi.SourceText = recentText;
+                                        this.RemainingSourceBytes -= recentText.Length;
+                                    }
+                                    ModuleLoader.RegisterHeader(index, rootKey, hi);
+                                    nextEntries.Add(ce);
+                                    this.HeaderCacheHits = this.HeaderCacheHits + 1;
+                                    continue;
+                                }
+                                if (recentText == null) { continue; }
+                                FileHeaderInfo freshInfo = this.ExtractHeader(norm, recentText);
+                                ModuleLoader.RegisterHeader(index, rootKey, freshInfo);
+                                nextEntries.Add(CachedHeaderEntry.FromFileHeaderInfo(freshInfo, curSize, curMtime, HeaderCache.HashText(recentText)));
+                                this.HeaderCacheMisses = this.HeaderCacheMisses + 1;
+                                dirty = true;
+                                continue;
+                            }
+                        }
+                    }
+                    string? text = ModuleLoader.ReadTextIfPresent(fpath);
+                    if (text == null) { continue; }
+                    FileHeaderInfo info = this.ExtractHeader(norm, text);
+                    ModuleLoader.RegisterHeader(index, rootKey, info);
+                    nextEntries.Add(CachedHeaderEntry.FromFileHeaderInfo(info, curSize, curMtime, HeaderCache.HashText(text)));
+                    this.HeaderCacheMisses = this.HeaderCacheMisses + 1;
+                    dirty = true;
+                    continue;
+                }
+                string? rawText = ModuleLoader.ReadTextIfPresent(fpath);
+                if (rawText == null) { continue; }
+                ModuleLoader.RegisterHeader(index, rootKey, this.ExtractHeader(norm, rawText));
+            }
         }
         if (useCache && cached != null && nextEntries != null && (dirty || nextEntries.Count != cached.Count)) {
             HeaderCache.StoreDirectory(this.HeaderCacheDir, dirKey, nextEntries);
