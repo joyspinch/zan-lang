@@ -127,10 +127,11 @@ public class Program {
         int.TryParse(Environment.GetEnvironmentVariable("PORT"), out port);
         int workers = 1;
         int.TryParse(Environment.GetEnvironmentVariable("WORKERS"), out workers);
-        HttpServer server = new HttpServer("127.0.0.1", port);
-        server.Workers(workers);
-        server.OnRequest(Program.Handle);
-        await server.Start();
+        using (HttpServer server = new HttpServer("127.0.0.1", port)) {
+            server.Workers(workers);
+            server.OnRequest(Program.Handle);
+            await server.Start();
+        }
         return 0;
     }
 
@@ -199,7 +200,8 @@ public class Program {
         if ("Zan_Net_Http_" in line or "WorkerHttp" in line) and not line.strip().startswith("U ")
     ]
     assert not bad, f"pure TCP object pulled in HTTP symbols:\n" + "\n".join(bad[:10])
-    sz = subprocess.run(["size", "-m", obj], capture_output=True, text=True, check=True)
+    size_cmd = ["size", "-m", obj] if sys.platform == "darwin" else ["size", "-A", obj]
+    sz = subprocess.run(size_cmd, capture_output=True, text=True, check=True)
     text_bytes = None
     for line in sz.stdout.splitlines():
         if "__text):" in line or "Section __text:" in line:
@@ -209,6 +211,11 @@ public class Program {
                 if val.isdigit():
                     text_bytes = int(val)
                     break
+        elif line.startswith(".text"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                text_bytes = int(parts[1])
+                break
     assert text_bytes is not None and text_bytes < 200000, f"unexpected pure-TCP __text size: {text_bytes}"
     print(f"[PASS] Pure-TCP -Oz trimming verified (0 HTTP symbols, __text={text_bytes} B)")
 

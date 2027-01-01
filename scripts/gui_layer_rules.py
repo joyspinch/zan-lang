@@ -57,7 +57,7 @@ CATEGORY_DESC = {
 # 根目录按职责分层：基础模型（Gui/Models:0，Theme/ImageData）、内核公开契约（Gui/Api:2，PaintContext/CustomWidget/NativeEmbed）与顶层门面（Gui/Facade:5，Window/WindowRuntime/TrayIcon）。
 # 同级之间允许互相引用；Testing 是旁路层：它可以依赖任何层，任何层都不得依赖它。
 GUI_API_FILES = {"CustomWidget.zan", "NativeEmbed.zan", "PaintContext.zan"}
-GUI_FACADE_FILES = {"TrayIcon.zan", "Window.zan", "WindowRuntime.zan"}
+GUI_FACADE_FILES = {"MobileServices.zan", "TrayIcon.zan", "Window.zan", "WindowRuntime.zan"}
 LAYER_LEVELS = {
     "Themes": 0,
     "Gui/Models": 0,

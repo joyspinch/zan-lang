@@ -65,8 +65,13 @@ def main():
     assert 'did not exit within 2s' in st['leaks']['reason'], st['leaks']
     assert st['ui']['status'] == 'skipped', st['ui']
 
+    pkg_args = []
+    split = os.path.realpath(os.path.join(root, '..', 'zan-packages-split'))
+    if (not os.path.isdir(os.path.join(root, 'packages')) and
+            os.path.isfile(os.path.join(split, 'zan-gui', 'zan.pkg'))):
+        pkg_args = ['--zanc-arg', '--pkg-dir', '--zanc-arg', split]
     gui = ['--zanc-arg', '--driver-dir', '--zanc-arg', a.drivers,
-           '--zanc-arg', '--package-project', '--zanc-arg', root]
+           '--zanc-arg', '--package-project', '--zanc-arg', root, *pkg_args]
     rep, st = check(root, a.zanc, *gui, 'tests/check/ui_bad/BadForm.zan')
     ui = st['ui']
     assert not rep['ok'] and ui['status'] == 'fail' and ui['forms'] == ['BadForm'], ui
@@ -83,25 +88,25 @@ def main():
     assert ui['status'] == 'pass' and ui['issues'] == 0 and ui['forms'] == ['GoodForm'], ui
     assert st['replay']['status'] == 'skipped', st['replay']
 
-    rep, st = check(root, a.zanc, '--no-run', '--no-ui', 'tests/check/replay_good/src')
+    rep, st = check(root, a.zanc, *pkg_args, '--no-run', '--no-ui', 'tests/check/replay_good/src')
     rp = st['replay']
     assert rep['ok'] and rp['status'] == 'pass' and rp['replays'] == 1 and rp['fuzz'] == 3, rp
     assert [(x['kind'], x['ok']) for x in rp['runs']] == [('replay', True)] + [('fuzz', True)] * 3, rp
-    rep, st = check(root, a.zanc, '--no-run', '--no-ui', 'tests/check/replay_bad/src')
+    rep, st = check(root, a.zanc, *pkg_args, '--no-run', '--no-ui', 'tests/check/replay_bad/src')
     rp = st['replay']
     assert not rep['ok'] and rp['status'] == 'fail' and rp['failed'] == 1, rp
     bad = rp['runs'][0]
     assert bad['frame'] == 119 and bad['result'].startswith('diverged at frame 119'), bad
-    rep, st = check(root, a.zanc, '--no-run', '--no-replay', 'tests/check/replay_good/src')
+    rep, st = check(root, a.zanc, *pkg_args, '--no-run', '--no-replay', 'tests/check/replay_good/src')
     assert st['replay']['status'] == 'skipped' and st['replay']['reason'] == '--no-replay', st
 
-    rep, st = check(root, a.zanc, '--no-run', '--no-ui', '--no-replay', 'tests/check/data_good/src')
+    rep, st = check(root, a.zanc, *pkg_args, '--no-run', '--no-ui', '--no-replay', 'tests/check/data_good/src')
     dt = st['data']
     assert rep['ok'] and dt['status'] == 'pass' and dt['tables'] == 2 and dt['rows'] == 4, rep
-    rep, st = check(root, a.zanc, '--no-run', '--no-ui', '--no-replay', 'tests/check/data_bad/src')
+    rep, st = check(root, a.zanc, *pkg_args, '--no-run', '--no-ui', '--no-replay', 'tests/check/data_bad/src')
     dt = st['data']
     assert not rep['ok'] and dt['status'] == 'fail' and any("unknown ref '999'" in iss for iss in dt['issues']), rep
-    rep, st = check(root, a.zanc, '--no-run', '--no-data', 'tests/check/data_good/src')
+    rep, st = check(root, a.zanc, *pkg_args, '--no-run', '--no-data', 'tests/check/data_good/src')
     assert st['data']['status'] == 'skipped' and st['data']['reason'] == '--no-data', st
     print('zan check: report contracts passed')
 
