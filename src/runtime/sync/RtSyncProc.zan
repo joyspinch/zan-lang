@@ -82,6 +82,17 @@ public static partial class RtSyncProc {
 
     private static long DeadlineUs(int timeoutMs) =>
         timeoutMs > 0 ? RtSyncTime.MonotonicUs() + (long)timeoutMs * 1000L : 0L;
+
+#if !ANDROID && !OHOS
+    private static nint PosixCurrentEnviron() {
+#if APPLE
+        nint pp = SyncPlat.MacGetEnviron();
+#else
+        nint pp = SyncPlat.PosixDlsym((nint)0, (nint)"environ");
+#endif
+        return pp != (nint)0 ? NativeMemory.Read<nint>(pp) : (nint)0;
+    }
+#endif
 #endif
 
     private static bool ValidExecArgs(nint exe, nint args, int argc) =>
@@ -130,16 +141,27 @@ public static partial class RtSyncProc {
         nint argv = PosixBuildArgv(exe, args, argc);
         if (argv == (nint)0) return -1;
 
-        int pid = SyncPlat.PosixFork();
-        if (pid < 0) {
+        int pid = -1;
+#if !ANDROID && !OHOS
+        nint envp = PosixCurrentEnviron();
+        if (envp != (nint)0) {
+            int spRc = SyncPlat.PosixSpawnp(NativeMemory.AddressOf(ref pid), exe, (nint)0, (nint)0, argv, envp);
             SyncPlat.CFree(argv);
-            return -1;
+            if (spRc != 0) return 127;
+        } else
+#endif
+        {
+            pid = SyncPlat.PosixFork();
+            if (pid < 0) {
+                SyncPlat.CFree(argv);
+                return -1;
+            }
+            if (pid == 0) {
+                SyncPlat.PosixExecvp(exe, argv);
+                SyncPlat.PosixExit(127);
+            }
+            SyncPlat.CFree(argv);
         }
-        if (pid == 0) {
-            SyncPlat.PosixExecvp(exe, argv);
-            SyncPlat.PosixExit(127);
-        }
-        SyncPlat.CFree(argv);
         int status = 0;
         long deadline = DeadlineUs(timeoutMs);
         while (true) {
@@ -364,22 +386,61 @@ public static partial class RtSyncProc {
         ulong len = 0UL;
         nint buf = SyncPlat.CMalloc(cap);
         nint argv = PosixBuildArgv(exe, args, argc);
-        int pid = (buf != (nint)0 && argv != (nint)0) ? SyncPlat.PosixFork() : -1;
-        if (pid < 0) {
+        if (buf == (nint)0 || argv == (nint)0) {
             SyncPlat.CFree(buf);
             SyncPlat.CFree(argv);
             PosixClosePair(rdFd, wrFd);
             return -1;
         }
-        if (pid == 0) {
-            SyncPlat.PosixClose(rdFd);
-            if (SyncPlat.PosixDup2(wrFd, 1) < 0 || SyncPlat.PosixDup2(wrFd, 2) < 0) SyncPlat.PosixExit(127);
-            SyncPlat.PosixClose(wrFd);
-            SyncPlat.PosixExecvp(exe, argv);
-            SyncPlat.PosixExit(127);
+        int pid = -1;
+        bool spawned = false;
+        bool spawnFailed = false;
+#if !ANDROID && !OHOS
+        nint envp = PosixCurrentEnviron();
+        if (envp != (nint)0) {
+            SyncBuf128 faBuf = new SyncBuf128();
+            nint fa = NativeMemory.AddressOf(ref faBuf);
+            SyncPlat.CMemset(fa, 0, 128UL);
+            if (SyncPlat.PosixSpawnFaInit(fa) == 0) {
+                bool faOk = SyncPlat.PosixSpawnFaAddClose(fa, rdFd) == 0 &&
+                            SyncPlat.PosixSpawnFaAddDup2(fa, wrFd, 1) == 0 &&
+                            SyncPlat.PosixSpawnFaAddDup2(fa, wrFd, 2) == 0 &&
+                            SyncPlat.PosixSpawnFaAddClose(fa, wrFd) == 0;
+                int spRc = faOk ? SyncPlat.PosixSpawnp(NativeMemory.AddressOf(ref pid), exe, fa, (nint)0, argv, envp) : -1;
+                SyncPlat.PosixSpawnFaDestroy(fa);
+                if (faOk) {
+                    spawned = true;
+                    if (spRc != 0) spawnFailed = true;
+                }
+            }
+        }
+#endif
+        if (!spawned) {
+            pid = SyncPlat.PosixFork();
+            if (pid < 0) {
+                SyncPlat.CFree(buf);
+                SyncPlat.CFree(argv);
+                PosixClosePair(rdFd, wrFd);
+                return -1;
+            }
+            if (pid == 0) {
+                SyncPlat.PosixClose(rdFd);
+                if (SyncPlat.PosixDup2(wrFd, 1) < 0 || SyncPlat.PosixDup2(wrFd, 2) < 0) SyncPlat.PosixExit(127);
+                SyncPlat.PosixClose(wrFd);
+                SyncPlat.PosixExecvp(exe, argv);
+                SyncPlat.PosixExit(127);
+            }
         }
         SyncPlat.CFree(argv);
         SyncPlat.PosixClose(wrFd);
+        if (spawnFailed) {
+            SyncPlat.PosixClose(rdFd);
+            NativeMemory.At<byte>(buf, 0L) = (byte)0;
+            NativeMemory.Write<nint>(outBuf, buf);
+            NativeMemory.Write<int>(outLen, 0);
+            NativeMemory.Write<int>(exitCode, 127);
+            return 0;
+        }
 
         bool reaped = false;
         bool eof = false;
