@@ -1,4 +1,4 @@
-﻿# ctest 的自动排队钩子（CTEST_CUSTOM_PRE_TEST / POST_TEST）
+# ctest 的自动排队钩子（CTEST_CUSTOM_PRE_TEST / POST_TEST）
 #
 # 为什么需要它：
 #   共享构建资源的闸只在 scripts\build.ps1 / scripts\test.ps1 上。裸跑
@@ -28,11 +28,37 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $sched = Join-Path $PSScriptRoot 'sched.ps1'
 
+# 隔离的 CI runner 上不存在多会话共用同一棵构建树，且避免任何钩子输出干扰 ctest --show-only=json-v1。
+if ($env:CI -eq 'true' -or $env:GITHUB_ACTIONS -eq 'true') {
+    exit 0
+}
+
 function Get-ParentPid([int]$procId) {
     try {
-        $p = Get-CimInstance Win32_Process -Filter "ProcessId = $procId" -ErrorAction Stop
-        return [int]$p.ParentProcessId
+        if ($IsWindows) {
+            $p = Get-CimInstance Win32_Process -Filter "ProcessId = $procId" -ErrorAction Stop
+            return [int]$p.ParentProcessId
+        }
+        $raw = & ps -o ppid= -p $procId 2>$null
+        $val = 0
+        if ($raw -and [int]::TryParse(($raw | Out-String).Trim(), [ref]$val)) {
+            return $val
+        }
+        return 0
     } catch { return 0 }
+}
+
+function Get-ProcCmdLine([int]$procId) {
+    try {
+        if ($IsWindows) {
+            $p = Get-CimInstance Win32_Process -Filter "ProcessId = $procId" -ErrorAction SilentlyContinue
+            if ($p) { return [string]$p.CommandLine }
+            return ''
+        }
+        $raw = & ps -o args= -p $procId 2>$null
+        if ($raw) { return ($raw | Out-String).Trim() }
+        return ''
+    } catch { return '' }
 }
 
 # ownerPid 是不是 descendantPid 的祖先？
@@ -48,11 +74,11 @@ function Test-IsAncestor([int]$ownerPid, [int]$descendantPid) {
 # 钩子进程是 ctest 拉起来的，所以它的父进程就是 ctest。
 $ctestPid = Get-ParentPid $PID
 if ($ctestPid -le 0) {
-    Write-Host '[gate] 认不出 ctest 进程（拿不到父进程），本次不参与排队'
+    # 绝不能向 stdout 输出，否则会破坏 `ctest --show-only=json-v1` 的 JSON 输出。
+    [Console]::Error.WriteLine('[gate] 认不出 ctest 进程（拿不到父进程），本次不参与排队')
     exit 0
 }
-$ctestProc = Get-CimInstance Win32_Process -Filter "ProcessId = $ctestPid" -ErrorAction SilentlyContinue
-$ctestCmdLine = if ($ctestProc) { [string]$ctestProc.CommandLine } else { '' }
+$ctestCmdLine = Get-ProcCmdLine $ctestPid
 # `--show-only` / `-N` 只做用例枚举，不执行任何测试；绝不能加锁或向 stdout 输出提示，否则会破坏 `--show-only=json-v1`。
 if ($ctestCmdLine -match '(?:^|\s)(?:-N|--show-only(?:=|\s|$))') {
     exit 0
