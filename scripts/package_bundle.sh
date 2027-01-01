@@ -105,6 +105,24 @@ for candidate in ${llvm_lib_candidates[@]+"${llvm_lib_candidates[@]}"}; do
     fi
 done
 
+# Stage MCP server binary and offline knowledge/ index when built (required if ZAN_SDK_AI_BUNDLE=1).
+if [ -x "$build/zan-mcp" ]; then
+    mkdir -p "$stage/tools"
+    cp "$build/zan-mcp" "$stage/tools/zan-mcp"
+elif [ "${ZAN_SDK_AI_BUNDLE:-0}" = 1 ]; then
+    echo "package_bundle: $build/zan-mcp missing (run scripts/prepare_sdk_ai.py prepare first)" >&2
+    exit 1
+fi
+for kfile in symbols.json gallery.json packages-catalog.json examples-catalog.json; do
+    if [ -s "$build/knowledge/$kfile" ]; then
+        mkdir -p "$stage/knowledge"
+        cp "$build/knowledge/$kfile" "$stage/knowledge/$kfile"
+    elif [ "${ZAN_SDK_AI_BUNDLE:-0}" = 1 ]; then
+        echo "package_bundle: $build/knowledge/$kfile missing (run scripts/prepare_sdk_ai.py prepare first)" >&2
+        exit 1
+    fi
+done
+
 if [ "$os" = macos ]; then
     macos_args=(relocate-macos --sdk "$stage" --build "$build" --archiver "$llvm_ar")
     if [ -n "${sdk_lld:-}" ]; then
@@ -136,7 +154,7 @@ python3 -I -B scripts/sdk_stage_manifest.py stage-posix-sources --repo "$root" -
 cat > "$stage/README.txt" <<EOF
 Zan toolchain ${ver} (${os}-${arch})
 ====================================
-This bundle ships the Zan compiler and CLIs as an SDK:
+This bundle ships the Zan compiler, CLIs, official packages, and AI/MCP pack as an SDK:
 
   toolchain/zan          unified CLI         (toolchain/zan help)
   toolchain/zanc         the compiler        (toolchain/zanc --version)
@@ -146,16 +164,27 @@ This bundle ships the Zan compiler and CLIs as an SDK:
   toolchain/zanfmt       formatter
   toolchain/zandoc       doc generator
   toolchain/zan-check    one-command check report (compile + leak gate, JSON)
+  tools/zan-mcp          MCP server for AI clients (tools/zan-mcp --init-agent <project>)
   scripts/zan_installer.py  application installers (Python 3.11+, docs/APP_INSTALLER.md)
-  stdlib/ runtime/ accel/ templates/ examples/ bootstrap/ ai/
+  stdlib/ packages/ runtime/ accel/ templates/ examples/ bootstrap/ ai/ knowledge/ llms.txt
 
 Build and run a program with the host C toolchain (cc on PATH):
   /path/to/${name}/toolchain/zanc hello.zan -o hello --auto-stdlib
   ./hello
 
+Set up MCP + AI Agent rules in a project:
+  /path/to/${name}/tools/zan-mcp --init-agent <project-path>
+
 Publish a static page with WebAssembly (see examples/web_counter/README.md):
   ./toolchain/zanc examples/web_counter/Counter.zan --auto-stdlib --target web --publish -o ../counter-site
 EOF
+
+if [ -f "$root/scripts/prepare_sdk_ai.py" ]; then
+    python3 -I -B "$root/scripts/prepare_sdk_ai.py" llms-txt --sdk "$stage"
+elif [ "${ZAN_SDK_AI_BUNDLE:-0}" = 1 ]; then
+    echo "package_bundle: scripts/prepare_sdk_ai.py missing" >&2
+    exit 1
+fi
 
 archive="${name}.tar.gz"
 python3 -I -B scripts/sdk_stage_manifest.py write-archive --sdk "$stage" --archive "$staging/$archive"

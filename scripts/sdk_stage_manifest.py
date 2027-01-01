@@ -284,6 +284,7 @@ def stage_posix_sources(repo, sdk):
     paths = identity.git(repo, "ls-files", "--cached", "--others", "--exclude-standard", "-z",
                          "--", "VERSION", "stdlib", "templates", "examples", "src/runtime", "src/accel",
                          "toolchain/hap-shell", "toolchain/ntdll.def", "tools/ai_pack",
+                         "tools/mcp_server/gallery.json",
                          "scripts/zan_installer.py", "scripts/zan_windows_installer.py",
                          "scripts/zan_unix_installer.py", "scripts/zan_mobile_installer.py",
                          "docs/APP_INSTALLER.md")
@@ -310,6 +311,12 @@ def stage_posix_sources(repo, sdk):
             raise ValueError("Invalid SDK source path: " + relative)
         if relative.startswith(("src/runtime/", "src/accel/")):
             dest_rel = relative[len("src/"):]
+        elif relative == "tools/mcp_server/gallery.json":
+            dest_rel = "knowledge/gallery.seed.json"
+        elif relative == "tools/ai_pack/docs/AI_README.md":
+            dest_rel = "AI_README.md"
+        elif relative.startswith("tools/ai_pack/docs/"):
+            dest_rel = "docs/" + relative[len("tools/ai_pack/docs/"):]
         elif relative.startswith("tools/ai_pack/"):
             dest_rel = "ai/" + relative[len("tools/ai_pack/"):]
         else:
@@ -401,7 +408,8 @@ def write_posix_archive(sdk, archive):
                     info.type, info.mode = tarfile.DIRTYPE, 0o755
                     tar.addfile(info)
                 elif stat.S_ISREG(status.st_mode):
-                    command = path.parent == sdk / "toolchain" and path.name in (*POSIX_COMMANDS, "ld.lld")
+                    command = ((path.parent == sdk / "toolchain" and path.name in (*POSIX_COMMANDS, "ld.lld"))
+                               or (path.parent == sdk / "tools" and path.name == "zan-mcp"))
                     executable = status.st_mode & 0o111
                     if command and os.name == "posix" and not executable:
                         raise ValueError("SDK command is not executable: " + relative)
@@ -434,8 +442,8 @@ def extract_posix_archive(archive, destination):
             check_posix_path_alias(relative, canonical_paths)
         if name not in seen:
             raise ValueError("SDK archive root directory missing: " + name)
-        for command in (*POSIX_COMMANDS, "ld.lld"):
-            path = f"{name}/toolchain/{command}"
+        for path in (*(f"{name}/toolchain/{command}" for command in (*POSIX_COMMANDS, "ld.lld")),
+                     f"{name}/tools/zan-mcp"):
             if path in seen and not tar.getmember(path).mode & 0o111:
                 raise ValueError("SDK command is not executable: " + path)
         tar.extractall(destination, members=members, filter="data")
@@ -670,6 +678,8 @@ def relocate_macos_commands(sdk, build, archiver, library_dirs, linker=None):
               for name in POSIX_COMMANDS]
     if linker:
         images.append((linker.resolve(), toolchain / "ld.lld"))
+    if (sdk / "tools/zan-mcp").is_file():
+        images.append(((build / "zan-mcp").resolve(), sdk / "tools/zan-mcp"))
     staged_libraries = {}
     used_library_dirs = set()
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
@@ -677,7 +687,12 @@ def relocate_macos_commands(sdk, build, archiver, library_dirs, linker=None):
         logs = Path(temporary)
         for original, binary in images:
             library = binary.parent == lib
-            relative_prefix = "@loader_path/" if library else "@loader_path/lib/"
+            if library:
+                relative_prefix = "@loader_path/"
+            elif binary.parent == toolchain:
+                relative_prefix = "@loader_path/lib/"
+            else:
+                relative_prefix = "@loader_path/../toolchain/lib/"
             changes = []
             for dependency in macos_install_names(binary, logs, env):
                 if macos_system_library(dependency):
@@ -734,10 +749,17 @@ def audit_macos_commands(sdk, output, env):
     images = [toolchain / name for name in POSIX_COMMANDS]
     if (toolchain / "ld.lld").is_file():
         images.append(toolchain / "ld.lld")
+    if (sdk / "tools/zan-mcp").is_file():
+        images.append(sdk / "tools/zan-mcp")
     seen = set(images)
     external = set()
     for binary in images:
-        prefix = "@loader_path/" if binary.parent == lib else "@loader_path/lib/"
+        if binary.parent == lib:
+            prefix = "@loader_path/"
+        elif binary.parent == toolchain:
+            prefix = "@loader_path/lib/"
+        else:
+            prefix = "@loader_path/../toolchain/lib/"
         for dependency in macos_install_names(binary, output, env):
             if macos_system_library(dependency):
                 continue

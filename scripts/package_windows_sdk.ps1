@@ -42,17 +42,15 @@ if ($Action -eq 'Prepare') {
         $out = Join-Path $knowledge $name
         if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Force }
     }
-    & (Join-Path $PSScriptRoot 'gen_knowledge.ps1') -Zanc $compiler `
-        -Stdlib (Join-Path $root 'stdlib') -OutDir $knowledge
-    foreach ($name in $knowledgeFiles) { Assert-SdkFile (Join-Path $knowledge $name) }
 
-    $sources = @(Get-ChildItem -LiteralPath (Join-Path $root 'tools/mcp_server') -Filter '*.zan' -File |
-        Sort-Object Name | Select-Object -ExpandProperty FullName)
-    $sources += @('gallery/GalleryIndex.zan', 'gallery/GalleryResult.zan',
-                 'semantic_index/SemanticIndex.zan', 'semantic_index/IndexedField.zan') | ForEach-Object {
-        Join-Path $root "tools/shared/$_"
-    }
-    $arguments = $sources + @('--auto-stdlib', '--stdlib-path', (Join-Path $root 'stdlib'), '--publish', '-o', $mcp)
+    $sources = @(
+        foreach ($dir in @('tools/mcp_server', 'tools/shared/gallery', 'tools/shared/semantic_index')) {
+            Get-ChildItem -LiteralPath (Join-Path $root $dir) -Filter '*.zan' -File |
+                Sort-Object Name | Select-Object -ExpandProperty FullName
+        }
+    )
+    $arguments = $sources + @('--auto-stdlib', '--stdlib-path', (Join-Path $root 'stdlib'),
+                              '--package-project', $root, '--publish', '-o', $mcp)
     New-Item -ItemType Directory -Path $work -Force | Out-Null
     $log = Join-Path $work 'prepare-zan-mcp.log'
     if (Test-Path -LiteralPath $mcp) { Remove-Item -LiteralPath $mcp -Force }
@@ -61,6 +59,10 @@ if ($Action -eq 'Prepare') {
         -RedirectStandardOutput $log -RedirectStandardError "$log.err"
     if ($process.ExitCode -ne 0) { throw "SDK MCP build failed ($($process.ExitCode)). See $log.err" }
     Assert-SdkFile $mcp
+
+    & (Join-Path $PSScriptRoot 'gen_knowledge.ps1') -Zanc $compiler `
+        -Stdlib (Join-Path $root 'stdlib') -OutDir $knowledge
+    foreach ($name in $knowledgeFiles) { Assert-SdkFile (Join-Path $knowledge $name) }
     return
 }
 

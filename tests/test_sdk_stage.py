@@ -1090,15 +1090,71 @@ fi
         self.assertIn("returned unexpected file statistics", result.stderr)
         self.assertFalse((self.base / "failed/sdk-consumption.json").exists())
 
+    @unittest.skipUnless(os.name == "posix", "POSIX AI/MCP SDK bundle contract")
+    def test_posix_ai_bundle_ships_mcp_knowledge_and_llms_txt(self):
+        repo = self.base / "ai-fixture"
+        self.posix_payload(repo)
+        scripts = repo / "scripts"
+        scripts.mkdir()
+        for name in ("package_bundle.sh", "sdk_stage_manifest.py", "release_source_manifest.py", "prepare_sdk_ai.py"):
+            shutil.copyfile(ROOT / "scripts" / name, scripts / name)
+        build = repo / "build"
+        (repo / "toolchain").rename(build)
+        self.write(build / "zan-mcp", "#!/bin/sh\necho mcp\n").chmod(0o755)
+        for name in ("symbols.json", "gallery.json", "packages-catalog.json", "examples-catalog.json"):
+            self.write(build / "knowledge" / name, "{}\n")
+        self.write(repo / "src/runtime/Core/CoreAbi.zan", "runtime fixture")
+        self.write(repo / "src/accel/HwAes.zan", "accel fixture")
+        self.write(repo / "tools/ai_pack/AGENTS.md", "# Agents\n")
+        self.write(repo / "tools/ai_pack/docs/AI_README.md", "# AI README\n")
+        self.write(repo / "tools/ai_pack/docs/AI_ONBOARDING.md", "# Onboarding\n")
+        self.write(repo / "tools/ai_pack/skills/zan-development/SKILL.md",
+                   "---\nname: zan-development\ndescription: Zan coding workflow\n---\n")
+        self.write(repo / "tools/mcp_server/gallery.json", '{"entries":[]}\n')
+        self.write(repo / ".gitignore", "/build/\n/out/\n")
+        self.call("git", "-C", repo, "init", "-q")
+        self.call("git", "-C", repo, "add", ".gitignore", "VERSION", "stdlib", "templates", "examples",
+                  "src/runtime", "src/accel", "tools/ai_pack", "tools/mcp_server/gallery.json")
+
+        env = dict(os.environ, ZAN_SDK_AI_BUNDLE="1", SOURCE_DATE_EPOCH="0")
+        pack = ("bash", scripts / "package_bundle.sh", "linux", "x64")
+        self.call(*pack, env=env)
+        archive = repo / "out/zan-sdk-1.2.3-linux-x64.tar.gz"
+        root = archive.name.removesuffix(".tar.gz")
+        with tarfile.open(archive) as tar:
+            names = set(tar.getnames())
+            for rel in ("tools/zan-mcp", "knowledge/symbols.json", "knowledge/gallery.json",
+                        "knowledge/packages-catalog.json", "knowledge/examples-catalog.json",
+                        "knowledge/gallery.seed.json", "AI_README.md", "docs/AI_ONBOARDING.md",
+                        "ai/AGENTS.md", "ai/skills/zan-development/SKILL.md", "llms.txt"):
+                self.assertIn(f"{root}/{rel}", names)
+            self.assertEqual(tar.getmember(f"{root}/tools/zan-mcp").mode, 0o755)
+            llms = tar.extractfile(f"{root}/llms.txt").read().decode("utf-8")
+            self.assertIn("tools/zan-mcp --stdio <project>", llms)
+            self.assertIn("toolchain/zan: unified CLI", llms)
+            self.assertIn("knowledge/symbols.json", llms)
+            self.assertIn("ai/skills/zan-development/SKILL.md", llms)
+
+        (build / "zan-mcp").unlink()
+        fail_mcp = self.call(*pack, env=env, success=False)
+        self.assertIn("zan-mcp missing", fail_mcp.stderr)
+        self.write(build / "zan-mcp", "#!/bin/sh\necho mcp\n").chmod(0o755)
+        (build / "knowledge/symbols.json").unlink()
+        fail_know = self.call(*pack, env=env, success=False)
+        self.assertIn("symbols.json missing", fail_know.stderr)
+
     def test_posix_workflows_consume_the_uploaded_archive(self):
         text = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         for platform, next_job in (("linux", "macos"), ("macos", "windows")):
             with self.subTest(platform=platform):
                 job = text[text.index(f"  {platform}:\n"):text.index(f"  {next_job}:\n")]
                 pack = job.index(f"bash scripts/package_bundle.sh {platform}")
-                self.assertLess(job.index("--target pure_zan_runtime"), job.index("release_source_manifest.py seal"))
+                self.assertLess(job.index("--target pure_zan_runtime"), job.index("prepare_sdk_ai.py prepare"))
+                self.assertLess(job.index("prepare_sdk_ai.py prepare"), job.index("release_source_manifest.py seal"))
                 self.assertIn("--artifact-list build/test-out/runtime-artifacts.json", job)
-                self.assertIn("ZAN_SDK_RUNTIME_BUNDLES=1 bash scripts/package_bundle.sh", job)
+                self.assertIn("--artifact build/zan-mcp", job)
+                self.assertIn("--artifact build/knowledge/symbols.json", job)
+                self.assertIn("ZAN_SDK_RUNTIME_BUNDLES=1 ZAN_SDK_AI_BUNDLE=1 bash scripts/package_bundle.sh", job)
                 consume = job.index("sdk_stage_manifest.py consume-archive --web")
                 upload = job.index(f"name: zan-sdk-{platform}-")
                 self.assertLess(job.index("-P scripts/release_quality_gate.cmake"), pack)

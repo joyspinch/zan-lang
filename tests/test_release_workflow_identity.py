@@ -81,9 +81,11 @@ def validate(text):
                 raise ValueError("Windows runtime kit missing from SDK plan")
         else:
             if ("runtime-bundles --build build --output build/test-out/runtime-artifacts.json" not in body[runtime:seal.start()]
+                    or "prepare_sdk_ai.py prepare" not in body[runtime:seal.start()]
                     or "--artifact-list build/test-out/runtime-artifacts.json" not in body[seal.start():gate.start()]
-                    or "ZAN_SDK_RUNTIME_BUNDLES=1 bash scripts/package_bundle.sh" not in body[gate.end():]):
-                raise ValueError(name + ": runtime kit not bound to release identity or package")
+                    or "--artifact build/zan-mcp" not in body[seal.start():gate.start()]
+                    or "ZAN_SDK_RUNTIME_BUNDLES=1 ZAN_SDK_AI_BUNDLE=1 bash scripts/package_bundle.sh" not in body[gate.end():]):
+                raise ValueError(name + ": runtime/AI kit not bound to release identity or package")
     if set(gate_jobs) != {"linux", "macos", "windows"}:
         raise ValueError("Expected exactly three platform identity chains")
     if "New-Item -ItemType Directory -Force llvm-dist" in text:
