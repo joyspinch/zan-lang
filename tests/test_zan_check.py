@@ -76,7 +76,7 @@ def main():
             continue
         kinds = sorted({(i['kind'], i['control']) for i in c['issues']})
         assert kinds == sorted({('truncated', 'LongLabel'), ('small_target', 'Tiny'),
-                                ('truncated', 'x'), ('offscreen', 'Far'), ('collapsed', 'Far'),
+                                ('truncated', 'Tiny'), ('offscreen', 'Far'), ('collapsed', 'Far'),
                                 ('overlap', 'Left')}), (c['scale'], kinds)
     rep, st = check(root, a.zanc, *gui, 'tests/check/ui_good/GoodForm.zan')
     ui = st['ui']

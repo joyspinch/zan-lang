@@ -20,6 +20,8 @@ function(zanc2_bounds_compile src out_exe strict out_rc_var out_log_var)
   set(_cmd "${ZANC2}" "${src}" --auto-stdlib -O1 -o "${out_exe}")
   if(strict)
     list(APPEND _cmd --strict-bounds)
+  else()
+    list(APPEND _cmd --no-strict-bounds)
   endif()
   execute_process(
     COMMAND ${_cmd}

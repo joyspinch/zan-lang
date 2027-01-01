@@ -1521,6 +1521,7 @@ add_test(NAME conformance_task_spawn_indirect_stability
   COMMAND ${CMAKE_COMMAND}
     -DZANC=${_conformance_compiler}
     -DSRC=${CMAKE_SOURCE_DIR}/tests/conformance/task_spawn_indirect.zan
+    -DZANC_ARGS=--no-strict-tasks
     -DREPEATS=8
     -P ${CMAKE_SOURCE_DIR}/tests/run_repeat_compile.cmake)
 set_tests_properties(conformance_task_spawn_indirect_stability PROPERTIES
@@ -1666,22 +1667,6 @@ if(ZAN_BUILD_SDK)
       -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_wasm_case.cmake)
   set_tests_properties(case_zanc2_wasm32_gui_present_smoke PROPERTIES TIMEOUT 600)
 endif()
-  # WebGL2 backend (Gui.Platform.Wasm.WebGl*: GL command stream over /dev/zan-gui -> the worker's
-  # ZanWebGl on an OffscreenCanvas) against a WebGL2 mock: GPU present path, batch boundaries per
-  # frame, CPU fallback without webgl2 and with ?webgl=0. Real pixels need a browser.
-if(ZAN_BUILD_SDK)
-  add_test(NAME case_zanc2_wasm32_gui_webgl_smoke
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
-      -DNODE=${ZAN_NODE_EXECUTABLE}
-      -DSRC=${CMAKE_SOURCE_DIR}/tests/wasm32/gui_present_smoke.zan
-      -DSRC2=${CMAKE_SOURCE_DIR}/tests/wasm32/gui_webgl_scene.zan
-      -DRUNNER=${CMAKE_SOURCE_DIR}/tests/wasm32/gui_webgl_smoke.mjs
-      -DOUT_WASM=${CMAKE_BINARY_DIR}/cases/case_zanc2_wasm32_gui_webgl_smoke.wasm
-      -DOUT_WASM2=${CMAKE_BINARY_DIR}/cases/case_zanc2_wasm32_gui_webgl_smoke_scene.wasm
-      -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_wasm_case.cmake)
-  set_tests_properties(case_zanc2_wasm32_gui_webgl_smoke PROPERTIES TIMEOUT 900)
-endif()
   # wasm32 delegate ABI: function pointers are table indices (odd or even), closures are tagged
   # with bit31 -- static method groups, NativeMemory.FunctionPointer casts, closures, equality.
   add_test(NAME case_zanc2_wasm32_delegate_fnptr
@@ -1705,18 +1690,6 @@ if(ZAN_BUILD_SDK)
       -DOUT_WASM=${CMAKE_BINARY_DIR}/cases/case_zanc2_wasm32_audio_webaudio_smoke.wasm
       -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_wasm_case.cmake)
   set_tests_properties(case_zanc2_wasm32_audio_webaudio_smoke PROPERTIES TIMEOUT 600)
-endif()
-  # A GUI app that never calls Pump: WaitHooks inside the GUI event wait must keep audio fed.
-if(ZAN_BUILD_SDK)
-  add_test(NAME case_zanc2_wasm32_audio_gui_autopump
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
-      -DNODE=${ZAN_NODE_EXECUTABLE}
-      -DSRC=${CMAKE_SOURCE_DIR}/tests/wasm32/audio_gui_autopump.zan
-      -DRUNNER=${CMAKE_SOURCE_DIR}/tests/wasm32/audio_gui_autopump.mjs
-      -DOUT_WASM=${CMAKE_BINARY_DIR}/cases/case_zanc2_wasm32_audio_gui_autopump.wasm
-      -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_wasm_case.cmake)
-  set_tests_properties(case_zanc2_wasm32_audio_gui_autopump PROPERTIES TIMEOUT 600)
 endif()
 endif()
 

@@ -8,7 +8,6 @@ file(MAKE_DIRECTORY "${_out_dir}")
 
 execute_process(
   COMMAND "${ZANC2}" "${_root}/tests/fixtures/accel_return_contract.zan"
-    "${_root}/src/accel/HwBase64.zan" "${_root}/src/accel/HwCrc.zan"
     -O2 -o "${OUT_EXE}"
   WORKING_DIRECTORY "${_root}"
   RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err TIMEOUT 60)

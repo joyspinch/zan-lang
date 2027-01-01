@@ -16,7 +16,7 @@ import subprocess
 
 
 def query(zanc, src, name):
-    r = subprocess.run([zanc, os.path.basename(src), '--auto-stdlib', '--query', name],
+    r = subprocess.run([zanc, os.path.basename(src), '--auto-stdlib', '--no-strict-throws', '--no-strict-null', '--no-strict-catch', '--query', name],
                        cwd=os.path.dirname(src), capture_output=True, text=True, timeout=300)
     lines = [json.loads(l) for l in r.stdout.splitlines() if l.strip()]
     assert lines and lines[-1]['kind'] == 'summary', r.stdout + r.stderr

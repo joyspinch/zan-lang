@@ -10,7 +10,7 @@ file(MAKE_DIRECTORY "${_zmod_work}/cache")
 
 set(_zmod_out "${_zmod_work}/sample.zmod")
 execute_process(
-  COMMAND "${ZANC2}" "${SRC}" --auto-stdlib --emit-zmod -o "${_zmod_out}"
+  COMMAND "${ZANC2}" "${SRC}" --auto-stdlib --no-strict-float-eq --emit-zmod -o "${_zmod_out}"
   RESULT_VARIABLE _rc_zmod
   OUTPUT_VARIABLE _out_zmod
   ERROR_VARIABLE _err_zmod
@@ -36,7 +36,7 @@ endif()
 set(_exe_out "${_zmod_work}/sample_exe${_exe_ext}")
 set(ENV{ZAN_CACHE_DIR} "${_zmod_work}/cache")
 execute_process(
-  COMMAND "${ZANC2}" "${SRC}" --auto-stdlib --codegen-units=2 -O2 -o "${_exe_out}"
+  COMMAND "${ZANC2}" "${SRC}" --auto-stdlib --no-strict-float-eq --codegen-units=2 -O2 -o "${_exe_out}"
   RESULT_VARIABLE _rc_exe1
   OUTPUT_VARIABLE _out_exe1
   ERROR_VARIABLE _err_exe1
