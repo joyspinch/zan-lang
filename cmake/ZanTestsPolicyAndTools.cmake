@@ -1928,6 +1928,19 @@ if(_zanc2_tool_target_deps)
   add_dependencies(zanfmt_tool ${_zanc2_tool_target_deps})
 endif()
 
+# ---- zan (S21 unified CLI facade: build/publish/run/test/bench/new/pkg/check/fmt/doc/upgrade) ----
+set(_zan_cli_src "${CMAKE_SOURCE_DIR}/src/cli/ZanCli.zan")
+set(_zan_cli_exe "${CMAKE_BINARY_DIR}/zan${_exe_ext}")
+add_custom_command(OUTPUT ${_zan_cli_exe}
+    COMMAND "${_zanc2_tool_compiler}" "${_zan_cli_src}"
+            --no-packages --auto-stdlib --stdlib-path "${CMAKE_SOURCE_DIR}/stdlib" ${_zanc2_tool_rt_flags} -O2 -o ${_zan_cli_exe}
+    DEPENDS ${_zanc2_tool_rt_deps} "${_zan_cli_src}" "${CMAKE_SOURCE_DIR}/stdlib/System/ZanVersion.zan"
+    COMMENT "Building unified zan CLI from Zan source")
+add_custom_target(zan_cli_tool ALL DEPENDS ${_zan_cli_exe})
+if(_zanc2_tool_target_deps)
+  add_dependencies(zan_cli_tool ${_zanc2_tool_target_deps})
+endif()
+
 add_test(NAME tool_zanfmt
   COMMAND ${CMAKE_COMMAND}
     -DZANFMT=${_zanfmt_exe}

@@ -70,7 +70,7 @@ if (-not (Test-Path -LiteralPath $buildFull)) {
 # build\ 根里必须留下的东西。分类写清楚，改的人能一眼看出为什么。
 $keepExe = @(
     # 真产物（编译器 / 语言服务 / 调试适配器）
-    'zanc.exe', 'zanc2.exe', 'zanc2_stage2.exe', 'zan-lsp.exe', 'zan-dap.exe', 'zan-pm.exe', 'zan-check.exe',
+    'zan.exe', 'zanc.exe', 'zanc2.exe', 'zanc2_stage2.exe', 'zan-lsp.exe', 'zan-dap.exe', 'zan-pm.exe', 'zan-check.exe',
     # 工具链：stage_dev_toolchain.ps1 要随 SDK 打包
     'ld.lld.exe', 'llvm-ar.exe',
     # 脚本产出的工具（build_repomap / gen_knowledge / build_mge / ...）

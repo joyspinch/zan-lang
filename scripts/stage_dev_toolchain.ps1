@@ -56,7 +56,7 @@ if ($seededBuild) {
     }
 }
 Add-StageInput (Join-Path $SelfhostBuild $selfhostCompiler) 'zanc.exe' -Required
-foreach ($exe in @('zan-pm.exe', 'zan-lsp.exe', 'zan-dap.exe', 'zanfmt.exe', 'zandoc.exe', 'zan-check.exe', 'ld.lld.exe')) {
+foreach ($exe in @('zan.exe', 'zan-pm.exe', 'zan-lsp.exe', 'zan-dap.exe', 'zanfmt.exe', 'zandoc.exe', 'zan-check.exe', 'ld.lld.exe')) {
     Add-StageInput (Join-Path $Build $exe) $exe -Required
 }
 if ($IncludeSelfhost -or $selfhostCompiler -ne 'zanc.exe') {

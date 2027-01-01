@@ -31,6 +31,18 @@
 | [`STDLIB.md`](STDLIB.md) | 标准库与内建类型的语义契约 | 查 API 语义、改 stdlib |
 | [`DIAGNOSTIC_CODES.md`](DIAGNOSTIC_CODES.md) | 编译器诊断码登记表（错误/告警/严检号段与说明） | 查诊断码含义、新增或变更诊断 |
 
+## 1.0 发布契约与入门指南
+
+| 文档 | 是什么 | 什么时候读 |
+|---|---|---|
+| [`COMPATIBILITY_1_0.md`](COMPATIBILITY_1_0.md) | Zan 1.x SemVer 稳定承诺边界、废弃策略与 ZCSL 商用 FAQ | 评估生产采用、兼容性边界与商用授权 |
+| [`TIER_AND_PACKAGES_1_0.md`](TIER_AND_PACKAGES_1_0.md) | 平台 Tier-1/2/3 分级与 Core 20 / Key Verticals / Preview 官方包清单 | 查目标平台支持级别与 1.0 稳定包范围 |
+| [`BENCHMARKS_1_0_MACOS_ARM64.md`](BENCHMARKS_1_0_MACOS_ARM64.md) | 可复现的 1.0 公开基准基线与红线门禁实测报告 | 查体积、冷启动、RSS 与算力对标数据 |
+| [`ROADMAP_1_0.md`](ROADMAP_1_0.md) | 1.0 全链路治理执行计划与各阶段准出门禁 | 跟踪 1.0 剩余收口项与 1.1+ 演进池 |
+| [`guides/QUICKSTART_GUI_5MIN.md`](guides/QUICKSTART_GUI_5MIN.md) | 5 分钟桌面 GUI 实战入门（Zan.Gui 2.x） | 快速构建第一个原生桌面窗口 |
+| [`guides/QUICKSTART_HTTP_5MIN.md`](guides/QUICKSTART_HTTP_5MIN.md) | 5 分钟 HTTP 服务端实战入门 | 快速搭建高并发 HTTP 服务 |
+| [`guides/MIGRATING_FROM_CSHARP.md`](guides/MIGRATING_FROM_CSHARP.md) | 从 C# 迁移到 Zan 的语义差异与对照指南 | C# 开发者快速上手 ARC 与 Zan 特性 |
+
 ## 设计提案（目标设计，落地前不为真）
 
 | 提案 | 状态 | 是什么 |

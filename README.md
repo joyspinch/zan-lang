@@ -13,7 +13,7 @@ Modern systems programming language with **C# syntax**, **LLVM backend**, and **
 - **ARC memory** — automatic reference counting with deterministic destruction and no GC pauses
 - **Value semantics & shared collections** — structs are stack-allocated and copied by value; classes and collections (`List<T>`, `Dictionary<K,V>`, arrays) are ARC-managed shared references (see [`docs/SPEC.md`](docs/SPEC.md))
 - **Easy FFI** — direct `DllImport` for system APIs and native libraries
-- **Language tooling** — language server (`zan-lsp`) and debug adapter (`zan-dap`) for compatible editors
+- **Unified CLI & tooling** — unified `zan` CLI (`build`/`run`/`test`/`bench`/`publish`/`pkg`/`check`/`fmt`/`doc`/`upgrade`), language server (`zan-lsp`), and debug adapter (`zan-dap`)
 - **Source-based stdlib** — standard library distributed as `.zan` source files
 
 ## Quick Example
@@ -65,6 +65,7 @@ src/
 ├── compiler/          # Self-hosted compiler front/back end (Zan: lexer, parser, sema, MIR, LLVM C-API)
 ├── runtime/           # Pure-Zan core micro-runtime (ARC, async reactor, scheduler, IO, sync)
 ├── drivers/           # Pure-Zan platform/media driver bridges (Audio, Image, Video)
+├── cli/               # Unified CLI facade (zan)
 ├── lsp/               # Language server (zan-lsp)
 ├── dap/               # Debug adapter (zan-dap)
 ├── pm/                # Package manager (zan-pm)
@@ -75,8 +76,15 @@ packages/              # Restored package sources, ignored by Git
 templates/             # Project templates (console, gui, game, server, library)
 examples/              # Curated, runnable example programs (each with its own README)
 tests/                 # Comprehensive test suite (conformance, abi, runtime, gui, lsp, dap)
-docs/                  # Language specifications & architectural documentation
+docs/                  # Language specifications, 1.0 compatibility contract & quickstart guides
 ```
+
+## Documentation (1.0)
+
+- [Language Specification (`docs/SPEC.md`)](docs/SPEC.md) · [CLI Reference (`docs/ZANC_CLI.md`)](docs/ZANC_CLI.md)
+- [1.x Compatibility & ZCSL FAQ (`docs/COMPATIBILITY_1_0.md`)](docs/COMPATIBILITY_1_0.md) · [Platform Tiers & Core 20 Packages (`docs/TIER_AND_PACKAGES_1_0.md`)](docs/TIER_AND_PACKAGES_1_0.md)
+- [1.0 Benchmarks (`docs/BENCHMARKS_1_0_MACOS_ARM64.md`)](docs/BENCHMARKS_1_0_MACOS_ARM64.md)
+- Quickstarts: [5-Min GUI](docs/guides/QUICKSTART_GUI_5MIN.md) · [5-Min HTTP](docs/guides/QUICKSTART_HTTP_5MIN.md) · [Migrating from C#](docs/guides/MIGRATING_FROM_CSHARP.md)
 
 ## License
 

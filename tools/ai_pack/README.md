@@ -9,7 +9,10 @@ originals here and installs copies where they work.
 ## Install into a project
 
 ```
+# Windows
 tools\zan-mcp.exe --init-agent D:\path\to\your-project   [--force]
+# Linux / macOS
+./tools/zan-mcp --init-agent /path/to/your-project       [--force]
 ```
 
 It writes, skipping files that already exist unless `--force` is given:

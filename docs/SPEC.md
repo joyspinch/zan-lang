@@ -4,7 +4,7 @@
   <b>English</b> | <a href="SPEC.zh-CN.md">简体中文</a>
 </p>
 
-> This document describes the **current verified semantics** of the Zan programming language (zanc v0.2.22, 1.0 compatibility baseline in [`docs/COMPATIBILITY_1_0.md`](COMPATIBILITY_1_0.md)).
+> This document describes the **current verified semantics** of the Zan programming language (zanc v1.0.0-rc1, 1.0 compatibility baseline in [`docs/COMPATIBILITY_1_0.md`](COMPATIBILITY_1_0.md)).
 > All features documented here are backed by conformance tests in `tests/conformance/` or validated via compiler probes.
 > Unimplemented or non-standard behaviors are excluded and tracked in Appendix A.
 

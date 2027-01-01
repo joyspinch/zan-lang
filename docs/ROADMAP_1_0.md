@@ -1,7 +1,7 @@
 # Zan 1.0 全链路治理执行计划（终版作战图）
 
-> **基线版本**：`0.2.22`（2026-12-26 审阅定稿）
-> **定位**：本文件是 `0.2.22 → 1.0.0` 的唯一阶段总控作战图，与 [`TASKS.md`](../TASKS.md)（`B-ID238` / `B-ID242` / `B-ID247`）、[`ZAN_STANDARD.md`](ZAN_STANDARD.md)（S1–S33）、[`BUILD_CACHE.md`](BUILD_CACHE.md)、[`DRIVER_PLATFORM_AUDIT.md`](DRIVER_PLATFORM_AUDIT.md) 严格对齐。
+> **当前基线**：`1.0.0-rc1`（2027-01-01 刷新，起自 `0.2.22` 基线）
+> **定位**：本文件是 `1.0.0` 发布阶段总控作战图，与 [`TASKS.md`](../TASKS.md)（`B-ID238` / `B-ID242` / `B-ID247`）、[`ZAN_STANDARD.md`](ZAN_STANDARD.md)（S1–S33）、[`BUILD_CACHE.md`](BUILD_CACHE.md)、[`DRIVER_PLATFORM_AUDIT.md`](DRIVER_PLATFORM_AUDIT.md) 严格对齐。
 > **核心目标**：终结“零散单点修改导致跑偏”的循环，按严格门禁自底向上打穿 1.0 工业级交付。
 
 ---
@@ -54,8 +54,8 @@
 - [/] **1.1 修复三端干净环境 CI（`B-ID247` 前置）**
   - 已完成全仓 207 项 Python CI 合约单测（`unittest discover -s tests -p "test_*.py"`）逐项排雷并修复 5 项真实 CI 缺陷：补齐 `examples/web_canvas/zan.pkg` 与 `examples/web_components/zan.pkg`（修复 `test_run_templates.py` 全平台红灯）、修复 `scripts/package_bundle.sh` 在 macOS Bash 3.2 `set -u` 下空数组展开报错（修复 `test_sdk_stage.py`）、修复 `tests/test_zan_installer.py` macOS `/var` 符号链接解析、`tests/test_zan_unix_installer.py` SIP/`arm64e` 可执行文件校验与 `tests/test_zan_mobile_installer.py` macOS `/usr/bin/java` 占位桩误判。除离线沙箱限制的 2 项本机回环绑定单测外，205/205 全绿（20 项平台专属跳过）。
   - 待办：推送后核验远端 GitHub Actions Win / macOS / Linux Runner 实时日志并清零剩余远端环境差异。
-- [ ] **1.2 官方 Stage2 种子发布与无 Stage0 自举闭环（`B-ID238`）**
-  - 发布首个包含 16B Stage2 种子的官方预发布版（`v0.9.0-rc1`），在完全无 Stage0 环境的 Win/Linux/macOS Runner 上跑通：**种子 → `zanc2` → `zanc3` 字节级不动点 + 100% conformance + 体积红线**。
+- [/] **1.2 官方 Stage2 种子发布与无 Stage0 自举闭环（`B-ID238`）**
+  - 推送首个包含纯 Zan Stage2 种子的官方预发布版（`v1.0.0-rc1`，已在本地完成 `selfhost_fixed_point` 验证并打标），由远端 Win/Linux/macOS Runner 跑通：**种子 → `zanc2` → `zanc3` 字节级不动点 + 100% conformance + 体积红线**。
 - [x] **1.3 原生驱动与动态库随包发布闭环**
   - 实码审计 `src/compiler/Driver/NativeDriverLinker.zan` 确认 `AddRuntimeDrivers(mir, effTarget)` 已在 `Resolve()` 的全部路径接入（旧审计项已修复）。
 - [x] **1.4 生产级分离调试符号与崩溃反解（补齐 S14 生产闭环）**
@@ -115,9 +115,9 @@
 
 - [x] **4.1 落地构建缓存阶段 3 与 Debug 极速开发模式（`BUILD_CACHE.md` §4）**
   - [x] **整构建依赖清单短路（3.1）**：已在 `BuildCache.zan` 与 `CompilerPipeline.zan` 落地 `ZAN_MANIFEST_V1` 整构建依赖清单短路（覆盖入口文件、全部可达 stdlib/包文件及 `--runtime-from-source` 内核源码，内置 2 秒窗口内容哈希防同秒等长编辑误命中，支持 `--emit-deps` 与 `ZAN_FRONTEND_CACHE=0` 开关），冷构建 1,161.8 ms / 阶段 1 对象缓存 179.3 ms / 阶段 3 清单短路 **1.65 ms**。
-  - [x] **逐文件可重定位 AST 缓存（3.2）与目录/包级头文件摘要缓存（3.3）**：已新增 `src/compiler/Frontend/AstCache.zan`（`ZAST` v1 二进制可重定位 AST 切片，含 `$Anonymous` 声音性守卫）与 `src/compiler/Sema/HeaderCache.zan`（`ZHDR` v1 目录头文件摘要，stat-only + 2 秒窗口内容哈希），接入 `ModuleLoader.zan`、`BuildCache.zan`（含自动清理）与 `CompilerPipeline.zan`。260 文件编译器源码 `--check-only` 实测：`header 260 hit/0 miss, ast 397 hit/2 miss`，`parse` 耗时由 **133.35 ms** 降至 **86.44 ms（-35.2%）**；已扩展 `tests/test_build_cache.py` 覆盖冷热命中、单文件编辑、`-D` 宏失效、`ZAN_FRONTEND_CACHE=0` 与损坏恢复（CTest `build_cache_memo` 全绿）。
+  - [x] **逐文件可重定位 AST 缓存（3.2）与目录/包级头文件摘要缓存（3.3）**：已落地 `src/compiler/Frontend/AstCache.zan`（已演进至 `ZAST` v8 紧凑调色板 + LZ4/Huffman + 并行预加载，含 `$Anonymous` 声音性守卫）与 `src/compiler/Sema/HeaderCache.zan`（`ZHDR` v2 目录头文件摘要，stat-only + 2 秒窗口内容哈希），接入 `ModuleLoader.zan`、`BuildCache.zan`（含自动清理）与 `CompilerPipeline.zan`；CTest `build_cache_memo` 全绿。
 - [x] **4.2 统一 `zan` CLI 门面入口（补齐 S21 缺口）**
-  - 已落地纯 Zan 统一入口 `src/cli/ZanCli.zan`（封装 `build`/`publish`/`run`/`test`/`bench`/`new`/`pkg`/`check`/`fmt`/`doc`/`lsp`/`dap`/`mcp`/`symbolicate`/`version`/`help`），已实机编译为 `build/zan` 并通过 `--check-leaks` 全命令端到端验收。
+  - 已落地纯 Zan 统一入口 `src/cli/ZanCli.zan`（封装 `build`/`publish`/`run`/`test`/`bench`/`new`/`pkg`/`check`/`fmt`/`doc`/`lsp`/`dap`/`mcp`/`symbolicate`/`upgrade`/`version`/`help`），已接入 CMake 目标 `zan_cli_tool` 与全平台 SDK 打包流水线。
 - [/] **4.3 包管理器 `zan-pm` 供应链工业化**
   - [x] `src/pm/` 引擎侧基础设施已落地：`zan.lock` 确定性解析与 `--frozen` 锁定还原、`ContentStore.zan` `sha256:` 内容寻址本地缓存与 `verify`/`check` 完整性校验、`RemoteRegistryClient.zan` 远端 HTTPS 私有/镜像包源（`--registry`）及 P-256 离线签名校验（`verify-index` / `--registry-key`）。
   - [x] 已补齐 `PackageManifest.zan` 编译器版本范围声明（`zan = "^1.0"` / `zan_version` / `requires_zan` 的 TOML/JSON 解析、往返序列化与 `CheckCompilerVersion`），并在 `PmApp.zan` 的 `install`/`verify`/`publish`/`pack`/`list` 全链路强制校验（已接入 `tests/run_pm_cli.cmake` 18 项回归全绿）。
@@ -141,7 +141,7 @@
 - [x] **5.1 1.0 兼容性契约冻结**
   - [x] 已落地 [`docs/COMPATIBILITY_1_0.md`](COMPATIBILITY_1_0.md)（1.x 语言/Stdlib/Core 20/CLI/Schema 冻结范围与废弃策略），并完成 [`docs/SPEC.md`](SPEC.md)、[`docs/STDLIB.md`](STDLIB.md)（补齐 `ArcDiagnostics`、`--strict-null`、统一 `zan` CLI）与 [`docs/DIAGNOSTIC_CODES.md`](DIAGNOSTIC_CODES.md) 1.0 基线交叉核对（`check_doc_refs.py` 与 `check_spec_anchors.py` 全绿）。
 - [/] **5.2 公开可复现的三端对比基准报告（`B-ID247`）**
-  - [x] 公开可复现基准套件 `scripts/bench_1_0_compare.py` 与单测 `tests/test_bench_1_0_compare.py` 已落地，并在 macOS arm64 物理机实测归档 [`docs/BENCHMARKS_1_0_MACOS_ARM64.md`](BENCHMARKS_1_0_MACOS_ARM64.md)（6/6 红线 PASS：Zan 66.94 KB vs Go 1,619 KB、冷启动 2.556 ms vs Go 3.554 ms、Hello RSS 1.72 MB vs Go 4.22 MB、Sieve 2M 校验和一致且 RSS 5.61 MB vs Go 10.88 MB）。
+  - [x] 公开可复现基准套件 `scripts/bench_1_0_compare.py` 与单测 `tests/test_bench_1_0_compare.py` 已落地，并在 macOS arm64 物理机以 `1.0.0-rc1` 实测归档 [`docs/BENCHMARKS_1_0_MACOS_ARM64.md`](BENCHMARKS_1_0_MACOS_ARM64.md)（6/6 红线 PASS：Zan 66.88 KB vs Go 1,619 KB、冷启动 2.183 ms vs Go 2.914 ms、Hello RSS 1.72 MB vs Go 4.16 MB、Sieve 2M 21.455 ms vs Go 20.355 ms 且 RSS 5.62 MB vs Go 10.95 MB）。
   - [ ] 剩余收口：在 Win/Linux 干净 Runner 上补跑同一发布版本实测（含 Rust / .NET 10 NativeAOT、HTTP Keep-Alive QPS 与 GUI 240 帧抖动）并合入三端总表。
 - [/] **5.3 商用级安装包与代码签名（`app-installers.yml` / `release.yml`）**
   - [x] 六端安装包工具链与签名链已落地：`scripts/zan_installer.py` / `zan_windows_installer.py`（WiX MSI + `signtool` + 时间戳）/ `zan_unix_installer.py`（`.deb` + macOS `pkgbuild` `.pkg` 证书校验 + `xcrun notarytool` 公证与 `stapler` 装订验证）/ `zan_mobile_installer.py`（Android `.apk` / iOS `.ipa` `codesign` / OHOS `.hap`），并接入 `.github/workflows/app-installers.yml` 三端测试与 `release.yml`（`v*` 自动发布 SDK、Stage2 种子与 `SHA256SUMS.txt`）。

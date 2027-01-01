@@ -13,7 +13,7 @@ Zan 是一门面向现代系统级、桌面客户端与实时应用开发的强�
 - **ARC 确定性内存管理**：自动引用计数，对象生命周期结束即刻释放，避免 GC 停顿（Zero GC Pauses）。
 - **值语义与共享引用集合**：结构体按值分配在栈上；类与集合（`List<T>`、`Dictionary<K,V>`、数组）采用 ARC 管理的共享引用，与 C# 语义一致（详见 [`docs/SPEC.md`](docs/SPEC.md)）。
 - **极简原生 FFI**：支持直接通过 `DllImport` 调用系统底层 API 与 C 语言原生动态库。
-- **语言开发工具**：提供语言服务器 `zan-lsp`（代码补全/诊断）与调试适配器 `zan-dap`，可接入支持相应协议的编辑器。
+- **统一 CLI 与开发工具链**：提供统一入口 `zan`（`build`/`run`/`test`/`bench`/`publish`/`pkg`/`check`/`fmt`/`doc`/`upgrade`）、语言服务器 `zan-lsp` 与调试适配器 `zan-dap`。
 - **源码级标准库 (Stdlib)**：标准库以纯 `.zan` 源码形式组织，按需即时拉入编译，零冗余分发。
 
 ## 代码速览 (Quick Example)
@@ -60,6 +60,7 @@ cmake --build build
 ```
 
 编译生成的目标程序：
+- `build/zan`：统一 CLI 入口（封装编译、运行、测试、包管理、格式化、检查与升级）。
 - `build/zanc`：Zan 语言编译器。
 - `build/zan-lsp`：语言服务服务端（LSP）。
 - `build/zan-dap`：调试适配器（DAP）。
@@ -83,6 +84,7 @@ src/
 ├── compiler/          # 纯 Zan 自举编译器前后端 (词法、语法、语义、MIR、LLVM C-API 代码生成)
 ├── runtime/           # 纯 Zan 核心微运行时 (ARC、异步反应堆、M:N 调度器、IO、同步)
 ├── drivers/           # 纯 Zan 平台/多媒体驱动桥接 (Audio、Image、Video)
+├── cli/               # 统一 CLI 入口 (zan)
 ├── lsp/               # 语言服务器 (zan-lsp)
 ├── dap/               # 调试适配器 (zan-dap)
 ├── pm/                # 包管理器 (zan-pm)
@@ -93,8 +95,15 @@ packages/              # 恢复后的包源码目录（Git 忽略）
 templates/             # 预置工程模板 (控制台、GUI、游戏、服务端、类库等)
 examples/              # 官方精选可运行示例程序
 tests/                 # 完备的自动化测试套件 (语言一致性、ABI、运行时、GUI、LSP、DAP)
-docs/                  # 语言规范、架构设计与操作文档
+docs/                  # 语言规范、1.0 兼容性契约与快速入门指南
 ```
+
+## 1.0 文档与快速入门
+
+- [语言规范 (`docs/SPEC.zh-CN.md`)](docs/SPEC.zh-CN.md) · [英文全本 (`docs/SPEC.md`)](docs/SPEC.md) · [命令行全解 (`docs/ZANC_CLI.md`)](docs/ZANC_CLI.md)
+- [1.x 兼容性承诺与 ZCSL 商用 FAQ (`docs/COMPATIBILITY_1_0.md`)](docs/COMPATIBILITY_1_0.md) · [平台分级与 Core 20 包清单 (`docs/TIER_AND_PACKAGES_1_0.md`)](docs/TIER_AND_PACKAGES_1_0.md)
+- [1.0 公开基准基线 (`docs/BENCHMARKS_1_0_MACOS_ARM64.md`)](docs/BENCHMARKS_1_0_MACOS_ARM64.md)
+- 实战指南：[5 分钟桌面 GUI](docs/guides/QUICKSTART_GUI_5MIN.md) · [5 分钟 HTTP 服务](docs/guides/QUICKSTART_HTTP_5MIN.md) · [从 C# 迁移](docs/guides/MIGRATING_FROM_CSHARP.md)
 
 ## 许可证 (License)
 

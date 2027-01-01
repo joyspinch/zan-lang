@@ -29,7 +29,7 @@ EXCLUDED_SUFFIXES = {".log", ".tmp", ".bak", ".swp", ".pdb", ".ilk", ".exp", ".p
 
 
 POSIX_SOURCE_DIRS = ("stdlib", "templates", "examples", "runtime", "accel")
-POSIX_COMMANDS = ("zanc", "zan-pm", "zan-lsp", "zan-dap", "zanfmt", "zandoc", "zan-check", "llvm-ar")
+POSIX_COMMANDS = ("zanc", "zan", "zan-pm", "zan-lsp", "zan-dap", "zanfmt", "zandoc", "zan-check", "llvm-ar")
 POSIX_RUNTIME = ()
 CONSOLE_TEMPLATE = "console/console-args"
 
@@ -283,7 +283,7 @@ def stage_posix_sources(repo, sdk):
     # scaffold files and native assets even if they match an ignore rule.
     paths = identity.git(repo, "ls-files", "--cached", "--others", "--exclude-standard", "-z",
                          "--", "VERSION", "stdlib", "templates", "examples", "src/runtime", "src/accel",
-                         "toolchain/hap-shell", "toolchain/ntdll.def",
+                         "toolchain/hap-shell", "toolchain/ntdll.def", "tools/ai_pack",
                          "scripts/zan_installer.py", "scripts/zan_windows_installer.py",
                          "scripts/zan_unix_installer.py", "scripts/zan_mobile_installer.py",
                          "docs/APP_INSTALLER.md")
@@ -308,7 +308,12 @@ def stage_posix_sources(repo, sdk):
         relative = os.fsdecode(raw)
         if safe_relative(relative) != relative:
             raise ValueError("Invalid SDK source path: " + relative)
-        dest_rel = relative[len("src/"):] if relative.startswith(("src/runtime/", "src/accel/")) else relative
+        if relative.startswith(("src/runtime/", "src/accel/")):
+            dest_rel = relative[len("src/"):]
+        elif relative.startswith("tools/ai_pack/"):
+            dest_rel = "ai/" + relative[len("tools/ai_pack/"):]
+        else:
+            dest_rel = relative
         if relative.startswith(("src/runtime/", "src/accel/")) and not relative.endswith((".zan", ".h", ".c", ".txt", ".md")):
             continue
         copy_source(relative, dest_rel)

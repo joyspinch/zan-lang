@@ -4,7 +4,7 @@
   <a href="SPEC.md">English</a> | <b>简体中文</b>
 </p>
 
-> 本文档描述 Zan 语言的**当前实测语义**。所有声称的语言特性均在 `tests/conformance/` 具备对应的验证用例或通过编译探针复核。
+> 本文档描述 Zan 语言的**当前实测语义**（`zanc v1.0.0-rc1`，1.0 兼容性承诺见 [`docs/COMPATIBILITY_1_0.md`](COMPATIBILITY_1_0.md)）。所有声称的语言特性均在 `tests/conformance/` 具备对应的验证用例或通过编译探针复核；完整逐节条目以英文正本 [`docs/SPEC.md`](SPEC.md) 为准。
 
 ---
 
@@ -215,3 +215,12 @@ public static class NativeMethods {
 - **`[rule:SPEC-ASYNC-03]` 跨 `await` 异常传播与 `finally`**：每次恢复挂载异常处理器并在挂起时卸载；未捕获异常写入任务故障槽并在 `await` 处重抛；包裹 `await` 的 `try`/`catch`/`finally` 清理块在完成或重抛前确定性执行。*(锚定用例：`tests/conformance/async_await_exception_finally.zan`、`tests/conformance/async_throw_across_frames.zan`)*
 - **`[rule:SPEC-ASYNC-04]` 取消语义**：协程帧取消标志在挂起/检查点以原子 `acquire` 读取，位于 `finally`/catch 清理区间内时暂缓退出以确保清理完成；`CancellationToken` 提供 `IsCancellationRequested`、`ThrowIfCancellationRequested()` 与多等待者非阻塞 `WaitHandle()` 协作取消。*(锚定用例：`tests/conformance/async_cancel.zan`、`tests/conformance/cancellation_token_lifecycle.zan`)*
 - **`[rule:SPEC-PLAT-01]` 跨平台逐字节一致与能力缺失链接期失败**：`tests/cross_platform_matrix.txt` 中的全部标准用例（覆盖所有独立 SPEC 锚定用例与 IEEE-754/数值/LINQ 不变量）在 Windows / Linux / macOS 上产生逐字节一致的 LF 归一化标准输出（由 `scripts/run_cross_platform_matrix.py` 与 CI `cross-platform-parity` 汇合任务机检）；目标平台缺失原生 `[DllImport]` 或运行期能力时于链接期显式报错，绝不静默降级。*(锚定用例：`tests/conformance/generic_dual_path_matrix.zan`、`tests/conformance/double_format.zan`、`tests/conformance/float_nan_compare.zan`)*
+
+---
+
+## 9. 1.0 默认安全契约与工具链基线
+
+- **默认严格可空与并发检查**：默认构建与 `--publish` 均开启可空引用流分析（`E3108`，显式 `--no-strict-null` 可退让为告警）以及跨线程共享/UI 线程归属静态检查（`E3107`/`E3109`）。
+- **默认快速失败运行期守卫**：越界、除零与 `checked` 溢出默认启用快速失败（`--strict-runtime`，退出码 70，配合 `--split-debug` 与 `zan symbolicate` 可离线反解至 `.zan` 行号）；仅在非发布档显式指定 `--strictness learn` 或 `--no-strict-runtime` 时允许软失败。
+- **零分配与在线诊断**：热路径可用 `[NoAlloc]` 静态禁止堆分配；长驻服务可通过 `System.Diagnostics.ArcDiagnostics` 导出 `zan-arc-snapshot-v1` 活跃对象/孤儿环快照及 `--arc-profile` 热点计数。
+- **统一工具链入口**：SDK 随附统一入口 `zan` CLI（封装 `build`/`publish`/`run`/`test`/`bench`/`new`/`pkg`/`check`/`fmt`/`doc`/`lsp`/`dap`/`mcp`/`symbolicate`/`upgrade`），各底层工具（`zanc`、`zan-pm`、`zan-lsp`、`zan-dap`、`zanfmt`、`zandoc`、`zan-check`）仍可直接独立调用。

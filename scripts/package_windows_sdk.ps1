@@ -152,6 +152,7 @@ try {
 Zan SDK for Windows x64
 =======================
 
+  toolchain\zan.exe           Unified CLI (build/run/test/bench/publish/pkg/check/fmt/doc/upgrade)
   toolchain\zanc.exe          Zan compiler with its linker and runtime files
   toolchain\zan-lsp.exe       Language server for editors
   toolchain\zan-dap.exe       Debug adapter with bundled GDB
