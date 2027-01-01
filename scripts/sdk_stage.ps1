@@ -72,9 +72,21 @@ function Resolve-SdkGdb {
         -Commands @('gdb.exe', 'gdb') -Roots (Get-ZanMinGWRoots) `
         -Relative @('gdb.exe', 'bin\gdb.exe') -Tried ([ref]$tried)
     if (-not $exe) { throw (Format-ZanProbeFailure -Name 'gdb' -EnvVars @('ZAN_GDB_DIR', 'ZAN_GDB') -Tried $tried) }
+    $exeParent = Split-Path -Parent $exe
+    $exeRoot = Split-Path -Parent $exeParent
+    # Chocolatey's bin/gdb.exe is a ShimGen launcher with a hardcoded relative
+    # target under ../lib/mingw/...; relocating the shim breaks execution.
+    if ($exeParent -match '(?i)[\\/]chocolatey[\\/]bin$') {
+        $chocoMingw = Join-Path $exeRoot 'lib\mingw'
+        if (Test-Path -LiteralPath $chocoMingw -PathType Container) {
+            $chocoReal = Get-ChildItem -LiteralPath $chocoMingw -Recurse -Filter 'gdb.exe' -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.DirectoryName -match '(?i)[\\/]bin$' } | Select-Object -First 1
+            if ($chocoReal) { return $chocoReal.FullName }
+        }
+    }
     # TDM's bin/gdb.exe is a launcher with a baked-in installation path. Its
     # sibling distribution contains the actual executable and runtime DLLs.
-    $tdmReal = Join-Path (Split-Path -Parent (Split-Path -Parent $exe)) 'gdb64\bin\gdb.exe'
+    $tdmReal = Join-Path $exeRoot 'gdb64\bin\gdb.exe'
     if (Test-Path -LiteralPath $tdmReal -PathType Leaf) { return $tdmReal }
     return $exe
 }
@@ -105,8 +117,10 @@ function Test-SdkGdb([string]$Exe) {
         $stdout = $outTask.GetAwaiter().GetResult().Trim()
         $stderr = $errTask.GetAwaiter().GetResult().Trim()
         if ($probe.ExitCode -ne 0) {
+            $size = (Get-Item -LiteralPath $Exe -ErrorAction SilentlyContinue).Length
+            $hasOrig = Test-Path -LiteralPath (Join-Path (Split-Path -Parent $Exe) 'gdborig.exe') -PathType Leaf
             $detail = if ($stderr) { $stderr } elseif ($stdout) { $stdout } else { 'no output' }
-            throw "STAGE_FAILED: bundled gdb is not runnable: $Exe ($($probe.ExitCode)): $detail"
+            throw "STAGE_FAILED: bundled gdb is not runnable: $Exe ($($probe.ExitCode), size=$size, gdborig=$hasOrig): $detail"
         }
     } finally {
         $env:PATH = $oldPath

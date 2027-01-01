@@ -83,6 +83,9 @@ if ($IncludeDebugger) {
     Add-StageInput $gdb 'debugger\bin\gdb.exe' -Required
     $gdbBin = Split-Path -Parent $gdb
     $gdbRoot = Split-Path -Parent $gdbBin
+    # MinGW-builds ships bin\gdb.exe as a small launcher that sets PYTHONHOME/PATH
+    # to ..\opt and execs sibling bin\gdborig.exe.
+    Add-StageInput (Join-Path $gdbBin 'gdborig.exe') 'debugger\bin\gdborig.exe'
     foreach ($dll in (Get-ChildItem -LiteralPath $gdbBin -Filter '*.dll' -File)) {
         Add-StageInput $dll.FullName (Join-Path 'debugger\bin' $dll.Name)
     }
@@ -96,6 +99,16 @@ if ($IncludeDebugger) {
     if (Test-Path -LiteralPath $gdbLib -PathType Container) {
         foreach ($pyDir in (Get-ChildItem -LiteralPath $gdbLib -Filter 'python*' -Directory -ErrorAction SilentlyContinue)) {
             Add-StageInput $pyDir.FullName (Join-Path 'debugger\lib' $pyDir.Name) -Directory
+        }
+    }
+    $gdbOpt = Join-Path $gdbRoot 'opt'
+    if (Test-Path -LiteralPath $gdbOpt -PathType Container) {
+        Add-StageInput (Join-Path $gdbOpt 'bin') 'debugger\opt\bin' -Directory
+        $gdbOptLib = Join-Path $gdbOpt 'lib'
+        if (Test-Path -LiteralPath $gdbOptLib -PathType Container) {
+            foreach ($pyDir in (Get-ChildItem -LiteralPath $gdbOptLib -Filter 'python*' -Directory -ErrorAction SilentlyContinue)) {
+                Add-StageInput $pyDir.FullName (Join-Path 'debugger\opt\lib' $pyDir.Name) -Directory
+            }
         }
     }
     Add-StageInput (Join-Path $gdbRoot 'share') 'debugger\share' -Directory
