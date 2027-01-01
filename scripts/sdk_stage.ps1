@@ -82,18 +82,35 @@ function Resolve-SdkGdb {
 function Test-SdkGdb([string]$Exe) {
     # Relocated executables must work with no developer toolchain on PATH.
     $oldPath = $env:PATH
+    $oldPyHome = $env:PYTHONHOME
+    $oldPyPath = $env:PYTHONPATH
     try {
         $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+        Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
+        Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
         $start = [Diagnostics.ProcessStartInfo]::new()
         $start.FileName = $Exe
         $start.Arguments = '--version'
         $start.UseShellExecute = $false
         $start.CreateNoWindow = $true
+        $start.RedirectStandardOutput = $true
+        $start.RedirectStandardError = $true
         $probe = [Diagnostics.Process]::Start($start)
+        $outTask = $probe.StandardOutput.ReadToEndAsync()
+        $errTask = $probe.StandardError.ReadToEndAsync()
         if (-not $probe.WaitForExit(30000)) {
             Stop-Process -Id $probe.Id -Force
             throw "STAGE_FAILED: bundled gdb timed out: $Exe"
         }
-        if ($probe.ExitCode -ne 0) { throw "STAGE_FAILED: bundled gdb is not runnable: $Exe ($($probe.ExitCode))" }
-    } finally { $env:PATH = $oldPath }
+        $stdout = $outTask.GetAwaiter().GetResult().Trim()
+        $stderr = $errTask.GetAwaiter().GetResult().Trim()
+        if ($probe.ExitCode -ne 0) {
+            $detail = if ($stderr) { $stderr } elseif ($stdout) { $stdout } else { 'no output' }
+            throw "STAGE_FAILED: bundled gdb is not runnable: $Exe ($($probe.ExitCode)): $detail"
+        }
+    } finally {
+        $env:PATH = $oldPath
+        if ($null -ne $oldPyHome) { $env:PYTHONHOME = $oldPyHome } else { Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue }
+        if ($null -ne $oldPyPath) { $env:PYTHONPATH = $oldPyPath } else { Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue }
+    }
 }

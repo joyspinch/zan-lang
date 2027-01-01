@@ -82,13 +82,23 @@ if ($IncludeDebugger) {
     $gdb = Resolve-SdkGdb
     Add-StageInput $gdb 'debugger\bin\gdb.exe' -Required
     $gdbBin = Split-Path -Parent $gdb
+    $gdbRoot = Split-Path -Parent $gdbBin
     foreach ($dll in (Get-ChildItem -LiteralPath $gdbBin -Filter '*.dll' -File)) {
         Add-StageInput $dll.FullName (Join-Path 'debugger\bin' $dll.Name)
+    }
+    foreach ($extra in (Get-ChildItem -LiteralPath $gdbBin -File | Where-Object { $_.Name -like 'python*.zip' -or $_.Extension -eq '.pyd' })) {
+        Add-StageInput $extra.FullName (Join-Path 'debugger\bin' $extra.Name)
     }
     foreach ($support in @('Lib', 'DLLs')) {
         Add-StageInput (Join-Path $gdbBin $support) (Join-Path 'debugger\bin' $support) -Directory
     }
-    Add-StageInput (Join-Path (Split-Path -Parent $gdbBin) 'share') 'debugger\share' -Directory
+    $gdbLib = Join-Path $gdbRoot 'lib'
+    if (Test-Path -LiteralPath $gdbLib -PathType Container) {
+        foreach ($pyDir in (Get-ChildItem -LiteralPath $gdbLib -Filter 'python*' -Directory -ErrorAction SilentlyContinue)) {
+            Add-StageInput $pyDir.FullName (Join-Path 'debugger\lib' $pyDir.Name) -Directory
+        }
+    }
+    Add-StageInput (Join-Path $gdbRoot 'share') 'debugger\share' -Directory
 }
 Add-StageInput (Join-Path $root 'assets\zan.ico') 'zan.ico' -Required
 if ($missing.Count) { throw "STAGE_FAILED: missing required inputs in ${Build}: $($missing -join ', ')" }
