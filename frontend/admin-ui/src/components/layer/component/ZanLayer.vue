@@ -14,6 +14,7 @@ import Photos from './Photos.vue'
 import Notifiy from './Notifiy.vue'
 import Prompt from './Prompt.vue'
 import {
+  type CSSProperties,
   Ref,
   ref,
   watch,
@@ -569,8 +570,8 @@ const hasExplicitBtnType = computed(() => {
 /**
  * 弹层样式
  */
-const styles = computed<any>(() => {
-  const style = {
+const styles = computed<CSSProperties>(() => {
+  return {
     position:
       props.teleportDisabled || props.teleport !== 'body' ? 'absolute' : 'fixed',
     top: t.value,
@@ -580,7 +581,6 @@ const styles = computed<any>(() => {
     animationDuration: props.animDuration,
     zIndex: index.value,
   }
-  return style
 })
 
 /**
@@ -621,8 +621,8 @@ const closeHandle = () => {
 /**
  * 确定操作
  */
-const yesHandle = (...args: Array<any>) => {
-  if (typeof props.yes === 'function') props.yes(...args)
+const yesHandle = (layerId: string, promptValue?: string) => {
+  if (typeof props.yes === 'function') props.yes(layerId, promptValue)
   else closeHandle()
 }
 

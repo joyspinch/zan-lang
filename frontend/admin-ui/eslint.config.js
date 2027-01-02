@@ -10,6 +10,7 @@ const sharedRules = {
   'no-duplicate-imports': ['error', { allowSeparateTypeImports: true }],
   'no-var': 'error',
   'prefer-const': 'error',
+  '@typescript-eslint/no-explicit-any': 'error',
   '@typescript-eslint/no-unused-vars': [
     'error',
     {
@@ -64,6 +65,18 @@ export default [
       'vue/no-mutating-props': 'off',
       'vue/no-unused-vars': 'error',
       'vue/require-default-prop': 'off'
+    }
+  },
+  {
+    files: [
+      'src/components/zan-grid/grid/**/*.ts',
+      'src/components/zan-grid/grid/**/*.vue',
+      '**/*.test.ts',
+      '**/*.test.mts',
+      '**/*.test.mjs'
+    ],
+    rules: {
+      '@typescript-eslint/no-explicit-any': 'off'
     }
   }
 ];

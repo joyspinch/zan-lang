@@ -23,7 +23,7 @@ import { refreshNotifyOffsets, renderContent } from '../utils'
 import ZanRender from './Render.vue'
 
 export interface LayNotifyProps {
-  title: any
+  title?: string | boolean | PropsContentType
   content: PropsContentType
   isHtmlFragment?: boolean
   icon?: string | number | undefined

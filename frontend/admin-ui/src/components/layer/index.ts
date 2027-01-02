@@ -1,14 +1,14 @@
 import { render, h, isVNode, ref } from 'vue';
-import type { App, AppContext } from 'vue';
+import type { App, AppContext, VNode } from 'vue';
 import ZanLayer from './component/ZanLayer.vue';
-import type { LayerProps, InstallOptions, LayerResizeOptions } from './types';
+import type { LayerProps, InstallOptions, LayerResizeOptions, PropsContentType } from './types';
 import { nextId } from './utils';
 import { setBaseIndex, zIndexKey } from './tokens';
 
 interface LayerInstanceRecord {
   id: string;
   modalContainer: HTMLDivElement;
-  modalInstance: any;
+  modalInstance: VNode;
   clearAutoCloseTimer: () => void;
 }
 
@@ -21,7 +21,7 @@ const addInstance = (instance: LayerInstanceRecord) => {
 };
 
 // 删除实例
-const delInstance = (id: any) => {
+const delInstance = (id: unknown) => {
   const key = String(id);
   const idx = layerInstance.findIndex((item) => item.id === key);
   if (idx !== -1) {
@@ -34,19 +34,19 @@ const cleanInstance = () => {
   layerInstance.splice(0, layerInstance.length);
 };
 
-const findById = (id: any): LayerInstanceRecord | null => {
+const findById = (id: unknown): LayerInstanceRecord | null => {
   if (id == null) return null;
   const key = String(id);
   return layerInstance.find((item) => item.id === key) || null;
 };
 
 // 合并配置（不修改调用方入参）
-const mergeOption = (option: any, defaultOption: any) => {
+const mergeOption = (option: LayerProps, defaultOption: LayerProps): LayerProps => {
   return Object.assign({}, defaultOption, option || {});
 };
 
 // 创建容器（避免与 Teleport 后的 .zan-layer 元素产生重复 DOM id）
-const createContainer = (options: any) => {
+const createContainer = (options: LayerProps) => {
   const modalContainer = document.createElement('div');
   modalContainer.dataset.zanLayerHost = String(options.id);
   document.body.appendChild(modalContainer);
@@ -54,9 +54,9 @@ const createContainer = (options: any) => {
 };
 
 // 子 VNode（仅调用一次函数内容，避免副作用重复执行）
-const modalChildrenVNode = (content: any) => {
+const modalChildrenVNode = (content: PropsContentType | undefined) => {
   if (typeof content === 'function') {
-    const rendered = content();
+    const rendered = (content as () => unknown)();
     return isVNode(rendered) ? { default: () => rendered } : undefined;
   }
   return isVNode(content) ? { default: () => content } : undefined;
@@ -235,7 +235,7 @@ export const layer = {
   },
 
   // 关闭弹窗
-  close: (id: any) => {
+  close: (id: unknown) => {
     const instance = findById(id);
     if (instance) {
       instance.clearAutoCloseTimer();
@@ -257,31 +257,31 @@ export const layer = {
   },
 
   // 重置位置
-  reset: (id: any) => {
+  reset: (id: unknown) => {
     const instance = findById(id);
     instance?.modalInstance.component?.exposed?.reset();
   },
 
   // 最小化
-  min: (id: any) => {
+  min: (id: unknown) => {
     const instance = findById(id);
     instance?.modalInstance.component?.exposed?.min();
   },
 
   // 最大化
-  full: (id: any) => {
+  full: (id: unknown) => {
     const instance = findById(id);
     instance?.modalInstance.component?.exposed?.full();
   },
 
   // 复原最小/最大化
-  revert: (id: any) => {
+  revert: (id: unknown) => {
     const instance = findById(id);
     instance?.modalInstance.component?.exposed?.revert();
   },
 
   // 改变弹层大小
-  resize: (id: any, options: LayerResizeOptions) => {
+  resize: (id: unknown, options: LayerResizeOptions) => {
     if (!options) return;
     const instance = findById(id);
     instance?.modalInstance.component?.exposed?.resize?.(options);

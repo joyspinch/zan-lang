@@ -2,19 +2,19 @@ import { zanLayer } from '../index'
 
 // 随机数
 export function nextId() {
-  const s: any = []
+  const s: string[] = []
   const hexDigits = '0123456789abcdef'
   for (let i = 0; i < 36; i++) {
     s[i] = hexDigits.substr(Math.floor(Math.random() * 0x10), 1)
   }
   s[14] = '4'
-  s[19] = hexDigits.substr((s[19] & 0x3) | 0x8, 1)
+  s[19] = hexDigits.substr((parseInt(s[19], 16) & 0x3) | 0x8, 1)
   s[8] = s[13] = s[18] = s[23] = '-'
   const uuid = s.join('')
   return uuid.replaceAll('-', '')
 }
 
-export function calculateMinArea(minArea: any) {
+export function calculateMinArea(minArea: unknown) {
   if (!minArea) {
     return ['120px', '100px']
   }
@@ -24,7 +24,7 @@ export function calculateMinArea(minArea: any) {
   return [minArea]
 }
 
-export function normalizeLayerSizeValue(value: any) {
+export function normalizeLayerSizeValue(value: unknown): string | undefined {
   if (value == null || value === '') {
     return undefined
   }
@@ -38,7 +38,7 @@ export function normalizeLayerSizeValue(value: any) {
   return undefined
 }
 
-export function resolveLayerAreaInput(area: any, width?: any, height?: any) {
+export function resolveLayerAreaInput(area: unknown, width?: unknown, height?: unknown): (string | undefined)[] | string {
   const normalizedWidth = normalizeLayerSizeValue(width)
   const normalizedHeight = normalizeLayerSizeValue(height)
 
@@ -59,13 +59,13 @@ export function resolveLayerAreaInput(area: any, width?: any, height?: any) {
   return normalizeLayerAreaValue(area)
 }
 
-export function calculateArea(type: any, area: any, offset: any) {
+export function calculateArea(type: unknown, area: (string | undefined)[] | string, offset: unknown): string[] {
   return type !== 'drawer' && type !== 4 && type !== '4'
-    ? calculateBaseArea(area)
+    ? (calculateBaseArea(area) as string[])
     : calculateDrawerArea(offset, area)
 }
 
-function normalizeLayerAreaValue(area: any) {
+function normalizeLayerAreaValue(area: unknown): (string | undefined)[] | string {
   if (area == null || area === 'auto') {
     return 'auto'
   }
@@ -85,7 +85,7 @@ function normalizeLayerAreaValue(area: any) {
 }
 
 // 计算宽高
-export function calculateBaseArea(area: any) {
+export function calculateBaseArea(area: (string | undefined)[] | string | null | undefined): Array<string | undefined> {
   if (area == null || area === 'auto') {
     return []
   }
@@ -111,9 +111,9 @@ export function calculateBaseArea(area: any) {
 
 // 抽屉宽/高
 export function calculateDrawerArea(
-  offset: any,
+  offset: unknown,
   drawerArea: (string | undefined)[] | string = '30%'
-) {
+): string[] {
   const isVerticalEdge =
     offset === 't' ||
     offset === 'b' ||
@@ -139,15 +139,15 @@ export function calculateDrawerArea(
   return [drawerArea, '100%']
 }
 
-function normalizeAreaValue(value: any) {
+function normalizeAreaValue(value: unknown): string {
   if (value == null || value === '' || value === 'auto') {
     return '0px'
   }
-  return value
+  return String(value)
 }
 
 export function calculateSizeConstraint(
-  value: any,
+  value: unknown,
   axis: 'width' | 'height',
   fallback?: number
 ) {
@@ -313,7 +313,7 @@ export function minArea() {
 }
 
 // 最小化位置
-export function minOffset(left: any) {
+export function minOffset(left: number | string) {
   return { t: 'calc(100% - 51px)', l: left + 'px' }
 }
 
@@ -358,7 +358,7 @@ export function updateMinArrays(id: string, state: boolean) {
 /**
  * 根据 offset 返回 anim 动画
  */
-export function getDrawerAnimationClass(offset: any, isClose = false) {
+export function getDrawerAnimationClass(offset: unknown, isClose = false) {
   const suffix = ['rl']
   const prefix = 'zan-layer-drawer-anim zan-layer-anim'
   if (offset === 'l' || offset === 'lt' || offset === 'lb') {
@@ -443,17 +443,27 @@ function compareElementId(
   return undefined
 }
 
-const fallbackNotifyQueue: Array<{ id: string; offset: string }> = []
+interface NotifyQueueItem {
+  id: string
+  offset: string
+}
 
-function getNotifyQueue() {
+interface NotifyQueueWindow extends Window {
+  NotifiyQueen?: NotifyQueueItem[]
+}
+
+const fallbackNotifyQueue: NotifyQueueItem[] = []
+
+function getNotifyQueue(): NotifyQueueItem[] {
   if (typeof window === 'undefined') {
     return fallbackNotifyQueue
   }
-  ;(window as any).NotifiyQueen = (window as any).NotifiyQueen || []
-  return (window as any).NotifiyQueen as Array<{ id: string; offset: string }>
+  const win = window as NotifyQueueWindow
+  win.NotifiyQueen = win.NotifiyQueen || []
+  return win.NotifiyQueen
 }
 
-function parseNotifyOffset(offset: any) {
+function parseNotifyOffset(offset: unknown) {
   const available = ['lt', 'lb', 'rt', 'rb']
   if (typeof offset !== 'string' || available.indexOf(offset) === -1) {
     return 'rt'
@@ -465,9 +475,9 @@ function getNotifyGap() {
   return 15
 }
 
-function getNotifyAnchor(offset: string, area: any) {
+function getNotifyAnchor(offset: string, area: readonly (string | undefined)[]) {
   const gap = getNotifyGap()
-  const width = parseFloat(area?.[0]) || 0
+  const width = parseFloat(area?.[0] || '') || 0
 
   if (offset === 'rt') {
     return {
@@ -504,7 +514,7 @@ function getNotifyTopStyle(
   return `${Math.max(gap + stackedHeight, gap)}px`
 }
 
-export function refreshNotifyOffsets(offset: any) {
+export function refreshNotifyOffsets(offset: unknown) {
   const normalizedOffset = parseNotifyOffset(offset)
   const queue = getNotifyQueue().filter(
     (item) => item.offset === normalizedOffset
@@ -535,7 +545,7 @@ export function refreshNotifyOffsets(offset: any) {
 }
 
 // 计算Notify位置 队列
-export function calculateNotifOffset(offset: any, area: any, layerId: string) {
+export function calculateNotifOffset(offset: unknown, area: readonly (string | undefined)[], layerId: string) {
   const normalizedOffset = parseNotifyOffset(offset)
   const queue = getNotifyQueue()
   if (!queue.some((item) => item.id === layerId)) {
@@ -563,7 +573,7 @@ export function calculateNotifOffset(offset: any, area: any, layerId: string) {
     getNotifyTopStyle(
       normalizedOffset,
       stackedHeight,
-      parseFloat(area?.[1]) || 0
+      parseFloat(area?.[1] || '') || 0
     ),
     anchor.left,
   ]
@@ -581,7 +591,7 @@ export function removeNotifiyFromQueen(layerId: string) {
 }
 
 // Notify动画类
-export function getNotifyAnimationClass(offset: any) {
+export function getNotifyAnimationClass(offset: unknown) {
   const prefix = 'zan-layer-drawer-anim zan-layer-anim'
   let suffix = ''
   if (offset === 'lt' || offset === 'lb') {

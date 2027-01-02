@@ -50,7 +50,7 @@ export const useMove = function (
       return false
     }
 
-    const path = (event.composedPath && event.composedPath()) || (event as any).path || []
+    const path = (event.composedPath && event.composedPath()) || (event as MouseEvent & { path?: EventTarget[] }).path || []
     return path.some((node: unknown) => {
       return node instanceof HTMLElement && node.classList.contains('zan-layer-title')
     })

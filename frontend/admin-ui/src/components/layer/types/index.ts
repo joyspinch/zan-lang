@@ -68,7 +68,7 @@ export interface LayerProps {
   icon?: number | string;
   zIndex?: number;
   yesText?: string;
-  yes?: (...args: any[]) => void;
+  yes?: (id: string, value?: string) => void;
   formType?: 0 | 1 | 2 | 'text' | 'password' | 'textarea';
   value?: string;
   maxLength?: number;

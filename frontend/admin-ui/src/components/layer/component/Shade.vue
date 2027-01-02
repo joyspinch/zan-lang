@@ -18,15 +18,15 @@ const props = defineProps<ShadeProps>()
 
 const emit = defineEmits(['shadeClick'])
 
-const styles = computed<any>(() => {
+const styles = computed<StyleValue>(() => {
   return [
     {
       opacity: props.opacity,
       position:
         props.teleportDisabled || props.teleport !== 'body'
-          ? 'absolute'
-          : 'fixed',
-      zIndex: props.index,
+          ? ('absolute' as const)
+          : ('fixed' as const),
+      zIndex: props.index as number,
     },
     props.shadeStyle,
   ]
