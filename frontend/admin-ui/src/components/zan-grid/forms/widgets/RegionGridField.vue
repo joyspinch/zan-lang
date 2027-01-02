@@ -13,9 +13,11 @@ interface RegionPreset {
   values: string[];
 }
 
+type UnknownRecord = Record<string, unknown>;
+
 interface Props {
   field: ZanFormField;
-  modelValue?: any;
+  modelValue?: unknown;
   disabled?: boolean;
   readonly?: boolean;
 }
@@ -66,15 +68,18 @@ const DEFAULT_REGIONS: RegionOption[] = [
 
 const REMOTE_CODES = new Set(['15', '54', '62', '63', '64', '65']);
 
-const cfg = computed<Record<string, any>>(() => (props.field?.props || {}) as Record<string, any>);
+const cfg = computed<UnknownRecord>(() => (props.field?.props || {}) as UnknownRecord);
 
 const options = computed<RegionOption[]>(() => {
   const fromField = Array.isArray(props.field?.options) && props.field.options.length > 0 ? props.field.options : cfg.value.options;
   if (Array.isArray(fromField) && fromField.length > 0) {
-    return fromField.map((o: any) => ({
-      label: String(o.label ?? o.name ?? o.value),
-      value: String(o.value ?? o.code ?? o.id)
-    }));
+    return fromField.map((rawOpt: unknown) => {
+      const o = rawOpt && typeof rawOpt === 'object' ? (rawOpt as UnknownRecord) : {};
+      return {
+        label: String(o.label ?? o.name ?? o.value ?? ''),
+        value: String(o.value ?? o.code ?? o.id ?? '')
+      };
+    });
   }
   return DEFAULT_REGIONS;
 });
@@ -89,14 +94,14 @@ const selectedValues = computed<string[]>(() => {
 
 const remoteCodeSet = computed(() => {
   if (Array.isArray(cfg.value.remoteCodes)) {
-    return new Set(cfg.value.remoteCodes.map((v: any) => String(v)));
+    return new Set(cfg.value.remoteCodes.map(v => String(v)));
   }
   return REMOTE_CODES;
 });
 
 const presets = computed<RegionPreset[]>(() => {
   if (Array.isArray(cfg.value.presets) && cfg.value.presets.length > 0) {
-    return cfg.value.presets;
+    return cfg.value.presets as RegionPreset[];
   }
   const all = options.value.map(o => o.value);
   return [

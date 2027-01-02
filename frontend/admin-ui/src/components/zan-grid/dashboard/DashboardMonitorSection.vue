@@ -2,13 +2,16 @@
 import { NCard, NDataTable } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
 import DashboardMetrics from './DashboardMetrics.vue';
+import type { KpiCardItem } from './monitor-formatters';
+
+type MonitorRow = Record<string, unknown>;
 
 defineProps<{
-  kpis: any[];
+  kpis: KpiCardItem[];
   authorizedPaths: Set<string>;
   dayLabel: string;
-  topRouteColumns: DataTableColumns<any>;
-  topRoutes: any[];
+  topRouteColumns: DataTableColumns<MonitorRow>;
+  topRoutes: MonitorRow[];
   setLiveChartEl: (el: HTMLElement | null) => void;
   setDayChartEl: (el: HTMLElement | null) => void;
 }>();

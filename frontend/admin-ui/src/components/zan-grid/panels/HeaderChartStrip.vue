@@ -5,10 +5,12 @@ import { createGridRangeChart, type GridRangeChartHandle } from '@/components/za
 import type { HeaderChartSpec } from '../protocol/protocol-normalizer';
 import { useVisiblePage } from '../composables/useVisiblePage';
 
+type UnknownRecord = Record<string, unknown>;
+
 interface Props {
   charts: HeaderChartSpec[];
-  rows?: any[];
-  columns?: any[];
+  rows?: UnknownRecord[];
+  columns?: UnknownRecord[];
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -22,12 +24,12 @@ const chartsByIndex = new Map<number, {
   el: HTMLElement;
   handle: GridRangeChartHandle;
   schema: string;
-  data: any[];
+  data: UnknownRecord[];
 }>();
 const activeMetricIdx = reactive<Record<number, number>>({});
 
-function setContainerRef(index: number, el: any) {
-  if (el) containers.set(index, el);
+function setContainerRef(index: number, el: unknown) {
+  if (el instanceof HTMLElement) containers.set(index, el);
   else containers.delete(index);
 }
 

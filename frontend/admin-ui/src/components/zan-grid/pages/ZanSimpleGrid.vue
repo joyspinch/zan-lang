@@ -6,9 +6,11 @@ import { useThemeStore } from '@/store/modules/theme';
 import '@/styles/css/zan-grid.css';
 import type { SimpleGridColumn } from '../protocol/types';
 
+type UnknownRecord = Record<string, unknown>;
+
 interface Props {
   columns: SimpleGridColumn[];
-  rows: any[];
+  rows: UnknownRecord[];
   height?: number | string;
   rowHeight?: number;
 }
@@ -57,7 +59,7 @@ const TextCell = markRaw(defineComponent({
   }
 }));
 
-const formatCellValue = (column: SimpleGridColumn, value: any, row: any) => {
+const formatCellValue = (column: SimpleGridColumn, value: unknown, row: UnknownRecord) => {
   if (column.formatter) {
     return column.formatter(value, row);
   }
@@ -96,13 +98,14 @@ const gridColumns = computed<ColumnDef[]>(() =>
     sortable: column.sortable !== false,
     filterable: column.filterable !== false,
     type: column.type || 'text',
-    formatter: (value: any, row: any) => formatCellValue(column, value, row),
+    formatter: (value: unknown, row: UnknownRecord) => formatCellValue(column, value, row),
     cellRenderer: column.color ? TextCell : undefined,
     cellRendererProps: column.color
       ? ({ value, row }: CellRendererParams) => ({
           value,
           row,
-          renderText: (currentValue: any, currentRow: any) => formatCellValue(column, currentValue, currentRow),
+          renderText: (currentValue: unknown, currentRow: UnknownRecord) =>
+            formatCellValue(column, currentValue, currentRow),
           resolveColor:
             typeof column.color === 'function'
               ? column.color

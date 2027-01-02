@@ -3,11 +3,13 @@ import { NButton, NCard, NDataTable, NProgress } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
 import WorkspaceLinks from './WorkspaceLinks.vue';
 import DashboardMetrics from './DashboardMetrics.vue';
-import type { QuickLinkItem } from './monitor-formatters';
+import type { KpiCardItem, QuickLinkItem } from './monitor-formatters';
+
+type MonitorRow = Record<string, unknown>;
 
 defineProps<{
-  overviewKpis: any[];
-  businessKpis: any[];
+  overviewKpis: KpiCardItem[];
+  businessKpis: KpiCardItem[];
   authorizedPaths: Set<string>;
   showServerMetrics: boolean;
   hasLiveSeries: boolean;
@@ -19,8 +21,8 @@ defineProps<{
   dbDown: boolean;
   avgLatencyText: string;
   quickLinks: QuickLinkItem[];
-  loginColumns: DataTableColumns<any>;
-  logins: any[];
+  loginColumns: DataTableColumns<MonitorRow>;
+  logins: MonitorRow[];
   setChartEl: (el: HTMLElement | null) => void;
 }>();
 

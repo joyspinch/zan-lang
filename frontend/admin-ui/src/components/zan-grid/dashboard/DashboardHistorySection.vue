@@ -14,15 +14,17 @@ export interface HistoryQueryState {
   by: string;
 }
 
+type MonitorRow = Record<string, unknown>;
+
 interface Props {
   query: HistoryQueryState;
   loading: boolean;
   kpis: KpiCardItem[];
   allowedPaths: Set<string>;
-  bucketColumns: DataTableColumns<any>;
-  routeColumns: DataTableColumns<any>;
-  rows: Array<Record<string, any>>;
-  routes: Array<Record<string, any>>;
+  bucketColumns: DataTableColumns<MonitorRow>;
+  routeColumns: DataTableColumns<MonitorRow>;
+  rows: MonitorRow[];
+  routes: MonitorRow[];
   setChartEl: (el: HTMLElement | null) => void;
 }
 

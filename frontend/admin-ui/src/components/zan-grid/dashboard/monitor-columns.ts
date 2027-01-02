@@ -3,7 +3,9 @@ import { NButton, NTag } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
 import { fmtDurUs } from './monitor-formatters';
 
-export const LOGIN_TABLE_COLUMNS: DataTableColumns<any> = [
+type MonitorRow = Record<string, unknown>;
+
+export const LOGIN_TABLE_COLUMNS: DataTableColumns<MonitorRow> = [
   {
     title: '账号',
     key: 'username',
@@ -18,14 +20,14 @@ export const LOGIN_TABLE_COLUMNS: DataTableColumns<any> = [
           },
           String(row.username || '?').slice(0, 1).toUpperCase()
         ),
-        h('span', { class: 'font-medium' }, row.username || '—')
+        h('span', { class: 'font-medium' }, String(row.username || '—'))
       ])
   },
   {
     title: '来源 IP',
     key: 'ip',
     width: 150,
-    render: row => h('code', { class: 'text-12px opacity-80' }, row.ip || '—')
+    render: row => h('code', { class: 'text-12px opacity-80' }, String(row.ip || '—'))
   },
   {
     title: '结果',
@@ -43,11 +45,11 @@ export const LOGIN_TABLE_COLUMNS: DataTableColumns<any> = [
     title: '时间',
     key: 'createdAt',
     width: 180,
-    render: row => h('span', { class: 'tabular-nums text-12px opacity-75' }, row.createdAt || '—')
+    render: row => h('span', { class: 'tabular-nums text-12px opacity-75' }, String(row.createdAt || '—'))
   }
 ];
 
-export const HISTORY_BUCKET_COLUMNS: DataTableColumns<any> = [
+export const HISTORY_BUCKET_COLUMNS: DataTableColumns<MonitorRow> = [
   { title: '时间桶', key: 'bucket', width: 160 },
   { title: '调用', key: 'calls', width: 90 },
   { title: 'QPS', key: 'qps', width: 80 },
@@ -59,14 +61,14 @@ export const HISTORY_BUCKET_COLUMNS: DataTableColumns<any> = [
   { title: '流量', key: 'bytes', width: 100 }
 ];
 
-export function createTopRouteColumns(onDiagnose: (method: string, path: string) => void): DataTableColumns<any> {
+export function createTopRouteColumns(onDiagnose: (method: string, path: string) => void): DataTableColumns<MonitorRow> {
   return [
     { title: '接口', key: 'req', ellipsis: { tooltip: true } },
     { title: '调用', key: 'calls', width: 90 },
     { title: '错误', key: 'errors', width: 80 },
-    { title: '平均', key: 'avg_us', width: 100, render: r => fmtDurUs(r.avg_us) },
-    { title: 'P95', key: 'p95_us', width: 100, render: r => fmtDurUs(r.p95_us) },
-    { title: '最大', key: 'max_us', width: 100, render: r => fmtDurUs(r.max_us) },
+    { title: '平均', key: 'avg_us', width: 100, render: r => fmtDurUs(Number(r.avg_us ?? 0)) },
+    { title: 'P95', key: 'p95_us', width: 100, render: r => fmtDurUs(Number(r.p95_us ?? 0)) },
+    { title: '最大', key: 'max_us', width: 100, render: r => fmtDurUs(Number(r.max_us ?? 0)) },
     {
       title: '操作',
       key: 'ops',
@@ -81,7 +83,9 @@ export function createTopRouteColumns(onDiagnose: (method: string, path: string)
   ];
 }
 
-export function createHistoryRouteColumns(onDiagnose: (method: string, path: string) => void): DataTableColumns<any> {
+export function createHistoryRouteColumns(
+  onDiagnose: (method: string, path: string) => void
+): DataTableColumns<MonitorRow> {
   return [
     { title: '方法', key: 'method', width: 80 },
     { title: '路径', key: 'path', ellipsis: { tooltip: true } },
@@ -96,7 +100,11 @@ export function createHistoryRouteColumns(onDiagnose: (method: string, path: str
       key: 'ops',
       width: 80,
       render: r =>
-        h(NButton, { size: 'tiny', secondary: true, onClick: () => onDiagnose(r.method || '', r.path || '') }, () => '诊断')
+        h(
+          NButton,
+          { size: 'tiny', secondary: true, onClick: () => onDiagnose(String(r.method || ''), String(r.path || '')) },
+          () => '诊断'
+        )
     }
   ];
 }
