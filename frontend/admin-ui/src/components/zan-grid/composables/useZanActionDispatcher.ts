@@ -1,6 +1,7 @@
 import { defineAsyncComponent, type Ref } from 'vue';
 import { resolveCrudActionUrl } from '@/service/protocol';
 import { downloadUrlInPlace } from '@/utils/browser/download';
+import type { OpenNaiveLayerOptions } from '../layer-helper';
 import {
   matchesRowSelectableRule,
   type LeftPanelSpec,
@@ -21,6 +22,12 @@ import {
 
 export { resolveActionMode, type ShellActionMode };
 
+type UnknownRecord = Record<string, unknown>;
+
+function toRecord(value: unknown): UnknownRecord {
+  return value && typeof value === 'object' ? (value as UnknownRecord) : {};
+}
+
 const GeneralForm = defineAsyncComponent(() => import('../forms/GeneralForm.vue'));
 const ConfirmActionModal = defineAsyncComponent(() => import('../modals/ConfirmActionModal.vue'));
 const DetailDrawer = defineAsyncComponent(() => import('../modals/DetailDrawer.vue'));
@@ -29,13 +36,13 @@ const SubTableModal = defineAsyncComponent(() => import('../modals/SubTableModal
 const PickerModal = defineAsyncComponent(() => import('../modals/PickerModal.vue'));
 
 export interface UseZanActionDispatcherOptions {
-  openNaiveLayer: (options: any) => any;
-  getSelection: () => any[];
+  openNaiveLayer: (options: OpenNaiveLayerOptions) => unknown;
+  getSelection: () => UnknownRecord[];
   getActiveApiObj: () => string;
   getCurrentApiRoot: () => string;
   replaceApiController: (apiObj: string, controllerName: string) => string;
-  getContextParams: () => Record<string, any>;
-  params: Record<string, any>;
+  getContextParams: () => UnknownRecord;
+  params: UnknownRecord;
   getPropTab: () => string;
   conf: {
     Local: boolean;
@@ -43,21 +50,26 @@ export interface UseZanActionDispatcherOptions {
     innerName: string;
     selectableWhen: RowSelectableRule | null;
   };
-  columnConfigs: Ref<any[]>;
+  columnConfigs: Ref<UnknownRecord[]>;
   leftPanel: Ref<LeftPanelSpec | null>;
   leftPanelSelectedValue: Ref<string | number | null>;
   refreshAfterAction: () => void;
-  onSwitchTab?: (targetTab: string, nextParams: Record<string, any>) => void;
+  onSwitchTab?: (targetTab: string, nextParams: UnknownRecord) => void;
 }
 
 export function useZanActionDispatcher(options: UseZanActionDispatcherOptions) {
-  const openActionLayer = (action: string, item: any = {}, chooseRows: any[] = [], source: 'table' | 'panel' = 'table') => {
+  const openActionLayer = (
+    action: string,
+    item: UnknownRecord = {},
+    chooseRows: UnknownRecord[] = [],
+    source: 'table' | 'panel' = 'table'
+  ) => {
     const rawSelectedRows = chooseRows.length > 0 ? chooseRows : options.getSelection();
     const selectableRule = (item?.selectableWhen || options.conf.selectableWhen) as RowSelectableRule | null;
     const selectedRows = selectableRule
       ? rawSelectedRows.filter(row => matchesRowSelectableRule(row, selectableRule))
       : rawSelectedRows;
-    const layerConfig = item.LayerConfig || item.layerConfig || {};
+    const layerConfig = toRecord(item.LayerConfig || item.layerConfig);
     const mode = resolveActionMode(action, item);
     const needRow =
       item.needRow === true ||
@@ -85,7 +97,7 @@ export function useZanActionDispatcher(options: UseZanActionDispatcherOptions) {
           ? buildNavigateParams(item, selectedRows)
           : {};
       if (targetTab) {
-        options.onSwitchTab?.(targetTab, { ...(item.payload || {}), ...navParams });
+        options.onSwitchTab?.(targetTab, { ...toRecord(item.payload), ...navParams });
       }
       return;
     }
@@ -99,14 +111,14 @@ export function useZanActionDispatcher(options: UseZanActionDispatcherOptions) {
         ...options.getContextParams(),
         ...options.params,
         ...navParams,
-        ...(item.payload || {})
+        ...toRecord(item.payload)
       });
       downloadUrlInPlace(finalUrl);
       return;
     }
 
     if (mode === 'navigate') {
-      const rawTarget = String(item.targetUrl || item.url || normalizeNavigateTarget(action || item.Action || '')).trim();
+      const rawTarget = String(item.targetUrl || item.url || normalizeNavigateTarget(action || String(item.Action || ''))).trim();
       const nextApiObj = rawTarget.startsWith('/')
         ? rawTarget
         : rawTarget.startsWith('../')
@@ -121,7 +133,7 @@ export function useZanActionDispatcher(options: UseZanActionDispatcherOptions) {
       const rowLabel = primaryRow
         ? String(primaryRow.name || primaryRow.title || primaryRow.username || primaryRow.label || '').trim()
         : '';
-      const modalTitle = rowLabel ? `${item.Name || '关联记录'} · ${rowLabel}` : String(item.Name || '关联记录');
+      const modalTitle = rowLabel ? `${String(item.Name || '关联记录')} · ${rowLabel}` : String(item.Name || '关联记录');
       options.openNaiveLayer({
         title: modalTitle,
         component: SubTableModal,
@@ -130,14 +142,14 @@ export function useZanActionDispatcher(options: UseZanActionDispatcherOptions) {
           tableName: String(item.Name || ''),
           tableParams: navParams
         },
-        area: [item.Width || item.width || '1080px', item.Height || item.height || '660px'],
+        area: [String(item.Width || item.width || '1080px'), String(item.Height || item.height || '660px')],
         maxmin: true,
         resize: true,
         shade: true,
         shadeClose: false,
         closeBtn: true,
         onErrorContext: {
-          action: action || item.Action || 'Navigate',
+          action: action || String(item.Action || 'Navigate'),
           nextApiObj,
           navParams
         }
@@ -145,7 +157,7 @@ export function useZanActionDispatcher(options: UseZanActionDispatcherOptions) {
       return;
     }
 
-    const normalizedAction = action || item.Action || 'Edit';
+    const normalizedAction = action || String(item.Action || 'Edit');
     const effectiveItem = buildLeftPanelEffectiveItem(
       item,
       options.leftPanel.value,
@@ -163,7 +175,7 @@ export function useZanActionDispatcher(options: UseZanActionDispatcherOptions) {
             : mode === 'picker'
               ? PickerModal
               : GeneralForm;
-    const title = item.Name || normalizedAction;
+    const title = String(item.Name || normalizedAction);
     const layer = resolveActionLayerDefaults(mode, item, layerConfig);
 
     options.openNaiveLayer({
@@ -183,7 +195,7 @@ export function useZanActionDispatcher(options: UseZanActionDispatcherOptions) {
         data: effectiveItem,
         onRefresh: options.refreshAfterAction
       },
-      area: [layer.width, layer.height],
+      area: [String(layer.width), String(layer.height)],
       maxmin: layer.maxmin,
       resize: layer.resize,
       shade: layer.shade,

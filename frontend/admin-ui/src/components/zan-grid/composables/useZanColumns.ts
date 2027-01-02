@@ -24,13 +24,44 @@ import {
   TagCell
 } from '../cells';
 
+type UnknownRecord = Record<string, unknown>;
+
+interface ZanColumnConfig extends UnknownRecord {
+  field?: string;
+  prop?: string;
+  headerName?: string;
+  label?: string;
+  width?: number | string;
+  pinned?: ColumnDef['pinned'];
+  sortable?: boolean;
+  filter?: string | boolean;
+  editable?: boolean;
+  sparkline?: ColumnDef['sparkline'];
+  conditionalFormat?: ColumnDef['conditionalFormat'];
+  context?: UnknownRecord;
+  imageField?: string;
+  subtitleField?: string;
+  badgeField?: string;
+  badgeTypeField?: string;
+  badgeType?: string;
+  extraField?: string;
+  typeField?: string;
+  typeMap?: Record<string, unknown>;
+  tagType?: string;
+  statusField?: string;
+  progressStatus?: string;
+  disabledField?: string;
+  DisabledField?: string;
+  disabled?: boolean;
+}
+
 interface ColumnOptions {
-  columnConfigs: Ref<any[]>;
+  columnConfigs: Ref<UnknownRecord[]>;
   inferredColumnTypes: Ref<Record<string, ColumnDef['type']>>;
   defaultHiddenFields: Ref<Set<string>>;
-  autoRowActions: Readonly<Ref<any[]>>;
-  handleToolAction: (button: any, row: any) => void;
-  handleSwitchChange: (row: any, field: string, value: number) => void;
+  autoRowActions: Readonly<Ref<UnknownRecord[]>>;
+  handleToolAction: (button: UnknownRecord, row: UnknownRecord) => void;
+  handleSwitchChange: (row: UnknownRecord, field: string, value: number) => void;
 }
 
 /** Keep column definitions stable across page reads, selections and skin changes. */
@@ -39,15 +70,16 @@ export function useZanColumns(options: ColumnOptions) {
   const { columnConfigs, inferredColumnTypes, defaultHiddenFields, autoRowActions, handleToolAction, handleSwitchChange } = options;
   return computed<ColumnDef[]>(() => {
     const dynamicColumns = columnConfigs.value
-      .map((column: any) => {
-        const field = column.field || column.prop;
+      .map(rawColumn => {
+        const column = rawColumn as ZanColumnConfig;
+        const field = String(column.field || column.prop || '');
         const type = resolveColumnComponentType(column);
         const valueType = resolveColumnValueType(column, field, inferredColumnTypes.value);
         const aggFunc = resolveColumnAggFunc(column);
         const dict = type === 'dict' ? indexDictColumn(column) : undefined;
         const columnDef: ColumnDef = {
           field,
-          header: column.headerName || column.label || field,
+          header: String(column.headerName || column.label || field),
           width: resolveColumnBaseWidth(column),
           pinned: column.pinned,
           hide: defaultHiddenFields.value.has(field),
@@ -59,7 +91,7 @@ export function useZanColumns(options: ColumnOptions) {
           conditionalFormat: column.conditionalFormat,
           aggFunc,
           aggFormula: resolveColumnAggFormula(column, aggFunc),
-          formatter: (_value: any, row: any) => formatCellValue(column, row, dict?.byValue)
+          formatter: (_value: unknown, row: UnknownRecord) => formatCellValue(column, row, dict?.byValue)
         };
 
         if (type === 'button') {
@@ -97,7 +129,7 @@ export function useZanColumns(options: ColumnOptions) {
         } else if (type === 'tag' || type === 'tags') {
           const extraField = String(column.extraField || column.context?.extraField || '');
           const typeField = String(column.typeField || column.context?.typeField || '');
-          const typeMap = (column.typeMap || column.context?.typeMap || {}) as Record<string, any>;
+          const typeMap = (column.typeMap || column.context?.typeMap || {}) as UnknownRecord;
           columnDef.cellRenderer = TagCell;
           columnDef.cellRendererProps = ({ value, row }: CellRendererParams) => {
             const text = value === undefined || value === null ? '-' : String(value);

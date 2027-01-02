@@ -22,7 +22,9 @@ const EXPLICIT_MODES = new Set<ShellActionMode>([
   'form'
 ]);
 
-export function resolveActionMode(action: string, item: any = {}): ShellActionMode {
+type UnknownRecord = Record<string, unknown>;
+
+export function resolveActionMode(action: string, item: UnknownRecord = {}): ShellActionMode {
   const explicitMode = String(item?.mode || item?.Mode || '').trim().toLowerCase() as ShellActionMode;
   if (EXPLICIT_MODES.has(explicitMode)) {
     return explicitMode;
@@ -48,7 +50,7 @@ export function resolveActionMode(action: string, item: any = {}): ShellActionMo
   return 'form';
 }
 
-export function buildActionDownloadUrl(baseUrl: string, params: Record<string, any>): string {
+export function buildActionDownloadUrl(baseUrl: string, params: UnknownRecord): string {
   const query = new URLSearchParams();
   Object.entries(params).forEach(([k, v]) => {
     if (v !== undefined && v !== null && String(v).trim() !== '') {
@@ -61,11 +63,11 @@ export function buildActionDownloadUrl(baseUrl: string, params: Record<string, a
 }
 
 export function buildLeftPanelEffectiveItem(
-  item: any,
+  item: UnknownRecord,
   leftPanel: LeftPanelSpec | null,
   selectedValue: string | number | null,
   source: 'table' | 'panel'
-): any {
+): UnknownRecord {
   if (!leftPanel || selectedValue === null || selectedValue === '' || source !== 'table') {
     return item;
   }
@@ -75,7 +77,7 @@ export function buildLeftPanelEffectiveItem(
       ...(leftPanel.paramField ? { [leftPanel.paramField]: selectedValue } : {}),
       ...(leftPanel.defaultPayloadField ? { [leftPanel.defaultPayloadField]: selectedValue } : {}),
       deptId: selectedValue,
-      ...(item?.payload && typeof item.payload === 'object' ? item.payload : {})
+      ...(item?.payload && typeof item.payload === 'object' ? (item.payload as UnknownRecord) : {})
     }
   };
 }
@@ -89,26 +91,35 @@ export interface ActionLayerDefaults {
   shadeClose: boolean;
   anim: number;
   move: boolean;
-  offset: any;
+  offset: string | string[] | undefined;
   closeBtn: boolean;
 }
 
 export function resolveActionLayerDefaults(
   mode: ShellActionMode,
-  item: any = {},
-  layerConfig: any = {}
+  item: UnknownRecord = {},
+  layerConfig: UnknownRecord = {}
 ): ActionLayerDefaults {
   const defaultWidth =
     mode === 'confirm' ? '520px' : mode === 'iframe' ? '960px' : mode === 'picker' ? '860px' : '760px';
   const defaultHeight = mode === 'iframe' ? '640px' : mode === 'picker' ? '620px' : 'auto';
-  const width = item.Width || item.width || layerConfig.width || layerConfig.Width || defaultWidth;
-  const height = item.Height || item.height || layerConfig.height || layerConfig.Height || defaultHeight;
+  const rawWidth = item.Width || item.width || layerConfig.width || layerConfig.Width || defaultWidth;
+  const rawHeight = item.Height || item.height || layerConfig.height || layerConfig.Height || defaultHeight;
+  const width = typeof rawWidth === 'number' || typeof rawWidth === 'string' ? rawWidth : defaultWidth;
+  const height = typeof rawHeight === 'number' || typeof rawHeight === 'string' ? rawHeight : defaultHeight;
   const maxmin =
     layerConfig.maxmin !== undefined
       ? Boolean(layerConfig.maxmin)
       : layerConfig.Maxmin !== undefined
         ? Boolean(layerConfig.Maxmin)
         : mode !== 'confirm';
+  const rawAnim = layerConfig.anim ?? layerConfig.Anim ?? 5;
+  const anim = typeof rawAnim === 'number' ? rawAnim : Number(rawAnim) || 5;
+  const rawOffset = layerConfig.offset ?? layerConfig.Offset;
+  const offset =
+    typeof rawOffset === 'string' || Array.isArray(rawOffset)
+      ? (rawOffset as string | string[])
+      : undefined;
 
   return {
     width,
@@ -117,9 +128,9 @@ export function resolveActionLayerDefaults(
     resize: layerConfig.resize !== false && layerConfig.Resize !== false,
     shade: layerConfig.shade !== false && layerConfig.Shade !== false,
     shadeClose: layerConfig.shadeClose === true || layerConfig.ShadeClose === true,
-    anim: layerConfig.anim ?? layerConfig.Anim ?? 5,
+    anim,
     move: !(layerConfig.fixed === true || layerConfig.Fixed === true),
-    offset: layerConfig.offset || layerConfig.Offset,
+    offset,
     closeBtn: layerConfig.showCloseButton !== false && layerConfig.ShowCloseButton !== false
   };
 }

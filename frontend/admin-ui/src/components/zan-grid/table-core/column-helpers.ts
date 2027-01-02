@@ -36,7 +36,9 @@ export function normalizeColumnTypeToken(value: unknown): string {
   return String(value || '').trim().toLowerCase();
 }
 
-export function resolveColumnComponentType(column: any): string {
+type UnknownRecord = Record<string, unknown>;
+
+export function resolveColumnComponentType(column: UnknownRecord): string {
   return normalizeColumnTypeToken(column.component || column.Component || column.type || column.Type || 'text');
 }
 
@@ -65,9 +67,9 @@ export function isDateRowValue(value: unknown): boolean {
   return Boolean(normalized) && !Number.isNaN(Date.parse(normalized));
 }
 
-export function inferColumnValueTypeFromSample(list: any[], field: string): ColumnDef['type'] | null {
+export function inferColumnValueTypeFromSample(list: UnknownRecord[], field: string): ColumnDef['type'] | null {
   const sampleLimit = Math.min(list.length, 50);
-  const values: any[] = [];
+  const values: unknown[] = [];
   for (let i = 0; i < sampleLimit; i += 1) {
     const v = list[i]?.[field];
     if (v !== null && v !== undefined && v !== '') {
@@ -81,7 +83,7 @@ export function inferColumnValueTypeFromSample(list: any[], field: string): Colu
 }
 
 export function resolveColumnValueType(
-  column: any,
+  column: UnknownRecord,
   field: string,
   inferredTypes: Record<string, ColumnDef['type']>
 ): ColumnDef['type'] {
@@ -144,8 +146,13 @@ function formatEpochOrDateValue(rawValue: unknown, includeTime: boolean): string
   return String(rawValue);
 }
 
-export function formatCellValue(column: any, row: any, options?: ReadonlyMap<string, { label: string }>): string {
-  const rawValue = row?.[column.field || column.prop];
+export function formatCellValue(
+  column: UnknownRecord,
+  row: UnknownRecord | null | undefined,
+  options?: ReadonlyMap<string, { label: string }>
+): string {
+  const fieldKey = String(column.field || column.prop || '');
+  const rawValue = fieldKey ? row?.[fieldKey] : undefined;
   if (rawValue === null || rawValue === undefined || rawValue === '') {
     return '-';
   }
@@ -170,7 +177,7 @@ export function formatCellValue(column: any, row: any, options?: ReadonlyMap<str
   }
 }
 
-export function resolveColumnAggFunc(column: any): ColumnDef['aggFunc'] | undefined {
+export function resolveColumnAggFunc(column: UnknownRecord): ColumnDef['aggFunc'] | undefined {
   const aggSource = String(column.aggFunc || column.AggFunc || column.pinnedBottom || column.PinnedBottom || '').trim();
   switch (aggSource.toLowerCase()) {
     case 'sum':
@@ -185,7 +192,7 @@ export function resolveColumnAggFunc(column: any): ColumnDef['aggFunc'] | undefi
   }
 }
 
-export function resolveColumnAggFormula(column: any, aggFunc?: ColumnDef['aggFunc']): string | undefined {
+export function resolveColumnAggFormula(column: UnknownRecord, aggFunc?: ColumnDef['aggFunc']): string | undefined {
   if (aggFunc !== 'custom') return undefined;
   const formula = column.aggFormula || column.AggFormula || column.pinnedBottomFunc || column.PinnedBottomFunc || '';
   return String(formula).trim();

@@ -1,25 +1,40 @@
 import { reactive } from 'vue';
 import { resolveCrudActionUrl } from '@/service/protocol';
 
+type UnknownRecord = Record<string, unknown>;
+
 export interface UseMonitorDrawersOptions {
   getApiObj: () => string;
-  getConf: () => Record<string, any>;
-  getMeta: () => Record<string, any>;
+  getConf: () => UnknownRecord;
+  getMeta: () => UnknownRecord;
 }
 
-async function safeParseJson(resp: Response): Promise<any> {
+async function safeParseJson(resp: Response): Promise<UnknownRecord | null> {
   try {
-    return await resp.json();
+    const parsed: unknown = await resp.json();
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as UnknownRecord) : null;
   } catch {
     return null;
   }
+}
+
+function isAbortError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { name?: unknown }).name === 'AbortError');
+}
+
+function extractErrorMessage(err: unknown, fallback: string): string {
+  if (err && typeof err === 'object' && typeof (err as { message?: unknown }).message === 'string') {
+    const msg = (err as { message: string }).message;
+    if (msg) return msg;
+  }
+  return fallback;
 }
 
 export function useMonitorDrawers(options: UseMonitorDrawersOptions) {
   const tracesDrawer = reactive({
     visible: false,
     loading: false,
-    items: [] as Array<Record<string, any>>,
+    items: [] as UnknownRecord[],
     nextBefore: 0,
     error: ''
   });
@@ -30,7 +45,7 @@ export function useMonitorDrawers(options: UseMonitorDrawersOptions) {
     method: '',
     route: '',
     hours: 1,
-    data: null as Record<string, any> | null,
+    data: null as UnknownRecord | null,
     error: ''
   });
 
@@ -74,15 +89,19 @@ export function useMonitorDrawers(options: UseMonitorDrawersOptions) {
         tracesDrawer.error =
           resp.status === 503
             ? '当前服务未开启单请求耗时追踪（可通过环境变量 ZAN_REQUEST_PROFILE_CAPACITY=256 开启后查看）。'
-            : json?.msg || `请求追踪加载失败（HTTP ${resp.status}）`;
+            : String(json?.msg || `请求追踪加载失败（HTTP ${resp.status}）`);
         return;
       }
-      const list = Array.isArray(json?.items) ? json.items : Array.isArray(json?.traces) ? json.traces : [];
+      const list = Array.isArray(json?.items)
+        ? (json.items as UnknownRecord[])
+        : Array.isArray(json?.traces)
+          ? (json.traces as UnknownRecord[])
+          : [];
       tracesDrawer.items = reset ? list : [...tracesDrawer.items, ...list];
       tracesDrawer.nextBefore = Number(json?.next_before || 0);
-    } catch (err: any) {
-      if (reqId !== tracesSeq || err?.name === 'AbortError') return;
-      tracesDrawer.error = err?.message || '加载请求追踪失败';
+    } catch (err: unknown) {
+      if (reqId !== tracesSeq || isAbortError(err)) return;
+      tracesDrawer.error = extractErrorMessage(err, '加载请求追踪失败');
     } finally {
       clearTimeout(timer);
       if (reqId === tracesSeq) {
@@ -115,13 +134,13 @@ export function useMonitorDrawers(options: UseMonitorDrawersOptions) {
       const json = await safeParseJson(resp);
       if (reqId !== diagSeq) return;
       if (!resp.ok) {
-        diagDrawer.error = json?.msg || `路由诊断加载失败（HTTP ${resp.status}）`;
+        diagDrawer.error = String(json?.msg || `路由诊断加载失败（HTTP ${resp.status}）`);
         return;
       }
       diagDrawer.data = json;
-    } catch (err: any) {
-      if (reqId !== diagSeq || err?.name === 'AbortError') return;
-      diagDrawer.error = err?.message || '路由诊断加载失败';
+    } catch (err: unknown) {
+      if (reqId !== diagSeq || isAbortError(err)) return;
+      diagDrawer.error = extractErrorMessage(err, '路由诊断加载失败');
     } finally {
       clearTimeout(timer);
       if (reqId === diagSeq) {

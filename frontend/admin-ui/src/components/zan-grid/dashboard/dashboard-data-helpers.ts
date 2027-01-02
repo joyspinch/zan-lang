@@ -1,5 +1,7 @@
 import { fmtDurUs } from './monitor-formatters';
 
+type UnknownRecord = Record<string, unknown>;
+
 export interface DashboardHistoryQuery {
   h: string;
   d: string;
@@ -10,22 +12,41 @@ export interface DashboardHistoryQuery {
   by: string;
 }
 
-export function unwrapRawOrEnvelope(res: any): any {
-  if (!res) return null;
-  if (res.data && typeof res.data === 'object') return res.data;
-  if (res.response?.data && typeof res.response.data === 'object') return res.response.data;
+interface RequestEnvelopeLike {
+  data?: unknown;
+  response?: { data?: unknown };
+}
+
+interface OverviewSnapshotLike {
+  requests?: {
+    count?: number;
+    errors?: number;
+    avg_us?: number;
+  };
+}
+
+export function unwrapRawOrEnvelope(res: unknown): UnknownRecord | null {
+  if (!res || typeof res !== 'object') return null;
+  const envelope = res as RequestEnvelopeLike;
+  if (envelope.data && typeof envelope.data === 'object') return envelope.data as UnknownRecord;
+  if (envelope.response?.data && typeof envelope.response.data === 'object') {
+    return envelope.response.data as UnknownRecord;
+  }
   return null;
 }
 
-export function extractSeriesPoints(payload: any): Array<Record<string, any>> {
-  if (Array.isArray(payload)) return payload;
-  if (Array.isArray(payload?.points)) return payload.points;
+export function extractSeriesPoints(payload: unknown): UnknownRecord[] {
+  if (Array.isArray(payload)) return payload as UnknownRecord[];
+  if (payload && typeof payload === 'object') {
+    const points = (payload as { points?: unknown }).points;
+    if (Array.isArray(points)) return points as UnknownRecord[];
+  }
   return [];
 }
 
 export function shouldShowServerMetrics(
-  conf: Record<string, any> | null | undefined,
-  overviewData: Record<string, any> | null | undefined
+  conf: UnknownRecord | null | undefined,
+  overviewData: UnknownRecord | null | undefined
 ): boolean {
   if (typeof conf?.showGlobalMetrics === 'boolean') return conf.showGlobalMetrics;
   if (typeof overviewData?.showGlobalMetrics === 'boolean') return overviewData.showGlobalMetrics;
@@ -56,19 +77,20 @@ export function buildHistoryQueryParams(query: DashboardHistoryQuery): URLSearch
 }
 
 export function mergeOverviewMetricsSnapshot(
-  current: Record<string, any>,
-  snap: any
-): Record<string, any> {
-  if (!snap?.requests) return current;
-  const reqCount = snap.requests.count ?? current.requests;
-  const errCount = snap.requests.errors ?? current.errors;
+  current: UnknownRecord,
+  snap: unknown
+): UnknownRecord {
+  const requests = (snap as OverviewSnapshotLike | null | undefined)?.requests;
+  if (!requests) return current;
+  const reqCount = requests.count ?? Number(current.requests ?? 0);
+  const errCount = requests.errors ?? Number(current.errors ?? 0);
   const errRate = reqCount > 0 ? `${((errCount / reqCount) * 100).toFixed(1)}%` : '0.0%';
   return {
     ...current,
     requests: reqCount,
     errors: errCount,
     errorRate: errRate,
-    avgUs: snap.requests.avg_us ?? current.avgUs,
-    avg: fmtDurUs(snap.requests.avg_us ?? 0)
+    avgUs: requests.avg_us ?? current.avgUs,
+    avg: fmtDurUs(requests.avg_us ?? 0)
   };
 }
