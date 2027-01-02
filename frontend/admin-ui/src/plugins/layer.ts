@@ -1,5 +1,5 @@
 import type { App } from 'vue';
-import ZanLayerPlugin, { zanLayer as layer } from 'zan-layer';
+import ZanLayerPlugin, { zanLayer as layer } from '@/components/layer';
 
 const installedApps = new WeakSet<App>();
 

@@ -3,7 +3,7 @@ import type {
   GridAdvancedFilterCondition,
   GridAdvancedFilterGroup,
   GridAdvancedFilterModel
-} from 'zan-grid';
+} from '@/components/zan-grid/grid';
 
 export interface ZanTableFilterStrategyState {
   filterModel: FilterModelItem[];

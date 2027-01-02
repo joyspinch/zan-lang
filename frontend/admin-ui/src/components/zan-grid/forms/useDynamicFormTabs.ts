@@ -1,5 +1,5 @@
 import { computed, onBeforeUnmount, reactive, ref, watch, type ComputedRef } from 'vue';
-import type { ZanFormSchema, ZanNaiveFormRenderer } from 'zan-admin-form/naive';
+import type { ZanFormSchema, ZanNaiveFormRenderer } from '@/components/zan-grid/forms/engine';
 import { useMessage } from 'naive-ui';
 import { resolveCrudActionUrl } from '@/service/protocol';
 import { request } from '@/service/request';

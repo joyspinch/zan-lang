@@ -1,6 +1,6 @@
 import { nextTick, onBeforeUnmount, type Ref } from 'vue';
-import type { ZanFormData, ZanFormSchema } from 'zan-admin-form/naive';
-import { isTopLayer } from 'zan-layer';
+import type { ZanFormData, ZanFormSchema } from '@/components/zan-grid/forms/engine';
+import { isTopLayer } from '@/components/layer';
 import type { FormConfig } from '@/typings/form';
 import { editDataAsync, listConfAsync, postDataAsync } from '@/service/api/common';
 import { resolveCrudActionUrl } from '@/service/protocol';

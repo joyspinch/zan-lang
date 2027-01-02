@@ -1,4 +1,4 @@
-import type { GridApi, GridContextMenuContext } from 'zan-grid';
+import type { GridApi, GridContextMenuContext } from '@/components/zan-grid/grid';
 
 export interface GridChartCandidate {
   columns: Array<{ field: string; header?: string }>;

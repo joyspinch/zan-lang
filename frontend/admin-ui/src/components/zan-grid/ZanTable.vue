@@ -15,8 +15,8 @@ import {
   NRadioGroup
 } from 'naive-ui';
 import { useResizeObserver } from '@vueuse/core';
-import type { GridApi, SortModelItem } from 'zan-grid';
-import { Grid } from 'zan-grid';
+import type { GridApi, SortModelItem } from '@/components/zan-grid/grid';
+import { Grid } from '@/components/zan-grid/grid';
 import '@/styles/css/zan-grid.css';
 import { useAuthStore } from '@/store/modules/auth';
 import { tablePreferences } from './table-preferences';

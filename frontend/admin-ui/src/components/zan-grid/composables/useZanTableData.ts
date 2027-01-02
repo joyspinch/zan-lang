@@ -1,5 +1,5 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch, type ComputedRef, type Ref } from 'vue';
-import type { SortModelItem } from 'zan-grid';
+import type { SortModelItem } from '@/components/zan-grid/grid';
 import { getListAsync, listConfAsync } from '@/service/api/common';
 import { createPageQuery } from '../page-query';
 import {

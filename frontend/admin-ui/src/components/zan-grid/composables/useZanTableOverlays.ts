@@ -1,5 +1,5 @@
 import { computed, defineAsyncComponent, type ComputedRef, type Ref, type ShallowRef } from 'vue';
-import type { ColumnDef, GridApi, GridContextMenuContext } from 'zan-grid';
+import type { ColumnDef, GridApi, GridContextMenuContext } from '@/components/zan-grid/grid';
 import { resolveContextChartCandidate as resolveGridContextChartCandidate } from '../panels/chart-adapter';
 import {
   cloneFilterStrategyState,

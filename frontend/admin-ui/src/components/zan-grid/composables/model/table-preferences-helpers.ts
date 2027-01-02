@@ -1,4 +1,4 @@
-import type { GridColumnLayout } from 'zan-grid';
+import type { GridColumnLayout } from '@/components/zan-grid/grid';
 import type { ColumnPresetItem } from '../../protocol-normalizer';
 
 export interface ColumnChooserOption {

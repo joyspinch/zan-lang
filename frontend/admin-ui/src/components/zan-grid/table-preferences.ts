@@ -1,4 +1,4 @@
-import type { ColumnDef, GridColumnLayout, SortModelItem } from 'zan-grid';
+import type { ColumnDef, GridColumnLayout, SortModelItem } from '@/components/zan-grid/grid';
 
 export const actionField = '__zan_inline_actions';
 

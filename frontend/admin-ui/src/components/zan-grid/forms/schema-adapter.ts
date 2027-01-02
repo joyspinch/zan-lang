@@ -1,4 +1,4 @@
-import type { ZanFormField, ZanFormOption } from 'zan-admin-form/naive';
+import type { ZanFormField, ZanFormOption } from '@/components/zan-grid/forms/engine';
 import type { FormItem } from '@/typings/form';
 import { SYSTEM_FIELD_NAMES } from './schema-adapter-types';
 import type { LegacyFormConfig, LegacyFormItem } from './schema-adapter-types';

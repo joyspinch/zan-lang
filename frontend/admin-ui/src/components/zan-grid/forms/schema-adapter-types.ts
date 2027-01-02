@@ -1,4 +1,4 @@
-import type { ZanFormField, ZanFormSchema } from 'zan-admin-form/naive';
+import type { ZanFormField, ZanFormSchema } from '@/components/zan-grid/forms/engine';
 import type { DataSourceConfig, FormConfig, FormItem, FormRule, SelectOption } from '@/typings/form';
 
 export type LegacyFormItem = Omit<FormItem, 'children'> & {

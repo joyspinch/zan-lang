@@ -1,5 +1,5 @@
 import { markRaw, type Component } from 'vue';
-import type { ZanFormCustomComponentRegistry } from 'zan-admin-form/naive';
+import type { ZanFormCustomComponentRegistry } from '@/components/zan-grid/forms/engine';
 import Matrix7x24Field from './Matrix7x24Field.vue';
 import PermMatrixField from './PermMatrixField.vue';
 import RegionGridField from './RegionGridField.vue';

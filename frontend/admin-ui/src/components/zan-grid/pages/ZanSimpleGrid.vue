@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, defineComponent, h, markRaw } from 'vue';
-import type { CellRendererParams, ColumnDef } from 'zan-grid';
-import { Grid } from 'zan-grid';
+import type { CellRendererParams, ColumnDef } from '@/components/zan-grid/grid';
+import { Grid } from '@/components/zan-grid/grid';
 import { useThemeStore } from '@/store/modules/theme';
 import '@/styles/css/zan-grid.css';
 import type { SimpleGridColumn } from '../types';

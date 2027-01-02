@@ -12,10 +12,10 @@ import {
   NTabs,
   NTag
 } from 'naive-ui';
-import { ZanNaiveFormRenderer } from 'zan-admin-form/naive';
-import 'zan-admin-form/style';
+import { ZanNaiveFormRenderer } from '@/components/zan-grid/forms/engine';
+import '@/components/zan-grid/forms/engine/styles/index.css';
 import { useEventListener } from '@vueuse/core';
-import { isTopLayer } from 'zan-layer';
+import { isTopLayer } from '@/components/layer';
 import { handleSaveShortcut } from '../forms/form-interaction';
 import { getFormWidgetRegistry } from '../forms/widgets';
 import { mapToneTagType, useDynamicFormTabs } from '../forms/useDynamicFormTabs';

@@ -1,8 +1,8 @@
 import { computed, nextTick, onBeforeUnmount, ref, type ComputedRef, type Ref } from 'vue';
-import { isTopLayer, useLayerCloseGuard } from 'zan-layer';
+import { isTopLayer, useLayerCloseGuard } from '@/components/layer';
 import { useEventListener } from '@vueuse/core';
 import type { NButton } from 'naive-ui';
-import type { ZanFormData, ZanFormSchema, ZanFormSubmitResult, ZanNaiveFormRenderer } from 'zan-admin-form/naive';
+import type { ZanFormData, ZanFormSchema, ZanFormSubmitResult, ZanNaiveFormRenderer } from '@/components/zan-grid/forms/engine';
 import { postDataAsync } from '@/service/api/common';
 import { resolveCrudActionUrl } from '@/service/protocol';
 import { handleSaveShortcut } from './form-interaction';

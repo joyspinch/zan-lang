@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import { NButton, NInputNumber, NSelect, NSpace, NTag } from 'naive-ui';
-import type { ZanFormField } from 'zan-admin-form/naive';
+import type { ZanFormField } from '@/components/zan-grid/forms/engine';
 import {
   applyMatrixBatchFill,
   applyMatrixPreset,

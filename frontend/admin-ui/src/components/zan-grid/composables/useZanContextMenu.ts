@@ -1,5 +1,5 @@
 import type { ComputedRef, Ref } from 'vue';
-import type { GridContextMenuContext, GridCustomContextMenuItem } from 'zan-grid';
+import type { GridContextMenuContext, GridCustomContextMenuItem } from '@/components/zan-grid/grid';
 import { hasFilterStrategyState } from '../filter-strategy-storage';
 import {
   NAVIGATE_ACTION_PREFIX,

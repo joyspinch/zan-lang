@@ -1,4 +1,4 @@
-import type { ZanFormSchema, ZanFormSection } from 'zan-admin-form/naive';
+import type { ZanFormSchema, ZanFormSection } from '@/components/zan-grid/forms/engine';
 
 export interface FormItem {
   /** 字段名 */

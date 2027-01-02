@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref } from 'vue';
-import { useLayerCloseGuard } from 'zan-layer';
+import { useLayerCloseGuard } from '@/components/layer';
 import { NAlert, NButton, NCard, NInput, NSpace } from 'naive-ui';
 import type { InputInst } from 'naive-ui';
 import { postDataAsync } from '@/service/api/common';

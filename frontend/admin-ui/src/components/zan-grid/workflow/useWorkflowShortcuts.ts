@@ -1,6 +1,6 @@
 import { ref, type Ref } from 'vue';
 import { useEventListener } from '@vueuse/core';
-import { isTopLayer } from 'zan-layer';
+import { isTopLayer } from '@/components/layer';
 import { handleSaveShortcut } from '../forms/form-interaction';
 
 export function isEditableTarget(target: EventTarget | null): boolean {

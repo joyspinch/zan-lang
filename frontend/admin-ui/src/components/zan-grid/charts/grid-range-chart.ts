@@ -2,7 +2,7 @@ import {
   createChart,
   type ZanChartSeries,
   type ZanChartTooltipFormatterContext
-} from 'zan-charts'
+} from '@/components/zan-grid/charts'
 
 export interface GridSelectedRangeColumn {
   field: string

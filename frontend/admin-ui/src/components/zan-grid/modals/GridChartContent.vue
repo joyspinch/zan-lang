@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { NButton, NSelect, NSpace } from 'naive-ui';
-import type { GridChartType, GridRangeChartCandidate, GridRangeChartHandle } from 'zan-grid-charts';
-import { createGridRangeChart } from 'zan-grid-charts';
+import type { GridChartType, GridRangeChartCandidate, GridRangeChartHandle } from '@/components/zan-grid/charts/grid-range-chart';
+import { createGridRangeChart } from '@/components/zan-grid/charts/grid-range-chart';
 
 interface Props {
   candidate: GridRangeChartCandidate;

@@ -1,4 +1,4 @@
-import type { ColumnDef } from 'zan-grid';
+import type { ColumnDef } from '@/components/zan-grid/grid';
 
 const NUMERIC_COLUMN_TYPES = new Set(['number', 'int', 'integer', 'float', 'double', 'decimal']);
 const DATE_COLUMN_TYPES = new Set([

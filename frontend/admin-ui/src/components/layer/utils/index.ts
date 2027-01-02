@@ -516,7 +516,7 @@ export function refreshNotifyOffsets(offset: any) {
   let stackedHeight = 0
 
   queue.forEach((item) => {
-    const dom = compareElementId('zan-layer', item.id)
+    const dom = compareElementId('@/components/layer', item.id)
     if (!dom) {
       return
     }
@@ -552,7 +552,7 @@ export function calculateNotifOffset(offset: any, area: any, layerId: string) {
   let stackedHeight = 0
 
   precedingNodes.forEach((entry) => {
-    const prevNode = compareElementId('zan-layer', entry.id)
+    const prevNode = compareElementId('@/components/layer', entry.id)
     if (!prevNode) {
       return
     }

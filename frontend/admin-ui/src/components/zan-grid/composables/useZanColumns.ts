@@ -1,5 +1,5 @@
 import { computed, type Ref } from 'vue';
-import type { CellRendererParams, ColumnDef } from 'zan-grid';
+import type { CellRendererParams, ColumnDef } from '@/components/zan-grid/grid';
 import { useDictStore } from '@/store/modules/dict';
 import { actionField } from '../table-preferences';
 import { LegacyIconCellEditor, LegacySelectCellEditor } from '../legacy-column-compat';

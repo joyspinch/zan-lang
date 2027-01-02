@@ -1,7 +1,7 @@
 <template>
   <div
     ref="gridRootRef"
-    class="zan-grid"
+    class='@/components/zan-grid/grid'
     role="grid"
     :aria-rowcount="virtualRowCount"
     :aria-colcount="renderColumns.length"

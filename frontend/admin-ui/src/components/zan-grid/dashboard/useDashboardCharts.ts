@@ -1,5 +1,5 @@
 import { ref } from 'vue';
-import { createChart, type ZanChartHandle } from 'zan-charts';
+import { createChart, type ZanChartHandle } from '@/components/zan-grid/charts';
 import { buildLiveSeriesRows, fmtTimeShort, makeTickFormatter } from './monitor-formatters';
 
 export interface DashboardChartSources {

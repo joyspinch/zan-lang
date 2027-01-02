@@ -1,4 +1,4 @@
-import type { zanLayer } from 'zan-layer';
+import type { zanLayer } from '@/components/layer';
 
 declare module '@vue/runtime-core' {
   interface ComponentCustomProperties {

@@ -1,4 +1,4 @@
-import type { ZanFormData, ZanFormField, ZanFormSchema, ZanFormSection } from 'zan-admin-form/naive';
+import type { ZanFormData, ZanFormField, ZanFormSchema, ZanFormSection } from '@/components/zan-grid/forms/engine';
 import type { FormConfig, FormItem } from '@/typings/form';
 import { matchesConditionRules, type ConditionRule } from '../protocol-normalizer';
 import {

@@ -1,5 +1,5 @@
 import { computed, onBeforeUnmount, ref, watch, type ComputedRef, type Ref } from 'vue';
-import type { ZanFormData, ZanFormSchema } from 'zan-admin-form/naive';
+import type { ZanFormData, ZanFormSchema } from '@/components/zan-grid/forms/engine';
 import { resolveCrudActionUrl } from '@/service/protocol';
 import { request } from '@/service/request';
 import { collectAllSchemaFields } from './general-form-schema';

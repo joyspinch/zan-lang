@@ -1,4 +1,4 @@
-import type { ZanFormData, ZanFormField, ZanFormSchema } from 'zan-admin-form/naive';
+import type { ZanFormData, ZanFormField, ZanFormSchema } from '@/components/zan-grid/forms/engine';
 import type { FormConfig } from '@/typings/form';
 import { cloneFormValue, normalizeFieldValue } from './schema-adapter';
 

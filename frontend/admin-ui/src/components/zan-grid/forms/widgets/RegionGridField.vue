@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import { NButton, NCheckbox, NCheckboxGroup, NSpace, NTag } from 'naive-ui';
-import type { ZanFormField } from 'zan-admin-form/naive';
+import type { ZanFormField } from '@/components/zan-grid/forms/engine';
 
 interface RegionOption {
   label: string;

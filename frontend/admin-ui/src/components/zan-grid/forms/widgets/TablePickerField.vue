@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, watch } from 'vue';
 import { NButton, NDataTable, NInput, NRadioButton, NRadioGroup, NSpace, NTag } from 'naive-ui';
 import type { DataTableRowKey } from 'naive-ui';
-import type { ZanFormData, ZanFormField } from 'zan-admin-form/naive';
+import type { ZanFormData, ZanFormField } from '@/components/zan-grid/forms/engine';
 import { useShellStore } from '@/store/modules/shell';
 import { usePickerTable, type PickerTabItem } from '../../composables/usePickerTable';
 

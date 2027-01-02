@@ -1,4 +1,4 @@
-import type { GridCustomContextMenuItem } from 'zan-grid';
+import type { GridCustomContextMenuItem } from '@/components/zan-grid/grid';
 
 export const SERVER_MENU_ACTION_KEY_PREFIX = 'server_action_';
 export const NAVIGATE_ACTION_PREFIX = 'navigate:';

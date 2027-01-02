@@ -1,4 +1,4 @@
-import type { ColumnDef } from 'zan-grid';
+import type { ColumnDef } from '@/components/zan-grid/grid';
 import { inferColumnValueTypeFromSample } from '../../column-helpers';
 
 const fallbackRowIds = new WeakMap<object, string>();

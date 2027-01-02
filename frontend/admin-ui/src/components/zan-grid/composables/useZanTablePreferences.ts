@@ -1,5 +1,5 @@
 import { computed, ref, shallowRef, watch, type ComputedRef, type Ref } from 'vue';
-import type { ColumnDef, GridApi, GridColumnLayout, SortModelItem } from 'zan-grid';
+import type { ColumnDef, GridApi, GridColumnLayout, SortModelItem } from '@/components/zan-grid/grid';
 import {
   getCurrentAccountKey,
   getScopedLocalStorageItem,

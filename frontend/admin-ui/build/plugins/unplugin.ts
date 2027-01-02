@@ -28,6 +28,7 @@ export function setupUnplugin(viteEnv: Env.ImportMeta) {
     }),
     Components({
       dirs: ['src/components/common', 'src/components/custom', 'src/components/zan-grid'],
+      globsExclude: ['src/components/zan-grid/grid/**', 'src/components/zan-grid/forms/engine/**'],
       dts: 'src/typings/components.d.ts',
       types: [{ from: 'vue-router', names: ['RouterLink', 'RouterView'] }],
       resolvers: [

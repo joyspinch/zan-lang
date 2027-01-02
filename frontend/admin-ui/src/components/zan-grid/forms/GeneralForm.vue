@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
 import { NAlert, NButton, NEmpty, NResult, NSpace, NSpin } from 'naive-ui';
-import { ZanNaiveFormRenderer, type ZanFormData, type ZanFormSchema } from 'zan-admin-form/naive';
-import 'zan-admin-form/style';
+import { ZanNaiveFormRenderer, type ZanFormData, type ZanFormSchema } from '@/components/zan-grid/forms/engine';
+import '@/components/zan-grid/forms/engine/styles/index.css';
 import type { FormConfig } from '@/typings/form';
 import SvgIcon from '@/components/custom/svg-icon.vue';
 import { useDictStore } from '@/store/modules/dict';
