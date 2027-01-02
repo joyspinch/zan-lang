@@ -1,3 +1,5 @@
+cmake_minimum_required(VERSION 3.16)
+
 # S1（docs/ZAN_STANDARD.md §1）：zanc --diag=json 的契约用例。
 #   1. stderr 每个非空行都是合法 JSON（纯 JSON Lines，无文本混入）；
 #   2. 恰好一条 diagnostic：E0032，位置与 fix-it 与期望一致；
