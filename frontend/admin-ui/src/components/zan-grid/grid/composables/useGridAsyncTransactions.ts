@@ -5,7 +5,7 @@ import type {
   GridRowDataTransaction,
   GridRowTransactionResult
 } from '../types'
-import { coalesceRowTransactions, createCellFlashKey } from '../utils/cellFlash'
+import { coalesceRowTransactions, createCellFlashKey } from '../cells/cell-flash'
 
 export interface UseGridAsyncTransactionsOptions {
   applyTransaction: (transaction: GridRowDataTransaction) => GridRowTransactionResult

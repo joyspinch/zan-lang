@@ -1,5 +1,5 @@
 import type { ColumnDef, MasterDetailColumnDef } from '../types'
-import { normalizeDetailRowHeight } from './masterDetail'
+import { normalizeDetailRowHeight } from './master-detail'
 
 export const GROUP_TREE_FIELD_PREFIX = '__group_tree__:'
 

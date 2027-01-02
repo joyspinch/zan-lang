@@ -1355,7 +1355,7 @@ import {
   type FilterConditionOperator,
   type TextFilterConditionItem,
   type TextFilterConditionRelation
-} from '../utils/filter'
+} from '../pipeline/filter'
 import {
   appendGridAdvancedFilterDraftCondition,
   cloneAdvancedFilterModel,
@@ -1365,8 +1365,8 @@ import {
   GRID_ADVANCED_FILTER_OPERATOR_OPTIONS,
   removeGridAdvancedFilterConditionAt,
   type GridAdvancedFilterDraftState
-} from '../utils/advancedFilter'
-import { evaluateFormulasForRow, evaluateFormulasForRows } from '../utils/formula'
+} from '../pipeline/advanced-filter'
+import { evaluateFormulasForRow, evaluateFormulasForRows } from '../pipeline/formula'
 import { useGridAsyncTransactions } from '../composables/useGridAsyncTransactions'
 import { useGridCellSpans } from '../composables/useGridCellSpans'
 import { useGridEditing } from '../composables/useGridEditing'
@@ -1388,7 +1388,7 @@ import {
   toggleGridRowGroupField,
   toggleGridCollapsedGroupKeySet,
   type GroupRow
-} from '../utils/grouping'
+} from '../pipeline/grouping'
 import {
   getColumnDisplayLabel as getColumnDisplayLabelFromColumns,
   getColumnLabel as getColumnLabelFromColumns,
@@ -1403,7 +1403,7 @@ import {
   resolveContextMenuGroupField as resolveContextMenuGroupFieldFromState,
   resolveGroupTreeSourceField,
   resolveMenuSourceField
-} from '../utils/gridGroupingDisplay'
+} from '../rows/grid-grouping-display'
 import {
   buildGridClientFindRowEntries,
   buildGridFindMatches,
@@ -1412,23 +1412,23 @@ import {
   getNextGridFindIndex,
   getGridFindMatchKey,
   type GridFindMatchEntry
-} from '../utils/gridFind'
-import { isEditorInteractionTarget } from '../utils/editorPopup'
+} from '../controls/grid-find'
+import { isEditorInteractionTarget } from '../editing/editor-popup'
 import {
   collectTreeExpandableRowIds,
   filterTreeRows,
   resolveEffectiveTreeExpandedRowIds,
   updateTreeExpandedRowIdSet,
   updateTreeSelection
-} from '../utils/treeData'
+} from '../pipeline/tree-data'
 import {
   canRenderMasterDetailToggle,
   collectVisibleMasterDetailParentRowIds,
   getMasterDetailCellValue,
   getMasterDetailJson,
   updateMasterDetailExpandedRowIdSet
-} from '../utils/masterDetail'
-import { moveColumnByField, reorderColumnsByFields } from '../utils/columnOrder'
+} from '../rows/master-detail'
+import { moveColumnByField, reorderColumnsByFields } from '../columns/column-order'
 import {
   buildGridColumnLayout,
   buildGridColumnWindow,
@@ -1457,7 +1457,7 @@ import {
   type GridColumnStyleSection,
   type GridColumnWindow,
   type GridVirtualRenderColumnItem
-} from '../utils/columnSizing'
+} from '../columns/column-sizing'
 import {
   buildGridHeaderViewportStyle,
   buildGridRootStyle,
@@ -1482,7 +1482,7 @@ import {
   normalizeGridRowHeight,
   resolveStableGridViewportMetrics,
   splitGridVirtualSpacerHeight
-} from '../utils/virtualScroll'
+} from '../rows/virtual-scroll'
 import {
   buildGridConditionalFormatColumnStats,
   canUseGridConditionalFormatColumn,
@@ -1494,7 +1494,7 @@ import {
   shouldSuppressGridConditionalFormatBackground,
   updateGridColumnConditionalFormat,
   type GridConditionalFormatColumnStatsEntry
-} from '../utils/conditionalFormat'
+} from '../cells/conditional-format'
 import {
   canStartGridCellEditorFromClick,
   getGridCellDisplayContent,
@@ -1503,13 +1503,13 @@ import {
   shouldRenderGridCellRendererForRow,
   shouldRenderGridSparklineCell,
   shouldSuppressGridCellClickAfterRangeDrag
-} from '../utils/cellRendering'
+} from '../cells/cell-rendering'
 import {
   clampGridCellRangeToRowCount,
   hasGridCellRangeSelectionState,
   isGridActiveCell,
   type GridCellRange
-} from '../utils/cellRange'
+} from '../cells/cell-range'
 import {
   buildGridDataRowPrefixCounts,
   buildGridRenderRows,
@@ -1523,7 +1523,7 @@ import {
   isGridSyntheticRowData as isSyntheticRowData,
   isGridTreeRowData as isTreeRowData,
   type GridRenderRowItem
-} from '../utils/rowKind'
+} from '../rows/row-kind'
 import {
   areGridRowIdSetsEqual,
   buildGridSelectionIndex,
@@ -1548,7 +1548,7 @@ import {
   updateGridRowClickSelectionSet,
   updateGridGroupSelectionSet,
   updateGridRowSelectionSet
-} from '../utils/rowSelection'
+} from '../rows/row-selection'
 import {
   applyGridColumnLayout,
   applyGridColumnStateSnapshot,
@@ -1557,7 +1557,7 @@ import {
   showAllGridColumns,
   updateGridColumnHidden,
   updateGridColumnPinned
-} from '../utils/columnState'
+} from '../columns/column-state'
 import {
   buildGridToolbarExportButtons,
   buildGridToolbarPanelButtons,
@@ -1571,7 +1571,7 @@ import {
   resolveGridSideBarToggleState,
   resolveGridStatusBarConfig,
   resolveGridToolbarConfig
-} from '../utils/gridToolbar'
+} from '../controls/grid-toolbar'
 import {
   buildGridStatusNumericSummaries,
   getGridSelectedRangeStatus,
@@ -1583,7 +1583,7 @@ import {
   getGridStatusTotalRows,
   isGridStatusSummaryApproximate,
   type GridStatusRangeMatrix
-} from '../utils/gridStatusBar'
+} from '../controls/grid-status-bar'
 import {
   buildGridPaginationPageItems,
   clampGridCurrentPage,
@@ -1592,8 +1592,8 @@ import {
   getGridTotalPages,
   normalizeGridPageSize,
   normalizeGridPageSizeOptions
-} from '../utils/gridPagination'
-import { applyRowTransactionToRows } from '../utils/batchEdit'
+} from '../controls/grid-pagination'
+import { applyRowTransactionToRows } from '../editing/batch-edit'
 import {
   buildActiveSummaryFields,
   buildAggregateFormulaPreviewState,
@@ -1616,7 +1616,7 @@ import {
   setGridAggregateFormulaSelectionState,
   updateGridColumnAggFormula,
   updateGridColumnAggFunc
-} from '../utils/gridAggregation'
+} from '../pipeline/grid-aggregation'
 import {
   buildInitialGridPointerRowDragState,
   buildTargetGridRowDragState,
@@ -1631,7 +1631,7 @@ import {
   type GridPointerRowDragState,
   type GridRowDragDropPosition,
   type GridRowDragState
-} from '../utils/rowDrag'
+} from '../rows/row-drag'
 import {
   buildGridContextMenuItems,
   buildGridContextMenuExtensionContext,
@@ -1671,7 +1671,7 @@ import {
   type GridContextMenuItem,
   type GridContextMenuRuntimeState,
   type GridContextMenuSubmenuState
-} from '../utils/gridContextMenu'
+} from '../controls/grid-context-menu'
 import {
   canOpenGridHeaderActionMenu as canOpenHeaderActionMenu,
   canShowGridHeaderMenuActionsTab,
@@ -1754,19 +1754,19 @@ import {
   type GridHeaderMenuSetFilterOption,
   type GridHeaderMenuSetFilterSource,
   type GridHeaderMenuTab
-} from '../utils/gridHeaderMenu'
+} from '../columns/grid-header-menu'
 import {
   buildGridHeaderGroupExportRows,
   buildGridHeaderGroupRows,
   getGridHeaderGroupDepth,
   type GridHeaderGroupCell
-} from '../utils/gridHeaderGroups'
+} from '../columns/grid-header-groups'
 import {
   clearGridSortModelField,
   cloneSortModelItems,
   setGridSortModelField,
   toggleGridSortModelField
-} from '../utils/sort'
+} from '../pipeline/sort'
 import {
   getClientPipelineQuickFilterFields,
   hasActiveClientPipelineFilter,
@@ -1774,14 +1774,14 @@ import {
   resolveClientSortedRows,
   runClientRowStructurePipeline,
   runClientFilterPipeline
-} from '../utils/clientPipeline'
+} from '../pipeline/client-pipeline'
 import {
   arePivotFieldItemsEqual,
   buildPivotChartData,
   buildGridPivotRuntimeResult,
   clonePivotFieldItems,
   type PivotResult
-} from '../utils/pivot'
+} from '../pipeline/pivot'
 import ConditionalFormatCell from './ConditionalFormatCell.vue'
 import SparklineCell from './SparklineCell.vue'
 import type {

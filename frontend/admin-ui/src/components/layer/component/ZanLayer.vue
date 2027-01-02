@@ -43,11 +43,11 @@ import {
   renderContent,
   resolveLayerAreaInput,
 } from '../utils'
-import { useMove, useResize } from '../composable/useDragable'
+import { useMove, useResize } from '../composable/useDraggable'
 import { nextIndex, zIndexKey } from '../tokens'
 import ZanRender from './Render.vue'
 
-import { isTopLayer, provideLayerGuards, registerLayer } from '../composable/layerKeyboard'
+import { isTopLayer, provideLayerGuards, registerLayer } from '../composable/layer-keyboard'
 import '../styles/index.css'
 
 defineOptions({

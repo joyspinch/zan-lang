@@ -5,7 +5,7 @@ import { applySkin, makeSkin, matchesSkin } from '../../theme/skins.ts';
 import { getRgb } from '../../theme/color.ts';
 import { accentText, contrastRatio, controlForeground } from '../../theme/contrast.ts';
 import { workbenchTheme } from '../../theme/workbench.ts';
-import { dictTone } from '../../utils/dictColor.ts';
+import { dictTone } from '../../utils/dict-color.ts';
 import { indexDictColumn } from './legacy-column-compat-core.ts';
 import { formatCellValue } from './column-helpers.ts';
 import { mergeThemeSettings, resolveGridRowHeight, themeSettings } from '../../theme/settings.ts';

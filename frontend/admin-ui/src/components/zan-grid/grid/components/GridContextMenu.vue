@@ -54,7 +54,7 @@
 
 <script setup lang="ts">
 import { onBeforeUnmount, ref, watch, type CSSProperties } from 'vue'
-import type { GridContextMenuItem as ContextMenuItem } from '../utils/gridContextMenu'
+import type { GridContextMenuItem as ContextMenuItem } from '../controls/grid-context-menu'
 
 export interface RenderedContextSubmenu {
   key: string

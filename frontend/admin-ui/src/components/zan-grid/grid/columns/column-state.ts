@@ -1,7 +1,7 @@
 import { markRaw } from 'vue'
 import type { ColumnDef, GridColumnLayout, GridState } from '../types'
-import { normalizeAggFuncForColumn, sanitizeColumnsAggFunc } from './gridAggregation'
-import { reorderColumnsByFields } from './columnOrder'
+import { normalizeAggFuncForColumn, sanitizeColumnsAggFunc } from '../pipeline/grid-aggregation'
+import { reorderColumnsByFields } from './column-order'
 
 const sanitizeColumnComponent = <T>(component: T): T => {
   if (!component || (typeof component !== 'object' && typeof component !== 'function')) {

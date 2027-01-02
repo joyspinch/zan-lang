@@ -33,7 +33,7 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
-import { buildSparklineRenderData } from '../utils/sparkline'
+import { buildSparklineRenderData } from '../cells/sparkline'
 import type { GridSparklineOptions } from '../types'
 
 const props = defineProps<{

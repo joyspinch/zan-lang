@@ -1,7 +1,7 @@
 import type { ColumnDef } from '../types'
 import {
   appendCustomAggregateValues
-} from './gridAggregation'
+} from './grid-aggregation'
 import { parseStrictNumber } from './number'
 
 export interface GroupRow {

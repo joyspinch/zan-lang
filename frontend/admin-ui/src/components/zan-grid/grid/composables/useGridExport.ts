@@ -12,7 +12,7 @@ import {
   parseCsvExportOptions,
   parseExcelExportOptions,
   resolveGridRuntimeExportColumns
-} from '../utils/export'
+} from '../controls/export'
 
 export interface UseGridExportOptions {
   getRowModelType: () => 'client' | 'server'

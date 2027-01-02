@@ -23,7 +23,7 @@ import {
   type GridCellRange as CellRange,
   type GridFillHandleDragState,
   type GridRangeMatrix as RangeMatrix
-} from '../utils/cellRange'
+} from '../cells/cell-range'
 import {
   buildGridContextMenuClearPatches,
   buildGridContextMenuPastePatches,
@@ -32,14 +32,14 @@ import {
   resolveGridContextMenuClearTargetMatrices,
   resolveGridContextMenuPasteFallbackTarget,
   resolveGridContextMenuSingleCellSelection
-} from '../utils/gridContextMenu'
-import { getGridHeaderGroupPath as normalizeHeaderGroupPath } from '../utils/gridHeaderGroups'
+} from '../controls/grid-context-menu'
+import { getGridHeaderGroupPath as normalizeHeaderGroupPath } from '../columns/grid-header-groups'
 import {
   isGridDetailRowData,
   isGridGroupRowData,
   isGridLoadingRowData,
   isGridSyntheticRowData
-} from '../utils/rowKind'
+} from '../rows/row-kind'
 import type { ColumnDef, GridSelectedRangeData } from '../types'
 
 export interface UseGridRangeClipboardOptions {

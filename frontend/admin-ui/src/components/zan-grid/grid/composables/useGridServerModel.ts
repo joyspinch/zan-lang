@@ -1,9 +1,9 @@
 import { computed, onScopeDispose, ref, shallowRef, watch, type Ref } from 'vue'
-import { cloneFilterModelItems } from '../utils/filter'
-import { clearFormulaField } from '../utils/formula'
-import { isGridLoadingRowData, isGridSyntheticRowData } from '../utils/rowKind'
-import { cloneSortModelItems } from '../utils/sort'
-import type { GridActiveSummaryField } from '../utils/gridAggregation'
+import { cloneFilterModelItems } from '../pipeline/filter'
+import { clearFormulaField } from '../pipeline/formula'
+import { isGridLoadingRowData, isGridSyntheticRowData } from '../rows/row-kind'
+import { cloneSortModelItems } from '../pipeline/sort'
+import type { GridActiveSummaryField } from '../pipeline/grid-aggregation'
 import type {
   FilterModelItem,
   ServerSideDatasource,

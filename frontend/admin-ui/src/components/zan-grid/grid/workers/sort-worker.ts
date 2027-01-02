@@ -1,4 +1,4 @@
-import { multiSortRows } from '../utils/sort'
+import { multiSortRows } from '../pipeline/sort'
 import type { ColumnDef, SortModelItem } from '../types'
 
 interface SortWorkerRequest {

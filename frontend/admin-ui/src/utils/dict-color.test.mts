@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { dictTone } from './dictColor.ts';
+import { dictTone } from './dict-color.ts';
 
 test('dictTone honors valid explicit tone overrides and ignores unknown ones', () => {
   assert.equal(dictTone(0, '禁用', 'primary'), 'primary');

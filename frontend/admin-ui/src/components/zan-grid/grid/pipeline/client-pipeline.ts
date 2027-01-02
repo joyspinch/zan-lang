@@ -1,10 +1,10 @@
-import { compileAdvancedFilterModel } from './advancedFilter'
+import { compileAdvancedFilterModel } from './advanced-filter'
 import { compileFilterModel, compileQuickFilter } from './filter'
 import { buildGroupedRows } from './grouping'
-import { buildMasterDetailRows } from './masterDetail'
-import { isGridSyntheticRowData } from './rowKind'
+import { buildMasterDetailRows } from '../rows/master-detail'
+import { isGridSyntheticRowData } from '../rows/row-kind'
 import { multiSortRows } from './sort'
-import { buildTreeRows } from './treeData'
+import { buildTreeRows } from './tree-data'
 import type { ColumnDef, FilterModelItem, GridAdvancedFilterModel, SortModelItem } from '../types'
 
 export interface ClientPipelineInput {

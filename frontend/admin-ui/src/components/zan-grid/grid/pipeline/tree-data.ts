@@ -1,5 +1,5 @@
 import type { FilterModelItem, GridAdvancedFilterModel } from '../types'
-import { compileAdvancedFilterModel } from './advancedFilter'
+import { compileAdvancedFilterModel } from './advanced-filter'
 import { compileFilterModel, compileQuickFilter } from './filter'
 
 export interface TreeDataOptions {

@@ -12,22 +12,22 @@ import {
   listBatchEditChanges,
   stageCellChange,
   upsertBatchEditChange
-} from '../utils/batchEdit'
+} from '../editing/batch-edit'
 import {
   canStartGridCellEdit,
   getGridEditorInputValue,
   isGridEditingCellMatch,
   parseGridEditorValue
-} from '../utils/cellRendering'
+} from '../cells/cell-rendering'
 import {
   buildEditHistoryEntries,
   pushUndoEntries,
   shiftRedoToUndo,
   shiftUndoToRedo,
   type EditHistoryEntry
-} from '../utils/editHistory'
-import { clearFormulaField } from '../utils/formula'
-import { isGridLoadingRowData, isGridSyntheticRowData } from '../utils/rowKind'
+} from '../editing/edit-history'
+import { clearFormulaField } from '../pipeline/formula'
+import { isGridLoadingRowData, isGridSyntheticRowData } from '../rows/row-kind'
 import type {
   ColumnDef,
   GridBatchEditResult,

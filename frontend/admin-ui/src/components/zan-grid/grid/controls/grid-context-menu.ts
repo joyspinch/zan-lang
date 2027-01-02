@@ -1,5 +1,5 @@
 import type { ColumnDef, GridContextMenuContext, GridCustomContextMenuItem, GridSelectedRangeData, SortDirection } from '../types'
-import type { GridRangeMatrix } from './cellRange'
+import type { GridRangeMatrix } from '../cells/cell-range'
 
 export const GRID_CONTEXT_MENU_WIDTH = 192
 export const GRID_CONTEXT_MENU_ITEM_HEIGHT = 30

@@ -1,6 +1,6 @@
 import { resolveChartTheme, sameTheme } from './theme.js'
 import { buildChartModel } from './model.js'
-import { renderChartSvg } from './renderSvg.js'
+import { renderChartSvg } from './render-svg.js'
 import { resolveItemTooltipContent, resolveSharedTooltipContent } from './tooltip.js'
 import type { ChartModel, ZanChartHandle, ZanChartOptions, ZanChartTheme } from './types.js'
 
@@ -41,7 +41,7 @@ export type {
 } from './types.js'
 
 export { buildChartModel } from './model.js'
-export { renderChartSvg } from './renderSvg.js'
+export { renderChartSvg } from './render-svg.js'
 
 const ensureHost = (container: HTMLElement) => {
   const prevPosition = container.style.position

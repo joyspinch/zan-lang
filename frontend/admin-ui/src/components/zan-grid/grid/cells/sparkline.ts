@@ -1,5 +1,5 @@
 import type { GridSparklineOptions, GridSparklineType } from '../types'
-import { parseStrictNumber } from './number'
+import { parseStrictNumber } from '../pipeline/number'
 
 export interface GridSparklineRenderOptions extends GridSparklineOptions {
   values: any

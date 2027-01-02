@@ -10,9 +10,9 @@ import type {
   TextFilterConditionItem,
   TextFilterConditionMode,
   TextFilterConditionRelation
-} from './filter'
-import { parseStrictNumber } from './number'
-import { getGroupingMenuFieldLabel, isGroupTreeField, resolveMenuSourceField } from './gridGroupingDisplay'
+} from '../pipeline/filter'
+import { parseStrictNumber } from '../pipeline/number'
+import { getGroupingMenuFieldLabel, isGroupTreeField, resolveMenuSourceField } from '../rows/grid-grouping-display'
 
 export type GridHeaderMenuSetFilterSource = 'full' | 'loaded'
 export type GridHeaderMenuTab = 'filter' | 'aggregate' | 'actions'

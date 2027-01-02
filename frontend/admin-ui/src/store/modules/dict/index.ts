@@ -2,7 +2,7 @@ import { ref, shallowRef } from 'vue';
 import { defineStore } from 'pinia';
 import { getDictAsync } from '@/service/api/common';
 import { SetupStoreId } from '@/enum';
-import { dictTone } from '@/utils/dictColor';
+import { dictTone } from '@/utils/dict-color';
 import {
   DEFAULT_DICT_DATA,
   buildDictConfig,

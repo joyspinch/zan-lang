@@ -1,6 +1,6 @@
 import { computed, type ComputedRef, type Ref } from 'vue'
 import type { ColumnDef } from '../types'
-import type { GridActiveCellState, GridCellRange, GridRangeMatrix } from '../utils/cellRange'
+import type { GridActiveCellState, GridCellRange, GridRangeMatrix } from '../cells/cell-range'
 
 export interface UseGridKeyboardNavigationOptions {
   getRowModelType: () => 'client' | 'server'

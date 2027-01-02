@@ -5,7 +5,7 @@ import {
   type CellSpanColumnItem,
   type CellSpanRowItem,
   type ResolvedCellSpan
-} from '../utils/cellSpan'
+} from '../cells/cell-span'
 
 export interface UseGridCellSpansOptions {
   renderRows: ComputedRef<CellSpanRowItem[]>

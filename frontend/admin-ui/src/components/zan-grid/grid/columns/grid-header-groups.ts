@@ -1,7 +1,7 @@
 import type { ColumnDef, HeaderGroupExportCell } from '../types'
 
-import type { GridVirtualRenderColumnItem } from './columnSizing'
-export type { GridVirtualRenderColumnItem } from './columnSizing'
+import type { GridVirtualRenderColumnItem } from './column-sizing'
+export type { GridVirtualRenderColumnItem } from './column-sizing'
 
 export interface GridHeaderGroupCell {
   key: string

@@ -312,7 +312,7 @@ const ZanLayerPlugin = {
 };
 
 export { ZanLayer, layer as zanLayer };
-export { isTopLayer, useLayerCloseGuard } from './composable/layerKeyboard';
+export { isTopLayer, useLayerCloseGuard } from './composable/layer-keyboard';
 export default ZanLayerPlugin;
 export * from './types';
 

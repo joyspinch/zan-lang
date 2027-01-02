@@ -1,4 +1,4 @@
-import { dictTone, type DictTone } from '@/utils/dictColor';
+import { dictTone, type DictTone } from '@/utils/dict-color';
 
 export interface DictItem {
   label: string;

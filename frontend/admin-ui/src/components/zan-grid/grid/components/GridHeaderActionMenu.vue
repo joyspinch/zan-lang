@@ -99,7 +99,7 @@
 
 <script setup lang="ts">
 import { onBeforeUnmount, ref, watch, type CSSProperties } from 'vue'
-import type { GridHeaderActionMenuAction } from '../utils/gridHeaderMenu'
+import type { GridHeaderActionMenuAction } from '../columns/grid-header-menu'
 
 const props = defineProps<{
   visible: boolean

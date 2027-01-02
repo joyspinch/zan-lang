@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { formatGridHeaderMenuSetFilterOptionLabel, type GridHeaderMenuSetFilterOption } from '../utils/gridHeaderMenu'
+import { formatGridHeaderMenuSetFilterOptionLabel, type GridHeaderMenuSetFilterOption } from '../columns/grid-header-menu'
 
 const props = defineProps<{
   options: GridHeaderMenuSetFilterOption[]

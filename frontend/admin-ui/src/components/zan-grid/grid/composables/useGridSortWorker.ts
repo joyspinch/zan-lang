@@ -1,7 +1,7 @@
 import { computed, onScopeDispose, ref, shallowRef, type ShallowRef } from 'vue'
 import type { ColumnDef, SortModelItem } from '../types'
-import { buildClientSortWorkerRequest, resolveClientSortWorkerRows } from '../utils/clientPipeline'
-import SortWorker from '../workers/sortWorker?worker&inline'
+import { buildClientSortWorkerRequest, resolveClientSortWorkerRows } from '../pipeline/client-pipeline'
+import SortWorker from '../workers/sort-worker?worker&inline'
 
 export interface UseGridSortWorkerOptions {
   getRowModelType: () => 'client' | 'server'

@@ -5,7 +5,7 @@ import type {
   ConditionalFormatValueStats,
   GridConditionalFormatPreset
 } from '../types'
-import { parseStrictNumber } from './number'
+import { parseStrictNumber } from '../pipeline/number'
 
 export interface GridConditionalFormatColumnStatsEntry extends ConditionalFormatValueStats {
   count: number

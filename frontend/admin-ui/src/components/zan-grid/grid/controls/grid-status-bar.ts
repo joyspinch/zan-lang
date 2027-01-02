@@ -1,5 +1,5 @@
 import type { ColumnDef } from '../types'
-import { parseStrictNumber } from './number'
+import { parseStrictNumber } from '../pipeline/number'
 
 export interface GridStatusRangeMatrix {
   columns: ColumnDef[]
