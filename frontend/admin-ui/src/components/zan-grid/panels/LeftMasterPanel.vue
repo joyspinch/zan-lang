@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
+import { computed, h, nextTick, onBeforeUnmount, ref, shallowRef, watch, type VNodeChild } from 'vue';
 import { NButton, NEmpty, NInput, NSkeleton, NTag, NTree, NVirtualList, type TreeOption, type VirtualListInst } from 'naive-ui';
 import { postDataAsync } from '@/service/api/common';
 import { resolveCrudActionUrl } from '@/service/protocol';
@@ -11,6 +11,8 @@ import {
   matchesMasterItem
 } from './left-master-helpers';
 import type { LeftPanelSpec } from '../protocol-normalizer';
+
+type ItemRecord = Record<string, unknown>;
 
 interface Props {
   spec: LeftPanelSpec;
@@ -24,15 +26,15 @@ const props = withDefaults(defineProps<Props>(), {
 });
 
 const emit = defineEmits<{
-  select: [value: string | number, item: Record<string, any>];
-  action: [action: Record<string, any>, item?: Record<string, any>];
-  loaded: [items: Record<string, any>[]];
+  select: [value: string | number, item: ItemRecord];
+  action: [action: ItemRecord, item?: ItemRecord];
+  loaded: [items: ItemRecord[]];
   empty: [];
 }>();
 
 const loading = ref(false);
 const keyword = ref('');
-const rawItems = shallowRef<Record<string, any>[]>([]);
+const rawItems = shallowRef<ItemRecord[]>([]);
 const title = computed(() => props.spec.title || '分类');
 const failed = ref(false);
 const expanded = ref(false);
@@ -50,7 +52,7 @@ const parentField = computed(() => props.spec.parentField || 'parentId');
 const badgeField = computed(() => props.spec.badgeField || '');
 const subtitleField = computed(() => props.spec.subtitleField || '');
 
-function matches(item: Record<string, any>, term: string) {
+function matches(item: ItemRecord, term: string) {
   return matchesMasterItem(item, term, {
     labelField: labelField.value,
     subtitleField: subtitleField.value,
@@ -91,7 +93,7 @@ function moveInList(event: KeyboardEvent, index: number) {
 }
 
 function filterTree(term: string, option: TreeOption) {
-  return matches(option._raw as Record<string, any>, term);
+  return matches(option._raw as ItemRecord, term);
 }
 
 const treeOptions = computed<TreeOption[]>(() =>
@@ -114,15 +116,20 @@ const selectedItem = computed(() => {
   return rawItems.value.find(item => String(item[valueField.value] ?? '') === val) || null;
 });
 
-function mapItemActionType(act: Record<string, any>) {
+function mapItemActionType(act: ItemRecord) {
   return mapMasterItemActionType(act);
 }
 
+function toSelectValue(item: ItemRecord): string | number {
+  const raw = item[valueField.value];
+  return typeof raw === 'number' ? raw : String(raw ?? '');
+}
+
 function renderTreeSuffix({ option }: { option: TreeOption }) {
-  const raw = (option as any)._raw as Record<string, any> | undefined;
+  const raw = option._raw as ItemRecord | undefined;
   if (!raw) return null;
 
-  const nodes: any[] = [];
+  const nodes: VNodeChild[] = [];
   if (badgeField.value) {
     const badge = raw[badgeField.value];
     if (badge !== undefined && badge !== null && badge !== '') {
@@ -154,7 +161,7 @@ function renderTreeSuffix({ option }: { option: TreeOption }) {
                 emit('action', act, raw);
               }
             },
-            () => act.Name || act.Action
+            () => String(act.Name || act.Action || '')
           )
         )
       )
@@ -171,9 +178,9 @@ function closePanel() {
   nextTick(() => toggle.value?.focus());
 }
 
-function selectItem(item: Record<string, any>) {
+function selectItem(item: ItemRecord) {
   pendingFocus = undefined;
-  emit('select', item[valueField.value], item);
+  emit('select', toSelectValue(item), item);
   closePanel();
 }
 
@@ -193,11 +200,11 @@ async function loadData(keepSelection = true, force = false) {
     const res = await postDataAsync(false, url, {}, read.signal);
     if (read.signal.aborted) return;
     if (res.error) throw res.error;
-    const list = unwrapListPayload<Record<string, any>>(res.data);
+    const list = unwrapListPayload<ItemRecord>(res.data);
     rawItems.value = list;
     emit('loaded', list);
     const target = (keepSelection && selectedItem.value) || list[0];
-    if (target) emit('select', target[valueField.value], target);
+    if (target) emit('select', toSelectValue(target), target);
     else emit('empty');
   } catch {
     if (!read.signal.aborted) failed.value = true;
@@ -265,7 +272,7 @@ defineExpose({ refresh: () => loadData(true, true), selectedItem, loading, faile
         <NVirtualList v-else ref="list" :items="filteredItems" :key-field="valueField" :item-size="listRowHeight"
           :default-scroll-key="selectedValue ?? undefined" @scroll="focusPendingRow" v-slot="{ item, index }">
           <div class="master-row" :class="{ selected: item === selectedItem }" :style="{ height: `${listRowHeight}px` }">
-            <button type="button" :data-row="index" :aria-pressed="item === selectedItem" :title="item[labelField]"
+            <button type="button" :data-row="index" :aria-pressed="item === selectedItem" :title="String(item[labelField] ?? '')"
               @keydown="moveInList($event, index)" @click="selectItem(item)">
               <span class="min-w-0">
                 <span class="block truncate">{{ item[labelField] }}</span>

@@ -12,9 +12,25 @@ import {
   extractCheckedAiDrafts
 } from './coder-helpers';
 
+type UnknownRecord = Record<string, unknown>;
+
+interface PreviewResponseShape {
+  existsNote?: unknown;
+  files?: Array<{ name: string; content: string }>;
+}
+
+interface AiDesignResponseShape {
+  columns?: UnknownRecord[];
+}
+
+function readResponseMsg(response: { data?: unknown } | undefined, fallback: string): string {
+  const payload = response?.data as { msg?: unknown } | null | undefined;
+  return typeof payload?.msg === 'string' && payload.msg ? payload.msg : fallback;
+}
+
 export interface UseCoderWorkbenchOptions {
   getApiObj: () => string;
-  getConf: () => Record<string, any>;
+  getConf: () => UnknownRecord;
 }
 
 export function useCoderWorkbench(options: UseCoderWorkbenchOptions) {
@@ -51,7 +67,7 @@ export function useCoderWorkbench(options: UseCoderWorkbenchOptions) {
     desc: '',
     generating: false,
     applying: false,
-    drafts: [] as Array<Record<string, any>>
+    drafts: [] as UnknownRecord[]
   });
 
   function apiUrl(key: string, fallback: string) {
@@ -61,7 +77,7 @@ export function useCoderWorkbench(options: UseCoderWorkbenchOptions) {
   async function loadTables() {
     loadingTables.value = true;
     try {
-      const { data, error } = await request({ url: apiUrl('tablesUrl', 'tables'), method: 'POST', data: {} });
+      const { data, error } = await request<GenTableItem[]>({ url: apiUrl('tablesUrl', 'tables'), method: 'POST', data: {} });
       if (!error && Array.isArray(data)) {
         tables.value = data;
         if (activeTable.value) {
@@ -81,7 +97,7 @@ export function useCoderWorkbench(options: UseCoderWorkbenchOptions) {
   async function loadColumns(tableId: number) {
     loadingCols.value = true;
     try {
-      const { data, error } = await request({
+      const { data, error } = await request<GenColumnItem[]>({
         url: apiUrl('columnsUrl', 'columns'),
         method: 'POST',
         data: { tableId }
@@ -110,7 +126,7 @@ export function useCoderWorkbench(options: UseCoderWorkbenchOptions) {
       data: buildTableSavePayload(tableModal)
     });
     if (!error) {
-      message.success((response?.data as any)?.msg || '表信息已保存');
+      message.success(readResponseMsg(response, '表信息已保存'));
       tableModal.visible = false;
       await loadTables();
     }
@@ -137,7 +153,7 @@ export function useCoderWorkbench(options: UseCoderWorkbenchOptions) {
       data: buildColumnSavePayload(colModal)
     });
     if (!error) {
-      message.success((response?.data as any)?.msg || '字段已保存');
+      message.success(readResponseMsg(response, '字段已保存'));
       colModal.visible = false;
       if (activeTable.value) await loadColumns(activeTable.value.id);
     }
@@ -151,14 +167,14 @@ export function useCoderWorkbench(options: UseCoderWorkbenchOptions) {
     }
   }
 
-  async function inlinePatchColumn(col: GenColumnItem, field: string, value: any) {
+  async function inlinePatchColumn(col: GenColumnItem, field: string, value: unknown) {
     const { error } = await request({
       url: apiUrl('columnFieldUrl', 'columnfield'),
       method: 'POST',
       data: { id: col.id, field, value: encodeInlinePatchValue(value) }
     });
     if (!error) {
-      (col as any)[field] = typeof value === 'boolean' ? (value ? 1 : 0) : value;
+      (col as unknown as UnknownRecord)[field] = typeof value === 'boolean' ? (value ? 1 : 0) : value;
     }
   }
 
@@ -172,7 +188,7 @@ export function useCoderWorkbench(options: UseCoderWorkbenchOptions) {
         data: { id: activeTable.value.id }
       });
       if (!error) {
-        message.success((response?.data as any)?.msg || '已同步到数据库');
+        message.success(readResponseMsg(response, '已同步到数据库'));
         await loadTables();
       }
     } finally {
@@ -190,7 +206,7 @@ export function useCoderWorkbench(options: UseCoderWorkbenchOptions) {
         data: { id: activeTable.value.id, force }
       });
       if (!error) {
-        message.success((response?.data as any)?.msg || '代码已生成');
+        message.success(readResponseMsg(response, '代码已生成'));
       }
     } finally {
       busy.value = false;
@@ -205,7 +221,7 @@ export function useCoderWorkbench(options: UseCoderWorkbenchOptions) {
       data: { id: activeTable.value.id }
     });
     if (!error) {
-      message.success((response?.data as any)?.msg || '状态已更新');
+      message.success(readResponseMsg(response, '状态已更新'));
       await loadTables();
     }
   }
@@ -217,14 +233,14 @@ export function useCoderWorkbench(options: UseCoderWorkbenchOptions) {
     previewDrawer.files = [];
     previewDrawer.existsNote = '';
     try {
-      const { data, error } = await request({
+      const { data, error } = await request<PreviewResponseShape>({
         url: apiUrl('previewUrl', 'preview'),
         method: 'POST',
         data: { id: activeTable.value.id }
       });
       if (!error && data && typeof data === 'object') {
-        previewDrawer.existsNote = String((data as any).existsNote || '');
-        previewDrawer.files = Array.isArray((data as any).files) ? (data as any).files : [];
+        previewDrawer.existsNote = String(data.existsNote || '');
+        previewDrawer.files = Array.isArray(data.files) ? data.files : [];
       }
     } finally {
       previewDrawer.loading = false;
@@ -235,14 +251,14 @@ export function useCoderWorkbench(options: UseCoderWorkbenchOptions) {
     if (!activeTable.value || !aiModal.desc.trim()) return;
     aiModal.generating = true;
     try {
-      const { data, error } = await request({
+      const { data, error } = await request<AiDesignResponseShape>({
         url: apiUrl('aiDesignUrl', 'aidesign'),
         method: 'POST',
         data: { tableId: activeTable.value.id, desc: aiModal.desc.trim() }
       });
       if (!error && data && typeof data === 'object') {
-        const list = Array.isArray((data as any).columns) ? (data as any).columns : [];
-        aiModal.drafts = list.map((c: any) => ({ ...c, _checked: true }));
+        const list = Array.isArray(data.columns) ? data.columns : [];
+        aiModal.drafts = list.map(c => ({ ...c, _checked: true }));
       }
     } finally {
       aiModal.generating = false;
@@ -261,7 +277,7 @@ export function useCoderWorkbench(options: UseCoderWorkbenchOptions) {
         data: { tableId: activeTable.value.id, columns: JSON.stringify(picked) }
       });
       if (!error) {
-        message.success((response?.data as any)?.msg || 'AI 字段已应用');
+        message.success(readResponseMsg(response, 'AI 字段已应用'));
         aiModal.visible = false;
         aiModal.drafts = [];
         await loadColumns(activeTable.value.id);

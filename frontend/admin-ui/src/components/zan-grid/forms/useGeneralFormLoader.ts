@@ -22,27 +22,29 @@ import { buildInitialSubmitBase, collectInitialVisibleValues, isSuccessfulRespon
 
 export { hasSectionFields, interpolateArgsTemplate, isSuccessfulResponse, parseArgsTemplate } from './general-form-loader-helpers';
 
+type UnknownRecord = Record<string, unknown>;
+
 export interface UseGeneralFormLoaderOptions {
   getProps: () => {
     apiObj: string;
     title: string;
     local: boolean;
-    data: Record<string, any>;
-    params: Record<string, any>;
-    chooseRow: any[];
+    data: UnknownRecord;
+    params: UnknownRecord;
+    chooseRow: UnknownRecord[];
     config?: FormConfig;
-    columns: any[];
+    columns: UnknownRecord[];
     innerKey: string;
     layerId: string;
     onLayerResize?: (size: { width?: string; height?: string }) => void;
   };
-  getContextParams: () => Record<string, any>;
-  getDictConfig: (dictKey: string) => any;
+  getContextParams: () => UnknownRecord;
+  getDictConfig: (dictKey: string) => Array<{ label: string; value: string | number }> | undefined;
   loading: Ref<boolean>;
   error: Ref<string>;
   formModel: Ref<ZanFormData>;
   initialFormModel: Ref<ZanFormData>;
-  baseSubmitData: Ref<Record<string, any>>;
+  baseSubmitData: Ref<UnknownRecord>;
   runtimeSaveUrl: Ref<string>;
   batchRowsMetas: Ref<BatchRowsMeta[]>;
   schemaConfig: Ref<ZanFormSchema>;
@@ -103,7 +105,7 @@ export function useGeneralFormLoader(options: UseGeneralFormLoaderOptions) {
     return collectInitialVisibleValues(schemaConfig.value, formConfig.value, props.chooseRow, props.data?.Action);
   }
 
-  function applyInitialModel(values: ZanFormData, submitBase?: Record<string, any>) {
+  function applyInitialModel(values: ZanFormData, submitBase?: UnknownRecord) {
     initialFormModel.value = cloneFormValue(values) || {};
     formModel.value = cloneFormValue(values) || {};
     baseSubmitData.value = cloneFormValue(submitBase || {}) || {};
@@ -129,7 +131,7 @@ export function useGeneralFormLoader(options: UseGeneralFormLoaderOptions) {
       throw new Error(response?.error?.response?.data?.msg || '读取编辑数据失败');
     }
 
-    const responseData = response.data as Record<string, any>;
+    const responseData = response.data as UnknownRecord;
     const mergedValues = { ...initialFormModel.value };
 
     if ((formConfig.value.formItems || []).length > 0) {
@@ -155,7 +157,7 @@ export function useGeneralFormLoader(options: UseGeneralFormLoaderOptions) {
     batchRowsMetas.value = [];
     const rawSave =
       rawConfig && typeof rawConfig === 'object'
-        ? String((rawConfig as Record<string, any>).saveUrl || (rawConfig as Record<string, any>).submitUrl || '').trim()
+        ? String((rawConfig as UnknownRecord).saveUrl || (rawConfig as UnknownRecord).submitUrl || '').trim()
         : '';
     runtimeSaveUrl.value = rawSave;
 
@@ -196,10 +198,12 @@ export function useGeneralFormLoader(options: UseGeneralFormLoaderOptions) {
       error.value = '';
 
       const selectedRow = props.chooseRow?.[0];
-      const presetPayload =
-        props.data?.payload && typeof props.data.payload === 'object' ? cloneFormValue(props.data.payload) : {};
+      const presetPayload: UnknownRecord =
+        props.data?.payload && typeof props.data.payload === 'object'
+          ? cloneFormValue(props.data.payload as UnknownRecord)
+          : {};
       const templateArgs = parseArgsTemplate(props.data?.argsTemplate, selectedRow || {});
-      const confRequestParams: Record<string, any> = {
+      const confRequestParams: UnknownRecord = {
         ...getContextParams(),
         ...(props.params || {}),
         ...presetPayload,
@@ -240,8 +244,8 @@ export function useGeneralFormLoader(options: UseGeneralFormLoaderOptions) {
       schedulePreview();
       await nextTick();
       syncLayerHeightFromFormConfig();
-    } catch (err: any) {
-      error.value = err.message || '加载表单配置失败';
+    } catch (err: unknown) {
+      error.value = (err instanceof Error ? err.message : '') || '加载表单配置失败';
     } finally {
       loading.value = false;
       await nextTick();

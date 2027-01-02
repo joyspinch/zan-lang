@@ -56,7 +56,7 @@ const {
       <div class="flex flex-wrap items-center gap-8px">
         <template v-for="(item, idx) in filterItems" :key="item.Field || item.field || idx">
           <component
-            :is="getFormComponent(item.Type || item.type)"
+            :is="getFormComponent(item.Type || item.type || 'input')"
             :value="filterControlValue(item, filterParams)"
             v-bind="getComponentProps(item)"
             size="small"
@@ -91,7 +91,7 @@ const {
       v-for="(al, idx) in alerts"
       :key="`alert_${idx}`"
       class="mb-3"
-      :type="(al.type || 'info') as any"
+      :type="al.type || 'info'"
       :title="al.title"
       :show-icon="true"
     >

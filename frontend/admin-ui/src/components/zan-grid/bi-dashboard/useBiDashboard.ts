@@ -1,5 +1,5 @@
 import { computed, defineAsyncComponent, reactive, ref, shallowRef, watch } from 'vue';
-import { useRouter } from 'vue-router';
+import { useRouter, type LocationQueryRaw } from 'vue-router';
 import { resolveCrudActionUrl } from '@/service/protocol';
 import { request } from '@/service/request';
 import { useShellStore } from '@/store/modules/shell';
@@ -18,9 +18,55 @@ const GeneralForm = defineAsyncComponent(() => import('../forms/GeneralForm.vue'
 const ConfirmActionModal = defineAsyncComponent(() => import('../modals/ConfirmActionModal.vue'));
 const DetailDrawer = defineAsyncComponent(() => import('../modals/DetailDrawer.vue'));
 
+type UnknownRecord = Record<string, unknown>;
+
+export interface BiFilterItem extends UnknownRecord {
+  Field?: string;
+  field?: string;
+  Type?: string;
+  type?: string;
+  defaultValue?: unknown;
+}
+
+export interface BiActionItem extends UnknownRecord {
+  Name?: string;
+  label?: string;
+  Type?: string;
+  type?: string;
+  Action?: string;
+  mode?: string;
+  Mode?: string;
+  route?: string;
+  targetUrl?: string;
+  actionUrl?: string;
+  url?: string;
+  Width?: string;
+  width?: string;
+  Height?: string;
+  height?: string;
+}
+
+export interface BiAlertItem extends UnknownRecord {
+  type?: 'default' | 'info' | 'success' | 'warning' | 'error';
+  title?: string;
+  description?: string;
+  message?: string;
+  route?: string;
+  actionText?: string;
+}
+
+interface RequestErrorShape {
+  message?: string;
+  response?: {
+    data?: {
+      msg?: string;
+    };
+  };
+}
+
 export interface BiDashboardProps {
   apiObj: string;
-  conf: Record<string, any>;
+  conf: UnknownRecord;
 }
 
 export function useBiDashboard(props: BiDashboardProps) {
@@ -31,12 +77,12 @@ export function useBiDashboard(props: BiDashboardProps) {
 
   const loading = ref(false);
   const loadError = ref('');
-  const liveData = shallowRef<Record<string, any>>({});
-  const filterParams = reactive<Record<string, any>>({});
+  const liveData = shallowRef<UnknownRecord>({});
+  const filterParams = reactive<UnknownRecord>({});
   let refreshTimer: ReturnType<typeof setTimeout> | undefined;
-  let appliedFilters: Record<string, any> = {};
+  let appliedFilters: UnknownRecord = {};
   let needsRefresh = true;
-  const reportQuery = createPageQuery<{ url: string; method: string; payload: Record<string, any> }>();
+  const reportQuery = createPageQuery<{ url: string; method: string; payload: UnknownRecord }>();
 
   const title = computed(() => String(props.conf?.title || props.conf?.Title || '数据总览'));
   const subtitle = computed(() => String(props.conf?.subtitle || props.conf?.description || ''));
@@ -44,21 +90,29 @@ export function useBiDashboard(props: BiDashboardProps) {
   const dataMethod = computed(() => String(props.conf?.dataMethod || 'get').toLowerCase());
   const autoRefreshSec = computed(() => Math.max(0, Number(props.conf?.autoRefreshSec || 0)));
 
-  const filterItems = computed<any[]>(() =>
-    Array.isArray(props.conf?.Filters) ? props.conf.Filters : Array.isArray(props.conf?.filters) ? props.conf.filters : []
+  const filterItems = computed<BiFilterItem[]>(() =>
+    Array.isArray(props.conf?.Filters)
+      ? (props.conf.Filters as BiFilterItem[])
+      : Array.isArray(props.conf?.filters)
+        ? (props.conf.filters as BiFilterItem[])
+        : []
   );
   const { initFormItemOptions, clearOptionsCache, getComponentProps } = useZanFilterBar({
     items: filterItems,
     isLocal: () => false
   });
 
-  const topActions = computed<any[]>(() =>
-    Array.isArray(props.conf?.Tools) ? props.conf.Tools : Array.isArray(props.conf?.actions) ? props.conf.actions : []
+  const topActions = computed<BiActionItem[]>(() =>
+    Array.isArray(props.conf?.Tools)
+      ? (props.conf.Tools as BiActionItem[])
+      : Array.isArray(props.conf?.actions)
+        ? (props.conf.actions as BiActionItem[])
+        : []
   );
 
-  const alerts = computed<Array<Record<string, any>>>(() => {
+  const alerts = computed<BiAlertItem[]>(() => {
     const raw = liveData.value?.alerts ?? props.conf?.alerts;
-    return Array.isArray(raw) ? raw : [];
+    return Array.isArray(raw) ? (raw as BiAlertItem[]) : [];
   });
 
   const summaryCards = computed(() => {
@@ -77,12 +131,14 @@ export function useBiDashboard(props: BiDashboardProps) {
     return normalizeHeaderCharts(raw);
   });
 
-  const panels = computed<Array<Record<string, any>>>(() => {
+  const panels = computed<UnknownRecord[]>(() => {
     const raw = liveData.value?.panels ?? props.conf?.panels;
-    return Array.isArray(raw) ? raw : [];
+    return Array.isArray(raw) ? (raw as UnknownRecord[]) : [];
   });
 
-  const tables = computed<Array<Record<string, any>>>(() => resolveBiTables(props.conf?.tables, liveData.value));
+  const tables = computed<UnknownRecord[]>(() =>
+    resolveBiTables(props.conf?.tables as Parameters<typeof resolveBiTables>[0], liveData.value)
+  );
 
   const updatedAtText = computed(() => {
     const val = liveData.value?.updatedAt || props.conf?.updatedAt;
@@ -132,7 +188,7 @@ export function useBiDashboard(props: BiDashboardProps) {
     clearTimeout(refreshTimer);
     loading.value = !background;
     try {
-      const res = await request<any>({
+      const res = await request<UnknownRecord>({
         url,
         method,
         signal: read.signal,
@@ -142,8 +198,9 @@ export function useBiDashboard(props: BiDashboardProps) {
       if (res?.error) throw res.error;
       loadError.value = '';
       liveData.value = res?.data && typeof res.data === 'object' ? res.data : {};
-    } catch (err: any) {
-      if (!read.signal.aborted) loadError.value = err?.response?.data?.msg || err?.message || '加载面板数据失败';
+    } catch (err: unknown) {
+      const errObj = err as RequestErrorShape | null | undefined;
+      if (!read.signal.aborted) loadError.value = errObj?.response?.data?.msg || errObj?.message || '加载面板数据失败';
     } finally {
       if (read.finish()) {
         loading.value = false;
@@ -158,23 +215,25 @@ export function useBiDashboard(props: BiDashboardProps) {
     if (!event.isComposing && event.keyCode !== 229) fetchData();
   }
 
-  function handleFilterChange(item: any, value: unknown) {
-    filterParams[item.Field || item.field] = value;
-    if (isInstantFilterType(item?.Type || item?.type) || String(item?.Type || item?.type || '').toLowerCase() === 'radio') {
+  function handleFilterChange(item: UnknownRecord, value: unknown) {
+    const fieldKey = String(item.Field || item.field || '');
+    if (fieldKey) filterParams[fieldKey] = value;
+    const filterType = String(item?.Type || item?.type || '');
+    if (isInstantFilterType(filterType) || filterType.toLowerCase() === 'radio') {
       fetchData();
     }
   }
 
-  function navigateToRoute(route?: string, query?: Record<string, any>) {
+  function navigateToRoute(route?: string, query?: LocationQueryRaw) {
     if (!route) return;
     router.push({ path: route, query });
   }
 
-  function openBiAction(act: any, row?: any) {
+  function openBiAction(act: UnknownRecord | null | undefined, row?: UnknownRecord) {
     if (!act) return;
     const mode = String(act.mode || act.Mode || '').toLowerCase();
     if (mode === 'route' || act.route) {
-      navigateToRoute(String(act.route || act.targetUrl), act.query);
+      navigateToRoute(String(act.route || act.targetUrl), act.query as LocationQueryRaw | undefined);
       return;
     }
     if (mode === 'download') {
@@ -188,6 +247,8 @@ export function useBiDashboard(props: BiDashboardProps) {
     }
     const comp = mode === 'confirm' ? ConfirmActionModal : mode === 'detail' ? DetailDrawer : GeneralForm;
     const rows = row ? [row] : [];
+    const width = String(act.Width || act.width || (mode === 'confirm' ? '520px' : '720px'));
+    const height = String(act.Height || act.height || 'auto');
     openNaiveLayer({
       title: String(act.Name || act.label || '操作'),
       component: comp,
@@ -201,7 +262,7 @@ export function useBiDashboard(props: BiDashboardProps) {
         chooseRow: rows,
         onRefresh: () => fetchData()
       },
-      area: [act.Width || act.width || (mode === 'confirm' ? '520px' : '720px'), act.Height || act.height || 'auto'],
+      area: [width, height],
       maxmin: mode !== 'confirm',
       resize: true,
       shade: true,
