@@ -52,12 +52,12 @@
 **解决的本质问题**：让任何人在干净机器上不依赖作者本机环境即可一键自举、构建、运行并在生产崩溃时反解行号。
 
 - [/] **1.1 修复三端干净环境 CI（`B-ID247` 前置）**
-  - 已完成全仓 207 项 Python CI 合约单测（`unittest discover -s tests -p "test_*.py"`）逐项排雷并修复 5 项真实 CI 缺陷：补齐 `examples/web_canvas/zan.pkg` 与 `examples/web_components/zan.pkg`（修复 `test_run_templates.py` 全平台红灯）、修复 `scripts/package_bundle.sh` 在 macOS Bash 3.2 `set -u` 下空数组展开报错（修复 `test_sdk_stage.py`）、修复 `tests/test_zan_installer.py` macOS `/var` 符号链接解析、`tests/test_zan_unix_installer.py` SIP/`arm64e` 可执行文件校验与 `tests/test_zan_mobile_installer.py` macOS `/usr/bin/java` 占位桩误判。除离线沙箱限制的 2 项本机回环绑定单测外，205/205 全绿（20 项平台专属跳过）。
+  - 已完成全仓 207 项 Python CI 合约单测（`unittest discover -s tests -p "test_*.py"`）逐项排雷并修复 5 项真实 CI 缺陷：补齐早期 Web 示例清单（已于后续示例收敛中移除，修复 `test_run_templates.py` 全平台红灯）、修复 `scripts/package_bundle.sh` 在 macOS Bash 3.2 `set -u` 下空数组展开报错（修复 `test_sdk_stage.py`）、修复 `tests/test_zan_installer.py` macOS `/var` 符号链接解析、`tests/test_zan_unix_installer.py` SIP/`arm64e` 可执行文件校验与 `tests/test_zan_mobile_installer.py` macOS `/usr/bin/java` 占位桩误判。除离线沙箱限制的 2 项本机回环绑定单测外，205/205 全绿（20 项平台专属跳过）。
   - 待办：推送后核验远端 GitHub Actions Win / macOS / Linux Runner 实时日志并清零剩余远端环境差异。
 - [/] **1.2 官方 Stage2 种子发布与无 Stage0 自举闭环（`B-ID238`）**
   - 推送首个包含纯 Zan Stage2 种子的官方预发布版（`v1.0.0-rc1`，已在本地完成 `selfhost_fixed_point` 验证并打标），由远端 Win/Linux/macOS Runner 跑通：**种子 → `zanc2` → `zanc3` 字节级不动点 + 100% conformance + 体积红线**。
 - [x] **1.3 原生驱动与动态库随包发布闭环**
-  - 实码审计 `src/compiler/Driver/NativeDriverLinker.zan` 确认 `AddRuntimeDrivers(mir, effTarget)` 已在 `Resolve()` 的全部路径接入（旧审计项已修复）。
+  - 实码审计 `src/compiler/Driver/Link/NativeDriverLinker.zan` 确认 `AddRuntimeDrivers(mir, effTarget)` 已在 `Resolve()` 的全部路径接入（旧审计项已修复）。
 - [x] **1.4 生产级分离调试符号与崩溃反解（补齐 S14 生产闭环）**
   - [x] 三端 `zan-crash-v1` 崩溃 JSON 统一输出 ASLR `image_base`（`CrashRt.Posix.zan`、`CrashRt.WinGuard.zan`、`CoreEh.zan`）。
   - [x] 新增离线符号化工具 `scripts/zan_symbolicate.py` 与单元测试 `tests/test_zan_symbolicate.py`（4/4 全绿并接入 `ci.yml` lint 门禁）。

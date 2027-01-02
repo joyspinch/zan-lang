@@ -867,7 +867,7 @@ Windows、Linux 和 macOS 的 `--publish` 或 `--release` 可执行文件默认�
 | `--ohos-permission <p>` | 可重复；并入 `zan.proj` `ohosPermissions` | `module.requestPermissions`（裸名自动补 `ohos.permission.`） |
 | `zan.proj` `ohosVersionCode` / `ohosVersionName` | `1000000` / `1.0.0` | `app.versionCode` / `versionName` |
 
-#### WASM 多平台与小游戏/小程序打包（`--wasm-platform`，纯 Zan 实现于 `src/compiler/Driver/WasmPostLink.zan`）
+#### WASM 多平台与小游戏/小程序打包（`--wasm-platform`，纯 Zan 实现于 `src/compiler/Driver/Link/WasmPostLink.zan`）
 | 参数 | 取值 / 默认 | 说明 |
 |---|---|---|
 | `--wasm-platform <p>` | — | 要求 `--target wasm32` 或 `wasm32-wasi` 可执行模式；支持 `web`、`wx-minigame`、`wx-miniprogram`、`tt-minigame`、`tt-miniprogram`。自动注入编译期宏 `ZAN_WASM_PLATFORM`、`ZAN_PLATFORM_<UPPER>` 及 `ZAN_MINIGAME` / `ZAN_MINIPROGRAM`。`-o` 为平台独立输出目录（若以 `.wasm` 结尾则取其父目录，缺省 `dist/<platform>`）。按平台生成壳配置、页面/入口文件（微信 `.wxml`/`.wxss`、抖音 `.ttml`/`.ttss`、小游戏 `game.js`/`game.json`、浏览器 `index.html`）并打包运行时桥 `zan-platform-bridge.js`。小游戏/小程序优先调用 `PATH` 上的 `brotli -q 11` 压缩为 `app.wasm.br` 并删除未压缩 `app.wasm`（缺 `brotli` 时保留 `app.wasm` 并发 `K0003`）；打包后自动校验主包体积，小程序超 **2 MB** 或小游戏超 **4 MB** 时发 `K0003`，打包失败报 `K0002` |

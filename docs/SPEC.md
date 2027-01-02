@@ -793,7 +793,7 @@ packages/
 
 `System/` 下按子命名空间组织：`Collections`、`Compiler`（Zan 脚本化代码生成器）、`Data`、`Diagnostics`、`Drawing`、`Globalization`、`IO`、`Input`、`Json`、`Linq`、`Management`、`Net`、`Resources`、`Scripting`（Python/Lua 嵌入）、`Security`、`ServiceProcess`、`Text`（正则等）、`Threading`、`Web`、`Windows`。
 
-以下类型由编译器内建（`src/compiler/Driver/BuiltinPrelude.zan` 与 `src/compiler/Sema/TypeChecker.Builtins.zan`），不必写实现即可用：
+以下类型由编译器内建（`src/compiler/Driver/Prelude/BuiltinPrelude.zan` 与 `src/compiler/Sema/TypeCheck/TypeChecker.Builtins.zan`），不必写实现即可用：
 
 | 类型 | 说明 |
 |------|------|

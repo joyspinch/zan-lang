@@ -85,7 +85,7 @@ S20–S24 中的 `Gui.Form`、`[HtmlView]` 和 `zan-gui-aot` 属于对应编译�
 - **S25 确定性模式（已落地）**：`[Deterministic]` 效果检查（`S0132`）禁止墙钟、未加种随机、平台 `libm` 超越函数、FMA（禁用 `--fp-contract`）、IO/线程/`Gui` 及跨边界未标注调用，配合纯 Zan 确定性数学库 `System.DetMath`。
 - **S26 回放即测试（已落地）**：`IReplaySim` / `ReplayLog` / `Replay.Record·Verify·Fuzz` 与 `zan-check` `replay` 步已落地（钉 `case_game_replay`、`zan_check_report`、full 档 `template_game_replay`；跨平台逐字节一致归 S33）。
 - **S27 规则即不变量（回放/模糊已落地）**：`[Invariant]` 的 `public` 无参 `bool` 方法由 `Invariants.Check` 在回放校验与机器人模糊（`Replay.Fuzz`）中每帧调用。*剩余缺口*：普通 debug 运行的游戏循环尚未接入每帧不变量检查。
-- **S28 设计结构可证（已落地）**：枚举/ADT/布尔穷尽 `switch` 检查 `W2205`（`src/compiler/Sema/TypeChecker.Patterns.zan`）与 `Zan.Game.Data` 跨表外键校验（`TableSchema.ValidateCrossRefs`）已落地。
+- **S28 设计结构可证（已落地）**：枚举/ADT/布尔穷尽 `switch` 检查 `W2205`（`src/compiler/Sema/TypeCheck/TypeChecker.Patterns.zan`）与 `Zan.Game.Data` 跨表外键校验（`TableSchema.ValidateCrossRefs`）已落地。
 - **S29 帧预算静态检查（已落地）**：`FrameHotPass`（`W2204`）检查 `[FrameHot]`/`[ZeroAlloc]` 热路径上的残留分配、传递分配、未标注间接调用与循环内 ARC 流量。
 
 ## 7. 规范与测试互锚（S30–S33，已全部落地）

@@ -1,7 +1,7 @@
 # Zan 1.0 平台分级、官方包分层与安全语义定界（Phase 0 冻结核）
 
 > **状态**：Phase 0 正式冻结基线（2026-12-26，对应 `ROADMAP_1_0.md` Phase 0.1–0.4）
-> **基线来源**：`tools/sdk_packages/zan.pkg`（105 个官方包）、`docs/DRIVER_PLATFORM_AUDIT.md`、`src/compiler/Codegen/MirCodegen.Eh.zan`、`src/compiler/Codegen/MirCodegen.Arc.zan`、本地 `zan-packages-split/` 实码审计。
+> **基线来源**：`tools/sdk_packages/zan.pkg`（105 个官方包）、`docs/DRIVER_PLATFORM_AUDIT.md`、`src/compiler/Codegen/ArcEh/MirCodegen.Eh.zan`、`src/compiler/Codegen/ArcEh/MirCodegen.Arc.zan`、本地 `zan-packages-split/` 实码审计。
 
 ---
 
@@ -110,7 +110,7 @@
 
 ## 四、1.0 默认安全语义契约（Phase 0.4 冻结）
 
-经核查 `src/compiler/Codegen/MirCodegen.Eh.zan:229-231` 与 `MirCodegen.Arc.zan:48-90`，当前编译器存在两类运行期守卫路径：
+经核查 `src/compiler/Codegen/ArcEh/MirCodegen.Eh.zan:229-231` 与 `src/compiler/Codegen/ArcEh/MirCodegen.Arc.zan:48-90`，当前编译器存在两类运行期守卫路径：
 1. **硬守卫（Hard Trap / Panic）**：显式 `MirOp.BoundsCheck` 直接调用 `zan_arr_bounds_check(arr, idx)` 并 `unreachable`。
 2. **软守卫（Soft-Fail）**：`SoftBoundsCheck`、空接收者解引用、未检查整数除零、浮点转整型在 `TryDepth > 0`（`try` 作用域内）抛出可捕获异常；但在 `try` 作用域外默认走 `report/clamp`（不抛异常，可能返回默认值 `0`/`null` 继续运行）。
 
