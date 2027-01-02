@@ -23,9 +23,6 @@ public static partial class RtPlat {
         return NativeMemory.InvokeWithCC<int>("c", fn, outUint);
     }
 
-    internal static nint StdoutFile() => WinAcrtIobFunc(1U);
-    internal static nint StderrFile() => WinAcrtIobFunc(2U);
-
     [Export("zan_rt_plat_errno_ptr")]
     [Visibility("hidden")]
     internal static nint ErrnoPtr() => WinErrnoPtr();
@@ -55,36 +52,6 @@ public static partial class RtPlat {
     [Export("zan_rt_plat_timer_yield")]
     [Visibility("hidden")]
     internal static void TimerYield() { WinSleep(1U); }
-
-    internal static void OsYield() { WinSwitchToThread(); }
-
-    [Export("zan_rt_plat_write_stderr")]
-    [Visibility("hidden")]
-    internal static void WriteStderrBytes(nint buf, ulong len) {
-        if (len == 0UL) return;
-        nint err = StderrFile();
-        if (err != (nint)0) {
-            CFwrite(buf, 1UL, len, err);
-            CFflush(err);
-        }
-    }
-
-    [Export("zan_rt_plat_write_stdout")]
-    [Visibility("hidden")]
-    internal static void WriteStdoutBytes(nint buf, ulong len) {
-        if (len == 0UL) return;
-        nint outF = StdoutFile();
-        if (outF != (nint)0) {
-            CFwrite(buf, 1UL, len, outF);
-        }
-    }
-
-    [Export("zan_rt_plat_flush_stdout")]
-    [Visibility("hidden")]
-    internal static void FlushStdout() {
-        nint outF = StdoutFile();
-        if (outF != (nint)0) CFflush(outF);
-    }
 #else
 #if WASM32
     [Export("zan_rt_plat_clock_gettime")]
@@ -172,62 +139,6 @@ public static partial class RtPlat {
     [Export("zan_rt_plat_timer_yield")]
     [Visibility("hidden")]
     internal static void TimerYield() { PosixSchedYield(); }
-
-    internal static void OsYield() { PosixSchedYield(); }
-
-    [Export("zan_rt_plat_write_stderr")]
-    [Visibility("hidden")]
-    internal static void WriteStderrBytes(nint buf, ulong len) {
-        if (len == 0UL) return;
-        ulong off = 0UL;
-        while (off < len) {
-            long w = PosixWrite(2, buf + (nint)off, len - off);
-            if (w <= 0L) break;
-            off += (ulong)w;
-        }
-    }
-
-#if !WASM32
-    static nint s_stdoutSym = (nint)0; // 0=uninit, 1=unavailable, else &__stdoutp / &stdout
-
-    static nint PosixStdoutStream() {
-        nint sym = Atomic.Load(ref s_stdoutSym, MemoryOrder.Acquire);
-        if (sym == (nint)0) {
-#if APPLE
-            sym = PosixDlsym((nint)(-2), (nint)"__stdoutp");
-#else
-            sym = PosixDlsym((nint)0, (nint)"stdout");
-#endif
-            if (sym == (nint)0) sym = (nint)1;
-            Atomic.Store(ref s_stdoutSym, sym, MemoryOrder.Release);
-        }
-        return sym != (nint)1 ? NativeMemory.Read<nint>(sym) : (nint)0;
-    }
-#endif
-
-    [Export("zan_rt_plat_flush_stdout")]
-    [Visibility("hidden")]
-    internal static void FlushStdout() {
-#if WASM32
-        CFflush((nint)0);
-#else
-        nint s = PosixStdoutStream();
-        if (s != (nint)0) CFflush(s);
-#endif
-    }
-
-    [Export("zan_rt_plat_write_stdout")]
-    [Visibility("hidden")]
-    internal static void WriteStdoutBytes(nint buf, ulong len) {
-        if (len == 0UL) return;
-        FlushStdout();
-        ulong off = 0UL;
-        while (off < len) {
-            long w = PosixWrite(1, buf + (nint)off, len - off);
-            if (w <= 0L) break;
-            off += (ulong)w;
-        }
-    }
 #endif
 
     // ---- Universal startup entry points (called by main(); never pull diag/gc) ----
@@ -482,32 +393,7 @@ public static partial class RtPlat {
         if (tls != (nint)0) NativeMemory.AsRef<TimerTls>(tls).ThreadAllocBytes += bytes;
     }
 
-    // ---- TTAS spinlock helpers (zero inline asm) ----
 
-    [Export("zan_rt_plat_spin_lock")]
-    [Visibility("hidden")]
-    internal static void SpinLockWord(nint lockPtr) {
-        int spins = 0;
-        while (true) {
-            if (Atomic.LoadAt<int>(lockPtr, MemoryOrder.Relaxed) == 0 &&
-                Atomic.ExchangeAt<int>(lockPtr, 1, MemoryOrder.Acquire) == 0) {
-                return;
-            }
-            spins++;
-            if (spins < 64) {
-                Atomic.Pause();
-            } else {
-                OsYield();
-                spins = 0;
-            }
-        }
-    }
-
-    [Export("zan_rt_plat_spin_unlock")]
-    [Visibility("hidden")]
-    internal static void SpinUnlockWord(nint lockPtr) {
-        Atomic.StoreAt<int>(lockPtr, 0, MemoryOrder.Release);
-    }
 
     // ---- Pure-Zan C string helpers ----
 
@@ -621,77 +507,7 @@ public static partial class RtPlat {
         return neg ? (int)(-val) : (int)val;
     }
 
-    // ---- Stack C-string buffer builder (always NUL-terminates within cap) ----
-
-    [Export("zan_rt_plat_buf_char")]
-    [Visibility("hidden")]
-    internal static ulong BufAppendChar(nint buf, ulong cap, ulong pos, byte ch) {
-        if (buf == (nint)0 || cap == 0UL) return 0UL;
-        if (pos >= cap) pos = cap - 1UL;
-        if (pos + 1UL < cap) {
-            NativeMemory.At<byte>(buf, (long)pos) = ch;
-            pos++;
-        }
-        NativeMemory.At<byte>(buf, (long)pos) = (byte)0;
-        return pos;
-    }
-
-    [Export("zan_rt_plat_buf_bytes")]
-    [Visibility("hidden")]
-    internal static ulong BufAppendBytes(nint buf, ulong cap, ulong pos, nint src, ulong len) {
-        if (buf == (nint)0 || cap == 0UL) return 0UL;
-        if (pos >= cap) pos = cap - 1UL;
-        if (src == (nint)0 || len == 0UL) return pos;
-        ulong avail = (pos + 1UL < cap) ? (cap - 1UL - pos) : 0UL;
-        ulong n = (len < avail) ? len : avail;
-        if (n > 0UL) {
-            CMemcpy(buf + (nint)pos, src, n);
-            pos += n;
-        }
-        NativeMemory.At<byte>(buf, (long)pos) = (byte)0;
-        return pos;
-    }
-
-    [Export("zan_rt_plat_buf_cstr")]
-    [Visibility("hidden")]
-    internal static ulong BufAppendCStr(nint buf, ulong cap, ulong pos, nint s) {
-        if (s == (nint)0) return pos;
-        return BufAppendBytes(buf, cap, pos, s, CStrLen(s));
-    }
-
-    [Export("zan_rt_plat_buf_u64")]
-    [Visibility("hidden")]
-    internal static ulong BufAppendU64(nint buf, ulong cap, ulong pos, ulong v) {
-        Buf32 tmp = new Buf32();
-        nint tp = NativeMemory.AddressOf(ref tmp);
-        long k = 0L;
-        if (v == 0UL) {
-            NativeMemory.At<byte>(tp, 0L) = (byte)48;
-            k = 1L;
-        } else {
-            while (v > 0UL) {
-                NativeMemory.At<byte>(tp, k) = (byte)(48UL + (v % 10UL));
-                v /= 10UL;
-                k++;
-            }
-        }
-        while (k > 0L) {
-            k--;
-            pos = BufAppendChar(buf, cap, pos, NativeMemory.At<byte>(tp, k));
-        }
-        return pos;
-    }
-
-    [Export("zan_rt_plat_buf_i64")]
-    [Visibility("hidden")]
-    internal static ulong BufAppendI64(nint buf, ulong cap, ulong pos, long v) {
-        if (v < 0L) {
-            pos = BufAppendChar(buf, cap, pos, (byte)45);
-            ulong uv = (ulong)(-(v + 1L)) + 1UL;
-            return BufAppendU64(buf, cap, pos, uv);
-        }
-        return BufAppendU64(buf, cap, pos, (ulong)v);
-    }
+    // ---- Extended stack C-string buffer formatters ----
 
     [Export("zan_rt_plat_buf_u64_zpad")]
     [Visibility("hidden")]
@@ -806,12 +622,7 @@ public static partial class RtPlat {
         public int Pad;
     }
 
-    struct OomTable {
-        public OomSite S0; public OomSite S1; public OomSite S2; public OomSite S3;
-        public OomSite S4; public OomSite S5; public OomSite S6; public OomSite S7;
-    }
-
-    static OomTable s_oomSites;
+    static InlineArray<8, OomSite> s_oomSites;
     static int s_oomSiteCount = -1;
     static int s_oomInitLock = 0;
 

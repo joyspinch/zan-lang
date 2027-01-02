@@ -4,19 +4,19 @@
 
 namespace Zan.Runtime.Sync;
 
-struct SyncBuf16 { public ulong A; public ulong B; }
-struct SyncBuf24 { public ulong A; public ulong B; public ulong C; }
-struct SyncBuf32 { public SyncBuf16 A; public SyncBuf16 B; }
-struct SyncBuf48 { public SyncBuf32 A; public SyncBuf16 B; }
-struct SyncBuf64 { public SyncBuf32 A; public SyncBuf32 B; }
-struct SyncBuf128 { public SyncBuf64 A; public SyncBuf64 B; }
-struct SyncBuf160 { public SyncBuf128 A; public SyncBuf32 B; }
-struct SyncBuf256 { public SyncBuf128 A; public SyncBuf128 B; }
-struct SyncBuf320 { public SyncBuf256 A; public SyncBuf64 B; }
-struct SyncBuf512 { public SyncBuf256 A; public SyncBuf256 B; }
-struct SyncBuf1024 { public SyncBuf512 A; public SyncBuf512 B; }
-struct SyncBuf2048 { public SyncBuf1024 A; public SyncBuf1024 B; }
-struct SyncBuf4096 { public SyncBuf2048 A; public SyncBuf2048 B; }
+struct SyncBuf16   { public InlineArray<2, ulong> Data; }
+struct SyncBuf24   { public InlineArray<3, ulong> Data; }
+struct SyncBuf32   { public InlineArray<4, ulong> Data; }
+struct SyncBuf48   { public InlineArray<6, ulong> Data; }
+struct SyncBuf64   { public InlineArray<8, ulong> Data; }
+struct SyncBuf128  { public InlineArray<16, ulong> Data; }
+struct SyncBuf160  { public InlineArray<20, ulong> Data; }
+struct SyncBuf256  { public InlineArray<32, ulong> Data; }
+struct SyncBuf320  { public InlineArray<40, ulong> Data; }
+struct SyncBuf512  { public InlineArray<64, ulong> Data; }
+struct SyncBuf1024 { public InlineArray<128, ulong> Data; }
+struct SyncBuf2048 { public InlineArray<256, ulong> Data; }
+struct SyncBuf4096 { public InlineArray<512, ulong> Data; }
 
 // Monitor bucket: 64B on Win64/macOS (reusing unused W1..W3 lock padding for thin-lock slot);
 // 88B on Linux-x64 / 96B on Linux-arm64 (thin-lock slot appended after 40B/48B pthread_mutex_t).
@@ -40,15 +40,17 @@ struct SyncMonBucket {
 #endif
 }
 
-struct SyncMonBuckets4 { public SyncMonBucket B0; public SyncMonBucket B1; public SyncMonBucket B2; public SyncMonBucket B3; }
-struct SyncMonBuckets16 { public SyncMonBuckets4 G0; public SyncMonBuckets4 G1; public SyncMonBuckets4 G2; public SyncMonBuckets4 G3; }
-struct SyncMonBuckets64 { public SyncMonBuckets16 G0; public SyncMonBuckets16 G1; public SyncMonBuckets16 G2; public SyncMonBuckets16 G3; }
-struct SyncMonBuckets256 { public SyncMonBuckets64 G0; public SyncMonBuckets64 G1; public SyncMonBuckets64 G2; public SyncMonBuckets64 G3; }
-
 public static class SyncPlat {
-    // ---- Runtime imports from zanrt_timer ----
+    // ---- Runtime imports from Core & zanrt_timer ----
     [DllImport("crt", EntryPoint = "zan_rt_fatal")] internal static extern void RtFatal(nint cat, nint msg);
     [DllImport("crt", EntryPoint = "zan_time_epoch_ms")] internal static extern long TimeEpochMs();
+    [DllImport("crt", EntryPoint = "zan_core_os_yield")] internal static extern void OsYield();
+    [DllImport("crt", EntryPoint = "zan_core_write_stderr")] internal static extern void WriteStderrBytes(nint buf, ulong len);
+    [DllImport("crt", EntryPoint = "zan_core_buf_bytes")] internal static extern ulong BufAppendBytes(nint buf, ulong cap, ulong pos, nint src, ulong len);
+    [DllImport("crt", EntryPoint = "zan_core_buf_cstr")] internal static extern ulong BufAppendCStr(nint buf, ulong cap, ulong pos, nint s);
+    [DllImport("crt", EntryPoint = "zan_core_buf_char")] internal static extern ulong BufAppendChar(nint buf, ulong cap, ulong pos, byte ch);
+    [DllImport("crt", EntryPoint = "zan_core_buf_u64")] internal static extern ulong BufAppendU64(nint buf, ulong cap, ulong pos, ulong v);
+    [DllImport("crt", EntryPoint = "zan_core_buf_i64")] internal static extern ulong BufAppendI64(nint buf, ulong cap, ulong pos, long v);
 
     // ---- Standard C library ----
     [DllImport("crt", EntryPoint = "malloc")] internal static extern nint CMalloc(ulong sz);
@@ -68,8 +70,6 @@ public static class SyncPlat {
     [DllImport("crt", EntryPoint = "strcspn")] internal static extern ulong CStrCSpn(nint s, nint reject);
     [DllImport("crt", EntryPoint = "strtoul")] internal static extern ulong CStrToUL(nint s, nint endPtr, int radix);
     [DllImport("crt", EntryPoint = "getenv")] internal static extern nint CGetenv(nint name);
-    [DllImport("crt", EntryPoint = "fwrite")] internal static extern ulong CFwrite(nint ptr, ulong sz, ulong nmemb, nint stream);
-    [DllImport("crt", EntryPoint = "fflush")] internal static extern int CFflush(nint stream);
     [DllImport("crt", EntryPoint = "abort")] internal static extern void CAbort();
 
     // ---- Buffer formatting helpers ----
@@ -79,37 +79,6 @@ public static class SyncPlat {
         while (n < maxLen && NativeMemory.At<byte>(s, (long)n) != (byte)0) n++;
         return n;
     }
-
-    internal static ulong BufAppendBytes(nint buf, ulong cap, ulong pos, nint src, ulong len) {
-        if (cap == 0UL || pos >= cap - 1UL) return pos;
-        ulong avail = cap - 1UL - pos;
-        ulong copy = len < avail ? len : avail;
-        if (copy > 0UL) { CMemcpy(buf + (nint)pos, src, copy); pos += copy; }
-        NativeMemory.At<byte>(buf, (long)pos) = (byte)0;
-        return pos;
-    }
-
-    internal static ulong BufAppendCStr(nint buf, ulong cap, ulong pos, nint s) => s == (nint)0 ? pos : BufAppendBytes(buf, cap, pos, s, CStrLen(s));
-
-    internal static ulong BufAppendChar(nint buf, ulong cap, ulong pos, byte ch) {
-        if (cap == 0UL || pos >= cap - 1UL) return pos;
-        NativeMemory.At<byte>(buf, (long)pos++) = ch;
-        NativeMemory.At<byte>(buf, (long)pos) = (byte)0;
-        return pos;
-    }
-
-    internal static ulong BufAppendU64(nint buf, ulong cap, ulong pos, ulong v) {
-        SyncBuf32 tmp = new SyncBuf32();
-        nint tp = NativeMemory.AddressOf(ref tmp);
-        int idx = 0;
-        if (v == 0UL) { NativeMemory.At<byte>(tp, 0L) = (byte)48; idx = 1; }
-        else { while (v > 0UL && idx < 30) { NativeMemory.At<byte>(tp, (long)idx++) = (byte)(48UL + (v % 10UL)); v /= 10UL; } }
-        for (int i = idx - 1; i >= 0; i--) pos = BufAppendChar(buf, cap, pos, NativeMemory.At<byte>(tp, (long)i));
-        return pos;
-    }
-
-    internal static ulong BufAppendI64(nint buf, ulong cap, ulong pos, long v) =>
-        v < 0L ? BufAppendU64(buf, cap, BufAppendChar(buf, cap, pos, (byte)45), (ulong)(-(v + 1L)) + 1UL) : BufAppendU64(buf, cap, pos, (ulong)v);
 
     internal static ulong BufAppendHex16Lower(nint buf, ulong cap, ulong pos, ulong v) {
         for (int shift = 60; shift >= 0; shift -= 4) {
@@ -170,7 +139,6 @@ public static class SyncPlat {
     [DllImport("kernel32", EntryPoint = "GetCurrentProcessId")] internal static extern uint WinGetCurrentProcessId();
     [DllImport("kernel32", EntryPoint = "GetCurrentProcess")] internal static extern nint WinGetCurrentProcess();
     [DllImport("kernel32", EntryPoint = "GetLastError")] internal static extern uint WinGetLastError();
-    [DllImport("kernel32", EntryPoint = "SwitchToThread")] internal static extern int WinSwitchToThread();
     [DllImport("kernel32", EntryPoint = "GetSystemInfo")] internal static extern void WinGetSystemInfo(nint siPtr);
     [DllImport("kernel32", EntryPoint = "QueryPerformanceCounter")] internal static extern int WinQueryPerformanceCounter(nint p);
     [DllImport("kernel32", EntryPoint = "QueryPerformanceFrequency")] internal static extern int WinQueryPerformanceFrequency(nint p);
@@ -201,16 +169,6 @@ public static class SyncPlat {
     [DllImport("kernel32", EntryPoint = "FlsAlloc")] internal static extern uint WinFlsAlloc(nint cb);
     [DllImport("kernel32", EntryPoint = "FlsGetValue")] internal static extern nint WinFlsGetValue(uint idx);
     [DllImport("kernel32", EntryPoint = "FlsSetValue")] internal static extern int WinFlsSetValue(uint idx, nint val);
-    [DllImport("crt", EntryPoint = "__acrt_iob_func")] internal static extern nint WinAcrtIobFunc(uint idx);
-
-    internal static void WriteStderrBytes(nint buf, ulong len) {
-        if (len == 0UL) return;
-        nint err = WinAcrtIobFunc(2U);
-        if (err != (nint)0) {
-            CFwrite(buf, 1UL, len, err);
-            CFflush(err);
-        }
-    }
 
     internal static nint Utf8ToWideAlloc(nint utf8) {
         if (utf8 == (nint)0) return (nint)0;
@@ -222,7 +180,6 @@ public static class SyncPlat {
         return wbuf;
     }
 
-    internal static void OsYield() { WinSwitchToThread(); }
     internal static void MutexLock(nint m) { WinAcquireSrw(m); }
     internal static void MutexUnlock(nint m) { WinReleaseSrw(m); }
 #else
@@ -353,7 +310,6 @@ public static class SyncPlat {
     [DllImport("crt", EntryPoint = "time")] internal static extern long PosixTime(nint tloc);
     [DllImport("crt", EntryPoint = "nanosleep")] internal static extern int PosixNanosleep(nint req, nint rem);
     [DllImport("crt", EntryPoint = "sysconf")] internal static extern long PosixSysconf(int name);
-    [DllImport("crt", EntryPoint = "sched_yield")] internal static extern int PosixSchedYield();
     [DllImport("crt", EntryPoint = "pthread_create")] internal static extern int PosixThreadCreate(nint tidOut, nint attr, nint fn, nint arg);
 #if APPLE
     [DllImport("crt", EntryPoint = "pthread_attr_init")] internal static extern int PosixThreadAttrInit(nint attr);
@@ -465,17 +421,6 @@ public static class SyncPlat {
     [DllImport("crt", EntryPoint = "syscall", Variadic = true)] internal static extern long PosixSyscall4(long num);
 #endif
 
-    internal static void WriteStderrBytes(nint buf, ulong len) {
-        if (len == 0UL) return;
-        ulong off = 0UL;
-        while (off < len) {
-            long w = PosixWrite(2, buf + (nint)off, len - off);
-            if (w <= 0L) break;
-            off += (ulong)w;
-        }
-    }
-
-    internal static void OsYield() { PosixSchedYield(); }
 #if APPLE
     // Standalone zero-initialized locks (Monitor buckets, dispatch ring)
     internal static void MutexLock(nint m) { MacUnfairLock(m); }

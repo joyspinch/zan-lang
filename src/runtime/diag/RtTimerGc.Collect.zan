@@ -104,13 +104,7 @@ static public partial class RtTimerGc {
             return 0L;
         }
 
-        ulong total = 0UL;
-        for (int s = 0; s < GcOff.LIVE_STRIPES; s++) {
-            nint st = StripeAt(s);
-            RtPlat.MutexLock(st);
-            total += NativeMemory.Read<ulong>(st + (nint)GcOff.STRIPE_COUNT);
-            RtPlat.MutexUnlock(st);
-        }
+        ulong total = CountLiveStripes();
         if (total == 0UL) {
             GateUnlock();
             return 0L;
@@ -249,89 +243,48 @@ static public partial class RtTimerGc {
         return (p == (nint)0 || NativeMemory.At<byte>(p, 0L) == (byte)0) ? (nint)"<unknown>" : p;
     }
 
-    static nint SourceSlot(nint rows, ulong cap, nint typeName, nint source) {
-        ulong hash = Djb2Hash(Djb2Hash(5381UL, typeName) * 33UL, source);
+    static nint StatSlot(nint rows, ulong cap, long stride, nint typeName, nint source) {
+        ulong hash = Djb2Hash(5381UL, typeName);
+        if (stride == 32L) hash = Djb2Hash(hash * 33UL, source);
         ulong mask = cap - 1UL;
         ulong idx = hash & mask;
         while (true) {
-            nint row = rows + (nint)((long)idx * 32L);
-            nint rsrc = NativeMemory.Read<nint>(row + (nint)24);
-            if (rsrc == (nint)0) return row;
-            if (RtPlat.CStrCmp(NativeMemory.Read<nint>(row), typeName) == 0 &&
-                RtPlat.CStrCmp(rsrc, source) == 0) {
+            nint row = rows + (nint)((long)idx * stride);
+            nint rtn = NativeMemory.Read<nint>(row);
+            if (rtn == (nint)0) return row;
+            if (RtPlat.CStrCmp(rtn, typeName) == 0 &&
+                (stride == 24L || RtPlat.CStrCmp(NativeMemory.Read<nint>(row + (nint)24), source) == 0)) {
                 return row;
             }
             idx = (idx + 1UL) & mask;
         }
     }
 
-    static bool SourceAdd(ref nint rows, ref ulong cap, ref ulong count, nint typeName, nint source, ulong bytes) {
+    static bool StatAdd(ref nint rows, ref ulong cap, ref ulong count, long stride, nint typeName, nint source, ulong bytes) {
         typeName = NormUnknown(typeName);
-        source = NormUnknown(source);
-        nint row = cap != 0UL ? SourceSlot(rows, cap, typeName, source) : (nint)0;
-        if ((row == (nint)0 || NativeMemory.Read<nint>(row + (nint)24) == (nint)0) && count >= cap / 2UL) {
-            if (cap > RtAbi.SIZE_MAX_U64 / 64UL) return false;
-            ulong ncap = cap != 0UL ? cap * 2UL : 256UL;
-            nint nrows = RtPlat.CCalloc(ncap, 32UL);
-            if (nrows == (nint)0) return false;
-            for (ulong i = 0UL; i < cap; i++) {
-                nint oldRow = rows + (nint)((long)i * 32L);
-                nint osrc = NativeMemory.Read<nint>(oldRow + (nint)24);
-                if (osrc != (nint)0) {
-                    nint dst = SourceSlot(nrows, ncap, NativeMemory.Read<nint>(oldRow), osrc);
-                    RtPlat.CMemcpy(dst, oldRow, 32UL);
-                }
-            }
-            RtPlat.CFree(rows);
-            rows = nrows;
-            cap = ncap;
-            row = SourceSlot(rows, cap, typeName, source);
-        }
-        if (NativeMemory.Read<nint>(row + (nint)24) == (nint)0) {
-            NativeMemory.Write<nint>(row, typeName);
-            NativeMemory.Write<nint>(row + (nint)24, source);
-            count++;
-        }
-        NativeMemory.Write<ulong>(row + (nint)8, NativeMemory.Read<ulong>(row + (nint)8) + 1UL);
-        NativeMemory.Write<ulong>(row + (nint)16, NativeMemory.Read<ulong>(row + (nint)16) + bytes);
-        return true;
-    }
-
-    static nint TypeSlot(nint rows, ulong cap, nint typeName) {
-        ulong hash = Djb2Hash(5381UL, typeName);
-        ulong mask = cap - 1UL;
-        ulong idx = hash & mask;
-        while (true) {
-            nint row = rows + (nint)((long)idx * 24L);
-            nint rtn = NativeMemory.Read<nint>(row);
-            if (rtn == (nint)0 || RtPlat.CStrCmp(rtn, typeName) == 0) return row;
-            idx = (idx + 1UL) & mask;
-        }
-    }
-
-    static bool TypeAdd(ref nint rows, ref ulong cap, ref ulong count, nint typeName, ulong bytes) {
-        typeName = NormUnknown(typeName);
-        nint row = cap != 0UL ? TypeSlot(rows, cap, typeName) : (nint)0;
+        if (stride == 32L) source = NormUnknown(source);
+        nint row = cap != 0UL ? StatSlot(rows, cap, stride, typeName, source) : (nint)0;
         if ((row == (nint)0 || NativeMemory.Read<nint>(row) == (nint)0) && count >= cap / 2UL) {
-            if (cap > RtAbi.SIZE_MAX_U64 / 48UL) return false;
+            if (cap > RtAbi.SIZE_MAX_U64 / ((ulong)stride * 2UL)) return false;
             ulong ncap = cap != 0UL ? cap * 2UL : 256UL;
-            nint nrows = RtPlat.CCalloc(ncap, 24UL);
+            nint nrows = RtPlat.CCalloc(ncap, (ulong)stride);
             if (nrows == (nint)0) return false;
             for (ulong i = 0UL; i < cap; i++) {
-                nint oldRow = rows + (nint)((long)i * 24L);
+                nint oldRow = rows + (nint)((long)i * stride);
                 nint otn = NativeMemory.Read<nint>(oldRow);
                 if (otn != (nint)0) {
-                    nint dst = TypeSlot(nrows, ncap, otn);
-                    RtPlat.CMemcpy(dst, oldRow, 24UL);
+                    nint osrc = stride == 32L ? NativeMemory.Read<nint>(oldRow + (nint)24) : (nint)0;
+                    RtPlat.CMemcpy(StatSlot(nrows, ncap, stride, otn, osrc), oldRow, (ulong)stride);
                 }
             }
             RtPlat.CFree(rows);
             rows = nrows;
             cap = ncap;
-            row = TypeSlot(rows, cap, typeName);
+            row = StatSlot(rows, cap, stride, typeName, source);
         }
         if (NativeMemory.Read<nint>(row) == (nint)0) {
             NativeMemory.Write<nint>(row, typeName);
+            if (stride == 32L) NativeMemory.Write<nint>(row + (nint)24, source);
             count++;
         }
         NativeMemory.Write<ulong>(row + (nint)8, NativeMemory.Read<ulong>(row + (nint)8) + 1UL);
@@ -391,12 +344,16 @@ static public partial class RtTimerGc {
         }
     }
 
-    static void HeapSortSources(nint rows, ulong n) {
-        HeapSortStat(rows, n, 32L, true);
-    }
-
-    static void HeapSortTypes(nint rows, ulong n) {
-        HeapSortStat(rows, n, 24L, false);
+    static void CompactAndSortStats(nint rows, ulong cap, ulong count, long stride) {
+        ulong occupied = 0UL;
+        for (ulong i = 0UL; i < cap; i++) {
+            nint r = rows + (nint)((long)i * stride);
+            if (NativeMemory.Read<nint>(r) != (nint)0) {
+                if (occupied != i) RtPlat.CMemcpy(rows + (nint)((long)occupied * stride), r, (ulong)stride);
+                occupied++;
+            }
+        }
+        if (count > 1UL) HeapSortStat(rows, count, stride, stride == 32L);
     }
 
     [Export("zan_gc_write_heap_snapshot")]
@@ -405,13 +362,7 @@ static public partial class RtTimerGc {
         if (Atomic.Load(ref s_stripesInited, MemoryOrder.Acquire) != 2) return 0L;
 
         // Phase 1: estimate live count per stripe (no global stop-the-world lock).
-        ulong estCount = 0UL;
-        for (int s = 0; s < GcOff.LIVE_STRIPES; s++) {
-            nint st = StripeAt(s);
-            RtPlat.MutexLock(st);
-            estCount += NativeMemory.Read<ulong>(st + (nint)GcOff.STRIPE_COUNT);
-            RtPlat.MutexUnlock(st);
-        }
+        ulong estCount = CountLiveStripes();
 
         // Phase 2: off-lock flat snapshot buffer (24B per record: tyname@0, source@8, bytes@16).
         ulong snapCap = estCount + 64UL;
@@ -456,8 +407,8 @@ static public partial class RtTimerGc {
             nint src = NativeMemory.Read<nint>(rec + (nint)8);
             ulong esize = NativeMemory.Read<ulong>(rec + (nint)16);
             totalBytes += esize;
-            if (!TypeAdd(ref stats, ref statCap, ref statCount, tn, esize) ||
-                !SourceAdd(ref srcRows, ref srcCap, ref srcCount, tn, src, esize)) {
+            if (!StatAdd(ref stats, ref statCap, ref statCount, 24L, tn, (nint)0, esize) ||
+                !StatAdd(ref srcRows, ref srcCap, ref srcCount, 32L, tn, src, esize)) {
                 allocErr = true;
                 break;
             }
@@ -470,33 +421,8 @@ static public partial class RtTimerGc {
             return -1L;
         }
 
-        ulong statOccupied = 0UL;
-        for (ulong i = 0UL; i < statCap; i++) {
-            nint r = stats + (nint)((long)i * 24L);
-            if (NativeMemory.Read<nint>(r) != (nint)0) {
-                if (statOccupied != i) {
-                    RtPlat.CMemcpy(stats + (nint)((long)statOccupied * 24L), r, 24UL);
-                }
-                statOccupied++;
-            }
-        }
-        if (statCount > 1UL) {
-            HeapSortTypes(stats, statCount);
-        }
-
-        ulong occupied = 0UL;
-        for (ulong i = 0UL; i < srcCap; i++) {
-            nint r = srcRows + (nint)((long)i * 32L);
-            if (NativeMemory.Read<nint>(r + (nint)24) != (nint)0) {
-                if (occupied != i) {
-                    RtPlat.CMemcpy(srcRows + (nint)((long)occupied * 32L), r, 32UL);
-                }
-                occupied++;
-            }
-        }
-        if (srcCount > 1UL) {
-            HeapSortSources(srcRows, srcCount);
-        }
+        CompactAndSortStats(stats, statCap, statCount, 24L);
+        CompactAndSortStats(srcRows, srcCap, srcCount, 32L);
 
         nint f = RtPlat.CFopen(path, (nint)"w");
         if (f == (nint)0) {
