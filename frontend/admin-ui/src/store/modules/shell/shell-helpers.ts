@@ -1,7 +1,13 @@
+type UnknownRecord = Record<string, unknown>;
+
+function isRecord(value: unknown): value is UnknownRecord {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
 export interface ShellContextOption {
   label: string;
   value: string;
-  meta?: Record<string, any>;
+  meta?: UnknownRecord;
 }
 
 export interface ShellContextSwitcherConfig {
@@ -106,7 +112,7 @@ export interface ShellHeaderBadge {
   hideOnMobile?: boolean;
 }
 
-export function sanitizeMetaText(raw: any): string {
+export function sanitizeMetaText(raw: unknown): string {
   const trimmed = String(raw || '').trim();
   return trimmed === '{{NAME}}' ? '' : trimmed;
 }
@@ -123,19 +129,27 @@ export function resolveDisplayBrand(
   return companyName || '';
 }
 
-export function normalizeContextOptions(raw: any): ShellContextOption[] {
-  const list = Array.isArray(raw) ? raw : Array.isArray(raw?.data) ? raw.data : Array.isArray(raw?.items) ? raw.items : [];
-  return list
-    .map((item: any) => {
-      if (typeof item === 'string' || typeof item === 'number') {
-        return { label: String(item), value: String(item) };
-      }
-      const value = String(item?.value ?? item?.code ?? item?.id ?? '').trim();
-      const label = String(item?.label ?? item?.name ?? item?.title ?? value).trim();
-      if (!value) return null;
-      return { label, value, meta: item };
-    })
-    .filter(Boolean) as ShellContextOption[];
+export function normalizeContextOptions(raw: unknown): ShellContextOption[] {
+  const list: unknown[] = Array.isArray(raw)
+    ? raw
+    : isRecord(raw) && Array.isArray(raw.data)
+      ? raw.data
+      : isRecord(raw) && Array.isArray(raw.items)
+        ? raw.items
+        : [];
+  const options: ShellContextOption[] = [];
+  for (const item of list) {
+    if (typeof item === 'string' || typeof item === 'number') {
+      options.push({ label: String(item), value: String(item) });
+      continue;
+    }
+    if (!isRecord(item)) continue;
+    const value = String(item.value ?? item.code ?? item.id ?? '').trim();
+    const label = String(item.label ?? item.name ?? item.title ?? value).trim();
+    if (!value) continue;
+    options.push({ label, value, meta: item });
+  }
+  return options;
 }
 
 export function resolvePreferredContextValue(
@@ -152,21 +166,21 @@ export function resolvePreferredContextValue(
   );
 }
 
-export function normalizeHeaderBadges(raw: any): ShellHeaderBadge[] {
+export function normalizeHeaderBadges(raw: unknown): ShellHeaderBadge[] {
   if (!Array.isArray(raw)) return [];
   return raw
-    .filter((b: any) => b && typeof b === 'object' && String(b.text || '').trim())
-    .map((b: any) => ({
+    .filter((b): b is UnknownRecord => isRecord(b) && Boolean(String(b.text || '').trim()))
+    .map(b => ({
       id: b.id ? String(b.id) : undefined,
       text: String(b.text).trim(),
-      type: b.type || 'info',
+      type: (b.type as ShellHeaderBadge['type']) || 'info',
       route: b.route ? String(b.route).trim() : undefined,
       hideOnMobile: Boolean(b.hideOnMobile)
     }));
 }
 
-export function normalizeNotifyConfig(raw: any): ShellNotifyConfig | null {
-  if (!raw || typeof raw !== 'object' || !raw.unreadUrl) return null;
+export function normalizeNotifyConfig(raw: unknown): ShellNotifyConfig | null {
+  if (!isRecord(raw) || !raw.unreadUrl) return null;
   return {
     pagePath: String(raw.pagePath || '').trim() || undefined,
     unreadUrl: String(raw.unreadUrl || '').trim(),
@@ -175,8 +189,8 @@ export function normalizeNotifyConfig(raw: any): ShellNotifyConfig | null {
   };
 }
 
-export function normalizeExternalAuthConfig(raw: any): ShellExternalAuthConfig | null {
-  if (!raw || typeof raw !== 'object' || !raw.enabled) return null;
+export function normalizeExternalAuthConfig(raw: unknown): ShellExternalAuthConfig | null {
+  if (!isRecord(raw) || !raw.enabled) return null;
   return {
     enabled: Boolean(raw.enabled),
     provider: String(raw.provider || '').trim() || undefined,
@@ -188,28 +202,33 @@ export function normalizeExternalAuthConfig(raw: any): ShellExternalAuthConfig |
     autoRedirect: Boolean(raw.autoRedirect),
     mockMode: Boolean(raw.mockMode),
     containerBridges: Array.isArray(raw.containerBridges)
-      ? raw.containerBridges.map((s: any) => String(s).trim()).filter(Boolean)
+      ? raw.containerBridges.map(s => String(s).trim()).filter(Boolean)
       : undefined,
     qianniuLoginUrl: String(raw.qianniuLoginUrl || '').trim() || undefined,
     qianniuAppxBridge: Boolean(raw.qianniuAppxBridge),
     qianniuHint: Boolean(raw.qianniuHint),
-    agentLogin: raw.agentLogin && typeof raw.agentLogin === 'object' ? raw.agentLogin : undefined,
-    mockQuickLogin: raw.mockQuickLogin && typeof raw.mockQuickLogin === 'object' ? raw.mockQuickLogin : undefined
+    agentLogin: isRecord(raw.agentLogin) ? (raw.agentLogin as unknown as ShellExternalAuthAgentConfig) : undefined,
+    mockQuickLogin: isRecord(raw.mockQuickLogin)
+      ? (raw.mockQuickLogin as unknown as ShellExternalAuthMockConfig)
+      : undefined
   };
 }
 
-export function normalizeTenantSwitcherConfig(raw: any, fallbackTenantId = 0): ShellTenantSwitcherConfig | null {
-  if (!raw || typeof raw !== 'object' || !Array.isArray(raw.options) || raw.options.length === 0) return null;
+export function normalizeTenantSwitcherConfig(raw: unknown, fallbackTenantId = 0): ShellTenantSwitcherConfig | null {
+  if (!isRecord(raw) || !Array.isArray(raw.options) || raw.options.length === 0) return null;
   return {
     label: String(raw.label || '管理视角'),
     switchUrl: String(raw.switchUrl || '').trim(),
     exitUrl: String(raw.exitUrl || '').trim(),
     currentId: Number(raw.currentId ?? fallbackTenantId ?? 0),
-    options: raw.options.map((opt: any) => ({
-      value: Number(opt?.value ?? 0),
-      label: String(opt?.label ?? ''),
-      code: opt?.code ? String(opt.code) : undefined
-    }))
+    options: raw.options.map(opt => {
+      const rec = isRecord(opt) ? opt : {};
+      return {
+        value: Number(rec.value ?? 0),
+        label: String(rec.label ?? ''),
+        code: rec.code ? String(rec.code) : undefined
+      };
+    })
   };
 }
 
@@ -217,7 +236,7 @@ export function buildActiveBlockingState(
   code: string,
   rule: ShellBlockingCodeRule | undefined,
   fallbackMessage?: string,
-  payload?: Record<string, any>
+  payload?: UnknownRecord
 ): ActiveBlockingState | null {
   const key = String(code || '').trim();
   if (!key || !rule) return null;

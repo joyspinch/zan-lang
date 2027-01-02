@@ -68,7 +68,7 @@ async function decodeBinaryJsonErrorIfNeeded(response: AxiosResponse): Promise<v
   if (!isJson) return;
 
   try {
-    let data = response.data;
+    const data = response.data;
     if (typeof data === 'string') {
       response.data = JSON.parse(data);
       return;

@@ -1,7 +1,7 @@
 declare namespace Env {
   type RouterHistoryMode = 'hash' | 'history' | 'memory';
 
-  // eslint-disable-next-line @typescript-eslint/no-shadow
+   
   interface ImportMeta extends ImportMetaEnv {}
 }
 

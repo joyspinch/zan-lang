@@ -34,7 +34,7 @@ function createProxyItem(item: App.Service.ServiceConfigItem, enableLog: boolean
     configure: (_proxy, options) => {
       _proxy.on('proxyReq', (_proxyReq, req) => {
         if (!enableLog) return;
-        // eslint-disable-next-line no-console
+         
         console.info(`[zan-proxy] ${req.method} ${item.proxyPattern}${req.url} -> ${options.target}${req.url}`);
       });
       _proxy.on('error', (_err, req) => {

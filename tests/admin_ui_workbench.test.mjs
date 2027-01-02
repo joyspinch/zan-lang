@@ -6,8 +6,8 @@ import { resolve, sep } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-const requireGrid = createRequire(new URL('../frontend/bi-zan-grid/packages/zan-grid/package.json', import.meta.url));
-const { chromium, expect } = requireGrid('@playwright/test');
+const requireAdminUi = createRequire(new URL('../frontend/admin-ui/package.json', import.meta.url));
+const { chromium, expect } = requireAdminUi('@playwright/test');
 const dist = fileURLToPath(new URL('../frontend/admin-ui/dist/', import.meta.url));
 const origin = 'http://localhost:9370';
 

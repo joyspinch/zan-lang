@@ -173,7 +173,7 @@ export const useTabStore = defineStore(SetupStoreId.Tab, () => {
       const failure = await routerPush(tab.fullPath);
       return !failure && getTabIdByRoute(router.currentRoute.value) === tab.id;
     } catch (error) {
-      // eslint-disable-next-line no-console
+       
       console.error('Failed to switch route by tab:', error, tab);
       return false;
     }

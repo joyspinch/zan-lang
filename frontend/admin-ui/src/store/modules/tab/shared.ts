@@ -38,7 +38,7 @@ export function getTabByRoute(route: App.Global.TabRoute) {
         label = translatedLabel;
       }
     } catch {
-      // eslint-disable-next-line no-console
+       
       console.warn(`i18n key not found: ${i18nKey}, using fallback: ${label}`);
     }
   }

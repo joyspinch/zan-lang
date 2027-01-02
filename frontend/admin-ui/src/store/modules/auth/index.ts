@@ -152,19 +152,19 @@ export const useAuthStore = defineStore(SetupStoreId.Auth, () => {
       import('../shell')
         .then(({ useShellStore }) => useShellStore().initShellMeta(true, ''))
         .catch(error => {
-          // eslint-disable-next-line no-console
+           
           console.warn('刷新壳元数据失败:', error);
         }),
       import('../theme')
         .then(({ useThemeStore }) => useThemeStore().initThemeSettingsFromServer())
         .catch(error => {
-          // eslint-disable-next-line no-console
+           
           console.warn('加载主题设置失败:', error);
         }),
       import('../dict')
         .then(({ useDictStore }) => useDictStore().initDict())
         .catch(error => {
-          // eslint-disable-next-line no-console
+           
           console.warn('加载字典数据失败:', error);
         })
     ]);

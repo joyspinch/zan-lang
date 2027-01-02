@@ -1,6 +1,6 @@
-import type { ZanFormData, ZanFormSchema } from 'zan-admin-form/naive';
+import type { ZanFormData, ZanFormField, ZanFormSchema, ZanFormSection } from 'zan-admin-form/naive';
 import type { FormConfig, FormItem } from '@/typings/form';
-import { matchesConditionRules } from '../protocol-normalizer';
+import { matchesConditionRules, type ConditionRule } from '../protocol-normalizer';
 import {
   SYSTEM_FIELD_NAMES,
   buildZanFormFields,
@@ -9,41 +9,77 @@ import {
   type LegacyFormItem
 } from './schema-adapter';
 
+type UnknownRecord = Record<string, unknown>;
+
+interface DynamicBranchNode extends UnknownRecord {
+  fields?: DynamicFieldNode[];
+  sections?: DynamicBranchNode[];
+}
+
+interface DynamicOptionRule {
+  when?: ConditionRule | ConditionRule[] | null;
+  options?: UnknownRecord[];
+}
+
+interface DynamicPropsRule {
+  when?: ConditionRule | ConditionRule[] | null;
+  props?: UnknownRecord;
+  label?: unknown;
+  placeholder?: unknown;
+  help?: unknown;
+}
+
+interface DynamicFieldNode extends UnknownRecord {
+  field: string;
+  label?: string;
+  component?: string;
+  placeholder?: string;
+  help?: string;
+  required?: boolean;
+  options?: DynamicBranchNode[];
+  children?: DynamicBranchNode[];
+  optionsWhen?: DynamicOptionRule[];
+  propsWhen?: DynamicPropsRule[];
+  props?: UnknownRecord;
+}
+
 export interface BatchRowsMeta {
   outputField: string;
   targetField: string;
   idField: string;
-  entries: Array<{ rowId: any; targetFormField: string; sourceFormField: string }>;
+  entries: Array<{ rowId: unknown; targetFormField: string; sourceFormField: string }>;
 }
 
-export function collectAllSchemaFields(schema: ZanFormSchema, includeConditionalOptions = false): any[] {
-  const out: any[] = [];
-  const walkFields = (fields?: any[]) => {
+export function collectAllSchemaFields(schema: ZanFormSchema, includeConditionalOptions = false): DynamicFieldNode[] {
+  const out: DynamicFieldNode[] = [];
+  const walkFields = (fields?: DynamicFieldNode[]) => {
     if (!Array.isArray(fields)) return;
     fields.forEach(f => {
       out.push(f);
-      const visitBranch = (branch: any) => {
+      const visitBranch = (branch?: DynamicBranchNode) => {
         walkFields(branch?.fields);
-        branch?.sections?.forEach((section: any) => walkFields(section.fields));
+        branch?.sections?.forEach(section => walkFields(section.fields));
       };
       f?.options?.forEach(visitBranch);
       f?.children?.forEach(visitBranch);
       if (includeConditionalOptions && Array.isArray(f?.optionsWhen)) {
         for (const rule of f.optionsWhen) {
-          if (Array.isArray(rule?.options)) rule.options.forEach(visitBranch);
+          if (Array.isArray(rule?.options)) (rule.options as DynamicBranchNode[]).forEach(visitBranch);
         }
       }
     });
   };
-  (schema.sections || []).forEach(sec => walkFields(sec.fields));
-  (schema.tabs || []).forEach(tab => (tab.sections || []).forEach(sec => walkFields(sec.fields)));
+  (schema.sections || []).forEach(sec => walkFields(sec.fields as unknown as DynamicFieldNode[]));
+  (schema.tabs || []).forEach(tab =>
+    (tab.sections || []).forEach(sec => walkFields(sec.fields as unknown as DynamicFieldNode[]))
+  );
   return out;
 }
 
 export function hasCountPlaceholder(schema: ZanFormSchema): boolean {
-  const sectionHasPlaceholder = (section: any) =>
+  const sectionHasPlaceholder = (section: ZanFormSection) =>
     (typeof section?.title === 'string' && section.title.includes('{count}')) ||
-    (section?.fields || []).some((field: any) => typeof field?.label === 'string' && field.label.includes('{count}'));
+    (section?.fields || []).some(field => typeof field?.label === 'string' && field.label.includes('{count}'));
 
   if (schema.sections?.some(sectionHasPlaceholder)) return true;
   if (schema.tabs?.some(tab => (tab.sections || []).some(sectionHasPlaceholder))) return true;
@@ -61,11 +97,11 @@ export function decorateSchemaLabels(schema: ZanFormSchema, selectedCount: numbe
     if (typeof label !== 'string' || !label.includes('{count}')) return label;
     return label.replaceAll('{count}', countStr);
   };
-  const decorateFields = (fields: any[]) =>
+  const decorateFields = (fields: ZanFormField[]): ZanFormField[] =>
     fields.map(field => {
-      const nextField = cloneFormValue(field) || {};
+      const nextField = cloneFormValue(field) || ({} as ZanFormField);
       if (typeof nextField.label === 'string') {
-        nextField.label = replaceCountLabel(nextField.label);
+        nextField.label = replaceCountLabel(nextField.label) ?? nextField.label;
       }
       return nextField;
     });
@@ -97,21 +133,22 @@ export function decorateSchemaLabels(schema: ZanFormSchema, selectedCount: numbe
  */
 export function expandBatchRowsSchema(
   schema: ZanFormSchema,
-  rows: any[],
+  rows: UnknownRecord[],
   defaultIdField = 'id'
 ): { schema: ZanFormSchema; metas: BatchRowsMeta[] } {
   const metas: BatchRowsMeta[] = [];
 
-  const expandSectionFields = (fields: any[] = []) => {
-    const out: any[] = [];
-    fields.forEach((field: any, fieldIdx: number) => {
+  const expandSectionFields = (fields: ZanFormField[] = []): ZanFormField[] => {
+    const out: ZanFormField[] = [];
+    fields.forEach((rawField, fieldIdx) => {
+      const field = rawField as unknown as DynamicFieldNode;
       const comp = String(field?.component || '').trim().toLowerCase();
       if (comp !== 'batch-rows' || rows.length === 0) {
-        out.push(field);
+        out.push(rawField);
         return;
       }
 
-      const cfg = (field.props || {}) as Record<string, any>;
+      const cfg: UnknownRecord = field.props && typeof field.props === 'object' ? field.props : {};
       const outputField = String(field.field || 'rows');
       const idField = String(cfg.idField || defaultIdField || 'id');
       const sourceField = String(cfg.sourceField || 'name');
@@ -119,7 +156,8 @@ export function expandBatchRowsSchema(
       const targetField = String(cfg.targetField || sourceField);
       const targetLabel = String(cfg.targetLabel || field.label || '新值');
       const targetComponent = String(cfg.targetComponent || 'input');
-      const targetProps = (cfg.targetProps && typeof cfg.targetProps === 'object' ? cfg.targetProps : {}) as Record<string, any>;
+      const targetProps: UnknownRecord =
+        cfg.targetProps && typeof cfg.targetProps === 'object' ? (cfg.targetProps as UnknownRecord) : {};
       const required = cfg.required !== false && field.required !== false;
       const placeholder = String(cfg.placeholder || field.placeholder || `请输入${targetLabel}`);
 
@@ -143,7 +181,7 @@ export function expandBatchRowsSchema(
             span: 12,
             defaultValue: currentVal === null || currentVal === undefined ? '' : String(currentVal),
             disabled: true
-          },
+          } as unknown as ZanFormField,
           {
             field: targetFormField,
             label: targetLabel,
@@ -154,7 +192,7 @@ export function expandBatchRowsSchema(
             placeholder,
             options: field.options || cfg.options,
             props: targetProps
-          }
+          } as unknown as ZanFormField
         );
       });
 
@@ -187,7 +225,7 @@ function normalizeColumnToken(value: unknown): string {
   return String(value || '').trim().toLowerCase();
 }
 
-export function resolveFallbackComponent(column: any): string {
+export function resolveFallbackComponent(column: UnknownRecord | null | undefined): string {
   const type = normalizeColumnToken(column?.component || column?.Component || column?.type || column?.Type);
   if (['number', 'int', 'integer', 'float', 'double', 'decimal', 'input-number'].includes(type)) return 'input-number';
   if (['dict', 'select', 'dropdown'].includes(type)) return 'select';
@@ -198,7 +236,7 @@ export function resolveFallbackComponent(column: any): string {
   return 'input';
 }
 
-export function shouldSkipFallbackColumn(column: any, index: number): boolean {
+export function shouldSkipFallbackColumn(column: UnknownRecord | null | undefined, index: number): boolean {
   const field = String(column?.field || column?.prop || '').trim();
   const header = String(column?.headerName || column?.label || field).trim();
   const type = normalizeColumnToken(column?.component || column?.Component || column?.type || column?.Type);
@@ -213,16 +251,19 @@ export function shouldSkipFallbackColumn(column: any, index: number): boolean {
 }
 
 export function buildFallbackFormConfig(
-  columns: any[],
+  columns: UnknownRecord[],
   base: { title?: string; width?: string; height?: string; labelWidth?: number; size?: FormConfig['size'] }
 ): FormConfig {
   const fallbackItems: FormItem[] = (columns || [])
     .filter((column, index) => !shouldSkipFallbackColumn(column, index))
-    .map((column: any) => {
+    .map(column => {
       const field = String(column.field || column.prop || '').trim();
       const label = String(column.headerName || column.label || field).trim();
       const component = resolveFallbackComponent(column) as FormItem['component'];
-      const dictKey = column.context?.dict || column.DictKey || column.dictKey;
+      const colContext =
+        column.context && typeof column.context === 'object' ? (column.context as UnknownRecord) : null;
+      const rawDictKey = colContext?.dict || column.DictKey || column.dictKey;
+      const dictKey = rawDictKey ? String(rawDictKey) : undefined;
       const isSelectLike = ['select', 'tree-select', 'cascader'].includes(component);
 
       const item: LegacyFormItem = {
@@ -276,12 +317,12 @@ export function buildLegacySchema(config: FormConfig, fallbackTitle?: string): Z
 }
 
 export function normalizeFormSubmitData(
-  baseSubmitData: Record<string, any>,
+  baseSubmitData: UnknownRecord,
   values: ZanFormData,
   schema: ZanFormSchema,
   batchRowsMetas: BatchRowsMeta[],
   options: { joinTopLevelArrays?: boolean; activeValues?: ZanFormData } = {}
-): Record<string, any> {
+): UnknownRecord {
   const submitData = cloneFormValue(baseSubmitData);
   const fields = collectAllSchemaFields(schema, true);
   // An edit response can contain old branch values. Keep metadata and explicit submit mappings.
@@ -348,8 +389,8 @@ function mapChanged<T>(list: T[] | undefined, transform: (item: T) => T) {
   return result ?? list;
 }
 
-export function applyDynamicFieldRules(schema: ZanFormSchema, values: Record<string, any>): ZanFormSchema {
-  function patchBranch(branch: any): any {
+export function applyDynamicFieldRules(schema: ZanFormSchema, values: UnknownRecord): ZanFormSchema {
+  function patchBranch<T extends DynamicBranchNode>(branch: T): T {
     if (!branch) return branch;
     const fields = mapChanged(branch.fields, patchField);
     const sections = mapChanged(branch.sections, patchBranch);
@@ -357,13 +398,13 @@ export function applyDynamicFieldRules(schema: ZanFormSchema, values: Record<str
     return { ...branch, ...(fields && { fields }), ...(sections && { sections }) };
   }
 
-  function patchField(field: any): any {
+  function patchField(field: DynamicFieldNode): DynamicFieldNode {
     if (!field) return field;
     let options = field.options;
     if (Array.isArray(field.optionsWhen)) {
-      const matched = field.optionsWhen.find((rule: any) => matchesConditionRules(values, rule?.when));
+      const matched = field.optionsWhen.find(rule => matchesConditionRules(values, rule?.when));
       if (Array.isArray(matched?.options)) {
-        options = matched.options.map((option: any) => ({
+        options = matched.options.map(option => ({
           ...option,
           label: String(option?.label ?? option?.Label ?? option?.name ?? option?.value ?? option?.Value ?? ''),
           value: option?.value ?? option?.Value ?? '',
@@ -388,8 +429,8 @@ export function applyDynamicFieldRules(schema: ZanFormSchema, values: Record<str
     return next;
   }
 
-  const sections = mapChanged(schema.sections, patchBranch);
-  const tabs = mapChanged(schema.tabs, patchBranch);
+  const sections = mapChanged(schema.sections as unknown as DynamicBranchNode[], patchBranch) as unknown as ZanFormSchema['sections'];
+  const tabs = mapChanged(schema.tabs as unknown as DynamicBranchNode[], patchBranch) as unknown as ZanFormSchema['tabs'];
   if (sections === schema.sections && tabs === schema.tabs) return schema;
   return { ...schema, sections, tabs };
 }

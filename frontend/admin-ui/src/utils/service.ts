@@ -18,7 +18,7 @@ export function parseOtherServiceBaseUrl(raw?: string): Record<string, string> {
       const parsed = JSON.parse(normalized);
       return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
     } catch {
-      // eslint-disable-next-line no-console
+       
       console.error('VITE_OTHER_SERVICE_BASE_URL is not a valid json string');
       return {};
     }

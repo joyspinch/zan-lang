@@ -238,7 +238,7 @@ defineExpose({ refresh: () => loadData(true, true), selectedItem, loading, faile
     <div v-if="!narrow || expanded" class="master-content">
       <div v-if="spec.tools?.length" class="flex flex-wrap gap-4px">
         <NButton v-for="(tool, idx) in spec.tools" :key="idx" size="small"
-          :type="(tool.Type === 'danger' ? 'error' : tool.Type) || 'primary'"
+          :type="mapItemActionType(tool)"
           @click="emit('action', tool, selectedItem || undefined)">{{ tool.Name }}</NButton>
       </div>
       <NInput v-if="spec.searchable !== false" v-model:value="keyword" size="small" clearable

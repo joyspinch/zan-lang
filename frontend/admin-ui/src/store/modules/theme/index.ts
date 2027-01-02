@@ -165,14 +165,14 @@ export const useThemeStore = defineStore(SetupStoreId.Theme, () => {
           if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
           return mergeThemeSettings(parsed);
         } catch (parseError) {
-          // eslint-disable-next-line no-console
+           
           console.warn('解析主题设置 JSON 失败:', parseError);
           return null;
         }
       }
       return null;
     } catch (error) {
-      // eslint-disable-next-line no-console
+       
       console.warn('从服务器加载主题设置失败:', error);
       return null;
     }

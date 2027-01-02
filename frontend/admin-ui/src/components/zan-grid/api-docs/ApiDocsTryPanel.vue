@@ -40,11 +40,11 @@ function syncFromEndpoint(ep: ApiEndpoint) {
   cancelActiveTryRequest();
   tryResult.value = null;
   Object.keys(tryPathParams).forEach(k => {
-    // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
+     
     delete tryPathParams[k];
   });
   Object.keys(tryQueryParams).forEach(k => {
-    // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
+     
     delete tryQueryParams[k];
   });
   for (const p of ep.params) {

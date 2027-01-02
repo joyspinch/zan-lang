@@ -61,6 +61,12 @@ const summaryCards = computed<SummaryCardItem[]>(() => {
 
 const detailTables = computed<DetailTableSpec[]>(() => normalizeDetailTables(remoteDetail.value));
 
+function toDictCellValue(value: unknown): string | number | undefined {
+  if (typeof value === 'string' || typeof value === 'number') return value;
+  if (value === null || value === undefined) return undefined;
+  return String(value);
+}
+
 const detailActions = computed<DetailActionSpec[]>(() => {
   const payload = remoteDetail.value;
   const fromPayload = payload && typeof payload === 'object' && Array.isArray(payload.actions) ? payload.actions : [];
@@ -178,7 +184,7 @@ onMounted(() => {
           >
             <DictCell
               v-if="item.type === 'dict'"
-              :value="item.value"
+              :value="toDictCellValue(item.value)"
               :dict-key="item.dictKey"
               :option="item.option"
               :tone="item.tone"

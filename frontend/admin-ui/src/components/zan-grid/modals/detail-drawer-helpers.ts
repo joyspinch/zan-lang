@@ -1,9 +1,15 @@
 import { resolveColumnComponentType } from '../column-helpers';
 import { indexDictColumn, type LegacySelectOption } from '../legacy-column-compat-core';
 
+type UnknownRecord = Record<string, unknown>;
+
+function isRecord(value: unknown): value is UnknownRecord {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
 export interface DetailItem {
   label: string;
-  value: any;
+  value: unknown;
   type?: 'text' | 'dict' | 'json' | 'date' | 'code';
   dictKey?: string;
   option?: LegacySelectOption;
@@ -20,7 +26,7 @@ export interface DetailSection {
 export interface DetailTableSpec {
   title?: string;
   columns: Array<{ title: string; key: string; width?: number }>;
-  rows: any[];
+  rows: UnknownRecord[];
   emptyText?: string;
 }
 
@@ -30,11 +36,11 @@ export interface DetailActionSpec {
   method?: 'get' | 'post';
   type?: 'default' | 'primary' | 'info' | 'success' | 'warning' | 'error';
   confirm?: string;
-  payload?: Record<string, any>;
+  payload?: UnknownRecord;
   closeOnSuccess?: boolean;
 }
 
-export function formatJsonValue(value: any): string {
+export function formatJsonValue(value: unknown): string {
   if (typeof value === 'string') {
     const trimmed = value.trim();
     if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
@@ -53,14 +59,14 @@ export function formatJsonValue(value: any): string {
   }
 }
 
-export function isJsonLike(value: any): boolean {
+export function isJsonLike(value: unknown): boolean {
   if (value && typeof value === 'object') return true;
   if (typeof value !== 'string') return false;
   const t = value.trim();
   return (t.startsWith('{') && t.endsWith('}')) || (t.startsWith('[') && t.endsWith(']'));
 }
 
-export function formatDateValue(value: any): string {
+export function formatDateValue(value: unknown): string {
   if (value === undefined || value === null || value === '') return '-';
   const num = Number(value);
   if (Number.isFinite(num) && num > 1_000_000_000) {
@@ -70,21 +76,24 @@ export function formatDateValue(value: any): string {
   return String(value);
 }
 
-export function buildDetailSections(payload: any, columns: any[] = []): DetailSection[] {
-  if (!payload || typeof payload !== 'object') return [];
+export function buildDetailSections(payload: unknown, columns: UnknownRecord[] = []): DetailSection[] {
+  if (!isRecord(payload)) return [];
 
   if (Array.isArray(payload.sections)) {
-    return payload.sections.map((sec: any) => ({
-      title: sec.title || '',
-      columns: Number(sec.columns) || 2,
-      items: Array.isArray(sec.items) ? sec.items : []
-    }));
+    return payload.sections.map(sec => {
+      const rec = isRecord(sec) ? sec : {};
+      return {
+        title: String(rec.title || ''),
+        columns: Number(rec.columns) || 2,
+        items: Array.isArray(rec.items) ? (rec.items as DetailItem[]) : []
+      };
+    });
   }
 
   const seen = new Set<string>();
   const items: DetailItem[] = [];
 
-  (columns || []).forEach((col: any) => {
+  (columns || []).forEach(col => {
     const field = String(col?.field || col?.prop || '').trim();
     if (!field || seen.has(field)) return;
     const colType = resolveColumnComponentType(col);
@@ -93,13 +102,15 @@ export function buildDetailSections(payload: any, columns: any[] = []): DetailSe
     seen.add(field);
 
     const raw = payload[field];
-    const hasDict = col.context?.dict || col.dictKey || col.DictKey;
+    const colContext = isRecord(col.context) ? col.context : null;
+    const rawHasDict = colContext?.dict || col.dictKey || col.DictKey;
+    const hasDict = rawHasDict ? String(rawHasDict) : undefined;
     const dict = colType === 'dict' || hasDict || col.options || col.Options ? indexDictColumn(col) : undefined;
     const option = dict?.byValue.get(String(raw));
     const dictKey = colType === 'dict' ? dict?.dictKey : hasDict;
 
     let type: DetailItem['type'] = 'text';
-    let displayValue: any = raw;
+    let displayValue: unknown = raw;
 
     if (option || dictKey || colType === 'dict') {
       type = 'dict';
@@ -136,27 +147,34 @@ export function buildDetailSections(payload: any, columns: any[] = []): DetailSe
   return [{ title: '', columns: 2, items }];
 }
 
-export function normalizeDetailTables(payload: any): DetailTableSpec[] {
-  if (!payload || typeof payload !== 'object') return [];
+export function normalizeDetailTables(payload: unknown): DetailTableSpec[] {
+  if (!isRecord(payload)) return [];
   const raw = Array.isArray(payload.tables) ? payload.tables : payload.table ? [payload.table] : [];
   return raw
-    .filter((t: any) => t && typeof t === 'object')
-    .map((t: any) => ({
+    .filter((t): t is UnknownRecord => isRecord(t))
+    .map(t => ({
       title: t.title ? String(t.title) : undefined,
       columns: Array.isArray(t.columns)
-        ? t.columns.map((c: any) => ({
-            title: String(c.title || c.headerName || c.label || c.key || c.field || ''),
-            key: String(c.key || c.field || c.prop || ''),
-            width: c.width ? Number(c.width) : undefined
-          }))
+        ? t.columns.map(c => {
+            const rec = isRecord(c) ? c : {};
+            return {
+              title: String(rec.title || rec.headerName || rec.label || rec.key || rec.field || ''),
+              key: String(rec.key || rec.field || rec.prop || ''),
+              width: rec.width ? Number(rec.width) : undefined
+            };
+          })
         : [],
-      rows: Array.isArray(t.rows) ? t.rows : Array.isArray(t.data) ? t.data : [],
+      rows: Array.isArray(t.rows)
+        ? (t.rows as UnknownRecord[])
+        : Array.isArray(t.data)
+          ? (t.data as UnknownRecord[])
+          : [],
       emptyText: t.emptyText ? String(t.emptyText) : '暂无数据'
     }));
 }
 
-export function buildDetailGetParams(row: Record<string, any>, argsTemplate?: unknown): Record<string, any> {
-  const params: Record<string, any> = {};
+export function buildDetailGetParams(row: UnknownRecord, argsTemplate?: unknown): UnknownRecord {
+  const params: UnknownRecord = {};
   if (row.id !== undefined) params.id = row.id;
   const tpl = String(argsTemplate || '').trim();
   if (tpl) {

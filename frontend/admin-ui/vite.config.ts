@@ -21,13 +21,13 @@ export default defineConfig(configEnv => {
         '@': fileURLToPath(new URL('./src', import.meta.url)),
         vue: fileURLToPath(new URL('./node_modules/vue/dist/vue.runtime.esm-bundler.js', import.meta.url)),
         'naive-ui': fileURLToPath(new URL('./node_modules/naive-ui', import.meta.url)),
-        'zan-charts': fileURLToPath(new URL('../bi-zan-grid/packages/zan-charts/src/index.ts', import.meta.url)),
-        'zan-grid-charts': fileURLToPath(new URL('../bi-zan-grid/packages/zan-grid-charts/src/index.ts', import.meta.url)),
-        'zan-grid': fileURLToPath(new URL('../bi-zan-grid/packages/zan-grid/src/index.ts', import.meta.url)),
-        'zan-layer': fileURLToPath(new URL('../bi-zan-grid/packages/zan-layer/src/index.ts', import.meta.url)),
-        'zan-admin-form/style': fileURLToPath(new URL('../bi-zan-grid/packages/zan-admin-form/src/styles/index.css', import.meta.url)),
-        'zan-admin-form/naive': fileURLToPath(new URL('../bi-zan-grid/packages/zan-admin-form/src/naive.ts', import.meta.url)),
-        'zan-admin-form': fileURLToPath(new URL('../bi-zan-grid/packages/zan-admin-form/src/index.ts', import.meta.url))
+        'zan-charts': fileURLToPath(new URL('./src/components/kits/zan-charts/index.ts', import.meta.url)),
+        'zan-grid-charts': fileURLToPath(new URL('./src/components/kits/zan-grid-charts/index.ts', import.meta.url)),
+        'zan-grid': fileURLToPath(new URL('./src/components/kits/zan-grid/index.ts', import.meta.url)),
+        'zan-layer': fileURLToPath(new URL('./src/components/kits/zan-layer/index.ts', import.meta.url)),
+        'zan-admin-form/style': fileURLToPath(new URL('./src/components/kits/zan-admin-form/styles/index.css', import.meta.url)),
+        'zan-admin-form/naive': fileURLToPath(new URL('./src/components/kits/zan-admin-form/naive.ts', import.meta.url)),
+        'zan-admin-form': fileURLToPath(new URL('./src/components/kits/zan-admin-form/index.ts', import.meta.url))
       }
     },
     css: {
@@ -131,15 +131,15 @@ export default defineConfig(configEnv => {
               }
               return 'vendor';
             }
-            if (normalizedId.includes('/bi-zan-grid/packages/zan-layer/')) return 'zan-layer';
+            if (normalizedId.includes('/src/components/kits/zan-layer/')) return 'zan-layer';
             if (
-              normalizedId.includes('/bi-zan-grid/packages/zan-charts/') ||
-              normalizedId.includes('/bi-zan-grid/packages/zan-grid-charts/')
+              normalizedId.includes('/src/components/kits/zan-charts/') ||
+              normalizedId.includes('/src/components/kits/zan-grid-charts/')
             ) {
               return 'zan-charts';
             }
-            if (normalizedId.includes('/bi-zan-grid/packages/zan-admin-form/')) return 'zan-admin-form';
-            if (normalizedId.includes('/bi-zan-grid/packages/zan-grid/')) return 'zan-grid';
+            if (normalizedId.includes('/src/components/kits/zan-admin-form/')) return 'zan-admin-form';
+            if (normalizedId.includes('/src/components/kits/zan-grid/')) return 'zan-grid';
             return undefined;
           },
           // 分离 CSS

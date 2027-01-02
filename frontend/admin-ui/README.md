@@ -91,7 +91,7 @@ pnpm run test
 pnpm run sync:zan -- --all-templates
 ```
 
-浏览器回归使用本地构建和模拟接口。先在 `frontend/admin-ui` 安装依赖并执行 `pnpm run build:zan`，再在 `frontend/bi-zan-grid/packages/zan-grid` 安装依赖并执行 `pnpm exec playwright install chromium`。回到仓库根目录运行 `node --test tests/admin_ui_workbench.test.mjs`，覆盖窄屏分类、长列表键盘操作、六套皮肤的状态标签对比度、列表与详情和 BI 的字典显示、筛选项按需加载与请求复用、行内保存失败和延迟响应、工作流画布（节点拖拽/属性编辑/撤销重做）、知识库 HTML 白名单消毒，以及监控看板 KPI 刷新。Grid 用例还检查万行列表的跨屏选择和刷新前后的勾选状态。表单用例覆盖跨组校验、条件字段提交、下拉选项联动，以及保存失败重试和回读时的草稿保留。
+浏览器回归使用本地构建和模拟接口。先在 `frontend/admin-ui` 安装依赖并执行 `pnpm run build:zan`，并安装 Playwright Chromium（`pnpm dlx playwright install chromium`）。回到仓库根目录运行 `node --test tests/admin_ui_workbench.test.mjs`，覆盖窄屏分类、长列表键盘操作、六套皮肤的状态标签对比度、列表与详情和 BI 的字典显示、筛选项按需加载与请求复用、行内保存失败和延迟响应、工作流画布（节点拖拽/属性编辑/撤销重做）、知识库 HTML 白名单消毒，以及监控看板 KPI 刷新。Grid 用例还检查万行列表的跨屏选择和刷新前后的勾选状态。表单用例覆盖跨组校验、条件字段提交、下拉选项联动，以及保存失败重试和回读时的草稿保留。
 
 ## 同步到服务端工程
 
