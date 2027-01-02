@@ -47,11 +47,31 @@ import type {
   LeftPanelSpec,
   SummaryCardItem
 } from './protocol-normalizer';
+import type { ServerMenuItem } from './composables/model/context-menu-helpers';
 import { useZanContextMenu } from './composables/useZanContextMenu';
 import { isInstantFilterType, useZanFilterBar } from './composables/useZanFilterBar';
 import { usePageActivity } from './composables/useVisiblePage';
 import { useZanActionDispatcher } from './composables/useZanActionDispatcher';
 import type { ZanTableFilterStrategyProvider } from './filter-strategy-storage';
+
+type UnknownRecord = Record<string, unknown>;
+type FilterFormItem = UnknownRecord & {
+  Field?: string;
+  field?: string;
+  Name?: string;
+  name?: string;
+  label?: string;
+  Type?: string;
+  type?: string;
+  placeholder?: string;
+};
+type ToolbarActionItem = UnknownRecord & {
+  Action?: string;
+  action?: string;
+  Name?: string;
+  name?: string;
+  Type?: string;
+};
 
 const HeaderChartStrip = defineAsyncComponent(() => import('./panels/HeaderChartStrip.vue'));
 const LeftMasterPanel = defineAsyncComponent(() => import('./panels/LeftMasterPanel.vue'));
@@ -60,8 +80,8 @@ interface Props {
   tableName?: string;
   apiObj?: string;
   tab?: string;
-  tableParams?: Record<string, any>;
-  prefetchedConf?: Record<string, any> | null;
+  tableParams?: UnknownRecord;
+  prefetchedConf?: UnknownRecord | null;
   filterStrategyProvider?: ZanTableFilterStrategyProvider;
   embedded?: boolean;
 }
@@ -77,8 +97,8 @@ const props = withDefaults(defineProps<Props>(), {
 });
 
 const emit = defineEmits<{
-  dataChange: [res: any, tableData: any[]];
-  dataReload: [tableData: any[]];
+  dataChange: [res: unknown, tableData: UnknownRecord[]];
+  dataReload: [tableData: UnknownRecord[]];
 }>();
 
 const authStore = useAuthStore();
@@ -87,7 +107,7 @@ const themeStore = useThemeStore();
 const { openNaiveLayer } = useLayerScope();
 
 const gridRef = ref<GridApi | null>(null);
-const formRef = ref<any>(null);
+const formRef = ref<InstanceType<typeof ZanTableFilterBar> | null>(null);
 const tableMainRef = ref<HTMLElement | null>(null);
 const pageRef = ref<HTMLElement | null>(null);
 const isPageActive = usePageActivity();
@@ -109,25 +129,25 @@ const narrowPanel = computed(() => pageWidth.value < 840);
 const compact = computed(() => tableWidth.value < 700);
 const visibleFilterCount = computed(() => (compact.value ? 1 : tableWidth.value < 1040 ? 2 : 3));
 
-const rows = shallowRef<any[]>([]);
+const rows = shallowRef<UnknownRecord[]>([]);
 const currentPage = ref(1);
 const searchExpanded = ref(false);
 const activeApiObj = ref('');
-const tools = ref<any[]>([]);
-const menuItems = ref<any[] | Record<string, any[]>>([]);
+const tools = ref<ToolbarActionItem[]>([]);
+const menuItems = ref<ServerMenuItem[] | Record<string, ServerMenuItem[]>>([]);
 const summaryCards = ref<SummaryCardItem[]>([]);
 const columnPresets = ref<ColumnPresetItem[]>([]);
 const memoryScope = `temporary-${Date.now()}-${Math.random()}`;
 const headerCharts = ref<HeaderChartSpec[]>([]);
-const formItems = ref<any[]>([]);
-const rightFormItems = ref<any[]>([]);
-const columnConfigs = ref<any[]>([]);
+const formItems = ref<FilterFormItem[]>([]);
+const rightFormItems = ref<FilterFormItem[]>([]);
+const columnConfigs = ref<UnknownRecord[]>([]);
 const defaultHiddenFields = shallowRef(new Set<string>());
 const leftPanel = ref<LeftPanelSpec | null>(null);
 const leftPanelRef = ref<InstanceType<typeof LeftMasterPanel> | null>(null);
 const leftPanelSelectedValue = ref<string | number | null>(null);
 
-const params = reactive<Record<string, any>>({});
+const params = reactive<UnknownRecord>({});
 const conf = reactive<ZanTableConfState>({
   showPages: true,
   pageSize: 20,
@@ -158,10 +178,11 @@ const moreFilters = computed(() => formItems.value.slice(visibleFilterCount.valu
 const hiddenFilterNames = computed(() =>
   moreFilters.value
     .filter(item => {
-      const value = params[item.Field || item.field];
+      const key = String(item.Field || item.field || '');
+      const value = key ? params[key] : undefined;
       return Array.isArray(value) ? value.length > 0 : value != null && value !== '';
     })
-    .map(item => item.Name || item.label || item.Field || item.field)
+    .map(item => String(item.Name || item.label || item.Field || item.field || ''))
 );
 
 const getCurrentApiRoot = () => props.apiObj;
@@ -205,7 +226,7 @@ const {
 
 const selectedRowCount = ref(0);
 
-const syncRows = (list: any[]) => {
+const syncRows = (list: UnknownRecord[]) => {
   detachCellSaves();
   if (selectedRowCount.value) clearSelection();
   const nextList = Array.isArray(list) ? list : [];
@@ -213,7 +234,7 @@ const syncRows = (list: any[]) => {
   updateInferredColumnTypes(nextList);
 };
 
-const handleSelectionChange = (selectedRows: any[]) => {
+const handleSelectionChange = (selectedRows: UnknownRecord[]) => {
   selectedRowCount.value = Array.isArray(selectedRows) ? selectedRows.length : 0;
 };
 
@@ -245,13 +266,14 @@ function queryList(event?: KeyboardEvent) {
   getData();
 }
 
-function handleFilterFieldChange(item: any, value: unknown) {
-  params[item.Field || item.field] = value;
-  if (isInstantFilterType(item.Type || item.type)) queryList();
+function handleFilterFieldChange(item: FilterFormItem, value: unknown) {
+  const key = String(item.Field || item.field || '');
+  if (key) params[key] = value;
+  if (isInstantFilterType(String(item.Type || item.type || ''))) queryList();
 }
 
-function handleFilterInputClear(item: any) {
-  if (!isInstantFilterType(item.Type || item.type)) nextTick(() => queryList());
+function handleFilterInputClear(item: FilterFormItem) {
+  if (!isInstantFilterType(String(item.Type || item.type || ''))) nextTick(() => queryList());
 }
 
 const getSelection = () => gridRef.value?.getSelectedRows() || [];
@@ -290,7 +312,7 @@ const { openActionLayer } = useZanActionDispatcher({
     await panel.refresh();
     if (panel === leftPanelRef.value && panel.failed) return getData(true);
   },
-  onSwitchTab: (targetTab: string, nextParams: Record<string, any>) => {
+  onSwitchTab: (targetTab: string, nextParams: UnknownRecord) => {
     if (isPageTabs.value) {
       void switchPageTab(targetTab, nextParams);
     } else {
@@ -302,8 +324,8 @@ const { openActionLayer } = useZanActionDispatcher({
   }
 });
 
-const handleToolAction = (button: any, row: any) => {
-  openActionLayer(button.Action, button, [row]);
+const handleToolAction = (button: ToolbarActionItem, row: UnknownRecord) => {
+  openActionLayer(String(button.Action || ''), button, [row]);
 };
 
 const currentPageOffset = computed(() => {
@@ -457,7 +479,7 @@ const {
   clearColumnFilters
 });
 
-const handleLeftPanelAction = (actionItem: Record<string, any>, selectedItem?: Record<string, any>) => {
+const handleLeftPanelAction = (actionItem: UnknownRecord, selectedItem?: UnknownRecord) => {
   const rowsToPass = selectedItem ? [selectedItem] : [];
   openActionLayer(String(actionItem.Action || 'Edit'), actionItem, rowsToPass, 'panel');
 };
@@ -563,7 +585,7 @@ const exportCurrentPage = () => {
         :active-column-preset="activeColumnPreset"
         :show-export="conf.export"
         :loading="loading"
-        @tool-click="item => openActionLayer(item.Action, item)"
+        @tool-click="item => openActionLayer(String(item.Action || ''), item)"
         @overflow-select="handleOverflowToolbarSelect"
         @clear-selection="clearSelection"
         @field-change="handleFilterFieldChange"

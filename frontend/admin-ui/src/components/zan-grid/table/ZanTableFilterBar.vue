@@ -8,25 +8,38 @@ import {
   isInstantFilterType
 } from '../composables/useZanFilterBar';
 
+import type { FormInst } from 'naive-ui';
+
+type UnknownRecord = Record<string, unknown>;
+type FilterFormItem = UnknownRecord & {
+  Field?: string;
+  field?: string;
+  Name?: string;
+  name?: string;
+  label?: string;
+  Type?: string;
+  type?: string;
+};
+
 defineProps<{
-  params: Record<string, any>;
-  visibleFilters: any[];
+  params: UnknownRecord;
+  visibleFilters: FilterFormItem[];
   moreFiltersCount: number;
   hiddenFilterNames: string[];
   expanded: boolean;
   loading: boolean;
-  getComponentProps: (item: any) => Record<string, any> | undefined;
+  getComponentProps: (item: FilterFormItem) => UnknownRecord | undefined;
 }>();
 
 const emit = defineEmits<{
   'update:expanded': [value: boolean];
-  fieldChange: [item: any, value: unknown];
-  fieldClear: [item: any];
+  fieldChange: [item: FilterFormItem, value: unknown];
+  fieldClear: [item: FilterFormItem];
   query: [event?: KeyboardEvent];
   reset: [];
 }>();
 
-const formRef = ref<any>(null);
+const formRef = ref<FormInst | null>(null);
 
 defineExpose({
   restoreValidation: () => formRef.value?.restoreValidation?.()
@@ -53,7 +66,7 @@ defineExpose({
         class="inline-filter-item"
       >
         <component
-          :is="getFormComponent(item.Type || item.type)"
+          :is="getFormComponent(String(item.Type || item.type || ''))"
           :value="filterControlValue(item, params)"
           v-bind="getComponentProps(item)"
           size="small"
@@ -61,7 +74,7 @@ defineExpose({
           class="w-full min-w-0"
           @update:value="emit('fieldChange', item, $event)"
           @clear="emit('fieldClear', item)"
-          @keydown.enter="!isInstantFilterType(item.Type || item.type) && emit('query', $event)"
+          @keydown.enter="!isInstantFilterType(String(item.Type || item.type || '')) && emit('query', $event)"
         />
       </NFormItem>
       <div class="inline-filter-actions">

@@ -4,14 +4,40 @@ import { resolveCrudActionUrl } from '@/service/protocol';
 import { request } from '@/service/request';
 import { collectAllSchemaFields } from './general-form-schema';
 
+type UnknownRecord = Record<string, unknown>;
+
+interface RemoteOptionField {
+  props?: UnknownRecord;
+  optionsUrl?: unknown;
+  options?: Array<{ label: string; value: unknown; disabled: boolean }>;
+}
+
+interface RemoteOptionItem {
+  label?: unknown;
+  Label?: unknown;
+  name?: unknown;
+  value?: unknown;
+  Value?: unknown;
+  id?: unknown;
+  disabled?: unknown;
+}
+
+interface PreviewResponseBody {
+  summary?: unknown;
+  message?: unknown;
+  text?: unknown;
+  type?: unknown;
+  tone?: unknown;
+}
+
 export interface UseGeneralFormRemoteEffectsOptions {
   apiObj: ComputedRef<string>;
   schemaConfig: Ref<ZanFormSchema>;
   formModel: Ref<ZanFormData>;
   loading: Ref<boolean>;
-  getContextParams: () => Record<string, any>;
-  getActionData: () => Record<string, any>;
-  getChooseRow: () => any[];
+  getContextParams: () => UnknownRecord;
+  getActionData: () => UnknownRecord;
+  getChooseRow: () => UnknownRecord[];
 }
 
 export function useGeneralFormRemoteEffects(options: UseGeneralFormRemoteEffectsOptions) {
@@ -21,7 +47,7 @@ export function useGeneralFormRemoteEffects(options: UseGeneralFormRemoteEffects
   const previewType = ref<'info' | 'warning' | 'success' | 'error'>('info');
 
   const previewUrl = computed(() =>
-    String(getActionData()?.previewUrl || (schemaConfig.value as Record<string, any>)?.previewUrl || '').trim()
+    String(getActionData()?.previewUrl || (schemaConfig.value as UnknownRecord)?.previewUrl || '').trim()
   );
 
   const loadedOptions = new WeakMap<object, string>();
@@ -32,7 +58,8 @@ export function useGeneralFormRemoteEffects(options: UseGeneralFormRemoteEffects
   let previewTimer: ReturnType<typeof setTimeout> | null = null;
 
   const optionSources = computed(() =>
-    collectAllSchemaFields(schemaConfig.value).flatMap(field => {
+    collectAllSchemaFields(schemaConfig.value).flatMap(rawField => {
+      const field = rawField as RemoteOptionField;
       const path = String(field?.props?.optionsUrl || field?.optionsUrl || '').trim();
       if (!path) return [];
       const raw = field.props?.dependsOn;
@@ -49,7 +76,7 @@ export function useGeneralFormRemoteEffects(options: UseGeneralFormRemoteEffects
     const controller = new AbortController();
     dependentOptionsController = controller;
     const { signal } = controller;
-    const requests = new Map<string, { url: string; params: ZanFormData; fields: any[] }>();
+    const requests = new Map<string, { url: string; params: ZanFormData; fields: RemoteOptionField[] }>();
     for (const { field, url, depends } of optionSources.value) {
       const params: ZanFormData = { ...getContextParams() };
       for (const dep of depends) {
@@ -64,7 +91,7 @@ export function useGeneralFormRemoteEffects(options: UseGeneralFormRemoteEffects
 
     await Promise.all(
       Array.from(requests, async ([key, { url, params, fields }]) => {
-        const res = await request<any>({ url, method: 'get', params, signal });
+        const res = await request<RemoteOptionItem[] | { data?: RemoteOptionItem[] }>({ url, method: 'get', params, signal });
         if (signal.aborted || res.error) return;
         const raw = Array.isArray(res.data) ? res.data : res.data?.data;
         if (!Array.isArray(raw)) return;
@@ -101,7 +128,7 @@ export function useGeneralFormRemoteEffects(options: UseGeneralFormRemoteEffects
       const controller = new AbortController();
       previewController = controller;
       try {
-        const res = await request<any>({
+        const res = await request<string | PreviewResponseBody>({
           url: resolveCrudActionUrl(apiObj.value, previewUrl.value),
           method: 'post',
           data: {
@@ -110,7 +137,7 @@ export function useGeneralFormRemoteEffects(options: UseGeneralFormRemoteEffects
             selectedRows: getChooseRow()
           },
           signal: controller.signal
-        } as any);
+        });
         if (isUnmounted || controller.signal.aborted || res?.error || !res?.data) return;
         const d = res.data;
         if (typeof d === 'string') {

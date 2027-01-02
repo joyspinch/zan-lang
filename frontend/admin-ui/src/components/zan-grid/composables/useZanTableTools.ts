@@ -8,19 +8,27 @@ import {
 
 export { isToolNeedRow };
 
+export type TableToolItem = Record<string, unknown> & {
+  Action?: string;
+  action?: string;
+  Name?: string;
+  name?: string;
+  Type?: string;
+};
+
 export interface UseZanTableToolsOptions {
-  tools: Ref<any[]>;
+  tools: Ref<TableToolItem[]>;
   activeTabKey: ComputedRef<string>;
   selectedRowCount: Ref<number>;
   compact: ComputedRef<boolean>;
-  getCurrentServerMenuItems: () => any[];
-  onAction: (action: string, item: any) => void;
+  getCurrentServerMenuItems: () => TableToolItem[];
+  onAction: (action: string, item: TableToolItem) => void;
 }
 
 export function useZanTableTools(options: UseZanTableToolsOptions) {
-  const isToolDisabled = (item: any) => isToolNeedRow(item) && options.selectedRowCount.value === 0;
+  const isToolDisabled = (item: TableToolItem) => isToolNeedRow(item) && options.selectedRowCount.value === 0;
 
-  const autoRowActions = computed<any[]>(() =>
+  const autoRowActions = computed<TableToolItem[]>(() =>
     collectAutoRowActions(
       options.tools.value || [],
       options.getCurrentServerMenuItems(),
@@ -28,7 +36,7 @@ export function useZanTableTools(options: UseZanTableToolsOptions) {
     )
   );
 
-  const defaultRowDblClickAction = computed<any | null>(() =>
+  const defaultRowDblClickAction = computed<TableToolItem | null>(() =>
     pickDefaultRowDblClickAction(autoRowActions.value)
   );
 
@@ -41,14 +49,14 @@ export function useZanTableTools(options: UseZanTableToolsOptions) {
     )
   );
 
-  const visibleToolbarTools = computed<any[]>(() => toolbarPartition.value.visible);
-  const primaryToolbarTools = computed<any[]>(() => toolbarPartition.value.primary);
-  const overflowToolbarTools = computed<any[]>(() => toolbarPartition.value.overflow);
+  const visibleToolbarTools = computed<TableToolItem[]>(() => toolbarPartition.value.visible);
+  const primaryToolbarTools = computed<TableToolItem[]>(() => toolbarPartition.value.primary);
+  const overflowToolbarTools = computed<TableToolItem[]>(() => toolbarPartition.value.overflow);
 
   const overflowToolbarDropdownOptions = computed(() =>
     overflowToolbarTools.value.map((item, idx) => ({
       key: String(idx),
-      label: item.Name || item.Action || `操作${idx + 1}`,
+      label: String(item.Name || item.Action || `操作${idx + 1}`),
       disabled: isToolDisabled(item)
     }))
   );
@@ -56,7 +64,7 @@ export function useZanTableTools(options: UseZanTableToolsOptions) {
   const handleOverflowToolbarSelect = (key: string | number) => {
     const item = overflowToolbarTools.value[Number(key)];
     if (!item || isToolDisabled(item)) return;
-    options.onAction(item.Action, item);
+    options.onAction(String(item.Action || ''), item);
   };
 
   return {

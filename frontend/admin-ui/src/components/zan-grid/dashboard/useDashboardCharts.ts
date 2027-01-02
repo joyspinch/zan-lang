@@ -2,15 +2,17 @@ import { ref } from 'vue';
 import { createChart, type ZanChartHandle } from '@/components/zan-grid/charts';
 import { buildLiveSeriesRows, fmtTimeShort, makeTickFormatter } from './monitor-formatters';
 
+type ChartRecord = Record<string, unknown>;
+
 export interface DashboardChartSources {
   isVisible: () => boolean;
   getMode: () => 'overview' | 'monitor' | 'history';
-  getLiveSeries: () => Array<Record<string, any>>;
-  getTodayPoints: () => Array<Record<string, any>>;
-  getHistoryRows: () => Array<Record<string, any>>;
+  getLiveSeries: () => ChartRecord[];
+  getTodayPoints: () => ChartRecord[];
+  getHistoryRows: () => ChartRecord[];
 }
 
-export function buildOverviewChartOptions(liveSeries: Array<Record<string, any>>) {
+export function buildOverviewChartOptions(liveSeries: ChartRecord[]) {
   const rows = buildLiveSeriesRows(liveSeries);
   if (rows.length === 0) return null;
   return {
@@ -29,7 +31,7 @@ export function buildOverviewChartOptions(liveSeries: Array<Record<string, any>>
   };
 }
 
-export function buildLiveChartOptions(liveSeries: Array<Record<string, any>>) {
+export function buildLiveChartOptions(liveSeries: ChartRecord[]) {
   const rows = buildLiveSeriesRows(liveSeries);
   return {
     type: 'combo' as const,
@@ -47,8 +49,8 @@ export function buildLiveChartOptions(liveSeries: Array<Record<string, any>>) {
   };
 }
 
-export function buildDayChartOptions(points: Array<Record<string, any>>) {
-  const rows = points.map((pt: any) => ({
+export function buildDayChartOptions(points: ChartRecord[]) {
+  const rows = points.map(pt => ({
     label: pt.t ? fmtTimeShort(Number(pt.t)).slice(0, 5) : '',
     calls: Number(pt.calls || 0),
     errors: Number(pt.errors || 0)
@@ -69,8 +71,8 @@ export function buildDayChartOptions(points: Array<Record<string, any>>) {
   };
 }
 
-export function buildHistoryChartOptions(rawRows: Array<Record<string, any>>) {
-  const rows = [...rawRows].reverse().map((r: any) => ({
+export function buildHistoryChartOptions(rawRows: ChartRecord[]) {
+  const rows = [...rawRows].reverse().map(r => ({
     bucket: String(r.bucket || ''),
     calls: Number(r.calls || 0),
     errors: Number(r.errors || 0),

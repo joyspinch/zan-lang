@@ -4,16 +4,29 @@ import { getButtonType } from '../column-helpers';
 import { filterControlValue, getFormComponent, isInstantFilterType } from '../composables/useZanFilterBar';
 import type { ColumnPresetItem } from '../protocol-normalizer';
 
+import type { TableToolItem } from '../composables/useZanTableTools';
+
+type UnknownRecord = Record<string, unknown>;
+type FilterFormItem = UnknownRecord & {
+  Field?: string;
+  field?: string;
+  Name?: string;
+  name?: string;
+  Type?: string;
+  type?: string;
+  placeholder?: string;
+};
+
 defineProps<{
-  primaryTools: any[];
+  primaryTools: TableToolItem[];
   overflowToolsCount: number;
   overflowDropdownOptions: Array<{ key: string; label: string; disabled: boolean }>;
   selectedRowCount: number;
-  isToolDisabled: (item: any) => boolean;
-  rightFormItems: any[];
+  isToolDisabled: (item: TableToolItem) => boolean;
+  rightFormItems: FilterFormItem[];
   showRightQueryButton: boolean;
-  params: Record<string, any>;
-  getComponentProps: (item: any) => Record<string, any> | undefined;
+  params: UnknownRecord;
+  getComponentProps: (item: FilterFormItem) => UnknownRecord | undefined;
   columnPresets: ColumnPresetItem[];
   activeColumnPreset?: string;
   showExport: boolean;
@@ -21,11 +34,11 @@ defineProps<{
 }>();
 
 const emit = defineEmits<{
-  toolClick: [item: any];
+  toolClick: [item: TableToolItem];
   overflowSelect: [key: string | number];
   clearSelection: [];
-  fieldChange: [item: any, value: unknown];
-  fieldClear: [item: any];
+  fieldChange: [item: FilterFormItem, value: unknown];
+  fieldClear: [item: FilterFormItem];
   query: [event?: KeyboardEvent];
   applyPreset: [key: string];
   exportCsv: [];
@@ -40,7 +53,7 @@ const emit = defineEmits<{
         v-for="(item, index) in primaryTools"
         :key="`${item.Action || item.Name || index}`"
         size="small"
-        :type="getButtonType(item.Type)"
+        :type="getButtonType(String(item.Type || ''))"
         :secondary="(index > 0 && item.Type === 'primary') || item.Type === 'danger'"
         :disabled="isToolDisabled(item)"
         :title="isToolDisabled(item) ? '请先点击或勾选至少一条记录' : undefined"
@@ -67,14 +80,14 @@ const emit = defineEmits<{
       <div v-if="rightFormItems.length > 0" class="right-form">
         <div v-for="item in rightFormItems" :key="item.Field || item.field" class="right-form-item">
           <component
-            :is="getFormComponent(item.Type || item.type)"
+            :is="getFormComponent(String(item.Type || item.type || ''))"
             :value="filterControlValue(item, params)"
             v-bind="getComponentProps(item)"
             :placeholder="item.Name || item.placeholder"
             class="right-form-component"
             @update:value="emit('fieldChange', item, $event)"
             @clear="emit('fieldClear', item)"
-            @keydown.enter="!isInstantFilterType(item.Type || item.type) && emit('query', $event)"
+            @keydown.enter="!isInstantFilterType(String(item.Type || item.type || '')) && emit('query', $event)"
           />
         </div>
       </div>

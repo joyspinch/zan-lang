@@ -4,11 +4,16 @@ import { inferColumnValueTypeFromSample } from '../../column-helpers';
 const fallbackRowIds = new WeakMap<object, string>();
 let nextFallbackRowId = 1;
 
-export function resolveRowKey(row: any, key: string): string | number {
-  const candidates = [row?.[key], row?.id, row?.ID];
+type UnknownRecord = Record<string, unknown>;
+
+export function resolveRowKey(row: unknown, key: string): string | number {
+  const record = row && typeof row === 'object' ? (row as UnknownRecord) : null;
+  const candidates = [record?.[key], record?.id, record?.ID];
   for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate !== '') return candidate;
+    if (typeof candidate === 'number') return candidate;
     if (candidate !== undefined && candidate !== null && candidate !== '') {
-      return candidate;
+      return String(candidate);
     }
   }
   if (row && typeof row === 'object') {
@@ -23,8 +28,8 @@ export function resolveRowKey(row: any, key: string): string | number {
 }
 
 export function collectInferredColumnTypes(
-  list: any[],
-  columnConfigs: any[],
+  list: UnknownRecord[],
+  columnConfigs: UnknownRecord[],
   current: Record<string, ColumnDef['type']>
 ): Record<string, ColumnDef['type']> | null {
   if (!list.length || columnConfigs.length === 0) return null;
