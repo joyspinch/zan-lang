@@ -5,7 +5,8 @@ using Zan.Gui;
 using Zan.Gui.Core;
 using Zan.Gui.Native;
 
-// 可视化管理后台登录演示（业务层零 #if WASM32，桌面与 Wasm 网页端同一套代码）
+// 可视化管理后台 + 表格虚拟滚动 + 高频多接口读写压测演示
+// 业务层零 #if WASM32，桌面端与 Wasm 网页端共用同一套源码。
 class AdminDemo : Window {
     private const string TokenKey = "admin.demo.token";
     private const string UserKey = "admin.demo.user";
@@ -19,10 +20,30 @@ class AdminDemo : Window {
     private bool statusIsError = false;
     private bool loggedIn = false;
     private bool busy = false;
-    private string ordersRaw = "";
-    private string statsRaw = "";
     private int zeroDiv = 0;
 
+    // 表格数据与拉取规格
+    private int currentPageSize = 200;
+    private string ordersRaw = "";
+    private string auditRaw = "";
+    private string statsRaw = "";
+    private int tableRowCount = 0;
+    private int auditRowCount = 0;
+    private int selectedOrderRow = -1;
+
+    // 压测统计
+    private bool stressRunning = false;
+    private int reqTotal = 0;
+    private int reqOk = 0;
+    private int reqErr = 0;
+    private int inflight = 0;
+    private long latencySumMs = 0;
+    private long latencyMaxMs = 0;
+    private long writtenRecords = 0;
+    private long benchStartMs = 0;
+    private long lastRps = 0;
+
+    // UI 节点
     private Node root = new Node(NodeKind.Column);
     private Node loginView = new Node(NodeKind.Column);
     private Node dashView = new Node(NodeKind.Column);
@@ -30,25 +51,43 @@ class AdminDemo : Window {
     private Node loginBtn = new Node(NodeKind.PrimaryButton);
     private Node userBadge = new Node(NodeKind.Badge);
     private Node routeLabel = new Node(NodeKind.Muted);
+
+    private Node metricReqVal = new Node(NodeKind.Heading);
+    private Node metricLatVal = new Node(NodeKind.Heading);
+    private Node metricRowsVal = new Node(NodeKind.Heading);
+    private Node metricRpsVal = new Node(NodeKind.Heading);
+    private Node metricSubLabel = new Node(NodeKind.Muted);
+
+    private Node stressToggleBtn = new Node(NodeKind.Button);
+    private Node burstBtn = new Node(NodeKind.PrimaryButton);
     private Node tabOrdersBtn = new Node(NodeKind.Button);
+    private Node tabAuditBtn = new Node(NodeKind.Button);
     private Node tabStatsBtn = new Node(NodeKind.Button);
+
     private Node ordersPanel = new Node(NodeKind.Column);
+    private Node auditPanel = new Node(NodeKind.Column);
     private Node statsPanel = new Node(NodeKind.Column);
-    private Node ordersListBox = new Node(NodeKind.Column);
+    private Node ordersTable = new Node(NodeKind.Table);
+    private Node auditTable = new Node(NodeKind.Table);
+    private Node orderSelLabel = new Node(NodeKind.Muted);
     private Node statsCardsBox = new Node(NodeKind.Row);
     private Node dashStatus = new Node(NodeKind.Muted);
 
     public AdminDemo() {
-        this.Title = "Zan Admin 控制台演示";
-        this.Width = 960;
-        this.Height = 640;
-        this.MinWidth = 640;
-        this.MinHeight = 440;
+        this.Title = "Zan Admin 表格与高频读写压测";
+        this.Width = 1120;
+        this.Height = 720;
+        this.MinWidth = 760;
+        this.MinHeight = 520;
         this.CustomTitleBar = true;
         this.AnimatedBackdrop = false;
 
         this.BuildUi();
         this.SetRoot(this.root);
+    }
+
+    private static long NowMs() {
+        return Environment.TickCount64;
     }
 
     protected override void OnLoad() {
@@ -65,7 +104,6 @@ class AdminDemo : Window {
         this.statusMsg = "正在检查本地登录态...";
         this.ApplyViewState();
 
-        // 启动时从统一 KV 存储恢复登录态（网页端即 localStorage，崩溃重启/刷新后自动保留）
         HostStorage.Get(HostStorage.ScopeLocal, AdminDemo.TokenKey, (int st, string savedToken) => {
             this.Dispatch(() => {
                 if (st == 200 && savedToken.Length > 0) {
@@ -81,7 +119,7 @@ class AdminDemo : Window {
                                 HostRouter.Navigate("#/orders");
                             }
                             this.ApplyViewState();
-                            this.LoadDashboard();
+                            this.LoadAll(this.currentPageSize);
                         });
                     });
                 } else {
@@ -97,8 +135,8 @@ class AdminDemo : Window {
     }
 
     private void BuildUi() {
-        this.root.Padding = 24;
-        this.root.Gap = 16;
+        this.root.Padding = 16;
+        this.root.Gap = 12;
         this.root.Flex = 1;
 
         // ===== 登录视图 =====
@@ -113,8 +151,8 @@ class AdminDemo : Window {
         card.Padding = 28;
         card.Gap = 14;
         NodeStyle cardStyle = new NodeStyle();
-        cardStyle.WidthPx = 420;
-        cardStyle.MaxWidthPx = 420;
+        cardStyle.WidthPx = 440;
+        cardStyle.MaxWidthPx = 440;
         card.Style = cardStyle;
 
         Node title = new Node(NodeKind.Heading);
@@ -122,11 +160,10 @@ class AdminDemo : Window {
         card.Add(title);
 
         Node sub = new Node(NodeKind.Muted);
-        sub.Text = "纯 Zan.Gui 同一套源码 · 直出桌面与 Wasm 网页端";
+        sub.Text = "表格虚拟滚动 + 高频多接口读写压测（桌面 & Wasm 同源）";
         card.Add(sub);
 
-        Node div1 = new Node(NodeKind.Divider);
-        card.Add(div1);
+        card.Add(new Node(NodeKind.Divider));
 
         Node userLbl = new Node(NodeKind.Text);
         userLbl.Text = "账号";
@@ -135,9 +172,7 @@ class AdminDemo : Window {
         Node userInput = new Node(NodeKind.Input);
         userInput.Text = this.usernameInput;
         userInput.Placeholder = "admin";
-        userInput.OnChange = (string v) => {
-            this.usernameInput = v;
-        };
+        userInput.OnChange = (string v) => { this.usernameInput = v; };
         card.Add(userInput);
 
         Node pwdLbl = new Node(NodeKind.Text);
@@ -147,12 +182,8 @@ class AdminDemo : Window {
         Node pwdInput = new Node(NodeKind.Password);
         pwdInput.Text = this.passwordInput;
         pwdInput.Placeholder = "输入 zan123";
-        pwdInput.OnChange = (string v) => {
-            this.passwordInput = v;
-        };
-        pwdInput.OnSubmit = () => {
-            this.DoLogin();
-        };
+        pwdInput.OnChange = (string v) => { this.passwordInput = v; };
+        pwdInput.OnSubmit = () => { this.DoLogin(); };
         card.Add(pwdInput);
 
         Node btnRow = new Node(NodeKind.Row);
@@ -160,9 +191,7 @@ class AdminDemo : Window {
 
         this.loginBtn.Text = "登录";
         this.loginBtn.Flex = 1;
-        this.loginBtn.OnClick = () => {
-            this.DoLogin();
-        };
+        this.loginBtn.OnClick = () => { this.DoLogin(); };
         btnRow.Add(this.loginBtn);
 
         Node fillBtn = new Node(NodeKind.Button);
@@ -187,13 +216,13 @@ class AdminDemo : Window {
 
         // ===== 管理后台主视图 =====
         this.dashView.Flex = 1;
-        this.dashView.Gap = 16;
+        this.dashView.Gap = 10;
         this.dashView.Visible = false;
 
         // 顶部栏
         Node topBar = new Node(NodeKind.Card);
-        topBar.Padding = 14;
-        topBar.Gap = 12;
+        topBar.Padding = 12;
+        topBar.Gap = 8;
 
         Node topRow = new Node(NodeKind.Row);
         topRow.Gap = 10;
@@ -216,42 +245,112 @@ class AdminDemo : Window {
         topRow.Add(spacer);
 
         Node refreshBtn = new Node(NodeKind.Button);
-        refreshBtn.Text = "刷新数据";
-        refreshBtn.OnClick = () => {
-            this.LoadDashboard();
-        };
+        refreshBtn.Text = "刷新";
+        refreshBtn.OnClick = () => { this.LoadAll(this.currentPageSize); };
         topRow.Add(refreshBtn);
 
         Node crashBtn = new Node(NodeKind.Button);
         crashBtn.Text = "模拟崩溃";
         crashBtn.OnClick = () => {
-            // 故意触发除零陷阱，验证网页端崩溃隔离横幅与热重启后自动恢复登录态
             int boom = 1 / this.zeroDiv;
             this.statusMsg = boom.ToString();
         };
         topRow.Add(crashBtn);
 
         Node logoutBtn = new Node(NodeKind.Button);
-        logoutBtn.Text = "退出登录";
-        logoutBtn.OnClick = () => {
-            this.DoLogout();
-        };
+        logoutBtn.Text = "退出";
+        logoutBtn.OnClick = () => { this.DoLogout(); };
         topRow.Add(logoutBtn);
 
         topBar.Add(topRow);
         this.dashView.Add(topBar);
 
-        // 路由切换栏
+        // 压测控制条
+        Node benchBar = new Node(NodeKind.Card);
+        benchBar.Padding = 10;
+        Node benchRow = new Node(NodeKind.Row);
+        benchRow.Gap = 8;
+        NodeStyle brs = new NodeStyle();
+        brs.AlignItems = 2;
+        benchRow.Style = brs;
+
+        this.burstBtn.Text = "并发读写 (16请求)";
+        this.burstBtn.OnClick = () => { this.FireMultiEndpointBurst(); };
+        benchRow.Add(this.burstBtn);
+
+        this.stressToggleBtn.Text = "连续压测: 关";
+        this.stressToggleBtn.OnClick = () => { this.ToggleStress(); };
+        benchRow.Add(this.stressToggleBtn);
+
+        Node writeBatchBtn = new Node(NodeKind.Button);
+        writeBatchBtn.Text = "批量写入 +50";
+        writeBatchBtn.OnClick = () => { this.WriteOrdersBatch(50, true); };
+        benchRow.Add(writeBatchBtn);
+
+        Node load500Btn = new Node(NodeKind.Button);
+        load500Btn.Text = "拉取 500 条";
+        load500Btn.OnClick = () => {
+            this.currentPageSize = 500;
+            this.LoadOrders(500);
+        };
+        benchRow.Add(load500Btn);
+
+        Node load1000Btn = new Node(NodeKind.Button);
+        load1000Btn.Text = "拉取 1000 条";
+        load1000Btn.OnClick = () => {
+            this.currentPageSize = 1000;
+            this.LoadOrders(1000);
+        };
+        benchRow.Add(load1000Btn);
+
+        Node resetBtn = new Node(NodeKind.Button);
+        resetBtn.Text = "清空统计";
+        resetBtn.OnClick = () => { this.ResetMetrics(); };
+        benchRow.Add(resetBtn);
+
+        Node benchSpacer = new Node(NodeKind.Spacer);
+        benchSpacer.Flex = 1;
+        benchRow.Add(benchSpacer);
+
+        this.metricSubLabel.Text = "就绪";
+        benchRow.Add(this.metricSubLabel);
+
+        benchBar.Add(benchRow);
+        this.dashView.Add(benchBar);
+
+        // 实时性能指标条
+        Node metricRow = new Node(NodeKind.Row);
+        metricRow.Gap = 10;
+
+        metricRow.Add(this.MakeMetricCard("请求 (成功 / 失败)", this.metricReqVal));
+        metricRow.Add(this.MakeMetricCard("平均 / 峰值耗时", this.metricLatVal));
+        metricRow.Add(this.MakeMetricCard("表格行数 / 累计写入", this.metricRowsVal));
+        metricRow.Add(this.MakeMetricCard("吞吐量 (RPS)", this.metricRpsVal));
+
+        this.dashView.Add(metricRow);
+
+        // 路由标签栏
         Node navRow = new Node(NodeKind.Row);
         navRow.Gap = 8;
+        NodeStyle nrs = new NodeStyle();
+        nrs.AlignItems = 2;
+        navRow.Style = nrs;
 
-        this.tabOrdersBtn.Text = "订单管理";
+        this.tabOrdersBtn.Text = "订单表格";
         this.tabOrdersBtn.OnClick = () => {
             this.route = "#/orders";
             HostRouter.Navigate("#/orders");
             this.ApplyViewState();
         };
         navRow.Add(this.tabOrdersBtn);
+
+        this.tabAuditBtn.Text = "审计日志";
+        this.tabAuditBtn.OnClick = () => {
+            this.route = "#/audit";
+            HostRouter.Navigate("#/audit");
+            this.ApplyViewState();
+        };
+        navRow.Add(this.tabAuditBtn);
 
         this.tabStatsBtn.Text = "数据概览";
         this.tabStatsBtn.OnClick = () => {
@@ -270,39 +369,123 @@ class AdminDemo : Window {
 
         this.dashView.Add(navRow);
 
-        // 订单面板
+        // 订单表格面板（真实 NodeKind.Table，支持虚拟滚动、列宽、表头排序、选中）
         this.ordersPanel.Flex = 1;
-        this.ordersPanel.Gap = 10;
-        Node ordersCard = new Node(NodeKind.Card);
-        ordersCard.Padding = 18;
-        ordersCard.Gap = 12;
-        ordersCard.Flex = 1;
+        this.ordersPanel.Gap = 6;
 
-        Node ordersTitle = new Node(NodeKind.Heading);
-        ordersTitle.Text = "近期订单";
-        ordersCard.Add(ordersTitle);
+        this.ordersTable.Columns = "订单号|产品名称|客户|金额|状态|更新时间";
+        List<int> ow = new List<int>();
+        ow.Add(115);
+        ow.Add(220);
+        ow.Add(125);
+        ow.Add(105);
+        ow.Add(95);
+        ow.Add(110);
+        this.ordersTable.ColumnWidths = ow;
+        this.ordersTable.Flex = 1;
+        this.ordersTable.OnSelect = (int idx) => {
+            this.selectedOrderRow = idx;
+            List<string> items = this.ordersTable.Items;
+            if (idx >= 0 && idx < items.Count) {
+                this.orderSelLabel.Text = "已选中第 " + (idx + 1).ToString() + " 行：" + items[idx];
+            }
+        };
+        this.ordersPanel.Add(this.ordersTable);
 
-        this.ordersListBox.Gap = 8;
-        ordersCard.Add(this.ordersListBox);
+        this.orderSelLabel.Text = "点击表头可排序；滚轮测试虚拟滚动流畅度；点击行查看详情";
+        this.ordersPanel.Add(this.orderSelLabel);
 
-        this.ordersPanel.Add(ordersCard);
         this.dashView.Add(this.ordersPanel);
 
-        // 统计面板
+        // 审计日志表格面板
+        this.auditPanel.Flex = 1;
+        this.auditPanel.Gap = 6;
+        this.auditPanel.Visible = false;
+
+        this.auditTable.Columns = "时间|操作|接口|明细|结果";
+        List<int> aw = new List<int>();
+        aw.Add(100);
+        aw.Add(110);
+        aw.Add(170);
+        aw.Add(280);
+        aw.Add(80);
+        this.auditTable.ColumnWidths = aw;
+        this.auditTable.Flex = 1;
+        this.auditPanel.Add(this.auditTable);
+
+        this.dashView.Add(this.auditPanel);
+
+        // 统计概览面板
         this.statsPanel.Flex = 1;
         this.statsPanel.Gap = 12;
         this.statsPanel.Visible = false;
 
-        this.statsCardsBox.Gap = 14;
+        this.statsCardsBox.Gap = 12;
         this.statsPanel.Add(this.statsCardsBox);
 
         Node statsHint = new Node(NodeKind.Muted);
-        statsHint.Text = "提示：点击右上角「模拟崩溃」可测试 Wasm 崩溃隔离条，再点重启会自动从 localStorage 恢复当前登录态。";
+        statsHint.Text = "提示：开启「连续压测」会持续并发读写 /api/orders、/api/orders/batch、/api/orders/status、/api/stats、/api/audit，可直观对比桌面端与 Wasm 的渲染与吞吐表现。";
         this.statsPanel.Add(statsHint);
 
         this.dashView.Add(this.statsPanel);
-
         this.root.Add(this.dashView);
+    }
+
+    private Node MakeMetricCard(string labelText, Node valueNode) {
+        Node c = new Node(NodeKind.Card);
+        c.Padding = 12;
+        c.Gap = 4;
+        c.Flex = 1;
+        Node lbl = new Node(NodeKind.Muted);
+        lbl.Text = labelText;
+        c.Add(lbl);
+        valueNode.Text = "0";
+        c.Add(valueNode);
+        return c;
+    }
+
+    private void ResetMetrics() {
+        this.reqTotal = 0;
+        this.reqOk = 0;
+        this.reqErr = 0;
+        this.latencySumMs = 0;
+        this.latencyMaxMs = 0;
+        this.benchStartMs = AdminDemo.NowMs();
+        this.lastRps = 0;
+        this.ApplyMetrics();
+    }
+
+    private void RecordRequestResult(bool ok, long elapsedMs) {
+        if (this.benchStartMs <= 0) {
+            this.benchStartMs = AdminDemo.NowMs();
+        }
+        this.reqTotal = this.reqTotal + 1;
+        if (ok) {
+            this.reqOk = this.reqOk + 1;
+        } else {
+            this.reqErr = this.reqErr + 1;
+        }
+        this.latencySumMs = this.latencySumMs + elapsedMs;
+        if (elapsedMs > this.latencyMaxMs) {
+            this.latencyMaxMs = elapsedMs;
+        }
+        long dur = AdminDemo.NowMs() - this.benchStartMs;
+        if (dur > 0) {
+            this.lastRps = (long)this.reqTotal * 1000L / dur;
+        }
+    }
+
+    private void ApplyMetrics() {
+        this.metricReqVal.Text = this.reqOk.ToString() + " / " + this.reqErr.ToString();
+        long avg = this.reqTotal > 0 ? this.latencySumMs / (long)this.reqTotal : 0L;
+        this.metricLatVal.Text = avg.ToString() + " / " + this.latencyMaxMs.ToString() + " ms";
+        this.metricRowsVal.Text = this.tableRowCount.ToString() + " / " + this.writtenRecords.ToString();
+        this.metricRpsVal.Text = this.lastRps.ToString() + " rps";
+        this.metricSubLabel.Text = "在途 " + this.inflight.ToString() + " | 总计 " + this.reqTotal.ToString();
+    }
+
+    private string AuthHeader() {
+        return "Authorization: Bearer " + this.token;
     }
 
     private void DoLogin() {
@@ -333,13 +516,14 @@ class AdminDemo : Window {
                     this.loggedIn = true;
                     this.statusIsError = false;
                     this.statusMsg = "登录成功";
+                    this.ResetMetrics();
                     HostStorage.Set(HostStorage.ScopeLocal, AdminDemo.TokenKey, tok, (int s1, string v1) => {
                         HostStorage.Set(HostStorage.ScopeLocal, AdminDemo.UserKey, disp, (int s2, string v2) => {
                             this.Dispatch(() => {
                                 this.route = "#/orders";
                                 HostRouter.Navigate("#/orders");
                                 this.ApplyViewState();
-                                this.LoadDashboard();
+                                this.LoadAll(this.currentPageSize);
                             });
                         });
                     });
@@ -353,111 +537,187 @@ class AdminDemo : Window {
         });
     }
 
-    private void LoadDashboard() {
+    private void LoadAll(int size) {
         if (!this.loggedIn || this.token.Length == 0) { return; }
-        this.dashStatus.Text = "正在拉取接口数据...";
-        string auth = "Authorization: Bearer " + this.token;
-        HostHttp.Get("/api/orders", auth, 5000, (int st, string body) => {
+        this.dashStatus.Text = "正在拉取多接口数据...";
+        this.LoadOrders(size);
+        this.LoadStats();
+        this.LoadAudit(100);
+    }
+
+    private void LoadOrders(int size) {
+        if (!this.loggedIn || this.token.Length == 0) { return; }
+        long t0 = AdminDemo.NowMs();
+        this.inflight = this.inflight + 1;
+        string url = "/api/orders?page=1&size=" + size.ToString();
+        HostHttp.Get(url, this.AuthHeader(), 8000, (int st, string body) => {
             this.Dispatch(() => {
-                if (st == 200) {
+                long dt = AdminDemo.NowMs() - t0;
+                this.inflight = this.inflight > 0 ? this.inflight - 1 : 0;
+                bool ok = st == 200;
+                this.RecordRequestResult(ok, dt);
+                if (ok) {
                     this.ordersRaw = body;
-                    this.RebuildOrdersUi();
-                    this.dashStatus.Text = "数据已更新";
+                    this.ApplyTableData(this.ordersTable, body, true);
+                    this.dashStatus.Text = "订单已更新（" + this.tableRowCount.ToString() + " 行，" + dt.ToString() + "ms）";
                 } else {
-                    this.dashStatus.Text = "订单接口异常：" + st.ToString();
+                    this.dashStatus.Text = "订单接口错误：" + st.ToString();
                 }
-                this.ApplyViewState();
+                this.ApplyMetrics();
+                this.MaybeContinueStress();
             });
         });
-        HostHttp.Get("/api/stats", auth, 5000, (int st, string body) => {
+    }
+
+    private void LoadAudit(int limit) {
+        if (!this.loggedIn || this.token.Length == 0) { return; }
+        long t0 = AdminDemo.NowMs();
+        this.inflight = this.inflight + 1;
+        HostHttp.Get("/api/audit?limit=" + limit.ToString(), this.AuthHeader(), 8000, (int st, string body) => {
             this.Dispatch(() => {
-                if (st == 200) {
+                long dt = AdminDemo.NowMs() - t0;
+                this.inflight = this.inflight > 0 ? this.inflight - 1 : 0;
+                bool ok = st == 200;
+                this.RecordRequestResult(ok, dt);
+                if (ok) {
+                    this.auditRaw = body;
+                    this.ApplyTableData(this.auditTable, body, false);
+                }
+                this.ApplyMetrics();
+                this.MaybeContinueStress();
+            });
+        });
+    }
+
+    private void LoadStats() {
+        if (!this.loggedIn || this.token.Length == 0) { return; }
+        long t0 = AdminDemo.NowMs();
+        this.inflight = this.inflight + 1;
+        HostHttp.Get("/api/stats", this.AuthHeader(), 8000, (int st, string body) => {
+            this.Dispatch(() => {
+                long dt = AdminDemo.NowMs() - t0;
+                this.inflight = this.inflight > 0 ? this.inflight - 1 : 0;
+                bool ok = st == 200;
+                this.RecordRequestResult(ok, dt);
+                if (ok) {
                     this.statsRaw = body;
                     this.RebuildStatsUi();
-                } else {
-                    this.dashStatus.Text = "统计接口异常：" + st.ToString();
                 }
-                this.ApplyViewState();
+                this.ApplyMetrics();
+                this.MaybeContinueStress();
             });
         });
     }
 
-    private void DoLogout() {
-        this.token = "";
-        this.user = "";
-        this.loggedIn = false;
-        this.ordersRaw = "";
-        this.statsRaw = "";
-        this.passwordInput = "";
-        this.statusIsError = false;
-        this.statusMsg = "已安全退出登录";
-        HostStorage.Remove(HostStorage.ScopeLocal, AdminDemo.TokenKey, (int s1, string v1) => {
-            HostStorage.Remove(HostStorage.ScopeLocal, AdminDemo.UserKey, (int s2, string v2) => {
-                this.Dispatch(() => {
-                    this.route = "#/login";
-                    HostRouter.Navigate("#/login");
-                    this.ApplyViewState();
-                });
+    private void WriteOrdersBatch(int count, bool reloadAfter) {
+        if (!this.loggedIn || this.token.Length == 0) { return; }
+        long t0 = AdminDemo.NowMs();
+        this.inflight = this.inflight + 1;
+        string body = "{\"count\":" + count.ToString() + "}";
+        HostHttp.PostJson("/api/orders/batch", this.AuthHeader(), body, 8000, (int st, string resp) => {
+            this.Dispatch(() => {
+                long dt = AdminDemo.NowMs() - t0;
+                this.inflight = this.inflight > 0 ? this.inflight - 1 : 0;
+                bool ok = st == 200;
+                this.RecordRequestResult(ok, dt);
+                if (ok) {
+                    this.writtenRecords = this.writtenRecords + (long)count;
+                    this.dashStatus.Text = "写入成功 +" + count.ToString() + " 条（" + dt.ToString() + "ms）";
+                    if (reloadAfter) {
+                        this.LoadAll(this.currentPageSize);
+                    }
+                } else {
+                    this.dashStatus.Text = "批量写入失败：" + st.ToString();
+                }
+                this.ApplyMetrics();
+                this.MaybeContinueStress();
             });
         });
     }
 
-    private void RebuildOrdersUi() {
-        this.ordersListBox.Children.Clear();
-        if (this.ordersRaw.Length == 0) {
-            Node empty = new Node(NodeKind.Muted);
-            empty.Text = "暂无订单数据";
-            this.ordersListBox.Add(empty);
-            return;
+    private void UpdateOrdersStatus(int count) {
+        if (!this.loggedIn || this.token.Length == 0) { return; }
+        long t0 = AdminDemo.NowMs();
+        this.inflight = this.inflight + 1;
+        string body = "{\"count\":" + count.ToString() + "}";
+        HostHttp.Send("PUT", "/api/orders/status", this.AuthHeader() + "\nContent-Type: application/json", body, 8000, (int st, string resp) => {
+            this.Dispatch(() => {
+                long dt = AdminDemo.NowMs() - t0;
+                this.inflight = this.inflight > 0 ? this.inflight - 1 : 0;
+                bool ok = st == 200;
+                this.RecordRequestResult(ok, dt);
+                if (ok) {
+                    this.writtenRecords = this.writtenRecords + (long)count;
+                }
+                this.ApplyMetrics();
+                this.MaybeContinueStress();
+            });
+        });
+    }
+
+    // 并发发射 16 个多接口读写请求
+    private void FireMultiEndpointBurst() {
+        if (!this.loggedIn || this.token.Length == 0) { return; }
+        if (this.benchStartMs <= 0) {
+            this.benchStartMs = AdminDemo.NowMs();
         }
-        // 每行格式: "ORD-1001|企业版年付|¥12,800|已支付"
-        List<string> lines = this.ordersRaw.Split('\n');
-        for (int i = 0; i < lines.Count; i = i + 1) {
-            string line = lines[i].Trim();
-            if (line.Length == 0) { continue; }
-            List<string> cols = line.Split('|');
-            Node row = new Node(NodeKind.Row);
-            row.Gap = 12;
-            row.Padding = 10;
-            NodeStyle rs = new NodeStyle();
-            rs.Bg = 0xFFF4F6FA;
-            rs.Radius = 6;
-            rs.AlignItems = 2;
-            row.Style = rs;
+        this.dashStatus.Text = "正在并发执行 16 个多接口读写请求...";
+        this.WriteOrdersBatch(10, false);
+        this.WriteOrdersBatch(10, false);
+        this.UpdateOrdersStatus(15);
+        this.UpdateOrdersStatus(15);
+        for (int i = 0; i < 4; i = i + 1) {
+            this.LoadOrders(this.currentPageSize);
+            this.LoadStats();
+            this.LoadAudit(100);
+        }
+        this.ApplyMetrics();
+    }
 
-            Node idNode = new Node(NodeKind.Text);
-            idNode.Text = cols.Count > 0 ? cols[0] : line;
-            NodeStyle idSt = new NodeStyle();
-            idSt.WidthPx = 110;
-            idSt.Bold = 1;
-            idNode.Style = idSt;
-            row.Add(idNode);
+    private void ToggleStress() {
+        this.stressRunning = !this.stressRunning;
+        this.stressToggleBtn.Text = this.stressRunning ? "连续压测: 运行中" : "连续压测: 关";
+        this.stressToggleBtn.Kind = this.stressRunning ? NodeKind.PrimaryButton : NodeKind.Button;
+        if (this.stressRunning) {
+            if (this.benchStartMs <= 0) {
+                this.benchStartMs = AdminDemo.NowMs();
+            }
+            this.FireMultiEndpointBurst();
+        } else {
+            this.dashStatus.Text = "已停止连续压测";
+        }
+    }
 
-            Node nameNode = new Node(NodeKind.Text);
-            nameNode.Text = cols.Count > 1 ? cols[1] : "";
-            nameNode.Flex = 1;
-            row.Add(nameNode);
+    private void MaybeContinueStress() {
+        if (!this.stressRunning || !this.loggedIn) { return; }
+        // 当前批次全部落盘/返回后再发下一波，避免无界堆积
+        if (this.inflight <= 0) {
+            this.FireMultiEndpointBurst();
+        }
+    }
 
-            Node amtNode = new Node(NodeKind.Text);
-            amtNode.Text = cols.Count > 2 ? cols[2] : "";
-            NodeStyle amtSt = new NodeStyle();
-            amtSt.WidthPx = 100;
-            amtSt.Bold = 1;
-            amtNode.Style = amtSt;
-            row.Add(amtNode);
-
-            Node stNode = new Node(NodeKind.Badge);
-            stNode.Text = cols.Count > 3 ? cols[3] : "正常";
-            row.Add(stNode);
-
-            this.ordersListBox.Add(row);
+    private void ApplyTableData(Node table, string raw, bool isOrders) {
+        List<string> rows = new List<string>();
+        if (raw.Length > 0) {
+            List<string> lines = raw.Split('\n');
+            for (int i = 0; i < lines.Count; i = i + 1) {
+                string line = lines[i].Trim();
+                if (line.Length > 0) {
+                    rows.Add(line);
+                }
+            }
+        }
+        table.Items = rows;
+        if (isOrders) {
+            this.tableRowCount = rows.Count;
+        } else {
+            this.auditRowCount = rows.Count;
         }
     }
 
     private void RebuildStatsUi() {
         this.statsCardsBox.Children.Clear();
         if (this.statsRaw.Length == 0) { return; }
-        // 每行格式: "今日营收|¥38,400|+18.4%"
         List<string> lines = this.statsRaw.Split('\n');
         for (int i = 0; i < lines.Count; i = i + 1) {
             string line = lines[i].Trim();
@@ -465,7 +725,7 @@ class AdminDemo : Window {
             List<string> cols = line.Split('|');
 
             Node c = new Node(NodeKind.Card);
-            c.Padding = 20;
+            c.Padding = 18;
             c.Gap = 8;
             c.Flex = 1;
 
@@ -485,6 +745,34 @@ class AdminDemo : Window {
         }
     }
 
+    private void DoLogout() {
+        this.stressRunning = false;
+        this.stressToggleBtn.Text = "连续压测: 关";
+        this.stressToggleBtn.Kind = NodeKind.Button;
+        this.token = "";
+        this.user = "";
+        this.loggedIn = false;
+        this.ordersRaw = "";
+        this.auditRaw = "";
+        this.statsRaw = "";
+        this.tableRowCount = 0;
+        this.auditRowCount = 0;
+        this.ordersTable.Items = new List<string>();
+        this.auditTable.Items = new List<string>();
+        this.passwordInput = "";
+        this.statusIsError = false;
+        this.statusMsg = "已安全退出登录";
+        HostStorage.Remove(HostStorage.ScopeLocal, AdminDemo.TokenKey, (int s1, string v1) => {
+            HostStorage.Remove(HostStorage.ScopeLocal, AdminDemo.UserKey, (int s2, string v2) => {
+                this.Dispatch(() => {
+                    this.route = "#/login";
+                    HostRouter.Navigate("#/login");
+                    this.ApplyViewState();
+                });
+            });
+        });
+    }
+
     private void ApplyViewState() {
         this.loginView.Visible = !this.loggedIn;
         this.dashView.Visible = this.loggedIn;
@@ -499,12 +787,18 @@ class AdminDemo : Window {
         this.userBadge.Text = this.user.Length > 0 ? this.user : "admin";
         this.routeLabel.Text = this.route;
 
+        bool isAudit = this.route == "#/audit";
         bool isStats = this.route == "#/stats";
-        this.ordersPanel.Visible = !isStats;
+        bool isOrders = !isAudit && !isStats;
+        this.ordersPanel.Visible = isOrders;
+        this.auditPanel.Visible = isAudit;
         this.statsPanel.Visible = isStats;
-        this.tabOrdersBtn.Kind = isStats ? NodeKind.Button : NodeKind.PrimaryButton;
+        this.tabOrdersBtn.Kind = isOrders ? NodeKind.PrimaryButton : NodeKind.Button;
+        this.tabAuditBtn.Kind = isAudit ? NodeKind.PrimaryButton : NodeKind.Button;
         this.tabStatsBtn.Kind = isStats ? NodeKind.PrimaryButton : NodeKind.Button;
+        this.ApplyMetrics();
     }
+
     static void Main() {
         DesktopHttp.Install();
         WindowRuntime.Run(new AdminDemo());
