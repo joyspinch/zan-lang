@@ -327,9 +327,6 @@ internal class SsaWorkState {
 ///      single-definition SSA values across basic blocks.
 /// </summary>
 public class MirSsaPass {
-    private const ulong RefMaskOverflowBit = 1UL << 62;
-    private const ulong SymCacheComputedBit = 1UL << 63;
-
     public static MirOptStats Run(MirModule mod, bool emitDebugInfo = false) {
         MirOptStats stats = MirOptStats.Zero();
         if (mod == null || mod.Funcs == null || mod.Funcs.Count == 0) {
@@ -351,27 +348,7 @@ public class MirSsaPass {
         }
 
         int nFuncs = mod.Funcs.Count;
-        ulong[] fnRefParamMask = new ulong[nFuncs];
-        for (int f = 0; f < nFuncs; f = f + 1) {
-            MirFunc fn = mod.Funcs[f];
-            if (fn == null || fn.Locals == null) { continue; }
-            ulong mask = 0UL;
-            int pi = 0;
-            for (int l = 0; l < fn.Locals.Count; l = l + 1) {
-                MirLocal loc = fn.Locals[l];
-                if (!loc.IsParam) { continue; }
-                int tid = loc.TypeId;
-                if (tid > 0 && tid < typeCap && typeIsRef[tid]) {
-                    if (pi < 62) {
-                        mask = mask | (1UL << pi);
-                    } else {
-                        mask = mask | MirSsaPass.RefMaskOverflowBit;
-                    }
-                }
-                pi = pi + 1;
-            }
-            fnRefParamMask[f] = mask;
-        }
+        ulong[] fnRefParamMask = MirCfgUtil.BuildFnRefParamMasks(mod, typeIsRef);
 
         int[] symToFid = new int[0];
         ulong[] symRefParamMask = new ulong[0];
@@ -432,17 +409,6 @@ public class MirSsaPass {
         return stats;
     }
 
-    private static int LookupFuncCached(MirModule mod, int[] symToFid, int symId) {
-        if (symToFid != null && symId > 0 && symId < symToFid.Length) {
-            int cached = Atomic.Load<int>(ref symToFid[symId], MemoryOrder.Relaxed);
-            if (cached != 0) { return cached - 2; }
-            int fid = mod.LookupFuncBySym(symId);
-            Atomic.Store<int>(ref symToFid[symId], fid >= 0 ? (fid + 2) : 1, MemoryOrder.Relaxed);
-            return fid;
-        }
-        return mod.LookupFuncBySym(symId);
-    }
-
     private static int[] ComputeModuleEffects(MirModule mod, int[] symToFid, out bool[] fnHasCall) {
         int n = mod.Funcs.Count;
         int[] eff = new int[n];
@@ -471,7 +437,7 @@ public class MirSsaPass {
                     if (inst.Op == MirOp.Call) {
                         sawCall = true;
                         int cfid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0
-                            ? inst.SymId : MirSsaPass.LookupFuncCached(mod, symToFid, inst.SymId);
+                            ? inst.SymId : MirCfgUtil.LookupFuncCached(mod, symToFid, inst.SymId);
                         if (cfid >= 0 && cfid < n) {
                             localEff = localEff | eff[cfid];
                             if (cfid != f && seenStamp[cfid] != stamp) {
@@ -495,7 +461,7 @@ public class MirSsaPass {
                 } else if (blk.Term.Kind == MirTermKind.Invoke) {
                     localEff = localEff | MirEffectFlags.MayThrow();
                     int cfid = (blk.Term.Flags & MirInstFlags.DirectFuncId()) != 0
-                        ? blk.Term.CallSymId : MirSsaPass.LookupFuncCached(mod, symToFid, blk.Term.CallSymId);
+                        ? blk.Term.CallSymId : MirCfgUtil.LookupFuncCached(mod, symToFid, blk.Term.CallSymId);
                     if (cfid >= 0 && cfid < n) {
                         localEff = localEff | eff[cfid];
                         if (cfid != f && seenStamp[cfid] != stamp) {
@@ -613,7 +579,7 @@ public class MirSsaPass {
 
     private static int CallInstEffect(MirModule mod, in MirInst inst, int[] fnEffects, int[] symToFid) {
         int cfid = (inst.Flags & MirInstFlags.DirectFuncId()) != 0
-            ? inst.SymId : MirSsaPass.LookupFuncCached(mod, symToFid, inst.SymId);
+            ? inst.SymId : MirCfgUtil.LookupFuncCached(mod, symToFid, inst.SymId);
         if (cfid >= 0 && fnEffects != null && cfid < fnEffects.Length) {
             return fnEffects[cfid];
         }
@@ -942,9 +908,9 @@ public class MirSsaPass {
                         }
                     } else if ((iop == MirOp.Call || iop == MirOp.CallVirtual || iop == MirOp.CallIndirect) &&
                                inst.ArgLen > 0) {
-                        MirSsaPass.MarkRefArgsPinned(
+                        MirCfgUtil.MarkRefCallArgsFast(
                             mod, fn, iop, inst.SymId, inst.Flags, inst.SrcA, inst.ArgStart, inst.ArgLen,
-                            typeIsRef, fnRefParamMask, ws, pinned, nLocals);
+                            typeIsRef, fnRefParamMask, ws.SymRefParamMask, pinned);
                     }
                     if (pinAllUses) {
                         MirSsaPass.PinInstLocals(fn, inst, pinned, nLocals);
@@ -958,9 +924,9 @@ public class MirSsaPass {
                     if (checkPin) { pinned[term.RetLocal] = true; }
                 }
                 if (checkPin && term.ArgLen > 0) {
-                    MirSsaPass.MarkRefArgsPinned(
+                    MirCfgUtil.MarkRefCallArgsFast(
                         mod, fn, MirOp.Call, term.CallSymId, term.Flags, -1, term.ArgStart, term.ArgLen,
-                        typeIsRef, fnRefParamMask, ws, pinned, nLocals);
+                        typeIsRef, fnRefParamMask, ws.SymRefParamMask, pinned);
                 }
             }
             if (pinAllUses) {
@@ -1174,128 +1140,7 @@ public class MirSsaPass {
         }
     }
 
-    private static void MarkRefArgsPinned(
-        MirModule mod,
-        MirFunc fn,
-        MirOp op,
-        int symId,
-        int flags,
-        int srcA,
-        int argStart,
-        int argLen,
-        bool[] typeIsRef,
-        ulong[] fnRefParamMask,
-        SsaWorkState ws,
-        bool[] pinned,
-        int n
-    ) {
-        if (argLen <= 0 || argStart < 0 || mod == null) { return; }
-        int typeCap = typeIsRef.Length;
-        if (op == MirOp.Call) {
-            int calleeFid = (flags & MirInstFlags.DirectFuncId()) != 0 ? symId : MirSsaPass.LookupFuncCached(mod, ws.SymToFid, symId);
-            if (calleeFid >= 0 && calleeFid < fnRefParamMask.Length) {
-                ulong mask = fnRefParamMask[calleeFid];
-                if (mask == 0UL) { return; }
-                if ((mask & MirSsaPass.RefMaskOverflowBit) == 0UL) {
-                    int lim = argLen < 62 ? argLen : 62;
-                    for (int pi = 0; pi < lim; pi = pi + 1) {
-                        if ((mask & (1UL << pi)) != 0UL) {
-                            int al = fn.ArgPool[argStart + pi];
-                            if (al >= 0 && al < n) { pinned[al] = true; }
-                        }
-                    }
-                    return;
-                }
-                MirFunc callee = mod.Funcs[calleeFid];
-                int piSlow = 0;
-                for (int k = 0; k < callee.Locals.Count && piSlow < argLen; k = k + 1) {
-                    if (!callee.Locals[k].IsParam) { continue; }
-                    int ptid = callee.Locals[k].TypeId;
-                    if (ptid > 0 && ptid < typeCap && typeIsRef[ptid]) {
-                        int al = fn.ArgPool[argStart + piSlow];
-                        if (al >= 0 && al < n) { pinned[al] = true; }
-                    }
-                    piSlow = piSlow + 1;
-                }
-                return;
-            }
-        }
-        if ((op == MirOp.Call || op == MirOp.CallVirtual) && symId > 0 && mod.Symbols != null) {
-            ulong[] symRefParamMask = ws.SymRefParamMask;
-            if (symRefParamMask != null && symId < symRefParamMask.Length) {
-                ulong entry = Atomic.Load<ulong>(ref symRefParamMask[symId], MemoryOrder.Relaxed);
-                if ((entry & MirSsaPass.SymCacheComputedBit) == 0UL) {
-                    ulong sm = MirSsaPass.SymCacheComputedBit;
-                    Symbol cs = mod.Symbols.GetSymbol(symId);
-                    if (cs.IsValid()) {
-                        int pOff = cs.IsStatic() ? 0 : 1;
-                        int pCount = mod.Symbols.GetParamCount(symId);
-                        for (int p = 0; p < pCount; p = p + 1) {
-                            int argIdx = p + pOff;
-                            int pid = mod.Symbols.GetParam(symId, p);
-                            int pTid = mod.Symbols.GetSymbol(pid).TypeId;
-                            if (pTid > 0 && pTid < typeCap && typeIsRef[pTid]) {
-                                if (argIdx < 62) {
-                                    sm = sm | (1UL << argIdx);
-                                } else {
-                                    sm = sm | MirSsaPass.RefMaskOverflowBit;
-                                }
-                            }
-                        }
-                    }
-                    Atomic.Store<ulong>(ref symRefParamMask[symId], sm, MemoryOrder.Relaxed);
-                    entry = sm;
-                }
-                ulong body = entry & (~MirSsaPass.SymCacheComputedBit);
-                if (body == 0UL) { return; }
-                if ((body & MirSsaPass.RefMaskOverflowBit) == 0UL) {
-                    int lim = argLen < 62 ? argLen : 62;
-                    for (int ai = 0; ai < lim; ai = ai + 1) {
-                        if ((body & (1UL << ai)) != 0UL) {
-                            int al = fn.ArgPool[argStart + ai];
-                            if (al >= 0 && al < n) { pinned[al] = true; }
-                        }
-                    }
-                    return;
-                }
-            }
-            Symbol csSlow = mod.Symbols.GetSymbol(symId);
-            if (csSlow.IsValid()) {
-                int pOff = csSlow.IsStatic() ? 0 : 1;
-                int pCount = mod.Symbols.GetParamCount(symId);
-                for (int p = 0; p < pCount; p = p + 1) {
-                    int argIdx = p + pOff;
-                    if (argIdx >= argLen) { break; }
-                    int pid = mod.Symbols.GetParam(symId, p);
-                    int pTid = mod.Symbols.GetSymbol(pid).TypeId;
-                    if (pTid > 0 && pTid < typeCap && typeIsRef[pTid]) {
-                        int al = fn.ArgPool[argStart + argIdx];
-                        if (al >= 0 && al < n) { pinned[al] = true; }
-                    }
-                }
-            }
-            return;
-        }
-        if (op == MirOp.CallIndirect && srcA >= 0 && srcA < fn.Locals.Count && mod.Types != null) {
-            int dtid = mod.Types.UnwrapNullable(fn.Locals[srcA].TypeId);
-            SemaType dt = mod.Types.GetType(dtid);
-            for (int k = 0; k < argLen; k = k + 1) {
-                bool isRefParam = false;
-                if (dt.Kind == TypeKind.Func && k < dt.ArgLen && dt.ArgStart + k < mod.Types.TypeArgPool.Count) {
-                    int atid = mod.Types.TypeArgPool[dt.ArgStart + k];
-                    isRefParam = atid > 0 && atid < typeCap && typeIsRef[atid];
-                } else if (dt.SymId > 0 && mod.Symbols != null && k < mod.Symbols.GetParamCount(dt.SymId)) {
-                    int pid = mod.Symbols.GetParam(dt.SymId, k);
-                    int pTid = mod.Symbols.GetSymbol(pid).TypeId;
-                    isRefParam = pTid > 0 && pTid < typeCap && typeIsRef[pTid];
-                }
-                if (isRefParam) {
-                    int al = fn.ArgPool[argStart + k];
-                    if (al >= 0 && al < n) { pinned[al] = true; }
-                }
-            }
-        }
-    }
+
 
     private static ulong[] ComputeCandLiveInSingleWord(
         MirFunc fn, int nBlocks, bool[] reachable, int[] candIdx, int nLocals,
@@ -1735,11 +1580,6 @@ public class MirSsaPass {
         }
     }
 
-    private static bool HasArgPoolLocals(MirOp op, int argLen) {
-        if (argLen <= 0) { return false; }
-        return op == MirOp.Call || op == MirOp.CallVirtual || op == MirOp.CallIndirect ||
-               op == MirOp.MakeClosure || op == MirOp.BlockingStart || op == MirOp.NewArray ||
-               op == MirOp.GetElem || op == MirOp.SetElem || op == MirOp.IndexAddr ||
-               op == MirOp.StrConcat;
-    }
+    private static bool HasArgPoolLocals(MirOp op, int argLen) =>
+        argLen > 0 && MirCfgUtil.HasArgPoolOperands(op);
 }

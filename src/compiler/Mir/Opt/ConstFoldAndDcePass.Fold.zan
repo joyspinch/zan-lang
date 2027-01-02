@@ -728,27 +728,7 @@ public partial class ConstFoldAndDcePass {
         return ConstFoldAndDcePass.ReplaceWithConstBool(blk, idx, dst, inst.TypeId, res, inst.Span, defCount, addrTaken, cKind, cInt, globalKind, globalInt);
     }
 
-    private static bool TermTargetsBlock(MirFunc fn, MirTerm t, int target) {
-        switch (t.Kind) {
-            case MirTermKind.Goto:
-                return t.TargetA == target;
-            case MirTermKind.Branch:
-            case MirTermKind.Invoke:
-            case MirTermKind.TryEnter:
-                return t.TargetA == target || t.TargetB == target;
-            case MirTermKind.Switch:
-                if (t.TargetA == target) { return true; }
-                for (int c = 0; c < t.CaseLen; c = c + 1) {
-                    if (t.CaseStart + c < fn.SwitchCases.Count &&
-                        fn.SwitchCases[t.CaseStart + c].TargetBlock == target) {
-                        return true;
-                    }
-                }
-                return false;
-            default:
-                return false;
-        }
-    }
+
 
     private static void ReplacePhiPredInBlock(MirFunc fn, int succBlk, int oldPred, int newPred) {
         if (succBlk < 0 || succBlk >= fn.Blocks.Count) { return; }
@@ -791,53 +771,8 @@ public partial class ConstFoldAndDcePass {
         }
     }
 
-    private static void PushReachTarget(int tgt, int n, bool[] reach, DomGvnState ws, ref int sp, ref int visited) {
-        if (tgt >= 0 && tgt < n && !reach[tgt]) {
-            reach[tgt] = true;
-            visited = visited + 1;
-            if (sp >= ws.DfsStack.Length) { ws.GrowDfsStack(sp + 1); }
-            ws.DfsStack[sp] = tgt;
-            sp = sp + 1;
-        }
-    }
-
     private static int ComputeReachFast(MirFunc fn, DomGvnState ws) {
-        int n = fn.Blocks.Count;
-        ws.EnsureReachCapacity(n);
-        bool[] reach = ws.Reachable;
-        for (int b = 0; b < n; b = b + 1) { reach[b] = false; }
-        if (n == 0) { return 0; }
-        reach[0] = true;
-        if (n == 1) { return 1; }
-        ws.DfsStack[0] = 0;
-        int sp = 1;
-        int visited = 1;
-        while (sp > 0) {
-            sp = sp - 1;
-            MirTerm t = fn.Blocks[ws.DfsStack[sp]].Term;
-            switch (t.Kind) {
-                case MirTermKind.Goto:
-                    ConstFoldAndDcePass.PushReachTarget(t.TargetA, n, reach, ws, ref sp, ref visited);
-                    break;
-                case MirTermKind.Branch:
-                case MirTermKind.Invoke:
-                case MirTermKind.TryEnter:
-                    ConstFoldAndDcePass.PushReachTarget(t.TargetA, n, reach, ws, ref sp, ref visited);
-                    ConstFoldAndDcePass.PushReachTarget(t.TargetB, n, reach, ws, ref sp, ref visited);
-                    break;
-                case MirTermKind.Switch:
-                    ConstFoldAndDcePass.PushReachTarget(t.TargetA, n, reach, ws, ref sp, ref visited);
-                    for (int c = 0; c < t.CaseLen; c = c + 1) {
-                        if (t.CaseStart + c < fn.SwitchCases.Count) {
-                            ConstFoldAndDcePass.PushReachTarget(fn.SwitchCases[t.CaseStart + c].TargetBlock, n, reach, ws, ref sp, ref visited);
-                        }
-                    }
-                    break;
-                default:
-                    break;
-            }
-        }
-        return visited;
+        return MirCfgUtil.ComputeReachabilityInto(fn, ref ws.Reachable, ref ws.DfsStack);
     }
 
     private static void RecordPredEdge(int tgt, int nBlocks, int[] predCount, int[] predBlk, int fromBlk, int weight) {
@@ -977,8 +912,8 @@ public partial class ConstFoldAndDcePass {
                     termB.Kind != MirTermKind.Unreachable) {
                     break;
                 }
-                if (ConstFoldAndDcePass.TermTargetsBlock(fn, termB, b) ||
-                    ConstFoldAndDcePass.TermTargetsBlock(fn, termB, a)) {
+                if (MirCfgUtil.TermTargetsBlock(fn, termB, b) ||
+                    MirCfgUtil.TermTargetsBlock(fn, termB, a)) {
                     break;
                 }
                 bool hasEhBoundary = false;
@@ -1084,7 +1019,7 @@ public partial class ConstFoldAndDcePass {
             if (pTerm.Kind != MirTermKind.Goto && pTerm.Kind != MirTermKind.Branch && pTerm.Kind != MirTermKind.Switch) {
                 continue;
             }
-            bool pAlreadyTargetsTgt = ConstFoldAndDcePass.TermTargetsBlock(fn, pTerm, tgt);
+            bool pAlreadyTargetsTgt = MirCfgUtil.TermTargetsBlock(fn, pTerm, tgt);
             if (!ConstFoldAndDcePass.CanThreadEmptyGotoIntoTargetPhis(fn, tgt, b, p, pAlreadyTargetsTgt)) {
                 continue;
             }
@@ -1182,64 +1117,9 @@ public partial class ConstFoldAndDcePass {
         if (pruned == 0 && !cfgChanged) {
             return 0;
         }
-
-        int[] remap = new int[0];
-        if (pruned > 0) {
-            remap = new int[n];
-            int nextId = 0;
-            for (int b = 0; b < n; b = b + 1) {
-                if (reach[b]) {
-                    remap[b] = nextId;
-                    nextId = nextId + 1;
-                } else {
-                    remap[b] = -1;
-                }
-            }
-            List<MirBlock> kept = new List<MirBlock>(nextId);
-            for (int b = 0; b < n; b = b + 1) {
-                if (!reach[b]) { continue; }
-                MirBlock blk = fn.Blocks[b];
-                blk.Id = remap[b];
-                MirTerm t = blk.Term;
-                if (t.TargetA >= 0 && t.TargetA < n) { t.TargetA = remap[t.TargetA]; }
-                if (t.TargetB >= 0 && t.TargetB < n) { t.TargetB = remap[t.TargetB]; }
-                blk.Term = t;
-                kept.Add(blk);
-            }
-            fn.Blocks = kept;
-
-            for (int c = 0; c < fn.SwitchCases.Count; c = c + 1) {
-                MirSwitchCase sc = fn.SwitchCases[c];
-                if (sc.TargetBlock >= 0 && sc.TargetBlock < n) {
-                    sc.TargetBlock = remap[sc.TargetBlock];
-                    fn.SwitchCases[c] = sc;
-                }
-            }
-        }
-
+        int[] remap = pruned > 0 ? MirCfgUtil.CompactReachableBlocks(fn, reach, visited) : new int[0];
         ConstFoldAndDcePass.ReconcilePhisWithCfg(fn, remap, pruned > 0);
         return pruned;
-    }
-
-    private static void HoistPhis(MirBlock blk) {
-        bool seenNonPhi = false;
-        bool misplaced = false;
-        for (int i = 0; i < blk.Insts.Count; i = i + 1) {
-            if (blk.Insts[i].Op == MirOp.Phi) {
-                if (seenNonPhi) { misplaced = true; break; }
-            } else {
-                seenNonPhi = true;
-            }
-        }
-        if (!misplaced) { return; }
-        List<MirInst> next = new List<MirInst>(blk.Insts.Count);
-        for (int i = 0; i < blk.Insts.Count; i = i + 1) {
-            if (blk.Insts[i].Op == MirOp.Phi) { next.Add(blk.Insts[i]); }
-        }
-        for (int i = 0; i < blk.Insts.Count; i = i + 1) {
-            if (blk.Insts[i].Op != MirOp.Phi) { next.Add(blk.Insts[i]); }
-        }
-        blk.Insts = next;
     }
 
     private static void ReconcilePhisWithCfg(MirFunc fn, int[] oldToNew, bool remapped) {
@@ -1312,7 +1192,7 @@ public partial class ConstFoldAndDcePass {
                 }
             }
             if (anyPhiReplaced) {
-                ConstFoldAndDcePass.HoistPhis(blk);
+                MirCfgUtil.HoistPhis(blk);
             }
         }
     }
@@ -1345,11 +1225,7 @@ public partial class ConstFoldAndDcePass {
             for (int a = 1; a < inst.ArgLen; a = a + 2) {
                 ConstFoldAndDcePass.MarkCascadeOnZeroUse(fn.ArgPool[inst.ArgStart + a], curBlk, nLocals, nBlocks, uses, defBlk, dirtyBlk, ref needNextIter);
             }
-        } else if (inst.ArgLen > 0 &&
-            (inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect ||
-             inst.Op == MirOp.MakeClosure || inst.Op == MirOp.BlockingStart || inst.Op == MirOp.NewArray ||
-             inst.Op == MirOp.GetElem || inst.Op == MirOp.SetElem || inst.Op == MirOp.IndexAddr ||
-             inst.Op == MirOp.StrConcat)) {
+        } else if (inst.ArgLen > 0 && MirCfgUtil.HasArgPoolOperands(inst.Op)) {
             for (int a = 0; a < inst.ArgLen; a = a + 1) {
                 ConstFoldAndDcePass.MarkCascadeOnZeroUse(fn.ArgPool[inst.ArgStart + a], curBlk, nLocals, nBlocks, uses, defBlk, dirtyBlk, ref needNextIter);
             }
@@ -1399,10 +1275,7 @@ public partial class ConstFoldAndDcePass {
                             int al = argPool[inst.ArgStart + a];
                             if (al >= 0 && al < nLocals) { uses[al] = uses[al] + 1; }
                         }
-                    } else if (op == MirOp.Call || op == MirOp.CallVirtual || op == MirOp.CallIndirect ||
-                        op == MirOp.MakeClosure || op == MirOp.BlockingStart || op == MirOp.NewArray ||
-                        op == MirOp.GetElem || op == MirOp.SetElem || op == MirOp.IndexAddr ||
-                        op == MirOp.StrConcat) {
+                    } else if (MirCfgUtil.HasArgPoolOperands(op)) {
                         int argEnd = inst.ArgStart + inst.ArgLen;
                         for (int idx = inst.ArgStart; idx < argEnd; idx = idx + 1) {
                             int al = argPool[idx];

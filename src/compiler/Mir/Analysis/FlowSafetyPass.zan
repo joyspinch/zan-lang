@@ -208,18 +208,7 @@ public class FlowSafetyPass {
             });
             stats.NullChecksProven = acc[0];
             stats.DefiniteNullErrors = acc[1];
-            if (diag != null && chunkDiags != null) {
-                for (int i = 0; i < nFuncs; i = i + 1) {
-                    DiagEngine ld = chunkDiags[i];
-                    if (ld == null) { continue; }
-                    int cnt = ld.Count();
-                    for (int k = 0; k < cnt; k = k + 1) {
-                        Diagnostic d;
-                        ld.Get(k, out d);
-                        diag.ReportRich(d.Severity, d.Code, d.Category, d.Message, d.Location, d.FixHint, d.Fixits, d.RelatedSpans);
-                    }
-                }
-            }
+            MirCfgUtil.MergeChunkDiags(diag, chunkDiags);
         } else {
             FlowSafetyWorkspace ws = new FlowSafetyWorkspace();
             for (int f = 0; f < nFuncs; f = f + 1) {
@@ -246,24 +235,62 @@ public class FlowSafetyPass {
         return new NullCondFact(CondTop, CondTop, CondTop, CondTop);
     }
 
-    private static bool TermCanLoopToZero(MirFunc fn, MirTerm t) {
-        switch (t.Kind) {
-            case MirTermKind.Goto:
-                return t.TargetA == 0;
-            case MirTermKind.Branch:
-            case MirTermKind.TryEnter:
-            case MirTermKind.Invoke:
-                return t.TargetA == 0 || t.TargetB == 0;
-            case MirTermKind.Switch:
-                if (t.TargetA == 0) { return true; }
-                for (int c = 0; c < t.CaseLen; c = c + 1) {
-                    if (t.CaseStart + c < fn.SwitchCases.Count && fn.SwitchCases[t.CaseStart + c].TargetBlock == 0) {
-                        return true;
-                    }
+    private static void RestoreBlockEntryState(
+        int b, int nCross, int nCrossCond, bool trackInterCond, NullCondFact topFact,
+        int[] crossLocals, int[] crossCondLocals, byte[] inState,
+        int[] inTrueNonNull, int[] inFalseNonNull, int[] inTrueNull, int[] inFalseNull,
+        int[] curInit, int[] curNull, NullCondFact[] condFacts
+    ) {
+        int baseOff = b * nCross;
+        for (int xi = 0; xi < nCross; xi = xi + 1) {
+            int l = crossLocals[xi];
+            int st = (int)inState[baseOff + xi];
+            curInit[l] = st & 3;
+            curNull[l] = st >> 2;
+        }
+        if (trackInterCond) {
+            int condOff = b * nCrossCond;
+            for (int ci = 0; ci < nCrossCond; ci = ci + 1) {
+                int cl = crossCondLocals[ci];
+                condFacts[cl] = new NullCondFact(
+                    inTrueNonNull[condOff + ci], inFalseNonNull[condOff + ci],
+                    inTrueNull[condOff + ci], inFalseNull[condOff + ci]);
+            }
+        } else if (nCrossCond > 0) {
+            for (int ci = 0; ci < nCrossCond; ci = ci + 1) {
+                condFacts[crossCondLocals[ci]] = topFact;
+            }
+        }
+    }
+
+    private static void CheckDerefNullState(
+        MirModule mod, MirFunc fn, int derefLocal, string derefKind, SourceSpan span,
+        int[] curNull, bool blockInTry, bool strictFlow, DiagEngine diag,
+        ref int lastErrLocal, ref int lastErrStart, ref MirOptStats stats
+    ) {
+        int nState = curNull[derefLocal];
+        if (nState == NullDefNonNull) {
+            stats.NullChecksProven = stats.NullChecksProven + 1;
+        } else if (nState == NullDefNull && span.IsValid() && !fn.Locals[derefLocal].IsTemp) {
+            if (derefLocal != lastErrLocal || span.Start != lastErrStart) {
+                lastErrLocal = derefLocal;
+                lastErrStart = span.Start;
+                stats.DefiniteNullErrors = stats.DefiniteNullErrors + 1;
+                if (diag != null) {
+                    string locName = FlowSafetyPass.FormatLocalName(mod, fn, derefLocal);
+                    string ctxSuffix = blockInTry ? " (inside try block)" : "";
+                    diag.ReportRich(
+                        FlowSafetyPass.SeverityFor(diag, span, strictFlow),
+                        "W2202",
+                        "null-safety",
+                        "definite null dereference of '" + locName + "' during " + derefKind + ctxSuffix,
+                        span,
+                        "initialize '" + locName + "' or guard with 'if (" + locName + " != null)' before dereferencing",
+                        null,
+                        null
+                    );
                 }
-                return false;
-            default:
-                return false;
+            }
         }
     }
 
@@ -352,7 +379,7 @@ public class FlowSafetyPass {
         }
 
         // Fast path for single-block acyclic functions (no inter-block branch edges exist).
-        if (nBlocks == 1 && !FlowSafetyPass.TermCanLoopToZero(fn, blocks[0].Term)) {
+        if (nBlocks == 1 && !MirCfgUtil.TermTargetsBlock(fn, blocks[0].Term, 0)) {
             FlowSafetyPass.AnalyzeSingleBlockFast(mod, fn, isNullableRef, anyTrackInit, anyTrackNull, ws, strictFlow, diag, ref stats);
             return;
         }
@@ -590,29 +617,9 @@ public class FlowSafetyPass {
                     break;
                 }
 
-                int baseOff = b * nCross;
-                for (int xi = 0; xi < nCross; xi = xi + 1) {
-                    int l = crossLocals[xi];
-                    int st = (int)inState[baseOff + xi];
-                    curInit[l] = st & 3;
-                    curNull[l] = st >> 2;
-                }
-                if (trackInterCond) {
-                    int condOff = b * nCrossCond;
-                    for (int ci = 0; ci < nCrossCond; ci = ci + 1) {
-                        int cl = crossCondLocals[ci];
-                        condFacts[cl] = new NullCondFact(
-                            inTrueNonNull[condOff + ci],
-                            inFalseNonNull[condOff + ci],
-                            inTrueNull[condOff + ci],
-                            inFalseNull[condOff + ci]
-                        );
-                    }
-                } else if (nCrossCond > 0) {
-                    for (int ci = 0; ci < nCrossCond; ci = ci + 1) {
-                        condFacts[crossCondLocals[ci]] = topFact;
-                    }
-                }
+                FlowSafetyPass.RestoreBlockEntryState(
+                    b, nCross, nCrossCond, trackInterCond, topFact, crossLocals, crossCondLocals, inState,
+                    inTrueNonNull, inFalseNonNull, inTrueNull, inFalseNull, curInit, curNull, condFacts);
 
                 MirBlock blk = blocks[b];
                 List<MirInst> insts = blk.Insts;
@@ -639,29 +646,9 @@ public class FlowSafetyPass {
 
         for (int b = 0; b < nBlocks; b = b + 1) {
             if (!reachable[b] || !blockEntered[b]) { continue; }
-            int baseOff = b * nCross;
-            for (int xi = 0; xi < nCross; xi = xi + 1) {
-                int l = crossLocals[xi];
-                int st = (int)inState[baseOff + xi];
-                curInit[l] = st & 3;
-                curNull[l] = st >> 2;
-            }
-            if (trackInterCond) {
-                int condOff = b * nCrossCond;
-                for (int ci = 0; ci < nCrossCond; ci = ci + 1) {
-                    int cl = crossCondLocals[ci];
-                    condFacts[cl] = new NullCondFact(
-                        inTrueNonNull[condOff + ci],
-                        inFalseNonNull[condOff + ci],
-                        inTrueNull[condOff + ci],
-                        inFalseNull[condOff + ci]
-                    );
-                }
-            } else if (nCrossCond > 0) {
-                for (int ci = 0; ci < nCrossCond; ci = ci + 1) {
-                    condFacts[crossCondLocals[ci]] = topFact;
-                }
-            }
+            FlowSafetyPass.RestoreBlockEntryState(
+                b, nCross, nCrossCond, trackInterCond, topFact, crossLocals, crossCondLocals, inState,
+                inTrueNonNull, inFalseNonNull, inTrueNull, inFalseNull, curInit, curNull, condFacts);
             List<MirInst> insts = blocks[b].Insts;
             int instCount = insts.Count;
             int lastErrLocal = -1;
@@ -1461,30 +1448,9 @@ public class FlowSafetyPass {
             }
 
             if (derefLocal >= 0) {
-                int nState = curNull[derefLocal];
-                if (nState == NullDefNonNull) {
-                    stats.NullChecksProven = stats.NullChecksProven + 1;
-                } else if (nState == NullDefNull && inst.Span.IsValid() && !fn.Locals[derefLocal].IsTemp) {
-                    if (derefLocal != lastErrLocal || inst.Span.Start != lastErrStart) {
-                        lastErrLocal = derefLocal;
-                        lastErrStart = inst.Span.Start;
-                        stats.DefiniteNullErrors = stats.DefiniteNullErrors + 1;
-                        if (diag != null) {
-                            string locName = FlowSafetyPass.FormatLocalName(mod, fn, derefLocal);
-                            string ctxSuffix = blockInTry ? " (inside try block)" : "";
-                            diag.ReportRich(
-                                FlowSafetyPass.SeverityFor(diag, inst.Span, strictFlow),
-                                "W2202",
-                                "null-safety",
-                                "definite null dereference of '" + locName + "' during " + derefKind + ctxSuffix,
-                                inst.Span,
-                                "initialize '" + locName + "' or guard with 'if (" + locName + " != null)' before dereferencing",
-                                null,
-                                null
-                            );
-                        }
-                    }
-                }
+                FlowSafetyPass.CheckDerefNullState(
+                    mod, fn, derefLocal, derefKind, inst.Span, curNull, blockInTry, strictFlow, diag,
+                    ref lastErrLocal, ref lastErrStart, ref stats);
             }
         }
 
@@ -1536,30 +1502,9 @@ public class FlowSafetyPass {
             t.ArgLen > 0 && t.ArgStart >= 0 && t.ArgStart < fn.ArgPool.Count) {
             int recv = fn.ArgPool[t.ArgStart];
             if (recv >= 0 && recv < nLocals && isNullableRef[recv]) {
-                int nState = curNull[recv];
-                if (nState == NullDefNonNull) {
-                    stats.NullChecksProven = stats.NullChecksProven + 1;
-                } else if (nState == NullDefNull && !fn.Locals[recv].IsTemp) {
-                    if (recv != lastErrLocal || t.Span.Start != lastErrStart) {
-                        lastErrLocal = recv;
-                        lastErrStart = t.Span.Start;
-                        stats.DefiniteNullErrors = stats.DefiniteNullErrors + 1;
-                        if (diag != null) {
-                            string locName = FlowSafetyPass.FormatLocalName(mod, fn, recv);
-                            string ctxSuffix = blockInTry ? " (inside try block)" : "";
-                            diag.ReportRich(
-                                FlowSafetyPass.SeverityFor(diag, t.Span, strictFlow),
-                                "W2202",
-                                "null-safety",
-                                "definite null dereference of '" + locName + "' during virtual method call" + ctxSuffix,
-                                t.Span,
-                                "initialize '" + locName + "' or guard with 'if (" + locName + " != null)' before dereferencing",
-                                null,
-                                null
-                            );
-                        }
-                    }
-                }
+                FlowSafetyPass.CheckDerefNullState(
+                    mod, fn, recv, "virtual method call", t.Span, curNull, blockInTry, strictFlow, diag,
+                    ref lastErrLocal, ref lastErrStart, ref stats);
             }
         }
         if (!anyTrackInit) { return; }

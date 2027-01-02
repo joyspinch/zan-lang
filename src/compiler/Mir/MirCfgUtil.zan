@@ -6,16 +6,23 @@ using Zan.Compiler.Sema;
 
 namespace Zan.Compiler.Mir;
 
-// Shared CFG & dataflow helpers used across MIR passes.
+// Shared CFG, operand, dominator, diagnostic-merge & parallel LPT helpers used across MIR passes.
 public class MirCfgUtil {
-    public static bool[] ComputeReachability(MirFunc fn) {
-        int n = fn.Blocks.Count;
-        bool[] vis = new bool[n];
-        if (n == 0) { return vis; }
-        vis[0] = true;
-        if (n == 1) { return vis; }
+    public const ulong RefMaskOverflowBit = 1UL << 62;
+    public const ulong SymCacheComputedBit = 1UL << 63;
 
-        int[] queue = new int[n];
+    public static int ComputeReachabilityInto(MirFunc fn, ref bool[] vis, ref int[] queue) {
+        int n = fn.Blocks.Count;
+        if (vis.Length < n) { vis = new bool[n + 32]; }
+        for (int b = 0; b < n; b = b + 1) { vis[b] = false; }
+        if (n == 0) { return 0; }
+        vis[0] = true;
+        if (n == 1) { return 1; }
+        if (queue.Length < n) { queue = new int[n + 32]; }
+
+        List<MirBlock> blocks = fn.Blocks;
+        List<MirSwitchCase> switchCases = fn.SwitchCases;
+        int nCases = switchCases.Count;
         queue[0] = 0;
         int head = 0;
         int tail = 1;
@@ -23,7 +30,7 @@ public class MirCfgUtil {
         while (head < tail) {
             int b = queue[head];
             head = head + 1;
-            MirTerm t = fn.Blocks[b].Term;
+            MirTerm t = blocks[b].Term;
             switch (t.Kind) {
                 case MirTermKind.Goto:
                     if (t.TargetA >= 0 && t.TargetA < n && !vis[t.TargetA]) {
@@ -53,8 +60,8 @@ public class MirCfgUtil {
                         tail = tail + 1;
                     }
                     for (int c = 0; c < t.CaseLen; c = c + 1) {
-                        if (t.CaseStart + c < fn.SwitchCases.Count) {
-                            int tgt = fn.SwitchCases[t.CaseStart + c].TargetBlock;
+                        if (t.CaseStart + c < nCases) {
+                            int tgt = switchCases[t.CaseStart + c].TargetBlock;
                             if (tgt >= 0 && tgt < n && !vis[tgt]) {
                                 vis[tgt] = true;
                                 queue[tail] = tgt;
@@ -67,7 +74,90 @@ public class MirCfgUtil {
                     break;
             }
         }
+        return tail;
+    }
+
+    public static bool[] ComputeReachability(MirFunc fn) {
+        int n = fn.Blocks.Count;
+        bool[] vis = new bool[n];
+        if (n == 0) { return vis; }
+        int[] queue = n > 1 ? new int[n] : new int[0];
+        MirCfgUtil.ComputeReachabilityInto(fn, ref vis, ref queue);
         return vis;
+    }
+
+    public static bool TermTargetsBlock(MirFunc fn, in MirTerm t, int targetBlock) {
+        switch (t.Kind) {
+            case MirTermKind.Goto:
+                return t.TargetA == targetBlock;
+            case MirTermKind.Branch:
+            case MirTermKind.Invoke:
+            case MirTermKind.TryEnter:
+                return t.TargetA == targetBlock || t.TargetB == targetBlock;
+            case MirTermKind.Switch:
+                if (t.TargetA == targetBlock) { return true; }
+                for (int c = 0; c < t.CaseLen; c = c + 1) {
+                    if (t.CaseStart + c < fn.SwitchCases.Count &&
+                        fn.SwitchCases[t.CaseStart + c].TargetBlock == targetBlock) {
+                        return true;
+                    }
+                }
+                return false;
+            default:
+                return false;
+        }
+    }
+
+    public static void HoistPhis(MirBlock blk) {
+        List<MirInst> insts = blk.Insts;
+        bool seenNonPhi = false;
+        bool misplaced = false;
+        for (int i = 0; i < insts.Count; i = i + 1) {
+            if (insts[i].Op == MirOp.Phi) {
+                if (seenNonPhi) { misplaced = true; break; }
+            } else {
+                seenNonPhi = true;
+            }
+        }
+        if (!misplaced) { return; }
+        List<MirInst> next = new List<MirInst>(insts.Count);
+        for (int i = 0; i < insts.Count; i = i + 1) {
+            if (insts[i].Op == MirOp.Phi) { next.Add(insts[i]); }
+        }
+        for (int i = 0; i < insts.Count; i = i + 1) {
+            if (insts[i].Op != MirOp.Phi) { next.Add(insts[i]); }
+        }
+        blk.Insts = next;
+    }
+
+    public static int[] CompactReachableBlocks(MirFunc fn, bool[] reach, int keptCount) {
+        int n = fn.Blocks.Count;
+        int[] remap = new int[n];
+        int nextId = 0;
+        for (int b = 0; b < n; b = b + 1) {
+            if (reach[b]) { remap[b] = nextId; nextId = nextId + 1; }
+            else { remap[b] = -1; }
+        }
+        List<MirBlock> kept = new List<MirBlock>(keptCount);
+        for (int b = 0; b < n; b = b + 1) {
+            if (!reach[b]) { continue; }
+            MirBlock blk = fn.Blocks[b];
+            blk.Id = remap[b];
+            MirTerm t = blk.Term;
+            if (t.TargetA >= 0 && t.TargetA < n) { t.TargetA = remap[t.TargetA]; }
+            if (t.TargetB >= 0 && t.TargetB < n) { t.TargetB = remap[t.TargetB]; }
+            blk.Term = t;
+            kept.Add(blk);
+        }
+        fn.Blocks = kept;
+        for (int c = 0; c < fn.SwitchCases.Count; c = c + 1) {
+            MirSwitchCase sc = fn.SwitchCases[c];
+            if (sc.TargetBlock >= 0 && sc.TargetBlock < n) {
+                sc.TargetBlock = remap[sc.TargetBlock];
+                fn.SwitchCases[c] = sc;
+            }
+        }
+        return remap;
     }
 
     public static int[] CountDefs(MirFunc fn) {
@@ -93,6 +183,12 @@ public class MirCfgUtil {
         return defs;
     }
 
+    public static bool HasArgPoolOperands(MirOp op) {
+        return op == MirOp.Call || op == MirOp.CallVirtual || op == MirOp.CallIndirect ||
+               op == MirOp.MakeClosure || op == MirOp.BlockingStart || op == MirOp.NewArray ||
+               op == MirOp.GetElem || op == MirOp.SetElem || op == MirOp.IndexAddr || op == MirOp.StrConcat;
+    }
+
     public static bool InstUsesLocal(MirFunc fn, in MirInst inst, int targetLocal) {
         if (inst.SrcA == targetLocal || inst.SrcB == targetLocal || inst.SrcC == targetLocal) {
             return true;
@@ -103,10 +199,7 @@ public class MirCfgUtil {
             }
             return false;
         }
-        if (inst.ArgLen > 0 &&
-            (inst.Op == MirOp.Call || inst.Op == MirOp.CallVirtual || inst.Op == MirOp.CallIndirect ||
-             inst.Op == MirOp.MakeClosure || inst.Op == MirOp.BlockingStart || inst.Op == MirOp.NewArray || inst.Op == MirOp.GetElem ||
-             inst.Op == MirOp.SetElem || inst.Op == MirOp.IndexAddr || inst.Op == MirOp.StrConcat)) {
+        if (inst.ArgLen > 0 && MirCfgUtil.HasArgPoolOperands(inst.Op)) {
             for (int a = 0; a < inst.ArgLen; a = a + 1) {
                 if (fn.ArgPool[inst.ArgStart + a] == targetLocal) { return true; }
             }
@@ -126,10 +219,6 @@ public class MirCfgUtil {
     /// True when the constant <paramref name="v"/> is representable in the integer
     /// type <paramref name="kind"/> without truncation -- i.e. a value stored in that
     /// type is exactly <paramref name="v"/>.
-    ///
-    /// <paramref name="pointerSize"/> matters for the pointer-sized integers:
-    /// `nint`/`nuint` are 32-bit on a 32-bit target (wasm32), so a constant outside
-    /// the 32-bit range does NOT survive a cast to them there.
     /// </summary>
     public static bool IntValueFitsKind(TypeKind kind, long v, int pointerSize) {
         switch (kind) {
@@ -155,10 +244,6 @@ public class MirCfgUtil {
     /// <summary>
     /// True when the instruction's ArgPool slice holds real call arguments --
     /// i.e. locals handed to a callee, which a `ref`/`out` parameter could rebind.
-    ///
-    /// The other ArgPool users are NOT calls: NewArray holds the dimension
-    /// lengths, GetElem/SetElem/IndexAddr hold the element indices.  Those slots
-    /// never carry the array itself, so they cannot rebind it.
     /// </summary>
     public static bool OpTakesCallArgs(MirOp op) {
         return op == MirOp.Call || op == MirOp.CallVirtual ||
@@ -174,23 +259,12 @@ public class MirCfgUtil {
         return mod.Types.GetType(typeId).Kind;
     }
 
-    /// <summary>
-    /// True when the constant stored in <paramref name="local"/> is exactly
-    /// <paramref name="v"/> -- i.e. the value fits the local's declared type
-    /// without truncation.
-    /// </summary>
     public static bool LocalIntValueFits(MirModule mod, MirFunc fn, int local, long v) {
         if (mod == null || mod.Types == null) { return false; }
         return MirCfgUtil.IntValueFitsKind(
             MirCfgUtil.LocalTypeKind(mod, fn, local), v, mod.Types.PointerSize);
     }
 
-    /// <summary>
-    /// True when a `cast` to <paramref name="targetTypeId"/> keeps the constant
-    /// <paramref name="v"/> unchanged.  A narrowing cast changes the value at
-    /// runtime -- `(byte)300` is 44 -- so carrying the pre-cast constant forward
-    /// would make the compiler reason about a number the program never uses.
-    /// </summary>
     private static bool CastKeepsIntValue(MirModule mod, int targetTypeId, long v) {
         if (mod == null || mod.Types == null) { return false; }
         if (targetTypeId <= 0 || targetTypeId >= mod.Types.TypeCount()) { return false; }
@@ -198,20 +272,6 @@ public class MirCfgUtil {
             mod.Types.GetType(targetTypeId).Kind, v, mod.Types.PointerSize);
     }
 
-    /// <summary>
-    /// Collects the per-local value facts shared by the bounds-check elimination
-    /// pass and the static bounds diagnostic pass:
-    ///   * <paramref name="hasConstInt"/> / <paramref name="constIntVal"/> -- the
-    ///     local holds a compile-time constant integer.
-    ///   * <paramref name="newArrLen"/> -- the local holds an array whose element
-    ///     count is known at compile time (-1 when unknown).
-    ///   * <paramref name="arrLenOf"/> -- the local holds `arr.Length` of another local.
-    ///
-    /// Constant propagation is deliberately conservative about casts: a cast only
-    /// carries the constant forward when the value survives the conversion
-    /// unchanged.  Without that guard `(byte)300` would be tracked as 300 and both
-    /// passes would reason about an out-of-range index the program never uses.
-    /// </summary>
     public static void CollectConstIntFacts(
         MirModule mod,
         MirFunc fn,
@@ -265,269 +325,197 @@ public class MirCfgUtil {
         }
     }
 
-    public static void CollectValueFactsWithAddrTaken(
+    public static int ResolveCalleeFid(MirModule mod, int symId, int flags) {
+        if ((flags & MirInstFlags.DirectFuncId()) != 0) {
+            return (mod != null && symId >= 0 && symId < mod.Funcs.Count) ? symId : -1;
+        }
+        return (mod != null && symId > 0) ? mod.LookupFuncBySym(symId) : -1;
+    }
+
+    public static int LookupFuncCached(MirModule mod, int[] symToFid, int symId) {
+        if (symId <= 0 || mod == null) { return -1; }
+        if (symToFid != null && symId < symToFid.Length) {
+            int enc = Atomic.Load<int>(ref symToFid[symId], MemoryOrder.Relaxed);
+            if (enc != 0) { return enc - 2; }
+            int fid = mod.LookupFuncBySym(symId);
+            Atomic.Store<int>(ref symToFid[symId], fid >= 0 ? (fid + 2) : 1, MemoryOrder.Relaxed);
+            return fid;
+        }
+        return mod.LookupFuncBySym(symId);
+    }
+
+    public static ulong[] BuildFnRefParamMasks(MirModule mod, bool[] typeIsRef) {
+        int nFuncs = mod != null && mod.Funcs != null ? mod.Funcs.Count : 0;
+        int typeCap = typeIsRef.Length;
+        ulong[] fnRefParamMask = new ulong[nFuncs];
+        for (int f = 0; f < nFuncs; f = f + 1) {
+            MirFunc fn = mod.Funcs[f];
+            if (fn == null || fn.Locals == null) { continue; }
+            ulong mask = 0UL;
+            int pi = 0;
+            for (int l = 0; l < fn.Locals.Count; l = l + 1) {
+                MirLocal loc = fn.Locals[l];
+                if (!loc.IsParam) { continue; }
+                int tid = loc.TypeId;
+                if (tid > 0 && tid < typeCap && typeIsRef[tid]) {
+                    mask = pi < 62 ? (mask | (1UL << pi)) : (mask | MirCfgUtil.RefMaskOverflowBit);
+                }
+                pi = pi + 1;
+            }
+            fnRefParamMask[f] = mask;
+        }
+        return fnRefParamMask;
+    }
+
+    internal static void MarkRefCallArgs(
+        MirModule mod, MirFunc fn, MirOp op, int symId, int flags, int srcA, int argStart, int argLen, bool[] addrTaken
+    ) {
+        if (argLen <= 0 || argStart < 0 || mod == null || mod.Types == null) { return; }
+        int nLocals = fn.Locals.Count;
+        if (op == MirOp.Call) {
+            int calleeFid = MirCfgUtil.ResolveCalleeFid(mod, symId, flags);
+            if (calleeFid >= 0 && calleeFid < mod.Funcs.Count) {
+                MirFunc callee = mod.Funcs[calleeFid];
+                int pi = 0;
+                for (int k = 0; k < callee.Locals.Count && pi < argLen; k = k + 1) {
+                    if (!callee.Locals[k].IsParam) { continue; }
+                    if (mod.Types.GetType(callee.Locals[k].TypeId).Kind == TypeKind.Ref) {
+                        int al = fn.ArgPool[argStart + pi];
+                        if (al >= 0 && al < nLocals) { addrTaken[al] = true; }
+                    }
+                    pi = pi + 1;
+                }
+                return;
+            }
+        }
+        if ((op == MirOp.Call || op == MirOp.CallVirtual) && symId > 0 && mod.Symbols != null) {
+            Symbol cs = mod.Symbols.GetSymbol(symId);
+            if (cs.IsValid()) {
+                int pOff = cs.IsStatic() ? 0 : 1;
+                int pCount = mod.Symbols.GetParamCount(symId);
+                for (int p = 0; p < pCount; p = p + 1) {
+                    int argIdx = p + pOff;
+                    if (argIdx >= argLen) { break; }
+                    int pid = mod.Symbols.GetParam(symId, p);
+                    int pTid = mod.Symbols.GetSymbol(pid).TypeId;
+                    if (pTid > 0 && mod.Types.GetType(pTid).Kind == TypeKind.Ref) {
+                        int al = fn.ArgPool[argStart + argIdx];
+                        if (al >= 0 && al < nLocals) { addrTaken[al] = true; }
+                    }
+                }
+            }
+            return;
+        }
+        if (op == MirOp.CallIndirect && srcA >= 0 && srcA < fn.Locals.Count) {
+            int dtid = mod.Types.UnwrapNullable(fn.Locals[srcA].TypeId);
+            SemaType dt = mod.Types.GetType(dtid);
+            for (int k = 0; k < argLen; k = k + 1) {
+                bool isRefParam = false;
+                if (dt.Kind == TypeKind.Func && k < dt.ArgLen && dt.ArgStart + k < mod.Types.TypeArgPool.Count) {
+                    isRefParam = mod.Types.GetType(mod.Types.TypeArgPool[dt.ArgStart + k]).Kind == TypeKind.Ref;
+                } else if (dt.SymId > 0 && mod.Symbols != null && k < mod.Symbols.GetParamCount(dt.SymId)) {
+                    int pid = mod.Symbols.GetParam(dt.SymId, k);
+                    int pTid = mod.Symbols.GetSymbol(pid).TypeId;
+                    if (pTid > 0) { isRefParam = mod.Types.GetType(pTid).Kind == TypeKind.Ref; }
+                }
+                if (isRefParam) {
+                    int al = fn.ArgPool[argStart + k];
+                    if (al >= 0 && al < nLocals) { addrTaken[al] = true; }
+                }
+            }
+        }
+    }
+
+    public static void MarkRefCallArgsFast(
         MirModule mod,
         MirFunc fn,
-        bool[] reachable,
-        int[] defs,
-        bool[] addrTaken,
-        bool[] hasConstInt,
-        long[] constIntVal,
-        long[] newArrLen,
-        int[] arrLenOf
+        MirOp op,
+        int symId,
+        int flags,
+        int srcA,
+        int argStart,
+        int argLen,
+        bool[] typeIsRef,
+        ulong[] fnRefParamMask,
+        ulong[] symRefParamMask,
+        bool[] addrTaken
     ) {
-        int nLocals = fn.Locals.Count;
-        int[] spanLenSetCnt = new int[nLocals];
-        int[] spanLenSetBlk = new int[nLocals];
-        int[] spanLenSetVal = new int[nLocals];
-        int[] newObjBlk = new int[nLocals];
-        MirCfgUtil.CollectValueFactsFast(
-            mod, fn, reachable, defs, addrTaken, hasConstInt, constIntVal, newArrLen, arrLenOf,
-            new bool[0], true, true, spanLenSetCnt, spanLenSetBlk, spanLenSetVal, newObjBlk);
-    }
-
-    internal static void CollectValueFactsFast(
-        MirModule mod,
-        MirFunc fn,
-        bool[] reachable,
-        int[] defs,
-        bool[] addrTaken,
-        bool[] hasConstInt,
-        long[] constIntVal,
-        long[] newArrLen,
-        int[] arrLenOf,
-        bool[] typeIsSpan,
-        bool checkSpanSetField,
-        bool checkSpanGetField,
-        int[] spanLenSetCnt,
-        int[] spanLenSetBlk,
-        int[] spanLenSetVal,
-        int[] newObjBlk
-    ) {
-        int nLocals = fn.Locals.Count;
-        bool anySpanLenSet = false;
-        if (checkSpanSetField) {
-            for (int l = 0; l < nLocals; l = l + 1) {
-                spanLenSetCnt[l] = 0;
-                newObjBlk[l] = -1;
-                spanLenSetBlk[l] = -1;
-                spanLenSetVal[l] = -1;
-            }
-            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
-                if (!reachable[b]) { continue; }
-                List<MirInst> bInsts = fn.Blocks[b].Insts;
-                for (int i = 0; i < bInsts.Count; i = i + 1) {
-                    MirInst si = bInsts[i];
-                    if (si.Op == MirOp.NewObj && si.DstLocal >= 0 && si.DstLocal < nLocals && defs[si.DstLocal] == 1) {
-                        newObjBlk[si.DstLocal] = b;
-                    } else if (si.Op == MirOp.SetField && si.SrcA >= 0 && si.SrcA < nLocals &&
-                               MirCfgUtil.IsSpanLenSetFieldFast(mod, fn, si, typeIsSpan)) {
-                        spanLenSetCnt[si.SrcA] = spanLenSetCnt[si.SrcA] + 1;
-                        spanLenSetBlk[si.SrcA] = b;
-                        spanLenSetVal[si.SrcA] = si.SrcB;
-                        anySpanLenSet = true;
-                    }
-                }
-            }
-        }
-        for (int pass = 0; pass < 3; pass = pass + 1) {
-            bool changed = false;
-            for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
-                if (!reachable[b]) { continue; }
-                MirBlock blk = fn.Blocks[b];
-                for (int i = 0; i < blk.Insts.Count; i = i + 1) {
-                    MirInst inst = blk.Insts[i];
-                    int dst = inst.DstLocal;
-                    if (dst < 0 || dst >= nLocals || defs[dst] != 1 || addrTaken[dst]) { continue; }
-
-                    if (inst.Op == MirOp.ConstInt) {
-                        if (!hasConstInt[dst]) {
-                            hasConstInt[dst] = true;
-                            constIntVal[dst] = inst.IntVal;
-                            changed = true;
-                        }
-                    } else if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) &&
-                               inst.SrcA >= 0 && inst.SrcA < nLocals && !addrTaken[inst.SrcA]) {
-                        if (hasConstInt[inst.SrcA] && !hasConstInt[dst]) {
-                            hasConstInt[dst] = true;
-                            constIntVal[dst] = constIntVal[inst.SrcA];
-                            changed = true;
-                        }
-                        if (newArrLen[inst.SrcA] >= 0L && newArrLen[dst] < 0L) {
-                            newArrLen[dst] = newArrLen[inst.SrcA];
-                            changed = true;
-                        }
-                        if (arrLenOf[inst.SrcA] >= 0 && arrLenOf[dst] < 0) {
-                            arrLenOf[dst] = arrLenOf[inst.SrcA];
-                            changed = true;
-                        }
-                    } else if (inst.Op == MirOp.Cast &&
-                               inst.SrcA >= 0 && inst.SrcA < nLocals && !addrTaken[inst.SrcA]) {
-                        if (hasConstInt[inst.SrcA] && !hasConstInt[dst] &&
-                            MirCfgUtil.CastKeepsIntValue(mod, inst.TypeId, constIntVal[inst.SrcA])) {
-                            hasConstInt[dst] = true;
-                            constIntVal[dst] = constIntVal[inst.SrcA];
-                            changed = true;
-                        }
-                        // A cast never changes an object's element count, so the
-                        // array length and length-of facts carry over unchanged.
-                        if (newArrLen[inst.SrcA] >= 0L && newArrLen[dst] < 0L) {
-                            newArrLen[dst] = newArrLen[inst.SrcA];
-                            changed = true;
-                        }
-                        if (arrLenOf[inst.SrcA] >= 0 && arrLenOf[dst] < 0) {
-                            arrLenOf[dst] = arrLenOf[inst.SrcA];
-                            changed = true;
-                        }
-                    } else if (inst.Op == MirOp.ConstString && mod != null && mod.Interner != null) {
-                        if (newArrLen[dst] < 0L) {
-                            int sid = inst.GetStrId(); string s = sid > 0 ? mod.Interner.Get(sid) : "";
-                            newArrLen[dst] = (long)s.Length;
-                            changed = true;
-                        }
-                    } else if (inst.Op == MirOp.NewArray &&
-                               inst.SrcA >= 0 && inst.SrcA < nLocals && !addrTaken[inst.SrcA] &&
-                               (inst.Flags & MirInstFlags.MultiDimArray()) == 0) {
-                        // A multi-dimensional array records only its FIRST dimension
-                        // here, so it is not an element count and must not be used as
-                        // one (its flat index semantics differ as well).
-                        if (newArrLen[dst] < 0L && hasConstInt[inst.SrcA] && constIntVal[inst.SrcA] >= 0L &&
-                            MirCfgUtil.LocalIntValueFits(mod, fn, inst.SrcA, constIntVal[inst.SrcA])) {
-                            newArrLen[dst] = constIntVal[inst.SrcA];
-                            changed = true;
-                        }
-                    } else if (inst.Op == MirOp.GetField &&
-                               (((inst.Flags & (MirInstFlags.ArrayLength() | MirInstFlags.StringLength())) != 0 &&
-                                 (inst.Flags & MirInstFlags.MultiDimArray()) == 0) ||
-                                (checkSpanGetField && MirCfgUtil.IsSpanLenGetFieldFast(mod, fn, inst, typeIsSpan))) &&
-                               inst.SrcA >= 0 && inst.SrcA < nLocals && defs[inst.SrcA] <= 1 && !addrTaken[inst.SrcA]) {
-                        if (arrLenOf[dst] < 0) {
-                            arrLenOf[dst] = inst.SrcA;
-                            changed = true;
-                        }
-                        if (!hasConstInt[dst] && newArrLen[inst.SrcA] >= 0L &&
-                            MirCfgUtil.LocalIntValueFits(mod, fn, dst, newArrLen[inst.SrcA])) {
-                            hasConstInt[dst] = true;
-                            constIntVal[dst] = newArrLen[inst.SrcA];
-                            changed = true;
-                        }
-                    } else if (inst.Op == MirOp.Binary && inst.TokenOp == TokenKind.Amp &&
-                               inst.SrcA >= 0 && inst.SrcA < nLocals && inst.SrcB >= 0 && inst.SrcB < nLocals &&
-                               arrLenOf[inst.SrcA] >= 0 && arrLenOf[dst] < 0 &&
-                               MirCfgUtil.IsNonNegSignClampOf(fn, reachable, defs, hasConstInt, constIntVal, inst.SrcA, inst.SrcB)) {
-                        arrLenOf[dst] = arrLenOf[inst.SrcA];
-                        changed = true;
-                    }
-                }
-            }
-            if (anySpanLenSet) {
-                for (int s = 0; s < nLocals; s = s + 1) {
-                    if (newArrLen[s] < 0L && defs[s] == 1 && !addrTaken[s] &&
-                        spanLenSetCnt[s] == 1 && newObjBlk[s] >= 0 && spanLenSetBlk[s] == newObjBlk[s]) {
-                        int vl = spanLenSetVal[s];
-                        if (vl >= 0 && vl < nLocals && !addrTaken[vl] && hasConstInt[vl] && constIntVal[vl] >= 0L &&
-                            MirCfgUtil.LocalIntValueFits(mod, fn, vl, constIntVal[vl])) {
-                            newArrLen[s] = constIntVal[vl];
-                            changed = true;
+        if (argLen <= 0 || argStart < 0 || mod == null) { return; }
+        int n = fn.Locals.Count;
+        int typeCap = typeIsRef.Length;
+        if (op == MirOp.Call && (flags & MirInstFlags.DirectFuncId()) != 0) {
+            if (symId >= 0 && symId < fnRefParamMask.Length) {
+                ulong mask = fnRefParamMask[symId];
+                if (mask == 0UL) { return; }
+                if ((mask & MirCfgUtil.RefMaskOverflowBit) == 0UL) {
+                    int lim = argLen < 62 ? argLen : 62;
+                    for (int pi = 0; pi < lim; pi = pi + 1) {
+                        if ((mask & (1UL << pi)) != 0UL) {
+                            int al = fn.ArgPool[argStart + pi];
+                            if (al >= 0 && al < n) { addrTaken[al] = true; }
                         }
                     }
+                    return;
                 }
+                MirCfgUtil.MarkRefCallArgs(mod, fn, op, symId, flags, srcA, argStart, argLen, addrTaken);
+                return;
             }
-            if (!changed) { break; }
         }
-    }
-
-    private static bool IsSpanLenGetFieldFast(MirModule mod, MirFunc fn, in MirInst inst, bool[] typeIsSpan) {
-        if (typeIsSpan.Length > 0) {
-            if (inst.Op != MirOp.GetField || inst.SrcA < 0 || inst.SrcA >= fn.Locals.Count || inst.SymId <= 0) {
-                return false;
-            }
-            int tid = fn.Locals[inst.SrcA].TypeId;
-            if (tid <= 0 || tid >= typeIsSpan.Length || !typeIsSpan[tid]) { return false; }
-            if (mod == null || mod.Symbols == null || mod.Interner == null) { return false; }
-            int nameId = mod.Symbols.GetSymbol(inst.SymId).NameId;
-            return nameId > 0 && mod.Interner.Get(nameId) == "len";
-        }
-        return MirCfgUtil.IsSpanLenGetField(mod, fn, inst);
-    }
-
-    private static bool IsSpanLenSetFieldFast(MirModule mod, MirFunc fn, in MirInst inst, bool[] typeIsSpan) {
-        if (typeIsSpan.Length > 0) {
-            if (inst.Op != MirOp.SetField || inst.SrcA < 0 || inst.SrcA >= fn.Locals.Count || inst.SymId <= 0) {
-                return false;
-            }
-            int tid = fn.Locals[inst.SrcA].TypeId;
-            if (tid <= 0 || tid >= typeIsSpan.Length || !typeIsSpan[tid]) { return false; }
-            if (mod == null || mod.Symbols == null || mod.Interner == null) { return false; }
-            int nameId = mod.Symbols.GetSymbol(inst.SymId).NameId;
-            return nameId > 0 && mod.Interner.Get(nameId) == "len";
-        }
-        return MirCfgUtil.IsSpanLenSetField(mod, fn, inst);
-    }
-
-    public static bool IsSpanLenGetField(MirModule mod, MirFunc fn, in MirInst inst) {
-        if (inst.Op != MirOp.GetField || mod == null || mod.Types == null || mod.Symbols == null || mod.Interner == null) {
-            return false;
-        }
-        if (inst.SrcA < 0 || inst.SrcA >= fn.Locals.Count || inst.SymId <= 0) { return false; }
-        int elemT = 0;
-        bool isRo = false;
-        if (!mod.Types.IsSpanType(fn.Locals[inst.SrcA].TypeId, out elemT, out isRo)) { return false; }
-        int nameId = mod.Symbols.GetSymbol(inst.SymId).NameId;
-        return nameId > 0 && mod.Interner.Get(nameId) == "len";
-    }
-
-    public static bool IsSpanLenSetField(MirModule mod, MirFunc fn, in MirInst inst) {
-        if (inst.Op != MirOp.SetField || mod == null || mod.Types == null || mod.Symbols == null || mod.Interner == null) {
-            return false;
-        }
-        if (inst.SrcA < 0 || inst.SrcA >= fn.Locals.Count || inst.SymId <= 0) { return false; }
-        int elemT = 0;
-        bool isRo = false;
-        if (!mod.Types.IsSpanType(fn.Locals[inst.SrcA].TypeId, out elemT, out isRo)) { return false; }
-        int nameId = mod.Symbols.GetSymbol(inst.SymId).NameId;
-        return nameId > 0 && mod.Interner.Get(nameId) == "len";
-    }
-
-    private static bool IsNonNegSignClampOf(
-        MirFunc fn,
-        bool[] reachable,
-        int[] defs,
-        bool[] hasConstInt,
-        long[] constIntVal,
-        int rawLocal,
-        int invMaskLocal
-    ) {
-        if (invMaskLocal < 0 || invMaskLocal >= fn.Locals.Count || defs[invMaskLocal] != 1) { return false; }
-        int signMaskLocal = -1;
-        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
-            if (!reachable[b]) { continue; }
-            MirBlock blk = fn.Blocks[b];
-            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
-                MirInst u = blk.Insts[i];
-                if (u.DstLocal == invMaskLocal) {
-                    if (u.Op == MirOp.Unary && u.TokenOp == TokenKind.Tilde) {
-                        signMaskLocal = u.SrcA;
+        if ((op == MirOp.Call || op == MirOp.CallVirtual) && symId > 0 && mod.Symbols != null) {
+            if (symRefParamMask != null && symId < symRefParamMask.Length) {
+                ulong entry = Atomic.Load<ulong>(ref symRefParamMask[symId], MemoryOrder.Relaxed);
+                if ((entry & MirCfgUtil.SymCacheComputedBit) == 0UL) {
+                    ulong sm = MirCfgUtil.SymCacheComputedBit;
+                    int resolvedFid = op == MirOp.Call ? mod.LookupFuncBySym(symId) : -1;
+                    if (resolvedFid >= 0 && resolvedFid < fnRefParamMask.Length) {
+                        sm = sm | fnRefParamMask[resolvedFid];
+                    } else {
+                        Symbol cs = mod.Symbols.GetSymbol(symId);
+                        if (cs.IsValid()) {
+                            int pOff = cs.IsStatic() ? 0 : 1;
+                            int pCount = mod.Symbols.GetParamCount(symId);
+                            for (int p = 0; p < pCount; p = p + 1) {
+                                int argIdx = p + pOff;
+                                int pid = mod.Symbols.GetParam(symId, p);
+                                int pTid = mod.Symbols.GetSymbol(pid).TypeId;
+                                if (pTid > 0 && pTid < typeCap && typeIsRef[pTid]) {
+                                    sm = argIdx < 62 ? (sm | (1UL << argIdx)) : (sm | MirCfgUtil.RefMaskOverflowBit);
+                                }
+                            }
+                        }
                     }
-                    break;
+                    Atomic.Store<ulong>(ref symRefParamMask[symId], sm, MemoryOrder.Relaxed);
+                    entry = sm;
+                }
+                ulong body = entry & (~MirCfgUtil.SymCacheComputedBit);
+                if (body == 0UL) { return; }
+                if ((body & MirCfgUtil.RefMaskOverflowBit) == 0UL) {
+                    int lim = argLen < 62 ? argLen : 62;
+                    for (int ai = 0; ai < lim; ai = ai + 1) {
+                        if ((body & (1UL << ai)) != 0UL) {
+                            int al = fn.ArgPool[argStart + ai];
+                            if (al >= 0 && al < n) { addrTaken[al] = true; }
+                        }
+                    }
+                    return;
                 }
             }
-            if (signMaskLocal >= 0) { break; }
         }
-        if (signMaskLocal < 0 || signMaskLocal >= fn.Locals.Count || defs[signMaskLocal] != 1) { return false; }
-        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
-            if (!reachable[b]) { continue; }
-            MirBlock blk = fn.Blocks[b];
-            for (int i = 0; i < blk.Insts.Count; i = i + 1) {
-                MirInst s = blk.Insts[i];
-                if (s.DstLocal == signMaskLocal) {
-                    return s.Op == MirOp.Binary && s.TokenOp == TokenKind.GreaterGreater &&
-                           s.SrcA == rawLocal && s.SrcB >= 0 && s.SrcB < fn.Locals.Count &&
-                           hasConstInt[s.SrcB] && constIntVal[s.SrcB] == 31L;
-                }
+        MirCfgUtil.MarkRefCallArgs(mod, fn, op, symId, flags, srcA, argStart, argLen, addrTaken);
+    }
+
+    public static void MergeChunkDiags(DiagEngine? target, DiagEngine[]? chunkDiags) {
+        if (target == null || chunkDiags == null) { return; }
+        for (int i = 0; i < chunkDiags.Length; i = i + 1) {
+            DiagEngine? ld = chunkDiags[i];
+            if (ld == null) { continue; }
+            int cnt = ld.Count();
+            for (int k = 0; k < cnt; k = k + 1) {
+                Diagnostic d;
+                ld.Get(k, out d);
+                target.ReportRich(d.Severity, d.Code, d.Category, d.Message, d.Location, d.FixHint, d.Fixits, d.RelatedSpans);
             }
         }
-        return false;
     }
 
     public static bool TermUsesLocal(MirFunc fn, MirTerm t, int targetLocal) {
@@ -588,45 +576,7 @@ public class MirCfgUtil {
         list.Add(from);
     }
 
-    // Iterative Cooper-Harvey-Kennedy immediate dominator computation.
-    public static int[] ComputeIdom(int n, bool[] reachable, List<List<int>> preds) {
-        int[] idom = new int[n];
-        for (int i = 0; i < n; i = i + 1) { idom[i] = -1; }
-        if (n == 0) { return idom; }
-        idom[0] = 0;
-
-        int[] ancStamp = new int[n];
-        int stamp = 0;
-        bool changed = true;
-        int iter = 0;
-        while (changed && iter < n * 4 + 8) {
-            changed = false;
-            iter = iter + 1;
-            for (int b = 1; b < n; b = b + 1) {
-                if (!reachable[b]) { continue; }
-                List<int> ps = preds[b];
-                int newIdom = -1;
-                for (int i = 0; i < ps.Count; i = i + 1) {
-                    int p = ps[i];
-                    if (idom[p] >= 0) {
-                        if (newIdom < 0) {
-                            newIdom = p;
-                        } else if (newIdom != p) {
-                            stamp = stamp + 1;
-                            newIdom = MirCfgUtil.IntersectDom(idom, p, newIdom, n, ancStamp, stamp);
-                        }
-                    }
-                }
-                if (newIdom >= 0 && idom[b] != newIdom) {
-                    idom[b] = newIdom;
-                    changed = true;
-                }
-            }
-        }
-        return idom;
-    }
-
-    private static int IntersectDom(int[] idom, int b1, int b2, int n, int[] ancStamp, int stamp) {
+    internal static int IntersectDom(int[] idom, int b1, int b2, int n, int[] ancStamp, int stamp) {
         if (b1 == b2) { return b1; }
         int walk = b1;
         int g = 0;
@@ -660,6 +610,13 @@ public class MirCfgUtil {
         return false;
     }
 
+    private static int LptBucketOf(int nb) {
+        if (nb >= 256) { return 0; }
+        if (nb >= 64) { return 1; }
+        if (nb >= 16) { return 2; }
+        return nb >= 4 ? 3 : 4;
+    }
+
     /// <summary>
     /// Buckets active (non-pruned, non-extern, non-empty) function IDs in descending
     /// basic-block-count order (Longest-Processing-Time-First) via an O(N) 5-bucket
@@ -668,52 +625,37 @@ public class MirCfgUtil {
     /// </summary>
     public static int[] BuildLptFuncOrder(MirModule mod, out int giantEnd, out int totalActive) {
         int nFuncs = mod != null && mod.Funcs != null ? mod.Funcs.Count : 0;
-        int c0 = 0; // nb >= 256 (super-giant, grain 1)
-        int c1 = 0; // nb >= 64  (giant, grain 1)
-        int c2 = 0; // nb >= 16  (large)
-        int c3 = 0; // nb >= 4   (medium)
-        int c4 = 0; // nb >= 1   (small)
+        int[] counts = new int[5];
         for (int f = 0; f < nFuncs; f = f + 1) {
             MirFunc fn = mod.Funcs[f];
             if (fn == null || fn.IsPruned || fn.IsExtern) { continue; }
             int nb = fn.Blocks.Count;
             if (nb == 0) { continue; }
-            if (nb >= 256) { c0 = c0 + 1; }
-            else if (nb >= 64) { c1 = c1 + 1; }
-            else if (nb >= 16) { c2 = c2 + 1; }
-            else if (nb >= 4) { c3 = c3 + 1; }
-            else { c4 = c4 + 1; }
+            int bk = MirCfgUtil.LptBucketOf(nb);
+            counts[bk] = counts[bk] + 1;
         }
-        int total = c0 + c1 + c2 + c3 + c4;
-        giantEnd = c0 + c1;
+        int total = counts[0] + counts[1] + counts[2] + counts[3] + counts[4];
+        giantEnd = counts[0] + counts[1];
         totalActive = total;
         int[] order = new int[total];
         if (total == 0) { return order; }
-        int p0 = 0;
-        int p1 = c0;
-        int p2 = c0 + c1;
-        int p3 = c0 + c1 + c2;
-        int p4 = c0 + c1 + c2 + c3;
+        int[] pos = new int[5];
+        pos[1] = counts[0];
+        pos[2] = pos[1] + counts[1];
+        pos[3] = pos[2] + counts[2];
+        pos[4] = pos[3] + counts[3];
         for (int f = 0; f < nFuncs; f = f + 1) {
             MirFunc fn = mod.Funcs[f];
             if (fn == null || fn.IsPruned || fn.IsExtern) { continue; }
             int nb = fn.Blocks.Count;
             if (nb == 0) { continue; }
-            if (nb >= 256) { order[p0] = f; p0 = p0 + 1; }
-            else if (nb >= 64) { order[p1] = f; p1 = p1 + 1; }
-            else if (nb >= 16) { order[p2] = f; p2 = p2 + 1; }
-            else if (nb >= 4) { order[p3] = f; p3 = p3 + 1; }
-            else { order[p4] = f; p4 = p4 + 1; }
+            int bk = MirCfgUtil.LptBucketOf(nb);
+            order[pos[bk]] = f;
+            pos[bk] = pos[bk] + 1;
         }
         return order;
     }
 
-    /// <summary>
-    /// Returns the dispatch slot count (>= 64 so Parallel.ForRange bypasses its
-    /// sequential fast-path threshold and fans out across all worker threads with
-    /// chunk=1). Each worker drains the shared atomic LPT cursor in one call, while
-    /// trailing slots exit immediately on the relaxed cursor check.
-    /// </summary>
     public static int ParallelWorkerCount() {
         int n = Parallel.ProcessorCount;
         if (n < 1) { n = 1; }

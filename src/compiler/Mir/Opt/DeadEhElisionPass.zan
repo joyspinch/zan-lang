@@ -46,14 +46,7 @@ public class DeadEhElisionPass {
             Parallel.ForRange(0, nEh, (int start, int end) => {
                 int localElided = 0;
                 for (int i = start; i < end; i = i + 1) {
-                    int f = ehFuncs[i];
-                    MirFunc fn = mod.Funcs[f];
-                    bool[] nn = DeadEhElisionPass.ComputeIntraNonNull(fn);
-                    int elided = DeadEhElisionPass.ElideInFunc(mod, fn, nn);
-                    localElided = localElided + elided;
-                    if (elided > 0 && modifiedFuncs != null && f < modifiedFuncs.Length) {
-                        modifiedFuncs[f] = true;
-                    }
+                    localElided = localElided + DeadEhElisionPass.ElideSingleEhFunc(mod, ehFuncs[i], modifiedFuncs);
                 }
                 if (localElided != 0) {
                     Atomic.FetchAdd<int>(ref acc[0], localElided, MemoryOrder.Relaxed);
@@ -62,23 +55,21 @@ public class DeadEhElisionPass {
             totalElided = acc[0];
         } else {
             for (int i = 0; i < nEh; i = i + 1) {
-                int f = ehFuncs[i];
-                MirFunc fn = mod.Funcs[f];
-                bool[] nn = DeadEhElisionPass.ComputeIntraNonNull(fn);
-                int elided = DeadEhElisionPass.ElideInFunc(mod, fn, nn);
-                totalElided = totalElided + elided;
-                if (elided > 0 && modifiedFuncs != null && f < modifiedFuncs.Length) {
-                    modifiedFuncs[f] = true;
-                }
+                totalElided = totalElided + DeadEhElisionPass.ElideSingleEhFunc(mod, ehFuncs[i], modifiedFuncs);
             }
         }
         return totalElided;
     }
 
-    private static bool HasArgPoolOperands(MirOp op) =>
-        op == MirOp.Call || op == MirOp.CallVirtual || op == MirOp.CallIndirect ||
-        op == MirOp.MakeClosure || op == MirOp.BlockingStart || op == MirOp.NewArray ||
-        op == MirOp.GetElem || op == MirOp.SetElem || op == MirOp.IndexAddr || op == MirOp.StrConcat;
+    private static int ElideSingleEhFunc(MirModule mod, int f, bool[] modifiedFuncs) {
+        MirFunc fn = mod.Funcs[f];
+        bool[] nn = DeadEhElisionPass.ComputeIntraNonNull(fn);
+        int elided = DeadEhElisionPass.ElideInFunc(mod, fn, nn);
+        if (elided > 0 && modifiedFuncs != null && f < modifiedFuncs.Length) {
+            modifiedFuncs[f] = true;
+        }
+        return elided;
+    }
 
     private static bool[] ComputeIntraNonNull(MirFunc fn) {
         int nl = fn.Locals.Count;
@@ -357,28 +348,16 @@ public class DeadEhElisionPass {
             if (reach[b]) { keptCount = keptCount + 1; }
         }
         if (keptCount == n) { return; }
-        int[] remap = new int[n];
-        int nextId = 0;
-        for (int b = 0; b < n; b = b + 1) {
-            if (reach[b]) { remap[b] = nextId; nextId = nextId + 1; }
-            else { remap[b] = -1; }
-        }
-        List<MirBlock> kept = new List<MirBlock>(nextId);
-        for (int b = 0; b < n; b = b + 1) {
-            if (!reach[b]) { continue; }
+        int[] remap = MirCfgUtil.CompactReachableBlocks(fn, reach, keptCount);
+        List<int> keptPhi = new List<int>();
+        for (int b = 0; b < fn.Blocks.Count; b = b + 1) {
             MirBlock blk = fn.Blocks[b];
-            blk.Id = remap[b];
-            MirTerm tm = blk.Term;
-            if (tm.TargetA >= 0 && tm.TargetA < n) { tm.TargetA = remap[tm.TargetA]; }
-            if (tm.TargetB >= 0 && tm.TargetB < n) { tm.TargetB = remap[tm.TargetB]; }
-            blk.SetTerm(tm);
-
             bool anyPhiDemoted = false;
             List<MirInst> insts = blk.Insts;
             for (int i = 0; i < insts.Count; i = i + 1) {
                 MirInst inst = insts[i];
                 if (inst.Op != MirOp.Phi) { break; }
-                List<int> keptPhi = new List<int>();
+                keptPhi.Clear();
                 for (int a = 0; a + 1 < inst.ArgLen; a = a + 2) {
                     int oldPred = fn.ArgPool[inst.ArgStart + a];
                     int inLoc = fn.ArgPool[inst.ArgStart + a + 1];
@@ -398,23 +377,7 @@ public class DeadEhElisionPass {
                 }
             }
             if (anyPhiDemoted) {
-                List<MirInst> ordered = new List<MirInst>(insts.Count);
-                for (int i = 0; i < insts.Count; i = i + 1) {
-                    if (insts[i].Op == MirOp.Phi) { ordered.Add(insts[i]); }
-                }
-                for (int i = 0; i < insts.Count; i = i + 1) {
-                    if (insts[i].Op != MirOp.Phi) { ordered.Add(insts[i]); }
-                }
-                blk.Insts = ordered;
-            }
-            kept.Add(blk);
-        }
-        fn.Blocks = kept;
-        for (int c = 0; c < fn.SwitchCases.Count; c = c + 1) {
-            MirSwitchCase sc = fn.SwitchCases[c];
-            if (sc.TargetBlock >= 0 && sc.TargetBlock < n) {
-                sc.TargetBlock = remap[sc.TargetBlock];
-                fn.SwitchCases[c] = sc;
+                MirCfgUtil.HoistPhis(blk);
             }
         }
     }
@@ -618,7 +581,7 @@ public class DeadEhElisionPass {
                         int al = fn.ArgPool[inst.ArgStart + a];
                         if (al >= 0 && al < nl && rootOf[al] >= 0) { bad[rootOf[al]] = true; }
                     }
-                } else if (inst.ArgLen > 0 && DeadEhElisionPass.HasArgPoolOperands(inst.Op)) {
+                } else if (inst.ArgLen > 0 && MirCfgUtil.HasArgPoolOperands(inst.Op)) {
                     for (int a = 0; a < inst.ArgLen; a = a + 1) {
                         int al = fn.ArgPool[inst.ArgStart + a];
                         if (al >= 0 && al < nl && rootOf[al] >= 0) { bad[rootOf[al]] = true; }

@@ -32,186 +32,82 @@ public class StaticArithmeticPass {
 
     public static void Run(MirModule mod, DiagEngine diag, bool strict) {
         if (mod == null || diag == null || mod.Funcs.Count == 0) { return; }
-        int checkedFlag = MirInstFlags.Checked();
-        int divZeroHandler = MirInstFlags.HandlesDivideByZero();
         List<MirFunc> funcs = mod.Funcs;
         int fc = funcs.Count;
+        SourceMap? sm = diag.GetSourceMap();
         if (fc >= 64) {
             DiagEngine[] chunkDiags = new DiagEngine[fc];
-            SourceMap? sm = diag.GetSourceMap();
             Parallel.ForRange(0, fc, (int start, int end) => {
                 StaticArithmeticPass? pass = null;
                 DiagEngine? localDiag = null;
                 for (int f = start; f < end; f = f + 1) {
-                    MirFunc fn = funcs[f];
-                    if (fn == null || fn.IsPruned || fn.IsExtern) { continue; }
-                    List<MirBlock> fnBlocks = fn.Blocks;
-                    int nb = fnBlocks.Count;
-                    if (nb == 0) { continue; }
-                    bool built = false;
-                    for (int b = 0; b < nb; b = b + 1) {
-                        List<MirInst> insts = fnBlocks[b].Insts;
-                        int ni = insts.Count;
-                        for (int i = 0; i < ni; i = i + 1) {
-                            MirInst inst = insts[i];
-                            MirOp op = inst.Op;
-                            if (op == MirOp.Binary) {
-                                if (inst.TokenOp != TokenKind.Slash && inst.TokenOp != TokenKind.Percent &&
-                                    (inst.Flags & checkedFlag) == 0) { continue; }
-                            } else if (op == MirOp.Unary || op == MirOp.Cast) {
-                                if ((inst.Flags & checkedFlag) == 0) { continue; }
-                            } else {
-                                continue;
-                            }
-                            if (!inst.Span.IsValid() || !mod.Types.IsInteger(inst.TypeId)) { continue; }
-                            StaticArithmeticPass curPass = pass ?? new StaticArithmeticPass(mod);
-                            pass = curPass;
-                            if (!built) {
-                                curPass.Build(fn);
-                                built = true;
-                            }
-                            if (!curPass.reachable[b]) { continue; }
-                            int handler = 0;
-                            string risk = curPass.Fault(inst, out handler);
-                            if (risk.Length == 0) { continue; }
-                            DiagEngine curDiag = localDiag ?? new DiagEngine(2147483647);
-                            if (localDiag == null) {
-                                curDiag.SetSourceMap(sm);
-                                localDiag = curDiag;
-                            }
-                            if (strict && (inst.Flags & handler) == 0) {
-                                string type = handler == divZeroHandler ? "DivideByZeroException" : "OverflowException";
-                                curDiag.Error("E3111", risk, inst.Span, "no unconditional local handler for " + type);
-                            } else {
-                                curDiag.Warning("W2213", risk, inst.Span);
-                            }
-                        }
-                    }
+                    StaticArithmeticPass.CheckFunc(mod, funcs[f], ref pass, ref localDiag, sm, strict);
                 }
                 if (localDiag != null && localDiag.Count() > 0) {
                     chunkDiags[start] = localDiag;
                 }
             });
-            for (int i = 0; i < fc; i = i + 1) {
-                DiagEngine ld = chunkDiags[i];
-                if (ld == null) { continue; }
-                int cnt = ld.Count();
-                for (int k = 0; k < cnt; k = k + 1) {
-                    Diagnostic d;
-                    ld.Get(k, out d);
-                    diag.ReportRich(d.Severity, d.Code, d.Category, d.Message, d.Location, d.FixHint, d.Fixits, d.RelatedSpans);
-                }
-            }
+            MirCfgUtil.MergeChunkDiags(diag, chunkDiags);
             return;
         }
         StaticArithmeticPass? seqPass = null;
+        DiagEngine? seqDiag = diag;
         for (int f = 0; f < fc; f = f + 1) {
-            MirFunc fn = funcs[f];
-            if (fn == null || fn.IsPruned || fn.IsExtern) { continue; }
-            List<MirBlock> fnBlocks = fn.Blocks;
-            int nb = fnBlocks.Count;
-            if (nb == 0) { continue; }
-            bool built = false;
-            for (int b = 0; b < nb; b = b + 1) {
-                List<MirInst> insts = fnBlocks[b].Insts;
-                int ni = insts.Count;
-                for (int i = 0; i < ni; i = i + 1) {
-                    MirInst inst = insts[i];
-                    MirOp op = inst.Op;
-                    if (op == MirOp.Binary) {
-                        if (inst.TokenOp != TokenKind.Slash && inst.TokenOp != TokenKind.Percent &&
-                            (inst.Flags & checkedFlag) == 0) { continue; }
-                    } else if (op == MirOp.Unary || op == MirOp.Cast) {
-                        if ((inst.Flags & checkedFlag) == 0) { continue; }
-                    } else {
-                        continue;
-                    }
-                    if (!inst.Span.IsValid() || !mod.Types.IsInteger(inst.TypeId)) { continue; }
-                    StaticArithmeticPass curSeqPass = seqPass ?? new StaticArithmeticPass(mod);
-                    seqPass = curSeqPass;
-                    if (!built) {
-                        curSeqPass.Build(fn);
-                        built = true;
-                    }
-                    if (!curSeqPass.reachable[b]) { continue; }
-                    int handler = 0;
-                    string risk = curSeqPass.Fault(inst, out handler);
-                    if (risk.Length == 0) { continue; }
-                    if (strict && (inst.Flags & handler) == 0) {
-                        string type = handler == divZeroHandler ? "DivideByZeroException" : "OverflowException";
-                        diag.Error("E3111", risk, inst.Span, "no unconditional local handler for " + type);
-                    }
-                    else { diag.Warning("W2213", risk, inst.Span); }
-                }
-            }
+            StaticArithmeticPass.CheckFunc(mod, funcs[f], ref seqPass, ref seqDiag, sm, strict);
         }
     }
 
-    private void ComputeReachableFast(MirFunc fn, int nb) {
-        if (this.reachable.Length < nb) {
-            int cap = nb + 32;
-            this.reachable = new bool[cap];
-            this.bfsQueue = new int[cap];
-        }
-        bool[] vis = this.reachable;
-        if (nb == 1) {
-            vis[0] = true;
-            return;
-        }
-        for (int b = 0; b < nb; b = b + 1) { vis[b] = false; }
-        int[] queue = this.bfsQueue;
+    private static void CheckFunc(
+        MirModule mod,
+        MirFunc fn,
+        ref StaticArithmeticPass? pass,
+        ref DiagEngine? diag,
+        SourceMap? sm,
+        bool strict
+    ) {
+        if (fn == null || fn.IsPruned || fn.IsExtern) { return; }
         List<MirBlock> fnBlocks = fn.Blocks;
-        List<MirSwitchCase> switchCases = fn.SwitchCases;
-        int nCases = switchCases.Count;
-        vis[0] = true;
-        queue[0] = 0;
-        int head = 0;
-        int tail = 1;
-        while (head < tail) {
-            int cur = queue[head];
-            head = head + 1;
-            MirTerm bt = fnBlocks[cur].Term;
-            switch (bt.Kind) {
-                case MirTermKind.Goto:
-                    if (bt.TargetA >= 0 && bt.TargetA < nb && !vis[bt.TargetA]) {
-                        vis[bt.TargetA] = true;
-                        queue[tail] = bt.TargetA;
-                        tail = tail + 1;
-                    }
-                    break;
-                case MirTermKind.Branch:
-                case MirTermKind.Invoke:
-                case MirTermKind.TryEnter:
-                    if (bt.TargetA >= 0 && bt.TargetA < nb && !vis[bt.TargetA]) {
-                        vis[bt.TargetA] = true;
-                        queue[tail] = bt.TargetA;
-                        tail = tail + 1;
-                    }
-                    if (bt.TargetB >= 0 && bt.TargetB < nb && !vis[bt.TargetB]) {
-                        vis[bt.TargetB] = true;
-                        queue[tail] = bt.TargetB;
-                        tail = tail + 1;
-                    }
-                    break;
-                case MirTermKind.Switch:
-                    if (bt.TargetA >= 0 && bt.TargetA < nb && !vis[bt.TargetA]) {
-                        vis[bt.TargetA] = true;
-                        queue[tail] = bt.TargetA;
-                        tail = tail + 1;
-                    }
-                    for (int c = 0; c < bt.CaseLen; c = c + 1) {
-                        if (bt.CaseStart + c < nCases) {
-                            int tgt = switchCases[bt.CaseStart + c].TargetBlock;
-                            if (tgt >= 0 && tgt < nb && !vis[tgt]) {
-                                vis[tgt] = true;
-                                queue[tail] = tgt;
-                                tail = tail + 1;
-                            }
-                        }
-                    }
-                    break;
-                default:
-                    break;
+        int nb = fnBlocks.Count;
+        if (nb == 0) { return; }
+        int checkedFlag = MirInstFlags.Checked();
+        int divZeroHandler = MirInstFlags.HandlesDivideByZero();
+        bool built = false;
+        for (int b = 0; b < nb; b = b + 1) {
+            List<MirInst> insts = fnBlocks[b].Insts;
+            int ni = insts.Count;
+            for (int i = 0; i < ni; i = i + 1) {
+                MirInst inst = insts[i];
+                MirOp op = inst.Op;
+                if (op == MirOp.Binary) {
+                    if (inst.TokenOp != TokenKind.Slash && inst.TokenOp != TokenKind.Percent &&
+                        (inst.Flags & checkedFlag) == 0) { continue; }
+                } else if (op == MirOp.Unary || op == MirOp.Cast) {
+                    if ((inst.Flags & checkedFlag) == 0) { continue; }
+                } else {
+                    continue;
+                }
+                if (!inst.Span.IsValid() || !mod.Types.IsInteger(inst.TypeId)) { continue; }
+                StaticArithmeticPass curPass = pass ?? new StaticArithmeticPass(mod);
+                pass = curPass;
+                if (!built) {
+                    curPass.Build(fn);
+                    built = true;
+                }
+                if (!curPass.reachable[b]) { continue; }
+                int handler = 0;
+                string risk = curPass.Fault(inst, out handler);
+                if (risk.Length == 0) { continue; }
+                DiagEngine curDiag = diag ?? new DiagEngine(2147483647);
+                if (diag == null) {
+                    curDiag.SetSourceMap(sm);
+                    diag = curDiag;
+                }
+                if (strict && (inst.Flags & handler) == 0) {
+                    string type = handler == divZeroHandler ? "DivideByZeroException" : "OverflowException";
+                    curDiag.Error("E3111", risk, inst.Span, "no unconditional local handler for " + type);
+                } else {
+                    curDiag.Warning("W2213", risk, inst.Span);
+                }
             }
         }
     }
@@ -219,7 +115,7 @@ public class StaticArithmeticPass {
     private void Build(MirFunc fn) {
         this.fn = fn;
         int nb = fn.Blocks.Count;
-        this.ComputeReachableFast(fn, nb);
+        MirCfgUtil.ComputeReachabilityInto(fn, ref this.reachable, ref this.bfsQueue);
         int n = fn.Locals.Count;
         if (this.literal.Length < n) {
             int cap = n + 32;

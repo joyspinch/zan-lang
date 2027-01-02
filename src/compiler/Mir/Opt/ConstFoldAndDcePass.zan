@@ -95,19 +95,6 @@ internal class DomGvnState {
             if (cap < nBlocks) { cap = nBlocks; }
             this.Reachable = new bool[cap];
         }
-        if (this.DfsStack.Length == 0) {
-            this.DfsStack = new int[256];
-        }
-    }
-
-    public void GrowDfsStack(int minCap) {
-        int cap = this.DfsStack.Length * 2;
-        if (cap < minCap) { cap = minCap; }
-        int[] ns = new int[cap];
-        for (int i = 0; i < this.DfsStack.Length; i = i + 1) {
-            ns[i] = this.DfsStack[i];
-        }
-        this.DfsStack = ns;
     }
 
     public void TrimOversized() {
@@ -143,9 +130,6 @@ internal class ConstFoldContext {
 // Pass 2: Constant propagation/folding, algebraic simplification, constant-branch folding,
 // unreachable-block pruning, dominator-tree GVN/CSE + scalar SSA copy propagation, and dead-code elimination.
 public partial class ConstFoldAndDcePass {
-    private const ulong RefMaskOverflowBit = 1UL << 62;
-    private const ulong SymCacheComputedBit = 1UL << 63;
-
     public static MirOptStats Run(MirModule mod) {
         return ConstFoldAndDcePass.Run(mod, true);
     }
@@ -160,52 +144,45 @@ public partial class ConstFoldAndDcePass {
         int typeCap = mod.Types != null ? mod.Types.TypeCount() : 0;
         bool[] typeIsRef = new bool[typeCap];
         bool[] typeIsFloat = new bool[typeCap];
-
         for (int t = 1; t < typeCap; t = t + 1) {
-            SemaType st = mod.Types.GetType(t);
-            TypeKind k = st.Kind;
-            if (k == TypeKind.Ref) {
-                typeIsRef[t] = true;
-            } else if (k == TypeKind.F32 || k == TypeKind.F64) {
-                typeIsFloat[t] = true;
-            }
+            TypeKind k = mod.Types.GetType(t).Kind;
+            if (k == TypeKind.Ref) { typeIsRef[t] = true; }
+            else if (k == TypeKind.F32 || k == TypeKind.F64) { typeIsFloat[t] = true; }
         }
-
-        int nFuncs = mod.Funcs.Count;
-        ulong[] fnRefParamMask = new ulong[nFuncs];
-        for (int f = 0; f < nFuncs; f = f + 1) {
-            MirFunc fn = mod.Funcs[f];
-            if (fn == null || fn.Locals == null) { continue; }
-            ulong mask = 0UL;
-            int pi = 0;
-            for (int l = 0; l < fn.Locals.Count; l = l + 1) {
-                MirLocal loc = fn.Locals[l];
-                if (!loc.IsParam) { continue; }
-                int tid = loc.TypeId;
-                if (tid > 0 && tid < typeCap && typeIsRef[tid]) {
-                    mask = pi < 62 ? (mask | (1UL << pi)) : (mask | ConstFoldAndDcePass.RefMaskOverflowBit);
-                }
-                pi = pi + 1;
-            }
-            fnRefParamMask[f] = mask;
-        }
-
         int symCap = mod.Symbols != null ? mod.Symbols.SymbolCount() : 0;
-        ulong[] symRefParamMask = new ulong[symCap];
-        DomGvnState ws = new DomGvnState(false);
-
         ConstFoldContext ctx = new ConstFoldContext();
         ctx.TypeIsRef = typeIsRef;
         ctx.TypeIsFloat = typeIsFloat;
-        ctx.FnRefParamMask = fnRefParamMask;
-        ctx.SymRefParamMask = symRefParamMask;
-        ctx.Ws = ws;
+        ctx.FnRefParamMask = MirCfgUtil.BuildFnRefParamMasks(mod, typeIsRef);
+        ctx.SymRefParamMask = new ulong[symCap];
+        ctx.Ws = new DomGvnState(false);
         return ctx;
     }
 
-    private static DomGvnState CreateWorkerState(ConstFoldContext ctx, bool initGvn, TypeInterner types) {
-        DomGvnState ws = new DomGvnState(initGvn);
-        return ws;
+    private static void OptimizeSingleFunc(
+        MirModule mod, MirFunc fn, ConstFoldContext ctx, DomGvnState ws,
+        ref int accFolded, ref int accPruned, ref int accDead
+    ) {
+        bool cfgChanged = false;
+        int pureExprCount = 0;
+        int copyCount = 0;
+        bool hasPhi = false;
+        accFolded = accFolded + ConstFoldAndDcePass.FoldFunc(
+            mod, fn, ctx.TypeIsRef, ctx.TypeIsFloat, ctx.FnRefParamMask, ctx.SymRefParamMask, ws, false,
+            out cfgChanged, out pureExprCount, out copyCount, out hasPhi);
+        int pruned = ConstFoldAndDcePass.PruneUnreachableBlocks(fn, cfgChanged, ws);
+        accPruned = accPruned + pruned;
+        if (hasPhi && fn.Blocks.Count > 1) {
+            bool threadCfg = false;
+            int threaded = ConstFoldAndDcePass.ThreadBooleanPhisAndMergeGotos(
+                fn, mod.Types, ws, ref threadCfg, ref copyCount, ref hasPhi);
+            accFolded = accFolded + threaded;
+            if (threadCfg) {
+                accPruned = accPruned + ConstFoldAndDcePass.PruneUnreachableBlocks(fn, true, ws);
+            }
+        }
+        accFolded = accFolded + ConstFoldAndDcePass.CoalesceSingleUseTempCopies(fn, mod.Types, ws.DefCount, ws.AddrTaken, ws);
+        accDead = accDead + ConstFoldAndDcePass.EliminateDeadInsts(fn, mod.Types, ctx.TypeIsFloat, ws);
     }
 
     internal static MirOptStats RunWithContext(
@@ -236,7 +213,7 @@ public partial class ConstFoldAndDcePass {
                 int[] acc = new int[3];
                 Parallel.ForRange(0, nWorkers, (int wStart, int wEnd) => {
                     if (Atomic.Load<int>(ref cursor[0], MemoryOrder.Relaxed) >= totalActive) { return; }
-                    DomGvnState ws = ConstFoldAndDcePass.CreateWorkerState(ctx, false, mod.Types);
+                    DomGvnState ws = new DomGvnState(false);
                     int chunkFolded = 0;
                     int chunkPruned = 0;
                     int chunkDead = 0;
@@ -251,47 +228,13 @@ public partial class ConstFoldAndDcePass {
                         for (int k = idx; k < lim; k = k + 1) {
                             int i = order[k];
                             if (onlyFuncs.Length > 0 && (i >= onlyFuncs.Length || !onlyFuncs[i])) { continue; }
-                            MirFunc fn = mod.Funcs[i];
-                            bool cfgChanged = false;
-                            int pureExprCount = 0;
-                            int copyCount = 0;
-                            bool hasPhi = false;
-                            chunkFolded = chunkFolded + ConstFoldAndDcePass.FoldFunc(
-                                mod, fn, ctx.TypeIsRef, ctx.TypeIsFloat, ctx.FnRefParamMask, ctx.SymRefParamMask, ws, false,
-                                out cfgChanged, out pureExprCount, out copyCount, out hasPhi);
-                            int pruned = ConstFoldAndDcePass.PruneUnreachableBlocks(fn, cfgChanged, ws);
-                            chunkPruned = chunkPruned + pruned;
-                            int threaded = 0;
-                            if (hasPhi && fn.Blocks.Count > 1) {
-                                bool threadCfg = false;
-                                threaded = ConstFoldAndDcePass.ThreadBooleanPhisAndMergeGotos(
-                                    fn, mod.Types, ws, ref threadCfg, ref copyCount, ref hasPhi);
-                                chunkFolded = chunkFolded + threaded;
-                                if (threadCfg) {
-                                    int pruned2 = ConstFoldAndDcePass.PruneUnreachableBlocks(fn, true, ws);
-                                    pruned = pruned + pruned2;
-                                    chunkPruned = chunkPruned + pruned2;
-                                }
-                            }
-                            if ((pruned > 0 || threaded > 0) && hasPhi) {
-                                copyCount = copyCount + 1;
-                            }
-                            chunkFolded = chunkFolded + ConstFoldAndDcePass.CoalesceSingleUseTempCopies(fn, mod.Types, ws.DefCount, ws.AddrTaken, ws);
-                            chunkDead = chunkDead + ConstFoldAndDcePass.EliminateDeadInsts(fn, mod.Types, ctx.TypeIsFloat, ws);
-                            if (ws.DefCount.Length > 2048 || ws.DfsStack.Length > 2048) {
-                                ws.TrimOversized();
-                            }
+                            ConstFoldAndDcePass.OptimizeSingleFunc(mod, mod.Funcs[i], ctx, ws, ref chunkFolded, ref chunkPruned, ref chunkDead);
+                            if (ws.DefCount.Length > 2048 || ws.DfsStack.Length > 2048) { ws.TrimOversized(); }
                         }
                     }
-                    if (chunkFolded != 0) {
-                        Atomic.FetchAdd<int>(ref acc[0], chunkFolded, MemoryOrder.Relaxed);
-                    }
-                    if (chunkPruned != 0) {
-                        Atomic.FetchAdd<int>(ref acc[1], chunkPruned, MemoryOrder.Relaxed);
-                    }
-                    if (chunkDead != 0) {
-                        Atomic.FetchAdd<int>(ref acc[2], chunkDead, MemoryOrder.Relaxed);
-                    }
+                    if (chunkFolded != 0) { Atomic.FetchAdd<int>(ref acc[0], chunkFolded, MemoryOrder.Relaxed); }
+                    if (chunkPruned != 0) { Atomic.FetchAdd<int>(ref acc[1], chunkPruned, MemoryOrder.Relaxed); }
+                    if (chunkDead != 0) { Atomic.FetchAdd<int>(ref acc[2], chunkDead, MemoryOrder.Relaxed); }
                 });
                 stats.ConstsFolded = acc[0];
                 stats.BlocksPruned = acc[1];
@@ -299,40 +242,19 @@ public partial class ConstFoldAndDcePass {
                 return stats;
             }
         }
+        int seqFolded = 0;
+        int seqPruned = 0;
+        int seqDead = 0;
         for (int i = 0; i < nFuncs; i = i + 1) {
             if (onlyFuncs.Length > 0 && (i >= onlyFuncs.Length || !onlyFuncs[i])) { continue; }
             MirFunc fn = mod.Funcs[i];
             if (fn == null || fn.IsPruned || fn.IsExtern || fn.Blocks.Count == 0) { continue; }
-            bool cfgChanged = false;
-            int pureExprCount = 0;
-            int copyCount = 0;
-            bool hasPhi = false;
-            stats.ConstsFolded = stats.ConstsFolded + ConstFoldAndDcePass.FoldFunc(
-                mod, fn, ctx.TypeIsRef, ctx.TypeIsFloat, ctx.FnRefParamMask, ctx.SymRefParamMask, ctx.Ws, false,
-                out cfgChanged, out pureExprCount, out copyCount, out hasPhi);
-            int pruned = ConstFoldAndDcePass.PruneUnreachableBlocks(fn, cfgChanged, ctx.Ws);
-            stats.BlocksPruned = stats.BlocksPruned + pruned;
-            int threaded = 0;
-            if (hasPhi && fn.Blocks.Count > 1) {
-                bool threadCfg = false;
-                threaded = ConstFoldAndDcePass.ThreadBooleanPhisAndMergeGotos(
-                    fn, mod.Types, ctx.Ws, ref threadCfg, ref copyCount, ref hasPhi);
-                stats.ConstsFolded = stats.ConstsFolded + threaded;
-                if (threadCfg) {
-                    int pruned2 = ConstFoldAndDcePass.PruneUnreachableBlocks(fn, true, ctx.Ws);
-                    pruned = pruned + pruned2;
-                    stats.BlocksPruned = stats.BlocksPruned + pruned2;
-                }
-            }
-            if ((pruned > 0 || threaded > 0) && hasPhi) {
-                copyCount = copyCount + 1;
-            }
-            stats.ConstsFolded = stats.ConstsFolded + ConstFoldAndDcePass.CoalesceSingleUseTempCopies(fn, mod.Types, ctx.Ws.DefCount, ctx.Ws.AddrTaken, ctx.Ws);
-            stats.DeadInstsRemoved = stats.DeadInstsRemoved + ConstFoldAndDcePass.EliminateDeadInsts(fn, mod.Types, ctx.TypeIsFloat, ctx.Ws);
+            ConstFoldAndDcePass.OptimizeSingleFunc(mod, fn, ctx, ctx.Ws, ref seqFolded, ref seqPruned, ref seqDead);
         }
-        if (ctx.Ws.DefCount.Length > 2048 || ctx.Ws.DfsStack.Length > 2048) {
-            ctx.Ws.TrimOversized();
-        }
+        stats.ConstsFolded = seqFolded;
+        stats.BlocksPruned = seqPruned;
+        stats.DeadInstsRemoved = seqDead;
+        if (ctx.Ws.DefCount.Length > 2048 || ctx.Ws.DfsStack.Length > 2048) { ctx.Ws.TrimOversized(); }
         return stats;
     }
 
@@ -396,167 +318,33 @@ public partial class ConstFoldAndDcePass {
         return stats;
     }
 
-    internal static void MarkRefCallArgs(MirModule mod, MirFunc fn, MirOp op, int symId, int flags, int srcA, int argStart, int argLen, bool[] addrTaken) {
-        if (argLen <= 0 || argStart < 0 || mod == null || mod.Types == null) { return; }
-        int nLocals = fn.Locals.Count;
-        if (op == MirOp.Call) {
-            bool isDirect = (flags & MirInstFlags.DirectFuncId()) != 0;
-            int calleeFid = isDirect ? symId : mod.LookupFuncBySym(symId);
-            if (calleeFid >= 0 && calleeFid < mod.Funcs.Count) {
-                MirFunc callee = mod.Funcs[calleeFid];
-                int lim = argLen < callee.Locals.Count ? argLen : callee.Locals.Count;
-                for (int k = 0; k < lim; k = k + 1) {
-                    if (!callee.Locals[k].IsParam) { break; }
-                    if (mod.Types.GetType(callee.Locals[k].TypeId).Kind == TypeKind.Ref) {
-                        int al = fn.ArgPool[argStart + k];
-                        if (al >= 0 && al < nLocals) { addrTaken[al] = true; }
-                    }
-                }
-                return;
-            }
-        }
-        if ((op == MirOp.Call || op == MirOp.CallVirtual) && symId > 0 && mod.Symbols != null) {
-            Symbol cs = mod.Symbols.GetSymbol(symId);
-            if (cs.IsValid()) {
-                int pOff = cs.IsStatic() ? 0 : 1;
-                int pCount = mod.Symbols.GetParamCount(symId);
-                for (int p = 0; p < pCount; p = p + 1) {
-                    int argIdx = p + pOff;
-                    if (argIdx >= argLen) { break; }
-                    int pid = mod.Symbols.GetParam(symId, p);
-                    Symbol ps = mod.Symbols.GetSymbol(pid);
-                    if (ps.TypeId > 0 && mod.Types.GetType(ps.TypeId).Kind == TypeKind.Ref) {
-                        int al = fn.ArgPool[argStart + argIdx];
-                        if (al >= 0 && al < nLocals) { addrTaken[al] = true; }
-                    }
-                }
-            }
-            return;
-        }
-        if (op == MirOp.CallIndirect && srcA >= 0 && srcA < fn.Locals.Count) {
-            int dtid = mod.Types.UnwrapNullable(fn.Locals[srcA].TypeId);
-            SemaType dt = mod.Types.GetType(dtid);
-            for (int k = 0; k < argLen; k = k + 1) {
-                bool isRefParam = false;
-                if (dt.Kind == TypeKind.Func && k < dt.ArgLen && dt.ArgStart + k < mod.Types.TypeArgPool.Count) {
-                    isRefParam = mod.Types.GetType(mod.Types.TypeArgPool[dt.ArgStart + k]).Kind == TypeKind.Ref;
-                } else if (dt.SymId > 0 && mod.Symbols != null && k < mod.Symbols.GetParamCount(dt.SymId)) {
-                    int pid = mod.Symbols.GetParam(dt.SymId, k);
-                    int pTid = mod.Symbols.GetSymbol(pid).TypeId;
-                    if (pTid > 0) { isRefParam = mod.Types.GetType(pTid).Kind == TypeKind.Ref; }
-                }
-                if (isRefParam) {
-                    int al = fn.ArgPool[argStart + k];
-                    if (al >= 0 && al < nLocals) { addrTaken[al] = true; }
-                }
-            }
-        }
-    }
-
-    internal static void MarkRefCallArgsFast(
-        MirModule mod,
-        MirFunc fn,
-        MirOp op,
-        int symId,
-        int flags,
-        int srcA,
-        int argStart,
-        int argLen,
-        bool[] typeIsRef,
-        ulong[] fnRefParamMask,
-        ulong[] symRefParamMask,
-        bool[] addrTaken
-    ) {
-        if (argLen <= 0 || argStart < 0 || mod == null) { return; }
-        int n = fn.Locals.Count;
-        int typeCap = typeIsRef.Length;
-        if (op == MirOp.Call && (flags & MirInstFlags.DirectFuncId()) != 0) {
-            if (symId >= 0 && symId < fnRefParamMask.Length) {
-                ulong mask = fnRefParamMask[symId];
-                if (mask == 0UL) { return; }
-                if ((mask & ConstFoldAndDcePass.RefMaskOverflowBit) == 0UL) {
-                    int lim = argLen < 62 ? argLen : 62;
-                    for (int pi = 0; pi < lim; pi = pi + 1) {
-                        if ((mask & (1UL << pi)) != 0UL) {
-                            int al = fn.ArgPool[argStart + pi];
-                            if (al >= 0 && al < n) { addrTaken[al] = true; }
-                        }
-                    }
-                    return;
-                }
-                ConstFoldAndDcePass.MarkRefCallArgs(mod, fn, op, symId, flags, srcA, argStart, argLen, addrTaken);
-                return;
-            }
-        }
-        if ((op == MirOp.Call || op == MirOp.CallVirtual) && symId > 0 && mod.Symbols != null) {
-            if (symRefParamMask != null && symId < symRefParamMask.Length) {
-                ulong entry = Atomic.Load<ulong>(ref symRefParamMask[symId], MemoryOrder.Relaxed);
-                if ((entry & ConstFoldAndDcePass.SymCacheComputedBit) == 0UL) {
-                    ulong sm = ConstFoldAndDcePass.SymCacheComputedBit;
-                    int resolvedFid = op == MirOp.Call ? mod.LookupFuncBySym(symId) : -1;
-                    if (resolvedFid >= 0 && resolvedFid < fnRefParamMask.Length) {
-                        sm = sm | fnRefParamMask[resolvedFid];
-                    } else {
-                        Symbol cs = mod.Symbols.GetSymbol(symId);
-                        if (cs.IsValid()) {
-                            int pOff = cs.IsStatic() ? 0 : 1;
-                            int pCount = mod.Symbols.GetParamCount(symId);
-                            for (int p = 0; p < pCount; p = p + 1) {
-                                int argIdx = p + pOff;
-                                int pid = mod.Symbols.GetParam(symId, p);
-                                int pTid = mod.Symbols.GetSymbol(pid).TypeId;
-                                if (pTid > 0 && pTid < typeCap && typeIsRef[pTid]) {
-                                    sm = argIdx < 62 ? (sm | (1UL << argIdx)) : (sm | ConstFoldAndDcePass.RefMaskOverflowBit);
-                                }
-                            }
-                        }
-                    }
-                    Atomic.Store<ulong>(ref symRefParamMask[symId], sm, MemoryOrder.Relaxed);
-                    entry = sm;
-                }
-                ulong body = entry & (~ConstFoldAndDcePass.SymCacheComputedBit);
-                if (body == 0UL) { return; }
-                if ((body & ConstFoldAndDcePass.RefMaskOverflowBit) == 0UL) {
-                    int lim = argLen < 62 ? argLen : 62;
-                    for (int ai = 0; ai < lim; ai = ai + 1) {
-                        if ((body & (1UL << ai)) != 0UL) {
-                            int al = fn.ArgPool[argStart + ai];
-                            if (al >= 0 && al < n) { addrTaken[al] = true; }
-                        }
-                    }
-                    return;
-                }
-            }
-        }
-        ConstFoldAndDcePass.MarkRefCallArgs(mod, fn, op, symId, flags, srcA, argStart, argLen, addrTaken);
-    }
-
-    private static void RecordConstInt(
-        int dst, long val, int[] defCount, bool[] addrTaken,
+    private static void RecordConstTag(
+        int dst, int kind, long val, int[] defCount, bool[] addrTaken,
         int[] cKind, long[] cInt, int[] globalKind, long[] globalInt
     ) {
         if (dst >= 0 && !addrTaken[dst]) {
-            cKind[dst] = 1;
+            cKind[dst] = kind;
             cInt[dst] = val;
             if (defCount[dst] == 1) {
-                globalKind[dst] = 1;
+                globalKind[dst] = kind;
                 globalInt[dst] = val;
             }
         }
     }
 
-    private static void RecordConstBool(
-        int dst, bool val, int[] defCount, bool[] addrTaken,
-        int[] cKind, long[] cInt, int[] globalKind, long[] globalInt
-    ) {
-        long iv = val ? 1L : 0L;
+    private static void RecordConstInt(int dst, long val, int[] defCount, bool[] addrTaken, int[] cKind, long[] cInt, int[] globalKind, long[] globalInt) =>
+        ConstFoldAndDcePass.RecordConstTag(dst, 1, val, defCount, addrTaken, cKind, cInt, globalKind, globalInt);
+
+    private static void RecordConstBool(int dst, bool val, int[] defCount, bool[] addrTaken, int[] cKind, long[] cInt, int[] globalKind, long[] globalInt) =>
+        ConstFoldAndDcePass.RecordConstTag(dst, 2, val ? 1L : 0L, defCount, addrTaken, cKind, cInt, globalKind, globalInt);
+
+    private static void RecordConstString(int dst, long byteLen, int[] defCount, bool[] addrTaken, int[] cKind, long[] cInt, int[] globalKind, long[] globalInt) =>
+        ConstFoldAndDcePass.RecordConstTag(dst, 5, byteLen, defCount, addrTaken, cKind, cInt, globalKind, globalInt);
+
+    private static void RecordConstNull(int dst, int[] defCount, bool[] addrTaken, int[] cKind, int[] globalKind) {
         if (dst >= 0 && !addrTaken[dst]) {
-            cKind[dst] = 2;
-            cInt[dst] = iv;
-            if (defCount[dst] == 1) {
-                globalKind[dst] = 2;
-                globalInt[dst] = iv;
-            }
+            cKind[dst] = 4;
+            if (defCount[dst] == 1) { globalKind[dst] = 4; }
         }
     }
 
@@ -570,31 +358,6 @@ public partial class ConstFoldAndDcePass {
             if (defCount[dst] == 1 && globalFloat.Length > 0) {
                 globalKind[dst] = 3;
                 globalFloat[dst] = val;
-            }
-        }
-    }
-
-    private static void RecordConstNull(
-        int dst, int[] defCount, bool[] addrTaken, int[] cKind, int[] globalKind
-    ) {
-        if (dst >= 0 && !addrTaken[dst]) {
-            cKind[dst] = 4;
-            if (defCount[dst] == 1) {
-                globalKind[dst] = 4;
-            }
-        }
-    }
-
-    private static void RecordConstString(
-        int dst, long byteLen, int[] defCount, bool[] addrTaken,
-        int[] cKind, long[] cInt, int[] globalKind, long[] globalInt
-    ) {
-        if (dst >= 0 && !addrTaken[dst]) {
-            cKind[dst] = 5;
-            cInt[dst] = byteLen;
-            if (defCount[dst] == 1) {
-                globalKind[dst] = 5;
-                globalInt[dst] = byteLen;
             }
         }
     }
@@ -724,7 +487,7 @@ public partial class ConstFoldAndDcePass {
                         addrTaken[inst.SrcA] = true;
                     }
                 } else if (inst.ArgLen > 0 && (op == MirOp.Call || op == MirOp.CallVirtual || op == MirOp.CallIndirect)) {
-                    ConstFoldAndDcePass.MarkRefCallArgsFast(
+                    MirCfgUtil.MarkRefCallArgsFast(
                         mod, fn, op, inst.SymId, inst.Flags, inst.SrcA, inst.ArgStart, inst.ArgLen,
                         typeIsRef, fnRefParamMask, symRefParamMask, addrTaken);
                 }
@@ -735,7 +498,7 @@ public partial class ConstFoldAndDcePass {
                     defCount[bt.RetLocal] = defCount[bt.RetLocal] + 1;
                 }
                 if (bt.ArgLen > 0) {
-                    ConstFoldAndDcePass.MarkRefCallArgsFast(
+                    MirCfgUtil.MarkRefCallArgsFast(
                         mod, fn, MirOp.Call, bt.CallSymId, bt.Flags, -1, bt.ArgStart, bt.ArgLen,
                         typeIsRef, fnRefParamMask, symRefParamMask, addrTaken);
                 }
@@ -896,7 +659,7 @@ public partial class ConstFoldAndDcePass {
             }
 
             if (anyPhiFolded) {
-                ConstFoldAndDcePass.HoistPhis(blk);
+                MirCfgUtil.HoistPhis(blk);
                 insts = blk.Insts;
                 instCount = insts.Count;
             }
