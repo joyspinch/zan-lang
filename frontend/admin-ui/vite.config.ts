@@ -26,8 +26,7 @@ export default defineConfig(configEnv => {
         'zan-grid': fileURLToPath(new URL('./src/components/kits/zan-grid/index.ts', import.meta.url)),
         'zan-layer': fileURLToPath(new URL('./src/components/kits/zan-layer/index.ts', import.meta.url)),
         'zan-admin-form/style': fileURLToPath(new URL('./src/components/kits/zan-admin-form/styles/index.css', import.meta.url)),
-        'zan-admin-form/naive': fileURLToPath(new URL('./src/components/kits/zan-admin-form/naive.ts', import.meta.url)),
-        'zan-admin-form': fileURLToPath(new URL('./src/components/kits/zan-admin-form/index.ts', import.meta.url))
+        'zan-admin-form/naive': fileURLToPath(new URL('./src/components/kits/zan-admin-form/naive.ts', import.meta.url))
       }
     },
     css: {
@@ -122,10 +121,6 @@ export default defineConfig(configEnv => {
               ) {
                 return 'vue-core';
               }
-              if (normalizedId.includes('zan-layer')) return 'zan-layer';
-              if (normalizedId.includes('zan-charts') || normalizedId.includes('zan-grid-charts')) return 'zan-charts';
-              if (normalizedId.includes('zan-admin-form')) return 'zan-admin-form';
-              if (normalizedId.includes('zan-grid')) return 'zan-grid';
               if (normalizedId.includes('/lodash-es/') || normalizedId.includes('/.pnpm/lodash-es@')) {
                 return 'lodash-es';
               }

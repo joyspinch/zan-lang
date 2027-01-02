@@ -1,3 +1,5 @@
+import type { ZanFormSchema, ZanFormSection } from 'zan-admin-form/naive';
+
 export interface FormItem {
   /** 字段名 */
   field: string;
@@ -12,7 +14,7 @@ export interface FormItem {
   /** 占位符 */
   placeholder?: string;
   /** 组件属性 */
-  props?: Record<string, any>;
+  props?: Record<string, unknown>;
   /** 选项数据（保持向后兼容） */
   options?: SelectOption[];
   /** 数据源配置 */
@@ -28,17 +30,17 @@ export interface FormItem {
   /** 是否只读 */
   readonly?: boolean;
   /** 默认值 */
-  defaultValue?: any;
+  defaultValue?: unknown;
   /** 显示条件 */
-  show?: boolean | string | ((formData: Record<string, any>) => boolean);
+  show?: boolean | string | ((formData: Record<string, unknown>) => boolean);
   /** 新版 schema 显示条件 */
-  visibleWhen?: any;
+  visibleWhen?: unknown;
   /** 新版 schema 禁用条件 */
-  disabledWhen?: any;
+  disabledWhen?: unknown;
   /** 新版 schema 只读条件 */
-  readonlyWhen?: any;
+  readonlyWhen?: unknown;
   /** 新版 schema 必填条件 */
-  requiredWhen?: any;
+  requiredWhen?: unknown;
   /** 自定义组件类型 */
   customType?: string;
   /** 联动配置 */
@@ -83,12 +85,12 @@ export interface FormRule {
     | 'hex'
     | 'email';
   /** 自定义验证函数 */
-  validator?: (rule: any, value: any) => boolean | Error | Promise<void>;
+  validator?: (rule: unknown, value: unknown) => boolean | Error | Promise<void>;
 }
 
 export interface SelectOption {
   label: string;
-  value: any;
+  value: unknown;
   key?: string | number;
   title?: string;
   content?: string;
@@ -144,7 +146,7 @@ export interface DictError {
   type: DictErrorType;
   message: string;
   dictKey?: string;
-  details?: any;
+  details?: unknown;
 }
 
 /** 字典元数据 */
@@ -164,7 +166,7 @@ export interface FormLinkage {
   /** 联动类型 */
   type: 'options' | 'show' | 'disabled' | 'required';
   /** 联动配置 */
-  config: Record<string, any>;
+  config: Record<string, unknown>;
 }
 
 export interface ButtonConfig {
@@ -198,13 +200,13 @@ export interface FormConfig {
   /** 表单项配置 */
   formItems: FormItem[];
   /** 新版 zan-admin-form schema */
-  schema?: any;
+  schema?: Partial<ZanFormSchema> & Record<string, unknown>;
   /** 新版 schema sections */
-  sections?: any[];
+  sections?: ZanFormSection[];
   /** 新版 schema tabs */
-  tabs?: any[];
+  tabs?: ZanFormSchema['tabs'];
   /** 新版 schema submit */
-  submit?: any;
+  submit?: ZanFormSchema['submit'];
   /** 表单描述 */
   description?: string;
   /** 全局验证规则 */
@@ -227,9 +229,9 @@ export interface FormConfigRequest {
   /** 表单ID */
   formId?: string;
   /** 数据 */
-  data?: Record<string, any>;
+  data?: Record<string, unknown>;
   /** 额外参数 */
-  params?: Record<string, any>;
+  params?: Record<string, unknown>;
 }
 
 export interface FormConfigResponse {
@@ -246,15 +248,15 @@ export interface FormSubmitRequest {
   /** 表单ID */
   formId?: string;
   /** 表单数据 */
-  data: Record<string, any>;
+  data: Record<string, unknown>;
   /** 额外参数 */
-  params?: Record<string, any>;
+  params?: Record<string, unknown>;
 }
 
 export interface FormSubmitResponse {
   code: number;
   message: string;
-  data?: any;
+  data?: unknown;
 }
 
 export type FormAction = 'add' | 'edit' | 'view' | 'delete' | 'custom';
@@ -300,7 +302,7 @@ export interface FormModalProps {
   /** 表单配置 */
   config: FormConfig;
   /** 表单数据 */
-  data?: Record<string, any>;
+  data?: Record<string, unknown>;
   /** 是否加载中 */
   loading?: boolean;
   /** 是否只读模式 */
@@ -309,7 +311,7 @@ export interface FormModalProps {
 
 export interface FormModalEmits {
   'update:show': [show: boolean];
-  submit: [data: Record<string, any>];
+  submit: [data: Record<string, unknown>];
   cancel: [];
-  'button-click': [button: ButtonConfig, data: Record<string, any>];
+  'button-click': [button: ButtonConfig, data: Record<string, unknown>];
 }

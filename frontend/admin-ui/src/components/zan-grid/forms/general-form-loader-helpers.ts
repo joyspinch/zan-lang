@@ -1,6 +1,8 @@
-import type { ZanFormData, ZanFormSchema } from 'zan-admin-form/naive';
+import type { ZanFormData, ZanFormField, ZanFormSchema } from 'zan-admin-form/naive';
 import type { FormConfig } from '@/typings/form';
 import { cloneFormValue, normalizeFieldValue } from './schema-adapter';
+
+type RowRecord = Record<string, unknown>;
 
 export function hasSectionFields(schema: ZanFormSchema): boolean {
   if (schema.sections?.some(section => section.fields?.length)) return true;
@@ -8,18 +10,18 @@ export function hasSectionFields(schema: ZanFormSchema): boolean {
   return false;
 }
 
-export function isSuccessfulResponse(result: any): boolean {
-  return Boolean(result && !result.error);
+export function isSuccessfulResponse(result: unknown): boolean {
+  return Boolean(result && typeof result === 'object' && !('error' in result && (result as { error?: unknown }).error));
 }
 
-export function interpolateArgsTemplate(template: string, row: Record<string, any> = {}): string {
+export function interpolateArgsTemplate(template: string, row: RowRecord = {}): string {
   return template.replace(/\{([^}]+)\}/g, (_, key: string) => {
     const val = row[key.trim()];
     return val === undefined || val === null ? '' : String(val);
   });
 }
 
-export function parseArgsTemplate(template: unknown, row: Record<string, any> = {}): Record<string, string> {
+export function parseArgsTemplate(template: unknown, row: RowRecord = {}): Record<string, string> {
   const out: Record<string, string> = {};
   const raw = String(template || '').trim();
   if (!raw) return out;
@@ -31,7 +33,7 @@ export function parseArgsTemplate(template: unknown, row: Record<string, any> = 
   return out;
 }
 
-export function extractSelectedRowIds(rows: any[], innerKey: string): string[] {
+export function extractSelectedRowIds(rows: readonly RowRecord[], innerKey: string): string[] {
   return rows
     .map(row => row?.id ?? row?.ID ?? row?.Id ?? row?.[innerKey])
     .filter(v => v !== undefined && v !== null && String(v).trim() !== '')
@@ -41,17 +43,17 @@ export function extractSelectedRowIds(rows: any[], innerKey: string): string[] {
 export function collectInitialVisibleValues(
   schema: ZanFormSchema,
   formConfig: FormConfig,
-  chooseRow: any[],
+  chooseRow: readonly RowRecord[],
   action: unknown
 ): ZanFormData {
   const initialValues: ZanFormData = {};
-  const firstRow = chooseRow?.[0] || {};
+  const firstRow: RowRecord = chooseRow?.[0] || {};
   const isSingleEdit = String(action || '').toLowerCase() === 'edit' && chooseRow.length <= 1;
 
   if (schema.sections?.length || schema.tabs?.length) {
     const collectFields = (sections: ZanFormSchema['sections'] = []) => {
       sections.forEach(section => {
-        (section.fields || []).forEach((field: any) => {
+        (section.fields || []).forEach((field: ZanFormField) => {
           if (!field?.field || field.component === 'divider') return;
 
           if (isSingleEdit && firstRow[field.field] !== undefined) {
@@ -88,14 +90,14 @@ export function collectInitialVisibleValues(
 }
 
 export function buildInitialSubmitBase(params: {
-  contextParams: Record<string, any>;
-  propParams: Record<string, any>;
-  presetPayload: Record<string, any>;
+  contextParams: RowRecord;
+  propParams: RowRecord;
+  presetPayload: RowRecord;
   templateArgs: Record<string, string>;
-  data: Record<string, any>;
-  chooseRow: any[];
+  data: RowRecord;
+  chooseRow: readonly RowRecord[];
   innerKey: string;
-}): Record<string, any> {
+}): RowRecord {
   const { contextParams, propParams, presetPayload, templateArgs, data, chooseRow, innerKey } = params;
   const selectedRow = chooseRow?.[0];
   const isEditAction = String(data?.Action || '').toLowerCase() === 'edit';

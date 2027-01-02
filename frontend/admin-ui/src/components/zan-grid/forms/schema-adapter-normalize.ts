@@ -1,5 +1,5 @@
 import type { ZanFormField, ZanFormSchema } from 'zan-admin-form/naive';
-import type { DataSourceConfig, FormConfig, FormItem, FormRule, SelectOption } from '@/typings/form';
+import type { DataSourceConfig, DictOption, FormConfig, FormItem, FormRule, SelectOption } from '@/typings/form';
 import type { LegacyFormConfig, LegacyFormItem } from './schema-adapter-types';
 
 export function cloneFormValue<T>(value: T): T {
@@ -86,8 +86,15 @@ function normalizeDataSource(source: unknown, dictKey?: string): DataSourceConfi
     ? manualOptionList.map(option => normalizeSelectOption(option as Record<string, unknown>))
     : undefined;
 
-  const dictOptions = Array.isArray(dictOptionList)
-    ? dictOptionList.map(option => normalizeSelectOption(option as Record<string, unknown>))
+  const dictOptions: DictOption[] | undefined = Array.isArray(dictOptionList)
+    ? dictOptionList.map(option => {
+        const normalized = normalizeSelectOption(option as Record<string, unknown>);
+        return {
+          label: normalized.label,
+          value: typeof normalized.value === 'number' ? normalized.value : String(normalized.value ?? ''),
+          disabled: normalized.disabled
+        };
+      })
     : undefined;
 
   return {
@@ -118,7 +125,7 @@ export function normalizeLegacyFormItem(item: LegacyFormItem): FormItem {
     placeholder: pickDefined(item.placeholder, item.Placeholder)
       ? String(pickDefined(item.placeholder, item.Placeholder))
       : undefined,
-    props: cloneFormValue((pickDefined(item.props, item.Props) as Record<string, any>) || {}),
+    props: cloneFormValue((pickDefined(item.props, item.Props) as Record<string, unknown>) || {}),
     options: optionsSource.map(option => normalizeSelectOption(option)),
     dataSource,
     rules: rulesSource.map(rule => normalizeFormRule(rule)),
@@ -134,7 +141,7 @@ export function normalizeLegacyFormItem(item: LegacyFormItem): FormItem {
     propsWhen: pickDefined(item.propsWhen, item.PropsWhen),
     help: pickDefined(item.help, item.Help),
     customType: pickDefined(item.customType, item.CustomType) as string | undefined,
-    children: pickDefined(item.children, item.Children) as any
+    children: pickDefined(item.children, item.Children) as FormItem['children']
   } as FormItem & { children?: ZanFormField['children'] };
 }
 
