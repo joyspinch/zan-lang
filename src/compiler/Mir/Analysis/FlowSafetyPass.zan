@@ -622,7 +622,7 @@ public class FlowSafetyPass {
                 }
 
                 FlowSafetyPass.PropagateTerm(
-                    fn, blk.Term, nBlocks, nLocals, reachable,
+                    fn, blk, nBlocks, nLocals, reachable,
                     crossLocals, nCross, crossCondLocals, nCrossCond, curInit, curNull, condFacts,
                     inState,
                     inTrueNonNull, inFalseNonNull, inTrueNull, inFalseNull,
@@ -1035,9 +1035,75 @@ public class FlowSafetyPass {
         }
     }
 
+    // Returns 1 if localId is definitely true at end of blk, 0 if definitely false, -1 if unknown.
+    private static int TryEvalLocalConstBool(MirBlock blk, int localId) {
+        if (localId < 0) { return -1; }
+        int cur = localId;
+        bool invert = false;
+        List<MirInst> insts = blk.Insts;
+        for (int i = insts.Count - 1; i >= 0; i = i - 1) {
+            MirInst inst = insts[i];
+            if (inst.DstLocal != cur) { continue; }
+            if (inst.Op == MirOp.ConstBool) {
+                bool val = inst.IntVal != 0L;
+                if (invert) { val = !val; }
+                return val ? 1 : 0;
+            }
+            if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) && inst.SrcA >= 0) {
+                cur = inst.SrcA;
+                continue;
+            }
+            if (inst.Op == MirOp.Unary && inst.TokenOp == TokenKind.Bang && inst.SrcA >= 0) {
+                cur = inst.SrcA;
+                invert = !invert;
+                continue;
+            }
+            return -1;
+        }
+        return -1;
+    }
+
+    // Returns +1 if targetLocal equals condLocal at end of blk, -1 if !condLocal, 0 otherwise.
+    private static int TryRelateToLocal(MirBlock blk, int targetLocal, int condLocal) {
+        if (targetLocal < 0 || condLocal < 0) { return 0; }
+        if (targetLocal == condLocal) { return 1; }
+        int cur = targetLocal;
+        bool invert = false;
+        List<MirInst> insts = blk.Insts;
+        for (int i = insts.Count - 1; i >= 0; i = i - 1) {
+            MirInst inst = insts[i];
+            if (inst.DstLocal == condLocal) { return 0; }
+            if (inst.DstLocal != cur) { continue; }
+            if ((inst.Op == MirOp.Copy || inst.Op == MirOp.Move) && inst.SrcA >= 0) {
+                cur = inst.SrcA;
+                if (cur == condLocal) { return invert ? -1 : 1; }
+                continue;
+            }
+            if (inst.Op == MirOp.Unary && inst.TokenOp == TokenKind.Bang && inst.SrcA >= 0) {
+                cur = inst.SrcA;
+                invert = !invert;
+                if (cur == condLocal) { return invert ? -1 : 1; }
+                continue;
+            }
+            return 0;
+        }
+        return 0;
+    }
+
+    // Threads an edge targeting an empty Branch block whose condition is statically known on this edge.
+    private static int ThreadBranchTarget(MirFunc fn, MirBlock srcBlk, int targetBB, int condLocal, bool condIsTrue, int nBlocks, bool[] reachable) {
+        if (targetBB < 0 || targetBB >= nBlocks || !reachable[targetBB]) { return targetBB; }
+        MirBlock tb = fn.Blocks[targetBB];
+        if (tb.Insts.Count != 0 || tb.Term.Kind != MirTermKind.Branch) { return targetBB; }
+        int rel = FlowSafetyPass.TryRelateToLocal(srcBlk, tb.Term.CondLocal, condLocal);
+        if (rel == 0) { return targetBB; }
+        bool nextTrue = rel > 0 ? condIsTrue : !condIsTrue;
+        return nextTrue ? tb.Term.TargetA : tb.Term.TargetB;
+    }
+
     private static void PropagateTerm(
         MirFunc fn,
-        MirTerm t,
+        MirBlock blk,
         int nBlocks,
         int nLocals,
         bool[] reachable,
@@ -1057,14 +1123,28 @@ public class FlowSafetyPass {
         bool[] dirty,
         ref bool anyDirty
     ) {
+        MirTerm t = blk.Term;
         switch (t.Kind) {
-            case MirTermKind.Goto:
+            case MirTermKind.Goto: {
+                int targetBB = t.TargetA;
+                if (targetBB >= 0 && targetBB < nBlocks && reachable[targetBB]) {
+                    MirBlock tb = fn.Blocks[targetBB];
+                    if (tb.Insts.Count == 0 && tb.Term.Kind == MirTermKind.Branch) {
+                        int cv = FlowSafetyPass.TryEvalLocalConstBool(blk, tb.Term.CondLocal);
+                        if (cv == 1) {
+                            targetBB = tb.Term.TargetA;
+                        } else if (cv == 0) {
+                            targetBB = tb.Term.TargetB;
+                        }
+                    }
+                }
                 FlowSafetyPass.MergeEdge(
-                    t.TargetA, nBlocks, reachable, crossLocals, nCross, crossCondLocals, nCrossCond, curInit, curNull, condFacts, -1, -1,
+                    targetBB, nBlocks, reachable, crossLocals, nCross, crossCondLocals, nCrossCond, curInit, curNull, condFacts, -1, -1,
                     inState, inTrueNonNull, inFalseNonNull, inTrueNull, inFalseNull,
                     blockEntered, dirty, ref anyDirty
                 );
                 return;
+            }
 
             case MirTermKind.Branch: {
                 int trueNonNull = -1;
@@ -1078,13 +1158,15 @@ public class FlowSafetyPass {
                     if (cf.FalseNonNull >= 0) { falseNonNull = cf.FalseNonNull; }
                     if (cf.FalseNull >= 0) { falseNull = cf.FalseNull; }
                 }
+                int trueTarget = FlowSafetyPass.ThreadBranchTarget(fn, blk, t.TargetA, t.CondLocal, true, nBlocks, reachable);
+                int falseTarget = FlowSafetyPass.ThreadBranchTarget(fn, blk, t.TargetB, t.CondLocal, false, nBlocks, reachable);
                 FlowSafetyPass.MergeEdge(
-                    t.TargetA, nBlocks, reachable, crossLocals, nCross, crossCondLocals, nCrossCond, curInit, curNull, condFacts, trueNonNull, trueNull,
+                    trueTarget, nBlocks, reachable, crossLocals, nCross, crossCondLocals, nCrossCond, curInit, curNull, condFacts, trueNonNull, trueNull,
                     inState, inTrueNonNull, inFalseNonNull, inTrueNull, inFalseNull,
                     blockEntered, dirty, ref anyDirty
                 );
                 FlowSafetyPass.MergeEdge(
-                    t.TargetB, nBlocks, reachable, crossLocals, nCross, crossCondLocals, nCrossCond, curInit, curNull, condFacts, falseNonNull, falseNull,
+                    falseTarget, nBlocks, reachable, crossLocals, nCross, crossCondLocals, nCrossCond, curInit, curNull, condFacts, falseNonNull, falseNull,
                     inState, inTrueNonNull, inFalseNonNull, inTrueNull, inFalseNull,
                     blockEntered, dirty, ref anyDirty
                 );

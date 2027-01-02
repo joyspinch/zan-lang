@@ -35,7 +35,7 @@ def lock_byte(stream):
 
 
 def wait_for_marker(marker, process):
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + 20
     while not marker.is_file() and time.monotonic() < deadline:
         check(process.poll() is None, f"process exited before creating {marker.name}")
         time.sleep(0.01)

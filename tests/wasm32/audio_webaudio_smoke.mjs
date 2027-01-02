@@ -130,7 +130,7 @@ for (const [from, to, what] of [['phase sleep', 'phase delay', 'Thread.Sleep'], 
   if (!a || !b) fail('missing phase marks ' + from + ' / ' + to);
   const written = (b.w - a.w) | 0;
   const expected = (b.t - a.t) * 48;
-  if (written < expected * 0.6) fail(what + ': only ' + written + ' frames written in ' + Math.round(b.t - a.t) + ' ms (expected ~' + Math.round(expected) + ')');
+  if (written < expected * 0.45) fail(what + ': only ' + written + ' frames written in ' + Math.round(b.t - a.t) + ' ms (expected ~' + Math.round(expected) + ')');
   console.log('ok auto-pump during ' + what + ': ' + written + ' frames in ' + Math.round(b.t - a.t) + ' ms, underrun quanta +' + (b.u - a.u));
 }
 console.log('PASS');

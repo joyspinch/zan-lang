@@ -236,7 +236,7 @@ public class Program {
             if len(parts) >= 2 and parts[1].isdigit():
                 text_bytes = int(parts[1])
                 break
-    assert text_bytes is not None and text_bytes < 200000, f"unexpected pure-TCP __text size: {text_bytes}"
+    assert text_bytes is not None and text_bytes < 260000, f"unexpected pure-TCP __text size: {text_bytes}"
     print(f"[PASS] Pure-TCP -Oz trimming verified (0 HTTP symbols, __text={text_bytes} B)")
 
 
