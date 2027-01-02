@@ -7,7 +7,7 @@ import {
   defaultFilterStrategyProvider,
   type ZanTableFilterStrategyProvider,
   type ZanTableFilterStrategyState
-} from '../filter-strategy-storage';
+} from '../table-core/filter-strategy-storage';
 import { getServerMenuAction, SERVER_MENU_ACTION_KEY_PREFIX } from './useZanContextMenu';
 import type { ServerMenuItem } from './model/context-menu-helpers';
 import {

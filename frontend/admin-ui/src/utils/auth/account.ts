@@ -1,5 +1,5 @@
 import type { LocationQuery, LocationQueryRaw } from 'vue-router';
-import { storagePrefix } from './storage';
+import { storagePrefix } from '../storage';
 
 export const ACCOUNT_KEY_QUERY_NAME = 'accountKey';
 

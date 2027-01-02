@@ -13,9 +13,9 @@ import {
 } from 'naive-ui';
 import { resolveCrudActionUrl } from '@/service/protocol';
 import { request } from '@/service/request';
-import { copyText } from '@/utils/clipboard';
+import { copyText } from '@/utils/browser/clipboard';
 import { DictCell } from '../cells';
-import { normalizeSummaryCards, type SummaryCardItem } from '../protocol-normalizer';
+import { normalizeSummaryCards, type SummaryCardItem } from '../protocol/protocol-normalizer';
 import {
   buildDetailGetParams,
   buildDetailSections,

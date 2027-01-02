@@ -6,7 +6,7 @@ import {
   resolveColumnAggFormula,
   resolveColumnAggFunc,
   resolveColumnValueType
-} from './column-helpers';
+} from './table-core/column-helpers';
 import {
   buildNavigateParams,
   isServerMenuSeparator,

@@ -1,7 +1,7 @@
 import { defineComponent, h, markRaw } from 'vue';
 import { NButton, NDropdown, NPopconfirm, NSpace } from 'naive-ui';
-import { getButtonType } from '../column-helpers';
-import { matchesConditionRules } from '../protocol-normalizer';
+import { getButtonType } from '../table-core/column-helpers';
+import { matchesConditionRules } from '../protocol/protocol-normalizer';
 import { isDestructiveActionName, resolveInlineActionType, splitInlineRowActions } from './cell-helpers';
 
 export const ActionButtonsCell = markRaw(

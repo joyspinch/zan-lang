@@ -2,8 +2,8 @@ import { computed, onMounted, ref, shallowRef } from 'vue';
 import { useMessage } from 'naive-ui';
 import { resolveCrudActionUrl } from '@/service/protocol';
 import { request } from '@/service/request';
-import { copyText } from '@/utils/clipboard';
-import { downloadUrlInPlace } from '@/utils/download';
+import { copyText } from '@/utils/browser/clipboard';
+import { downloadUrlInPlace } from '@/utils/browser/download';
 import {
   extractMediaRows,
   filterMediaItems,

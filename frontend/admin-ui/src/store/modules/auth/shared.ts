@@ -4,7 +4,7 @@ import {
   removeScopedLocalStorageItem,
   setScopedLocalStorageItem,
   syncAccountKeyFromLocation
-} from '@/utils/account';
+} from '@/utils/auth/account';
 
 /** Get token */
 export function getToken() {

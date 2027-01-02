@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { NButton, NEmpty, NSkeleton } from 'naive-ui';
-import type { LeftPanelSpec } from '../protocol-normalizer';
+import type { LeftPanelSpec } from '../protocol/protocol-normalizer';
 
 defineProps<{
   tableWidth: number;

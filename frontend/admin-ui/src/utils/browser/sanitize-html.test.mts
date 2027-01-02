@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { isSafeEmbedUrl, isSafeUrl, sanitizeHtml } from './sanitize-html';
-import { unwrapListPayload } from './payload';
+import { unwrapListPayload } from '../payload';
 
 test('sanitizeHtml strips scripts, iframes, inline event handlers, and javascript: URIs', () => {
   const dirty = [

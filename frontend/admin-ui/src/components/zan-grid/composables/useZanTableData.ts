@@ -1,7 +1,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch, type ComputedRef, type Ref } from 'vue';
 import type { SortModelItem } from '@/components/zan-grid/grid';
 import { getListAsync, listConfAsync } from '@/service/api/common';
-import { createPageQuery } from '../page-query';
+import { createPageQuery } from '../protocol/page-query';
 import {
   normalizeHeaderCharts,
   normalizeSummaryCards,
@@ -11,7 +11,7 @@ import {
   type LeftPanelSpec,
   type RowSelectableRule,
   type SummaryCardItem
-} from '../protocol-normalizer';
+} from '../protocol/protocol-normalizer';
 import { appendApiPath, getTabField, getTabIndex, resolveTabMode } from './useZanTableTabs';
 import {
   buildListRequestParams,

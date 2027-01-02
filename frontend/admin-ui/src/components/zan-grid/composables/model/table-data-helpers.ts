@@ -1,4 +1,4 @@
-import type { ColumnPresetItem } from '../../protocol-normalizer';
+import type { ColumnPresetItem } from '../../protocol/protocol-normalizer';
 
 type UnknownRecord = Record<string, unknown>;
 

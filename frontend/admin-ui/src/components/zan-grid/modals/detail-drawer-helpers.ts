@@ -1,5 +1,5 @@
-import { resolveColumnComponentType } from '../column-helpers';
-import { indexDictColumn, type LegacySelectOption } from '../legacy-column-compat-core';
+import { resolveColumnComponentType } from '../table-core/column-helpers';
+import { indexDictColumn, type LegacySelectOption } from '../table-core/legacy-column-compat-core';
 
 type UnknownRecord = Record<string, unknown>;
 

@@ -2,7 +2,7 @@ import { useRouter } from 'vue-router';
 import type { RouteLocationRaw } from 'vue-router';
 import type { ZanRouteKey } from '@/router/routes/zan-routes';
 import { router as globalRouter } from '@/router';
-import { appendAccountKeyToPath, withAccountKeyQuery } from '@/utils/account';
+import { appendAccountKeyToPath, withAccountKeyQuery } from '@/utils/auth/account';
 
 export function useRouterPush(inSetup = true) {
   const router = inSetup ? useRouter() : globalRouter;

@@ -4,7 +4,7 @@ import { NAlert, NButton, NSpin, NTag } from 'naive-ui';
 import BiPanelsGrid from '../bi-dashboard/BiPanelsGrid.vue';
 import BiTablesSection from '../bi-dashboard/BiTablesSection.vue';
 import { useBiDashboard, type BiDashboardProps } from '../bi-dashboard/useBiDashboard';
-import { getButtonType } from '../column-helpers';
+import { getButtonType } from '../table-core/column-helpers';
 import {
   filterControlValue,
   getFilterPlaceholder,

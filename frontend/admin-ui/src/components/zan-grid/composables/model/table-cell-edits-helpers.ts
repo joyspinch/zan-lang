@@ -1,5 +1,5 @@
 import type { ColumnDef } from '@/components/zan-grid/grid';
-import { inferColumnValueTypeFromSample } from '../../column-helpers';
+import { inferColumnValueTypeFromSample } from '../../table-core/column-helpers';
 
 const fallbackRowIds = new WeakMap<object, string>();
 let nextFallbackRowId = 1;

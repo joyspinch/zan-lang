@@ -9,7 +9,7 @@ import {
   detectQianniuEnv,
   extractExternalToken,
   type QianniuContext
-} from '@/utils/external-auth';
+} from '@/utils/auth/external-auth';
 
 defineOptions({
   name: 'ExternalAuthPanel'

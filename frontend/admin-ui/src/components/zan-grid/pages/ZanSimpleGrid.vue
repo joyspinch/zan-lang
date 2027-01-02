@@ -4,7 +4,7 @@ import type { CellRendererParams, ColumnDef } from '@/components/zan-grid/grid';
 import { Grid } from '@/components/zan-grid/grid';
 import { useThemeStore } from '@/store/modules/theme';
 import '@/styles/css/zan-grid.css';
-import type { SimpleGridColumn } from '../types';
+import type { SimpleGridColumn } from '../protocol/types';
 
 interface Props {
   columns: SimpleGridColumn[];

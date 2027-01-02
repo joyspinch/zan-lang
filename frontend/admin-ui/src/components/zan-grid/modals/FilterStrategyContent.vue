@@ -2,8 +2,8 @@
 import { computed, h, onMounted, ref } from 'vue';
 import { NButton, NDataTable, NEmpty, NInput, NText } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
-import type { ZanTableFilterStrategyItem, ZanTableFilterStrategyProvider, ZanTableFilterStrategyState } from '../filter-strategy-storage';
-import { cloneFilterStrategyState, hasFilterStrategyState, summarizeFilterStrategyState } from '../filter-strategy-storage';
+import type { ZanTableFilterStrategyItem, ZanTableFilterStrategyProvider, ZanTableFilterStrategyState } from '../table-core/filter-strategy-storage';
+import { cloneFilterStrategyState, hasFilterStrategyState, summarizeFilterStrategyState } from '../table-core/filter-strategy-storage';
 
 interface Props {
   provider: ZanTableFilterStrategyProvider;

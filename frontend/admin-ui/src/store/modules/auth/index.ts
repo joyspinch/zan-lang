@@ -9,13 +9,13 @@ import {
   getScopedLocalStorageItem,
   removeScopedLocalStorageItem,
   setScopedLocalStorageItem
-} from '@/utils/account';
+} from '@/utils/auth/account';
 import { SetupStoreId } from '@/enum';
 import { $t } from '@/locales';
 import { useRouteStore } from '../route';
 import { useTabStore } from '../tab';
 import { clearAuthStorage, getToken, setRefreshToken, setToken } from './shared';
-import { clearExternalAuthAttemptFlag, extractExternalToken, markExternalAuthAttempted } from '@/utils/external-auth';
+import { clearExternalAuthAttemptFlag, extractExternalToken, markExternalAuthAttempted } from '@/utils/auth/external-auth';
 import {
   buildExternalLoginToken,
   extractRefreshToken,

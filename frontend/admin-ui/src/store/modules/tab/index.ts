@@ -5,7 +5,7 @@ import type { ZanRouteKey } from '@/router/routes/zan-routes';
 import { router } from '@/router';
 import { useRouteStore } from '@/store/modules/route';
 import { useRouterPush } from '@/hooks/common/router';
-import { getScopedLocalStorageItem, removeScopedLocalStorageItem, setScopedLocalStorageItem } from '@/utils/account';
+import { getScopedLocalStorageItem, removeScopedLocalStorageItem, setScopedLocalStorageItem } from '@/utils/auth/account';
 import { SetupStoreId } from '@/enum';
 import { useThemeStore } from '../theme';
 import {

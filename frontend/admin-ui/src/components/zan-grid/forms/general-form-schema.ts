@@ -1,6 +1,6 @@
 import type { ZanFormData, ZanFormField, ZanFormSchema, ZanFormSection } from '@/components/zan-grid/forms/engine';
 import type { FormConfig, FormItem } from '@/typings/form';
-import { matchesConditionRules, type ConditionRule } from '../protocol-normalizer';
+import { matchesConditionRules, type ConditionRule } from '../protocol/protocol-normalizer';
 import {
   SYSTEM_FIELD_NAMES,
   buildZanFormFields,

@@ -2,8 +2,8 @@
 import { computed, onMounted } from 'vue';
 import { NButton, NConfigProvider, NModal, NResult, NSpace, darkTheme } from 'naive-ui';
 import type { GlobalThemeOverrides, WatermarkProps } from 'naive-ui';
-import { syncAccountKeyFromLocation } from '@/utils/account';
-import { isSafeUrl } from '@/utils/sanitize-html';
+import { syncAccountKeyFromLocation } from '@/utils/auth/account';
+import { isSafeUrl } from '@/utils/browser/sanitize-html';
 import { useAppStore } from './store/modules/app';
 import { useShellStore } from './store/modules/shell';
 import { useThemeStore } from './store/modules/theme';

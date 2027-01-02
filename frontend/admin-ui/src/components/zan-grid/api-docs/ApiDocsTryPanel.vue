@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import { NAlert, NButton, NDescriptions, NDescriptionsItem, NInput, NSpace, NTag } from 'naive-ui';
-import { copyText } from '@/utils/clipboard';
+import { copyText } from '@/utils/browser/clipboard';
 import type { ApiEndpoint } from './api-docs-parser';
 
 interface Props {

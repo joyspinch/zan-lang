@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { NButton, NCard, NDrawer, NDrawerContent, NPopconfirm, NSpace, NSpin, NTag } from 'naive-ui';
-import { sanitizeHtml } from '@/utils/sanitize-html';
+import { sanitizeHtml } from '@/utils/browser/sanitize-html';
 
 interface Props {
   show: boolean;

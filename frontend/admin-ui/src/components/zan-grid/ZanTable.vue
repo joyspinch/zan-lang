@@ -19,7 +19,7 @@ import type { GridApi, SortModelItem } from '@/components/zan-grid/grid';
 import { Grid } from '@/components/zan-grid/grid';
 import '@/styles/css/zan-grid.css';
 import { useAuthStore } from '@/store/modules/auth';
-import { tablePreferences } from './table-preferences';
+import { tablePreferences } from './table-core/table-preferences';
 import { useZanTableCellEdits } from './composables/useZanTableCellEdits';
 import { syncServerSortParams, useZanTableData, type ZanTableConfState } from './composables/useZanTableData';
 import { useZanTableOverlays } from './composables/useZanTableOverlays';
@@ -46,13 +46,13 @@ import type {
   HeaderChartSpec,
   LeftPanelSpec,
   SummaryCardItem
-} from './protocol-normalizer';
+} from './protocol/protocol-normalizer';
 import type { ServerMenuItem } from './composables/model/context-menu-helpers';
 import { useZanContextMenu } from './composables/useZanContextMenu';
 import { isInstantFilterType, useZanFilterBar } from './composables/useZanFilterBar';
 import { usePageActivity } from './composables/useVisiblePage';
 import { useZanActionDispatcher } from './composables/useZanActionDispatcher';
-import type { ZanTableFilterStrategyProvider } from './filter-strategy-storage';
+import type { ZanTableFilterStrategyProvider } from './table-core/filter-strategy-storage';
 
 type UnknownRecord = Record<string, unknown>;
 type FilterFormItem = UnknownRecord & {

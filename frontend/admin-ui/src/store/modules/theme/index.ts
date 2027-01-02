@@ -6,7 +6,7 @@ import { defineStore } from 'pinia';
 import { getThemeSettingsAsync, saveThemeSettingsAsync } from '@/service/api/common';
 import { cloneThemeData, mergeThemeSettings, resolveGridRowHeight, themeSettings } from '@/theme/settings';
 import { localStg } from '@/utils/storage';
-import { setScopedLocalStorageItem } from '@/utils/account';
+import { setScopedLocalStorageItem } from '@/utils/auth/account';
 import { SetupStoreId } from '@/enum';
 import { useAuthStore } from '../auth';
 import { useShellStore } from '../shell';

@@ -1,11 +1,11 @@
 import { defineAsyncComponent, type Ref } from 'vue';
 import { resolveCrudActionUrl } from '@/service/protocol';
-import { downloadUrlInPlace } from '@/utils/download';
+import { downloadUrlInPlace } from '@/utils/browser/download';
 import {
   matchesRowSelectableRule,
   type LeftPanelSpec,
   type RowSelectableRule
-} from '../protocol-normalizer';
+} from '../protocol/protocol-normalizer';
 import {
   buildActionDownloadUrl,
   buildLeftPanelEffectiveItem,

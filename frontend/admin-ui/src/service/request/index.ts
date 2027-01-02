@@ -5,7 +5,7 @@ import { getRefreshToken, setRefreshToken, setToken } from '@/store/modules/auth
 import { useShellStore } from '@/store/modules/shell';
 import { useTaskStore } from '@/store/modules/task';
 import { getServiceBaseURL } from '@/utils/service';
-import { notifyContainerUnauthorized } from '@/utils/external-auth';
+import { notifyContainerUnauthorized } from '@/utils/auth/external-auth';
 import { $t } from '@/locales';
 import { joinAppBaseUrl, shellEndpoints } from '../protocol';
 import { BACKEND_ERROR_CODE, createFlatRequest } from './client';

@@ -6,18 +6,18 @@ import { getRgb } from '../../theme/color.ts';
 import { accentText, contrastRatio, controlForeground } from '../../theme/contrast.ts';
 import { workbenchTheme } from '../../theme/workbench.ts';
 import { dictTone } from '../../utils/dict-color.ts';
-import { indexDictColumn } from './legacy-column-compat-core.ts';
-import { formatCellValue } from './column-helpers.ts';
+import { indexDictColumn } from './table-core/legacy-column-compat-core.ts';
+import { formatCellValue } from './table-core/column-helpers.ts';
 import { mergeThemeSettings, resolveGridRowHeight, themeSettings } from '../../theme/settings.ts';
-import { changedFields, createCellSaves } from './cell-edits.ts';
-import { createPageQuery } from './page-query.ts';
+import { changedFields, createCellSaves } from './table-core/cell-edits.ts';
+import { createPageQuery } from './protocol/page-query.ts';
 import { handleSaveShortcut, mergeLiveValues, patchTabValues } from './forms/form-interaction.ts';
-import { actionField, restoreTablePreferences, showDataColumns, tablePreferences, tableScopeKey } from './table-preferences.ts';
+import { actionField, restoreTablePreferences, showDataColumns, tablePreferences, tableScopeKey } from './table-core/table-preferences.ts';
 import {
   matchesRowSelectableRule,
   normalizeSummaryCards,
   normalizeTableConfResponse
-} from './protocol-normalizer.ts';
+} from './protocol/protocol-normalizer.ts';
 import {
   buildZanFormFields,
   normalizeLegacyFormItem

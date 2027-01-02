@@ -1,12 +1,12 @@
 import { computed, type Ref } from 'vue';
 import type { CellRendererParams, ColumnDef } from '@/components/zan-grid/grid';
 import { useDictStore } from '@/store/modules/dict';
-import { actionField } from '../table-preferences';
-import { LegacyIconCellEditor, LegacySelectCellEditor } from '../legacy-column-compat';
-import { indexDictColumn, resolveLegacyEditorConfig } from '../legacy-column-compat-core';
+import { actionField } from '../table-core/table-preferences';
+import { LegacyIconCellEditor, LegacySelectCellEditor } from '../table-core/legacy-column-compat';
+import { indexDictColumn, resolveLegacyEditorConfig } from '../table-core/legacy-column-compat-core';
 import {
   formatCellValue, resolveColumnAggFormula, resolveColumnAggFunc, resolveColumnComponentType, resolveColumnValueType
-} from '../column-helpers';
+} from '../table-core/column-helpers';
 import {
   computeAutoActionColumnWidth,
   isColumnEditableByType,

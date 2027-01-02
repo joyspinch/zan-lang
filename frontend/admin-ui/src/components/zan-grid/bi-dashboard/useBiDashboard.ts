@@ -3,15 +3,15 @@ import { useRouter, type LocationQueryRaw } from 'vue-router';
 import { resolveCrudActionUrl } from '@/service/protocol';
 import { request } from '@/service/request';
 import { useShellStore } from '@/store/modules/shell';
-import { downloadUrlInPlace } from '@/utils/download';
+import { downloadUrlInPlace } from '@/utils/browser/download';
 import {
   isInstantFilterType,
   useZanFilterBar
 } from '../composables/useZanFilterBar';
 import { useVisiblePage } from '../composables/useVisiblePage';
-import { createPageQuery } from '../page-query';
+import { createPageQuery } from '../protocol/page-query';
 import { useLayerScope } from '../layer-helper';
-import { normalizeHeaderCharts, normalizeSummaryCards, type HeaderChartSpec } from '../protocol-normalizer';
+import { normalizeHeaderCharts, normalizeSummaryCards, type HeaderChartSpec } from '../protocol/protocol-normalizer';
 import { resolveBiTables } from './bi-table-columns';
 
 const GeneralForm = defineAsyncComponent(() => import('../forms/GeneralForm.vue'));

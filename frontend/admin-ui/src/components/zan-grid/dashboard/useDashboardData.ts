@@ -1,7 +1,7 @@
 import { computed, nextTick, onBeforeUnmount, onDeactivated, reactive, ref, shallowRef, watch, type ComputedRef } from 'vue';
 import { resolveCrudActionUrl } from '@/service/protocol';
 import { request } from '@/service/request';
-import { downloadUrlInPlace } from '@/utils/download';
+import { downloadUrlInPlace } from '@/utils/browser/download';
 import { useVisiblePage } from '../composables/useVisiblePage';
 import {
   buildHistoryQueryParams,

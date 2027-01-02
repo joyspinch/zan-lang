@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, useAttrs, watch } from 'vue';
 import { Icon } from '@iconify/vue';
-import { ensureLocalSvgIcon, resolveLocalSvgSymbolId } from '@/utils/local-svg';
+import { ensureLocalSvgIcon, resolveLocalSvgSymbolId } from '@/utils/browser/local-svg';
 
 defineOptions({ name: 'SvgIcon', inheritAttrs: false });
 

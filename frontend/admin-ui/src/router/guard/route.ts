@@ -9,9 +9,9 @@ import { useAuthStore } from '@/store/modules/auth';
 import { useRouteStore } from '@/store/modules/route';
 import { useShellStore } from '@/store/modules/shell';
 import { getRouteName, type ZanRouteKey, type ZanRoutePath } from '@/router/routes/zan-routes';
-import { appendAccountKeyToPath, syncAccountKeyFromQuery, withAccountKeyQuery } from '@/utils/account';
-import { runExternalAuthPipeline } from '@/utils/external-auth';
-import { isSafeUrl } from '@/utils/sanitize-html';
+import { appendAccountKeyToPath, syncAccountKeyFromQuery, withAccountKeyQuery } from '@/utils/auth/account';
+import { runExternalAuthPipeline } from '@/utils/auth/external-auth';
+import { isSafeUrl } from '@/utils/browser/sanitize-html';
 import { getToken } from '@/store/modules/auth/shared';
 
 interface InitRouteDecision {

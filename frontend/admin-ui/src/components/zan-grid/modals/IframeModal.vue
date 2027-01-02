@@ -2,7 +2,7 @@
 import { computed } from 'vue';
 import { NEmpty } from 'naive-ui';
 import { resolveCrudActionUrl } from '@/service/protocol';
-import { isSafeEmbedUrl } from '@/utils/sanitize-html';
+import { isSafeEmbedUrl } from '@/utils/browser/sanitize-html';
 
 interface Props {
   apiObj: string;

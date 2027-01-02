@@ -1,4 +1,4 @@
-import { matchesConditionRules } from '../protocol-normalizer';
+import { matchesConditionRules } from '../protocol/protocol-normalizer';
 
 const DESTRUCTIVE_ACTION_RE = /删除|移除|移出|下线/;
 const WARNING_ACTION_RE = /禁用|停用|重置/;

@@ -5,7 +5,7 @@ import {
   getScopedLocalStorageItem,
   removeScopedLocalStorageItem,
   setScopedLocalStorageItem
-} from '@/utils/account';
+} from '@/utils/auth/account';
 import {
   actionField,
   restoreTablePreferences,
@@ -13,8 +13,8 @@ import {
   tablePreferences,
   tableScopeKey,
   type TablePreferences
-} from '../table-preferences';
-import type { ColumnPresetItem } from '../protocol-normalizer';
+} from '../table-core/table-preferences';
+import type { ColumnPresetItem } from '../protocol/protocol-normalizer';
 import {
   applyColumnPin,
   applyVisibleColumnSet,

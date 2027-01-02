@@ -1,5 +1,5 @@
 import type { GridColumnLayout } from '@/components/zan-grid/grid';
-import type { ColumnPresetItem } from '../../protocol-normalizer';
+import type { ColumnPresetItem } from '../../protocol/protocol-normalizer';
 
 export interface ColumnChooserOption {
   field: string;

@@ -5,7 +5,7 @@ import { joinAppBaseUrl } from '@/service/protocol';
 import { request } from '@/service/request';
 import { setToken } from '@/store/modules/auth/shared';
 import { useTabStore } from '@/store/modules/tab';
-import { removeScopedLocalStorageItem } from '@/utils/account';
+import { removeScopedLocalStorageItem } from '@/utils/auth/account';
 import {
   buildActiveBlockingState,
   normalizeContextOptions,

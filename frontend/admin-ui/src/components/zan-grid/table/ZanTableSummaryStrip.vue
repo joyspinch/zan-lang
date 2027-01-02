@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { SummaryCardItem } from '../protocol-normalizer';
+import type { SummaryCardItem } from '../protocol/protocol-normalizer';
 
 defineProps<{
   cards: SummaryCardItem[];

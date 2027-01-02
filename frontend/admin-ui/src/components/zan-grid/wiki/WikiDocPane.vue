@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { NButton, NEmpty, NInput, NPopconfirm, NSpace, NSpin, NTag } from 'naive-ui';
-import { sanitizeHtml } from '@/utils/sanitize-html';
+import { sanitizeHtml } from '@/utils/browser/sanitize-html';
 import type { WikiDocDetail, WikiDocFormState } from './wiki-types';
 
 defineOptions({ name: 'WikiDocPane' });

@@ -4,7 +4,7 @@ import { NInput } from 'naive-ui';
 import { useAuthStore } from '@/store/modules/auth';
 import { useRouteStore } from '@/store/modules/route';
 import { useShellStore } from '@/store/modules/shell';
-import { getScopedLocalStorageItem, setScopedLocalStorageItem } from '@/utils/account';
+import { getScopedLocalStorageItem, setScopedLocalStorageItem } from '@/utils/auth/account';
 import { $t } from '@/locales';
 import type { QuickLinkItem } from './monitor-formatters';
 

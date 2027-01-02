@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue';
 import SvgIcon from '@/components/custom/svg-icon.vue';
 import ZanSimpleGrid from '../pages/ZanSimpleGrid.vue';
-import type { SimpleGridColumn } from '../types';
+import type { SimpleGridColumn } from '../protocol/types';
 
 interface Props {
   innerKey?: string;

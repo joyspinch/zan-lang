@@ -25,55 +25,55 @@ export const PAGE_TYPE_DESCRIPTORS: readonly PageTypeDescriptor[] = [
     canonical: 'table',
     kind: 'table',
     aliases: ['table', 'crud', 'vlist'],
-    loader: () => import('./ZanTable.vue')
+    loader: () => import('../ZanTable.vue')
   },
   {
     canonical: 'bi',
     kind: 'page',
     aliases: ['bi'],
-    loader: () => import('./pages/BiDashboardPage.vue')
+    loader: () => import('../pages/BiDashboardPage.vue')
   },
   {
     canonical: 'form',
     kind: 'page',
     aliases: ['form'],
-    loader: () => import('./pages/DynamicFormPage.vue')
+    loader: () => import('../pages/DynamicFormPage.vue')
   },
   {
     canonical: 'media',
     kind: 'page',
     aliases: ['media'],
-    loader: () => import('./pages/MediaGalleryPage.vue')
+    loader: () => import('../pages/MediaGalleryPage.vue')
   },
   {
     canonical: 'dashboard',
     kind: 'page',
     aliases: ['dashboard'],
-    loader: () => import('./pages/DynamicDashboardPage.vue')
+    loader: () => import('../pages/DynamicDashboardPage.vue')
   },
   {
     canonical: 'wiki',
     kind: 'page',
     aliases: ['wiki'],
-    loader: () => import('./pages/WikiSpacePage.vue')
+    loader: () => import('../pages/WikiSpacePage.vue')
   },
   {
     canonical: 'coder',
     kind: 'page',
     aliases: ['coder'],
-    loader: () => import('./pages/CoderWorkbenchPage.vue')
+    loader: () => import('../pages/CoderWorkbenchPage.vue')
   },
   {
     canonical: 'apidocs',
     kind: 'page',
     aliases: ['apidocs'],
-    loader: () => import('./pages/ApiDocsPage.vue')
+    loader: () => import('../pages/ApiDocsPage.vue')
   },
   {
     canonical: 'workflow',
     kind: 'page',
     aliases: ['workflow', 'canvas'],
-    loader: () => import('./pages/WorkflowCanvasPage.vue')
+    loader: () => import('../pages/WorkflowCanvasPage.vue')
   }
 ];
 

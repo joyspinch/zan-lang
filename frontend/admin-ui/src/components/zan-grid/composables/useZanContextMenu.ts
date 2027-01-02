@@ -1,6 +1,6 @@
 import type { ComputedRef, Ref } from 'vue';
 import type { GridContextMenuContext, GridCustomContextMenuItem } from '@/components/zan-grid/grid';
-import { hasFilterStrategyState, type ZanTableFilterStrategyState } from '../filter-strategy-storage';
+import { hasFilterStrategyState, type ZanTableFilterStrategyState } from '../table-core/filter-strategy-storage';
 import {
   NAVIGATE_ACTION_PREFIX,
   SERVER_MENU_ACTION_KEY_PREFIX,

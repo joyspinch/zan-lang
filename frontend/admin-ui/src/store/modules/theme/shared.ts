@@ -3,7 +3,7 @@ import { defu } from 'defu';
 import { getColorPalette, getRgb } from '@/theme/color';
 import { DARK_CLASS } from '@/constants/app';
 import { toggleHtmlClass } from '@/utils/common';
-import { getScopedLocalStorageItem, setScopedLocalStorageItem } from '@/utils/account';
+import { getScopedLocalStorageItem, setScopedLocalStorageItem } from '@/utils/auth/account';
 import { cloneThemeData, mergeThemeSettings, overrideThemeSettings, themeSettings } from '@/theme/settings';
 import { themeVars } from '@/theme/vars';
 import { accentText, controlForeground } from '@/theme/contrast';

@@ -5,7 +5,7 @@ import { loginModuleRecord } from '@/constants/app';
 import { useAppStore } from '@/store/modules/app';
 import { useShellStore } from '@/store/modules/shell';
 import { useThemeStore } from '@/store/modules/theme';
-import { isAdminLoginMode } from '@/utils/external-auth';
+import { isAdminLoginMode } from '@/utils/auth/external-auth';
 import { $t } from '@/locales';
 import ExternalAuthPanel from './modules/external-auth-panel.vue';
 import PasswordRecovery from './modules/password-recovery.vue';

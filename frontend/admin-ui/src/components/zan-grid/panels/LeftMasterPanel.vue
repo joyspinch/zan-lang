@@ -4,13 +4,13 @@ import { NButton, NEmpty, NInput, NSkeleton, NTag, NTree, NVirtualList, type Tre
 import { postDataAsync } from '@/service/api/common';
 import { resolveCrudActionUrl } from '@/service/protocol';
 import { unwrapListPayload } from '@/utils/payload';
-import { createPageQuery } from '../page-query';
+import { createPageQuery } from '../protocol/page-query';
 import {
   buildMasterTreeOptions,
   mapMasterItemActionType,
   matchesMasterItem
 } from './left-master-helpers';
-import type { LeftPanelSpec } from '../protocol-normalizer';
+import type { LeftPanelSpec } from '../protocol/protocol-normalizer';
 
 type ItemRecord = Record<string, unknown>;
 

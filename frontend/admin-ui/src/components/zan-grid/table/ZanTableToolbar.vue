@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { NButton, NDropdown, NRadioButton, NRadioGroup, NTag } from 'naive-ui';
-import { getButtonType } from '../column-helpers';
+import { getButtonType } from '../table-core/column-helpers';
 import { filterControlValue, getFormComponent, isInstantFilterType } from '../composables/useZanFilterBar';
-import type { ColumnPresetItem } from '../protocol-normalizer';
+import type { ColumnPresetItem } from '../protocol/protocol-normalizer';
 
 import type { TableToolItem } from '../composables/useZanTableTools';
 

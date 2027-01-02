@@ -1,5 +1,5 @@
 import { NAVIGATE_ACTION_PREFIX } from './context-menu-helpers';
-import type { LeftPanelSpec } from '../../protocol-normalizer';
+import type { LeftPanelSpec } from '../../protocol/protocol-normalizer';
 
 export type ShellActionMode =
   | 'confirm'

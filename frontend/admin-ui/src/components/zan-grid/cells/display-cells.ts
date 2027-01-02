@@ -2,7 +2,7 @@ import { defineComponent, h, markRaw } from 'vue';
 import { NProgress, NSpace, NSwitch, NTag } from 'naive-ui';
 import { useDictStore } from '@/store/modules/dict';
 import { dictTone } from '@/utils/dict-color';
-import type { LegacySelectOption } from '../legacy-column-compat-core';
+import type { LegacySelectOption } from '../table-core/legacy-column-compat-core';
 import SvgIcon from '@/components/custom/svg-icon.vue';
 import { clampProgressPercentage, formatIconLabel, normalizeSwitchValue } from './cell-helpers';
 

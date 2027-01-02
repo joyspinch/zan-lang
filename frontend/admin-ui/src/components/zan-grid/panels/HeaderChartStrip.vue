@@ -2,7 +2,7 @@
 import { reactive, watch } from 'vue';
 import { NEmpty, NRadioButton, NRadioGroup } from 'naive-ui';
 import { createGridRangeChart, type GridRangeChartHandle } from '@/components/zan-grid/charts/grid-range-chart';
-import type { HeaderChartSpec } from '../protocol-normalizer';
+import type { HeaderChartSpec } from '../protocol/protocol-normalizer';
 import { useVisiblePage } from '../composables/useVisiblePage';
 
 interface Props {

@@ -11,8 +11,8 @@ import {
   NSpin,
   NTag
 } from 'naive-ui';
-import { copyText as copyToClipboard } from '@/utils/clipboard';
-import { downloadUrlInPlace } from '@/utils/download';
+import { copyText as copyToClipboard } from '@/utils/browser/clipboard';
+import { downloadUrlInPlace } from '@/utils/browser/download';
 import { useApiDocsCatalog } from '../api-docs/useApiDocsCatalog';
 import ApiDocsSidebar from '../api-docs/ApiDocsSidebar.vue';
 import ApiDocsDetailView from '../api-docs/ApiDocsDetailView.vue';

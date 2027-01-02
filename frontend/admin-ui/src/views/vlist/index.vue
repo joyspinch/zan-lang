@@ -6,7 +6,7 @@ import { listConfAsync } from '@/service/api/common';
 import type { ListConfResponse } from '@/service/protocol';
 import { useShellStore } from '@/store/modules/shell';
 import { usePageActivity } from '@/components/zan-grid/composables/useVisiblePage';
-import { createPageTypeResolver, normalizePageType } from '@/components/zan-grid/page-type-registry';
+import { createPageTypeResolver, normalizePageType } from '@/components/zan-grid/protocol/page-type-registry';
 
 const resolvePageTypeComponent = createPageTypeResolver(defineAsyncComponent);
 

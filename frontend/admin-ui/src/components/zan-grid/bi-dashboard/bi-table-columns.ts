@@ -1,8 +1,8 @@
 import { h } from 'vue';
 import type { DataTableColumns } from 'naive-ui';
 import { DictCell, InlineRowActionsCell, MediaInfoCell, ProgressCell, TagCell } from '../cells';
-import { resolveColumnComponentType } from '../column-helpers';
-import { indexDictColumn } from '../legacy-column-compat-core';
+import { resolveColumnComponentType } from '../table-core/column-helpers';
+import { indexDictColumn } from '../table-core/legacy-column-compat-core';
 export { resolveBiTables } from './bi-table-data';
 
 export function buildBiTableColumns(
