@@ -106,8 +106,6 @@ public partial class MirLowerer {
     private int propOpenOwnerGenericTypeId = 0;
     private bool bindingBaseTarget = false;
     private List<MirFunc> savedStmtTempOwners = new List<MirFunc>();
-    private Dictionary<int, int>? curExprLocalOverrides = null;
-    private Dictionary<int, int>? curSingleUseSpreadInits = null;
     private int symDispose;
     private int nameThis;
     private int nameValue;
@@ -176,7 +174,6 @@ public partial class MirLowerer {
     private int symTask;
     private int symGenericList;
     private int symZanOrderRt;
-    private int symZanGroupAgg64;
     private int symSystemConvert;
     private List<int> nonRefParamSyms = new List<int>();
     private int fnMonitorEnterId;
@@ -397,13 +394,6 @@ public partial class MirLowerer {
         return this.symZanOrderRt;
     }
 
-    private int GetZanGroupAgg64Sym() {
-        if (this.symZanGroupAgg64 < 0) {
-            this.symZanGroupAgg64 = this.Interner != null ? this.Sema.Symbols.LookupFullName(this.Interner.Intern("System.ZanGroupAgg64")) : 0;
-        }
-        return this.symZanGroupAgg64;
-    }
-
     private int GetSystemConvertSym() {
         if (this.symSystemConvert < 0) {
             this.symSystemConvert = this.Interner != null ? this.Sema.Symbols.LookupFullName(this.Interner.Intern("System.Convert")) : 0;
@@ -466,7 +456,6 @@ public partial class MirLowerer {
         this.symTask = -1;
         this.symGenericList = -1;
         this.symZanOrderRt = -1;
-        this.symZanGroupAgg64 = -1;
         this.symSystemConvert = -1;
         this.fnMonitorEnterId = -1;
         this.fnMonitorExitId = -1;
@@ -833,11 +822,6 @@ public partial class MirLowerer {
 
     private int LowerExpr(int nodeId) {
         if (nodeId < 0) { return -1; }
-        int ovLoc = -1;
-        Dictionary<int, int>? ov = this.curExprLocalOverrides;
-        if (ov != null && ov.TryGetValue(nodeId, out ovLoc)) {
-            return ovLoc;
-        }
         AstNode n = this.Arena.GetNode(nodeId);
         int exprType = this.GetNodeTypeSubst(nodeId);
         if (exprType <= 0) { exprType = this.Sema.Types.TypeI32; }
@@ -2600,12 +2584,10 @@ public partial class MirLowerer {
         int count = n.ListLen;
         int[] kinds = new int[count];
         int[] listTypes = new int[count];
-        int[] queryNodes = new int[count];
         int scalarCount = 0;
         bool seenSpread = false;
 
         for (int j = 0; j < count; j = j + 1) {
-            queryNodes[j] = -1;
             int cId = this.Arena.GetChild(nodeId, j);
             AstNode cn = this.Arena.GetNode(cId);
             if (seenSpread) {
@@ -2616,25 +2598,6 @@ public partial class MirLowerer {
             }
             if (cn.Kind == AstKind.RangeExpr) {
                 if (cn.A >= 0 || cn.B < 0) { return -1; }
-                int qCand = -1;
-                AstNode sbNode = this.Arena.GetNode(cn.B);
-                if (sbNode.Kind == AstKind.QueryExpr) {
-                    qCand = cn.B;
-                } else if (sbNode.Kind == AstKind.Ident) {
-                    Dictionary<int, int>? sus = this.curSingleUseSpreadInits;
-                    if (sus != null) {
-                        int bSym = this.Sema.GetNodeSymbol(cn.B);
-                        if (bSym > 0) {
-                            sus.TryGetValue(bSym, out qCand);
-                        }
-                    }
-                }
-                if (qCand >= 0 && listSym > 0 && this.CanLowerFusedStreamingQueryToRawArray(qCand, listSym, elemType)) {
-                    kinds[j] = 3;
-                    queryNodes[j] = qCand;
-                    seenSpread = true;
-                    continue;
-                }
                 int srcType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(cn.B));
                 if (srcType == exprType) {
                     kinds[j] = 1;
@@ -2681,14 +2644,6 @@ public partial class MirLowerer {
                 this.curFunc.ArgPool.Add(valLocals[j]);
                 this.Emit(MirInst.MakeCallDirectFunc(lenLoc, this.Sema.Types.TypeI32, arrCntFid, aStart, 1, n.Span));
                 lenLocals[j] = lenLoc;
-            } else if (kinds[j] == 3) {
-                int qArr = -1;
-                int qCnt = -1;
-                if (!this.TryLowerFusedStreamingQueryToRawArray(queryNodes[j], listSym, exprType, elemType, out qArr, out qCnt)) {
-                    return -1;
-                }
-                valLocals[j] = qArr;
-                lenLocals[j] = qCnt;
             } else {
                 AstNode cn = this.Arena.GetNode(cId);
                 valLocals[j] = this.LowerExpr(cn.B);
@@ -2746,35 +2701,6 @@ public partial class MirLowerer {
             if (kinds[j] == 0) {
                 this.Emit(MirInst.MakeSetElem(arrLocal, curIdx, valLocals[j], elemType, n.Span));
                 constOff = constOff + 1;
-            } else if (kinds[j] == 3) {
-                int i32 = this.Sema.Types.TypeI32;
-                int boolT = this.Sema.Types.TypeBool;
-                int cpIdx = this.AllocTemp(i32, n.Span);
-                this.Emit(MirInst.MakeConstInt(cpIdx, i32, 0L, n.Span));
-                int cpCondBB = this.curFunc.AddBlock();
-                int cpBodyBB = this.curFunc.AddBlock();
-                int cpDoneBB = this.curFunc.AddBlock();
-                this.Terminate(MirTerm.MakeGoto(cpCondBB, n.Span));
-
-                this.SwitchToBlock(cpCondBB);
-                int cpMore = this.AllocTemp(boolT, n.Span);
-                this.Emit(MirInst.MakeCmp(cpMore, boolT, TokenKind.Less, cpIdx, lenLocals[j], MirInstFlags.None(), n.Span));
-                this.Terminate(MirTerm.MakeBranch(cpMore, cpBodyBB, cpDoneBB, n.Span));
-
-                this.SwitchToBlock(cpBodyBB);
-                int cpVal = this.AllocTemp(elemType, n.Span);
-                this.Emit(MirInst.MakeGetElem(cpVal, elemType, valLocals[j], cpIdx, n.Span));
-                int dstSlot = this.AllocTemp(i32, n.Span);
-                this.Emit(MirInst.MakeBinary(dstSlot, i32, TokenKind.Plus, curIdx, cpIdx, MirInstFlags.None(), n.Span));
-                this.Emit(MirInst.MakeSetElem(arrLocal, dstSlot, cpVal, elemType, n.Span));
-                int cpOne = this.AllocTemp(i32, n.Span);
-                this.Emit(MirInst.MakeConstInt(cpOne, i32, 1L, n.Span));
-                int cpNext = this.AllocTemp(i32, n.Span);
-                this.Emit(MirInst.MakeBinary(cpNext, i32, TokenKind.Plus, cpIdx, cpOne, MirInstFlags.None(), n.Span));
-                this.Emit(MirInst.MakeCopy(cpIdx, i32, cpNext, n.Span));
-                this.Terminate(MirTerm.MakeGoto(cpCondBB, n.Span));
-
-                this.SwitchToBlock(cpDoneBB);
             } else if (kinds[j] == 1) {
                 if (arrCopyFid < 0) {
                     arrCopyFid = this.EnsureGenericFuncSpec(arrCopySym, 0, elemTypeArgs);
