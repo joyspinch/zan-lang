@@ -442,14 +442,17 @@ public class RuntimeBuilder {
 
     private static string RunAndPublish(
         string tool, List<string> args, string tmpPath, string outPath,
-        string stampPath, string digest, bool useCache
+        string stampPath, string digest, bool useCache, CompileOptions opts
     ) {
+        bool report = opts == null || (!opts.Quiet && !opts.IsStructuredDiag());
         int rc = Process.RunWithStandardStreams(tool, args);
         if (rc != 0 || !File.Exists(tmpPath) || FileInfo.GetLength(tmpPath) <= 0L) {
             if (File.Exists(tmpPath)) { File.Delete(tmpPath); }
-            return useCache && RuntimeBuilder.IsCacheFresh(outPath, stampPath, digest) ? outPath : "";
+            if (useCache && RuntimeBuilder.IsCacheFresh(outPath, stampPath, digest)) { return outPath; }
+            if (report) { Console.ErrorWriteLine("[runtime] " + tool + " exited " + Convert.ToString(rc) + ", no usable output for " + outPath); }
+            return "";
         }
-        return RuntimeBuilder.PublishUnit(tmpPath, outPath, digest, useCache);
+        return RuntimeBuilder.PublishUnit(tmpPath, outPath, digest, useCache, report);
     }
 
     private static string BuildObjectUnit(
@@ -487,7 +490,7 @@ public class RuntimeBuilder {
         string tmpPath = outPath + ".tmp." + Convert.ToString(Environment.ProcessId);
         args.Add("-o"); args.Add(tmpPath);
 
-        return RuntimeBuilder.RunAndPublish(compilerExe, args, tmpPath, outPath, stampPath, digest, useCache);
+        return RuntimeBuilder.RunAndPublish(compilerExe, args, tmpPath, outPath, stampPath, digest, useCache, opts);
     }
 
     private static string BuildArchiveUnit(
@@ -510,12 +513,12 @@ public class RuntimeBuilder {
         if (opts != null && opts.Verbose && !opts.Quiet && !opts.IsStructuredDiag()) {
             Console.WriteLine("[runtime] archiving " + archiveName + " (" + target.Alias + ") -> " + archivePath);
         }
-        return RuntimeBuilder.RunAndPublish(arTool, args, tmpArchive, archivePath, stampPath, digest, useCache);
+        return RuntimeBuilder.RunAndPublish(arTool, args, tmpArchive, archivePath, stampPath, digest, useCache, opts);
     }
 
     // Serialize only publication, never compilation or the child compiler. Keep the
     // lock file in place so waiters on POSIX always lock the same inode.
-    private static string PublishUnit(string temp, string dest, string digest, bool useCache) {
+    private static string PublishUnit(string temp, string dest, string digest, bool useCache, bool report) {
         string stamp = dest + ".stamp";
         string pending = temp + ".stamp";
         long handle = 0L;
@@ -531,16 +534,23 @@ public class RuntimeBuilder {
             }
             // Another compiler may already be linking the identical result.
             if (RuntimeBuilder.IsCacheFresh(dest, stamp, digest)) { return dest; }
-            if (handle == 0L) { return ""; }
+            if (handle == 0L) {
+                if (report) { Console.ErrorWriteLine("[runtime] timed out acquiring " + dest + ".lock"); }
+                return "";
+            }
             File.WriteAllText(pending, digest);
-            if (File.ReadAllText(pending) != digest) { return ""; }
+            if (File.ReadAllText(pending) != digest) {
+                if (report) { Console.ErrorWriteLine("[runtime] stamp verification failed for " + pending); }
+                return "";
+            }
             // Interruption must leave a cache miss rather than an old stamp
             // describing new bytes. Commit the complete stamp last.
             if (File.Exists(stamp)) { File.Delete(stamp); }
             File.Move(temp, dest, true);
             File.Move(pending, stamp, true);
             return dest;
-        } catch (Exception) {
+        } catch (Exception e) {
+            if (report) { Console.ErrorWriteLine("[runtime] cannot publish " + dest + ": " + e.Message); }
             return "";
         } finally {
             if (handle != 0L) { File.Unlock(handle); }

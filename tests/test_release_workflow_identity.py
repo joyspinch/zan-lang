@@ -4,11 +4,18 @@ import re
 import hashlib
 import subprocess
 import tempfile
-import textwrap
+import io
+import tarfile
+import zipfile
 import sys
 import unittest
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/release.yml"
+
+
+ROOT = WORKFLOW.parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+import release_sdk_assets as assets
 
 
 def validate(text):
@@ -65,9 +72,10 @@ def validate(text):
         arch = "x64" if name == "windows" else "${{ matrix.arch }}"
         seed = f"build/zanc2_stage2{ext}"
         checked = body.find(f"cmake -E compare_files build/zanc{ext} {seed}", gate.end())
-        upload = body.find(f"name: seed-{name}-{arch}\n          path: {seed}\n")
-        if checked < 0 or upload < checked:
-            raise ValueError(name + ": seed must match the validated compiler before upload")
+        platform = "win" if name == "windows" else name
+        upload = body.find(f"name: zan-sdk-{platform}-{arch}\n")
+        if checked < 0 or upload < checked or "name: seed-" in body:
+            raise ValueError(name + ": verify the promoted Stage2 before uploading only the SDK")
         if not capture.start() < build.start() < seal.start() < gate.start():
             raise ValueError(name + ": expected capture -> build -> seal -> gate")
         before = body[:capture.start()]
@@ -98,36 +106,92 @@ def validate(text):
         if "needs: [verify-version]" not in jobs[platform_job]:
             raise ValueError(f"{platform_job}: must depend on verify-version")
     release = jobs["release"]
-    for marker in ("pattern: seed-*", "linux-x64 linux-arm64 macos-x64 macos-arm64 windows-x64",
-                   'mv "seed-$target/zanc2_stage2$ext" "zanc-$target$ext"',
-                   "sha256sum *.zip *.tar.gz zanc-* > SHA256SUMS.txt", "out/zanc-*"):
+    for marker in ("pattern: zan-sdk-*", "python3 -I -B scripts/release_sdk_assets.py out",
+                   "fail_on_unmatched_files: true", "out/verified/zan-sdk-*.zip",
+                   "out/verified/zan-sdk-*.tar.gz", "out/verified/SHA256SUMS.txt"):
         if marker not in release:
-            raise ValueError("Missing release seed step " + marker)
+            raise ValueError("Missing SDK release step " + marker)
+    if "out/zanc-" in release or "pattern: seed-" in release:
+        raise ValueError("Compiler seeds must stay out of SDK releases")
     return gate_jobs
 
 
 class ReleaseWorkflowIdentityTests(unittest.TestCase):
+    def setUp(self):
+        probe = ROOT / "build/_probe"
+        probe.mkdir(parents=True, exist_ok=True)
+        tmp = tempfile.TemporaryDirectory(dir=probe)
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
     def test_versioned_seed_digest(self):
-        action = WORKFLOW.parents[1] / "actions/zan-seed/action.yml"
-        text = action.read_text(encoding="utf-8")
-        code = textwrap.dedent(text.split("<<'PY'\n", 1)[1].split("\n        PY", 1)[0])
-        scratch = WORKFLOW.parents[2] / "_scratch"
-        scratch.mkdir(exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=scratch) as tmp:
-            asset = Path(tmp, "zanc-windows-x64.exe")
-            asset.write_bytes(b"test stage2")
-            digest = hashlib.sha256(asset.read_bytes()).hexdigest()
-            entry = f"{digest}  {asset.name}\n"
-            other = f"{digest}  zanc-linux-x64\n"
-            binary = f"{digest} *{asset.name}\n"
-            for lines, valid in [(other + entry, True), (binary, True), (other, False),
-                                 (entry * 2, False), (entry + binary, False),
-                                 (entry.replace(digest, "0" * 64), False)]:
-                with self.subTest(lines=lines):
-                    Path(tmp, "SHA256SUMS.txt").write_text(lines, encoding="utf-8")
-                    result = subprocess.run([sys.executable, "-I", "-B", "-c", code, asset.name],
-                                            cwd=tmp, capture_output=True)
-                    self.assertEqual(result.returncode == 0, valid, result.stderr)
+        asset = self.root / "zan-sdk-1-win-x64.zip"
+        asset.write_bytes(b"test SDK")
+        digest = hashlib.sha256(asset.read_bytes()).hexdigest()
+        entry = f"{digest}  {asset.name}\n"
+        other = f"{digest}  zan-sdk-1-linux-x64.tar.gz\n"
+        binary = f"{digest} *{asset.name}\n"
+        sums = self.root / "SHA256SUMS.txt"
+        for lines, valid in [(other + entry, True), (binary, True), (other, False),
+                             (entry * 2, False), (entry + binary, False),
+                             (entry.replace(digest, "0" * 64), False)]:
+            with self.subTest(lines=lines):
+                sums.write_text(lines, encoding="utf-8")
+                if valid:
+                    self.assertEqual(assets.verify_checksum(asset, sums), entry)
+                else:
+                    with self.assertRaises(ValueError):
+                        assets.verify_checksum(asset, sums)
+
+    def make_sdk(self, platform, omit=None):
+        folder = self.root / ("zan-sdk-" + platform)
+        folder.mkdir(exist_ok=True)
+        archive = folder / assets.filename("1", platform)
+        root = archive.name.removesuffix(".tar.gz").removesuffix(".zip")
+        files = assets.required_files(platform, ["Zan.Net"]) - {omit}
+        if archive.suffix == ".zip":
+            with zipfile.ZipFile(archive, "w") as bundle:
+                for name in files:
+                    bundle.writestr(root + "/" + name, name.encode())
+        else:
+            with tarfile.open(archive, "w:gz") as bundle:
+                for name in files:
+                    info = tarfile.TarInfo(root + "/" + name)
+                    info.size = len(name.encode())
+                    bundle.addfile(info, io.BytesIO(name.encode()))
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        (folder / (archive.name + ".sha256")).write_text(f"{digest}  {archive.name}\n")
+        return archive
+
+    def test_sdk_only_release_and_bootstrap(self):
+        expected = {"linux-x64", "linux-arm64", "macos-x64", "macos-arm64", "win-x64"}
+        self.assertEqual(set(assets.PLATFORMS), expected)
+        names = {self.make_sdk(platform).name for platform in expected}
+        (self.root / "zanc-linux-x64").write_bytes(b"compiler")
+        assets.collect(self.root, "1", ["Zan.Net"])
+        out = self.root / "verified"
+        self.assertEqual({p.name for p in out.iterdir()}, names | {"SHA256SUMS.txt"})
+        for platform in ("win-x64", "macos-arm64"):
+            exe = "zanc.exe" if platform.startswith("win") else "zanc"
+            subprocess.run([sys.executable, "-I", "-B", assets.__file__, out,
+                            "--seed-platform", platform, "--tag", "v1"], check=True)
+            self.assertEqual((out / exe).read_bytes(), ("toolchain/" + exe).encode())
+
+    def test_missing_sdk_or_incomplete_payload_cannot_publish(self):
+        for platform in assets.PLATFORMS[:-1]:
+            self.make_sdk(platform)
+        with self.assertRaises(FileNotFoundError):
+            assets.collect(self.root, "1", ["Zan.Net"])
+        for omit in ("packages/Zan.Net/zan.pkg", "toolchain/zan.exe", "stdlib/System/IO/File.zan",
+                     "templates/console/console-args/template.manifest", "toolchain/zanc.exe"):
+            self.make_sdk("win-x64", omit=omit)
+            with self.subTest(omit=omit), self.assertRaisesRegex(ValueError, "required SDK files"):
+                assets.collect(self.root, "1", ["Zan.Net"])
+        archive = self.make_sdk("win-x64")
+        archive.write_bytes(b"changed after consumption")
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            assets.collect(self.root, "1", ["Zan.Net"])
+        self.assertFalse((self.root / "verified").exists())
 
     def test_three_platform_chains(self):
         self.assertEqual(set(validate(WORKFLOW.read_text(encoding="utf-8"))), {"linux", "macos", "windows"})
@@ -136,9 +200,10 @@ class ReleaseWorkflowIdentityTests(unittest.TestCase):
         original = WORKFLOW.read_text(encoding="utf-8")
         mutations = [
             original.replace("compare_files build/zanc ", "compare_files build/zanc2 ", 1),
-            original.replace("path: build/zanc2_stage2.exe", "path: build/zanc2.exe", 1),
-            original.replace("zanc-* > SHA256SUMS.txt", "> SHA256SUMS.txt"),
-            original.replace("out/zanc-*", "out/zanc-linux-*"),
+            original.replace("name: zan-sdk-win-x64", "name: seed-windows-x64"),
+            original.replace("release_sdk_assets.py out", "other.py out"),
+            original.replace("out/verified/zan-sdk-*.zip", "out/zanc-*"),
+            original.replace("out/verified/SHA256SUMS.txt", "out/verified/SHA256SUMS.txt\n            out/zanc-*"),
             original.replace("release_source_manifest.py capture", "release_source_manifest.py omitted", 1),
             original.replace("release_source_manifest.py seal", "release_source_manifest.py omitted", 1),
             original.replace("--target pure_zan_runtime", "--target zanc", 1),

@@ -168,7 +168,10 @@ release.yml 的 LLVM 版本不再写在 workflow 里，而是从 `deps/checksums
   `zanc2_stage2` 直接提升为 `build/zanc`。
   - 种子来源：GitHub 预发布 `bootstrap-seed`（`gh release download bootstrap-seed -p 'zanc-<os>-<arch>*'`，
     os 取 `linux`/`macos`/`windows`，arch 取 `x64`/`arm64`），CI 经 `.github/actions/zan-seed` 自动下载；
-    或把上一次构建的 `build/zanc` 复制到构建目录之外再用。
+    也可以从已解压的完整 SDK 选择 `toolchain/zanc`（Windows 为 `toolchain/zanc.exe`）。
+    指定 `v*` 版本标签时，CI 下载对应平台的完整 SDK，按 `SHA256SUMS.txt` 校验后仅提取自举所需的编译器。
+    面向用户的版本发布只附带五个平台的完整 SDK 和校验清单，独立编译器由 `bootstrap-seed` 单独维护。
+    也可将上一次构建的 `build/zanc` 复制到构建目录之外再用。
   - 种子应位于本次构建的编译器输出之外，并配有该宿主所需的 LLVM 和链接工具。
   - 语言演进到已发布种子编不动时，手动运行 `bootstrap-seed` 工作流（`from=release` 用旧种子刷新；
     种子全部失效时 `from=stage0` 检出 Stage0 仍可用的最后提交 `fd835f1ca8` 重新起链）。
