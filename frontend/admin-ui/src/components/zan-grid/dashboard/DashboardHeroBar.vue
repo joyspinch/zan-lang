@@ -11,7 +11,7 @@ interface Props {
   sseConnected: boolean;
   scopeLabel?: string;
   scopeMode?: string;
-  meta: Record<string, any>;
+  meta: Record<string, unknown>;
   monitorDay: string;
   loading: boolean;
   monitorUrl: string;

@@ -32,7 +32,7 @@ export interface UseZanTablePreferencesOptions {
   getUserId: () => number;
   getTenantId: () => number;
   getCompanyCode: () => string;
-  getContextParams: () => Record<string, any>;
+  getContextParams: () => Record<string, string>;
   getTableName: () => string;
   getTab: () => string;
   isShowPages: () => boolean;

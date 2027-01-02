@@ -14,7 +14,7 @@ export function extractRefreshToken(
   return String(loginToken?.RefreshToken || loginToken?.refreshToken || '').trim();
 }
 
-export function buildExternalLoginToken(payload: Record<string, any>, accessToken: string): ExternalLoginTokenPayload {
+export function buildExternalLoginToken(payload: Record<string, unknown>, accessToken: string): ExternalLoginTokenPayload {
   return {
     UserID: Number(payload.UserID || 0),
     RoleID: Number(payload.RoleID || 0),

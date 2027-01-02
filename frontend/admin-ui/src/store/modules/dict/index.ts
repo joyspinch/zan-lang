@@ -72,7 +72,7 @@ export const useDictStore = defineStore(SetupStoreId.Dict, () => {
   /**
    * 处理从服务器获取的字典数据
    */
-  function processDictData(data: any) {
+  function processDictData(data: unknown) {
     const processedData = parseServerDictPayload(data);
     if (!processedData) return;
     dictData.value = processedData;

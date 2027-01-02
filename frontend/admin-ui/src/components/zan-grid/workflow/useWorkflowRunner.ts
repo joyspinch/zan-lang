@@ -104,9 +104,9 @@ export function useWorkflowRunner(options: UseWorkflowRunnerOptions) {
         } else {
           window.$message?.success('服务端已受理并完成工作流执行');
         }
-      } catch (err: any) {
-        if (err?.name !== 'AbortError') {
-          window.$message?.error(err?.message || '工作流运行失败');
+      } catch (err: unknown) {
+        if (!(err instanceof Error && err.name === 'AbortError')) {
+          window.$message?.error(err instanceof Error && err.message ? err.message : '工作流运行失败');
         }
       } finally {
         for (const e of options.graph.value.edges) e.animated = false;

@@ -22,7 +22,7 @@ interface Props {
   readonly?: boolean;
   screens?: PermScreenSpec[];
   unmarked?: string;
-  field?: Record<string, any>;
+  field?: { props?: { screens?: PermScreenSpec[]; unmarked?: string }; [key: string]: unknown };
 }
 
 const props = withDefaults(defineProps<Props>(), {

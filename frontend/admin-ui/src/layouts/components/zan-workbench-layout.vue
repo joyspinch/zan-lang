@@ -70,7 +70,7 @@ const emit = defineEmits<{
   (e: 'update:siderCollapse', collapse: boolean): void;
 }>();
 
-type SlotFn = (slotProps?: Record<string, unknown>) => any;
+type SlotFn = (slotProps?: Record<string, unknown>) => unknown;
 
 const slots = defineSlots<{
   default?: SlotFn;

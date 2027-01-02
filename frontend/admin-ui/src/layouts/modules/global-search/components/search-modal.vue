@@ -93,7 +93,7 @@ watch(keyword, () => {
 async function search(seq: number, searchUrl: string, trimKeyword: string) {
   if (seq !== searchSeq || !visible.value) return;
   try {
-    const res = await request<{ items?: any[] }>({
+    const res = await request<{ items?: unknown[] }>({
       url: searchUrl,
       method: 'get',
       params: { kw: trimKeyword }

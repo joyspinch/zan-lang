@@ -263,7 +263,7 @@ export function pasteClipboardFragment(
     if (!parsed || !Array.isArray(parsed.nodes) || parsed.nodes.length === 0) return null;
     const idMap = new Map<string, string>();
     const stamp = Date.now().toString(36);
-    const nodes: WorkflowNode[] = parsed.nodes.map((raw: any, idx) => {
+    const nodes: WorkflowNode[] = parsed.nodes.map((raw: WorkflowNode & { kind?: string; width?: number }, idx) => {
       const oldId = String(raw.id || `old_${idx}`);
       const newId = `n_${stamp}_${idx}_${Math.random().toString(36).slice(2, 5)}`;
       idMap.set(oldId, newId);

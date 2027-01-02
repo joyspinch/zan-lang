@@ -9,7 +9,7 @@ interface Props {
   innerName?: string;
   title?: string;
   keyValue?: string;
-  dataList?: any[];
+  dataList?: Array<Record<string, unknown>>;
 }
 
 const props = withDefaults(defineProps<Props>(), {

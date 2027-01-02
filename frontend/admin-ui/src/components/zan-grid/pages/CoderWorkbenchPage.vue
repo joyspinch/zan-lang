@@ -12,7 +12,7 @@ import { useCoderWorkbench } from '../coder/useCoderWorkbench';
 
 interface Props {
   apiObj: string;
-  conf: Record<string, any>;
+  conf: Record<string, unknown>;
 }
 
 const props = defineProps<Props>();

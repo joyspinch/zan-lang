@@ -18,7 +18,7 @@ import {
 
 export interface MediaGalleryProps {
   apiObj: string;
-  conf: Record<string, any>;
+  conf: Record<string, unknown>;
 }
 
 export function useMediaGallery(props: MediaGalleryProps) {

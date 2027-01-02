@@ -107,7 +107,7 @@ async function initRoute(to: RouteLocationNormalized): Promise<InitRouteDecision
       if (outcome.status === 'authenticated') {
         const ok = await authStore.loginByExternalPayload(outcome.payload, false);
         if (ok) {
-          const cleanQuery: Record<string, any> = { ...(to.query as Record<string, any>) };
+          const cleanQuery = { ...to.query };
           delete cleanQuery.oauth_code;
           delete cleanQuery.auth_error;
           delete cleanQuery.error_description;

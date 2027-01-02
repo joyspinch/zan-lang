@@ -3,7 +3,7 @@
  * - bare array: `[...]`
  * - nested wrappers: `{ data: [...] }`, `{ items: [...] }`, `{ rows: [...] }`, `{ list: [...] }`
  */
-export function unwrapListPayload<T = any>(payload: unknown): T[] {
+export function unwrapListPayload<T = unknown>(payload: unknown): T[] {
   if (Array.isArray(payload)) {
     return payload as T[];
   }

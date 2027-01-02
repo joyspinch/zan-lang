@@ -6,7 +6,7 @@ interface Props {
   show: boolean;
   loading: boolean;
   error: string;
-  items: any[];
+  items: Array<Record<string, unknown>>;
   nextBefore: number;
 }
 
@@ -30,7 +30,7 @@ const emit = defineEmits<{
               <span class="font-mono font-semibold">{{ tr.method }} {{ tr.path }}</span>
               <NSpace :size="6">
                 <NTag size="tiny" :type="Number(tr.status) >= 400 ? 'error' : 'success'">{{ tr.status }}</NTag>
-                <NTag size="tiny">{{ fmtDurUs(tr.duration_us || tr.total_us || 0) }}</NTag>
+                <NTag size="tiny">{{ fmtDurUs(Number(tr.duration_us || tr.total_us || 0)) }}</NTag>
               </NSpace>
             </div>
           </NCard>

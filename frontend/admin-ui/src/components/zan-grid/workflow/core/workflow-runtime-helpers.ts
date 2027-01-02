@@ -54,7 +54,7 @@ export function parseSseChunk(buffer: string): { events: WorkflowSseEvent[]; res
     }
     if (dataLines.length === 0) continue;
     try {
-      const payload = JSON.parse(dataLines.join('\n')) as Record<string, any>;
+      const payload = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
       events.push({
         event: String(payload.event || eventName),
         nodeId: String(payload.nodeId || ''),

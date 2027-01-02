@@ -15,7 +15,7 @@ import type {
   ZanChartTheme
 } from './types.js'
 
-const toFiniteNumber = (value: any): number => {
+const toFiniteNumber = (value: unknown): number => {
   if (typeof value === 'number' && Number.isFinite(value)) {
     return value
   }

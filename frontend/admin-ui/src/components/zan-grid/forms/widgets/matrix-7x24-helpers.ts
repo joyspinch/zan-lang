@@ -51,7 +51,7 @@ export function makeEmptyMatrix(fill: number, opts: MatrixNormalizeOptions): num
 export function normalizeMatrixData(raw: unknown, opts: MatrixNormalizeOptions): number[][] {
   if (Array.isArray(raw) && raw.length === 7 && Array.isArray(raw[0])) {
     return raw.map(row =>
-      Array.from({ length: 24 }, (_, h) => normalizeMatrixVal(Number((row as any[])[h] ?? opts.defaultCell), opts))
+      Array.from({ length: 24 }, (_, h) => normalizeMatrixVal(Number((row as unknown[])[h] ?? opts.defaultCell), opts))
     );
   }
   return makeEmptyMatrix(opts.defaultCell, opts);

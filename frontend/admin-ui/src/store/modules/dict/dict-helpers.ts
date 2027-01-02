@@ -22,7 +22,7 @@ export const DEFAULT_DICT_DATA: Record<string, Record<string, string>> = {
 export function parseServerDictPayload(data: unknown): Record<string, Record<string, string>> | null {
   if (typeof data !== 'object' || data === null) return null;
   const processedData: Record<string, Record<string, string>> = {};
-  const record = data as Record<string, any>;
+  const record = data as Record<string, { Content?: Record<string, string> }>;
 
   Object.keys(record).forEach(dictKey => {
     const dictInfo = record[dictKey];

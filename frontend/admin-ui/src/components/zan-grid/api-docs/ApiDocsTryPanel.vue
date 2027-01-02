@@ -129,16 +129,16 @@ async function sendTryRequest() {
       contentType,
       body: pretty
     };
-  } catch (err: any) {
+  } catch (err: unknown) {
     if (reqId !== trySeq) return;
-    if (err?.name === 'AbortError' && !timedOut) return;
+    if (err instanceof Error && err.name === 'AbortError' && !timedOut) return;
     tryResult.value = {
       status: 0,
       statusText: timedOut ? 'Timeout' : 'Network Error',
       elapsedMs: Math.round(performance.now() - t0),
       contentType: '',
       body: '',
-      error: timedOut ? '请求超时（30s）' : err?.message || '请求失败'
+      error: timedOut ? '请求超时（30s）' : err instanceof Error && err.message ? err.message : '请求失败'
     };
   } finally {
     clearTimeout(timer);

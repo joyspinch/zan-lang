@@ -16,7 +16,7 @@ export function isAdminLoginMode(search = typeof window !== 'undefined' ? window
   }
 }
 
-export function extractExternalToken(payload: Record<string, any> | null | undefined): string {
+export function extractExternalToken(payload: Record<string, unknown> | null | undefined): string {
   if (!payload || typeof payload !== 'object') return '';
   const tok = payload.AccessToken ?? payload.accessToken ?? payload.token;
   return typeof tok === 'string' ? tok.trim() : '';

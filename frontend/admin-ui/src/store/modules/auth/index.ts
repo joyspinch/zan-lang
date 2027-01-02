@@ -190,7 +190,7 @@ export const useAuthStore = defineStore(SetupStoreId.Auth, () => {
     return false;
   }
 
-  async function loginByExternalPayload(payload: Record<string, any>, redirect = true): Promise<boolean> {
+  async function loginByExternalPayload(payload: Record<string, unknown>, redirect = true): Promise<boolean> {
     const extToken = extractExternalToken(payload);
     if (!extToken) return false;
     startLoading();

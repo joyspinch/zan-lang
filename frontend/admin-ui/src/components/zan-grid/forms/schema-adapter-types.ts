@@ -17,7 +17,7 @@ export type LegacyFormItem = Omit<FormItem, 'children'> & {
   Rules?: FormRule[];
   Options?: SelectOption[];
   DataSource?: DataSourceConfig;
-  Show?: boolean | string | ((formData: Record<string, any>) => boolean);
+  Show?: boolean | string | ((formData: Record<string, unknown>) => boolean);
   VisibleWhen?: ZanFormField['visibleWhen'];
   DisabledWhen?: ZanFormField['disabledWhen'];
   ReadonlyWhen?: ZanFormField['readonlyWhen'];

@@ -19,7 +19,7 @@ const emit = defineEmits<{
   'add-column': [];
   'edit-column': [col: GenColumnItem];
   'delete-column': [id: number];
-  'inline-patch': [col: GenColumnItem, field: string, value: any];
+  'inline-patch': [col: GenColumnItem, field: string, value: unknown];
   'open-ai': [];
   migrate: [];
   'open-data': [];

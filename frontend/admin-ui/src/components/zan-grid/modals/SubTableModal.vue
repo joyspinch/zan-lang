@@ -4,7 +4,7 @@ import { defineAsyncComponent } from 'vue';
 interface Props {
   apiObj: string;
   tableName?: string;
-  tableParams?: Record<string, any>;
+  tableParams?: Record<string, unknown>;
 }
 
 withDefaults(defineProps<Props>(), {

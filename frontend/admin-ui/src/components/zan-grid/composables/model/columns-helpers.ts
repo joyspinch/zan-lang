@@ -31,7 +31,7 @@ export function estimateActionLabelPx(label: string): number {
   return px;
 }
 
-export function computeAutoActionColumnWidth(actionList: any[]): number {
+export function computeAutoActionColumnWidth(actionList: Array<Record<string, unknown>>): number {
   const primaryButtons = actionList.slice(0, 2);
   const primaryWidth = primaryButtons.reduce(
     (sum, btn) => sum + estimateActionLabelPx(String(btn?.Name || btn?.name || btn?.Action || '操作')),

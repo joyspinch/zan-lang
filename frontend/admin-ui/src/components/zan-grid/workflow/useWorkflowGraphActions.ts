@@ -28,7 +28,7 @@ import {
   groupCatalogTemplates
 } from './core/workflow-graph-actions-helpers';
 
-export interface UseWorkflowGraphActionsOptions {
+export interface UseWorkflowGraphActionsOptions<TContextMenu = unknown> {
   stageRef: Ref<HTMLElement | null>;
   stageWidth: Ref<number>;
   stageHeight: Ref<number>;
@@ -54,13 +54,13 @@ export interface UseWorkflowGraphActionsOptions {
     screenY: number;
     keyword: string;
   } | null>;
-  contextMenu: Ref<any>;
+  contextMenu: Ref<TContextMenu | null>;
   getStageLocalPoint: (ev: DragEvent) => { x: number; y: number };
   pushHistory: () => void;
   fitToView: (animate?: boolean) => void;
 }
 
-export function useWorkflowGraphActions(options: UseWorkflowGraphActionsOptions) {
+export function useWorkflowGraphActions<TContextMenu = unknown>(options: UseWorkflowGraphActionsOptions<TContextMenu>) {
   const {
     stageRef,
     stageWidth,

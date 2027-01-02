@@ -19,7 +19,7 @@ import ApiDocsDetailView from '../api-docs/ApiDocsDetailView.vue';
 
 interface Props {
   apiObj: string;
-  conf?: Record<string, any>;
+  conf?: { Conf?: { openapiUrl?: string; listUrl?: string }; [key: string]: unknown };
 }
 
 const props = withDefaults(defineProps<Props>(), {

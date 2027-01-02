@@ -45,8 +45,8 @@ export async function downloadUrlInPlace(
     document.body.removeChild(link);
     setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
     return true;
-  } catch (err: any) {
-    if (err?.name === 'AbortError') {
+  } catch (err: unknown) {
+    if (err instanceof Error && err.name === 'AbortError') {
       window.$message?.error('下载请求超时，请重试');
       return false;
     }

@@ -21,7 +21,7 @@ export function useFormRules() {
   const createConfirmPwdRule = (pwd: string) => [
     { required: true, message: '请再次输入密码', trigger: 'blur' },
     {
-      validator: (_rule: any, value: string) => {
+      validator: (_rule: unknown, value: string) => {
         if (value !== pwd) {
           return new Error('两次输入的密码不一致');
         }

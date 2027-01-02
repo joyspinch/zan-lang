@@ -1,12 +1,21 @@
 <script setup lang="ts">
 import { NButton, NCard, NCheckbox, NInput, NModal, NTag } from 'naive-ui';
 
+interface CoderAiDraftItem {
+  _checked?: boolean;
+  name?: string;
+  label?: string;
+  kind?: string;
+  widget?: string;
+  [key: string]: unknown;
+}
+
 interface Props {
   show: boolean;
   desc: string;
   generating: boolean;
   applying: boolean;
-  drafts: any[];
+  drafts: CoderAiDraftItem[];
 }
 
 defineProps<Props>();
