@@ -1,13 +1,27 @@
 import type { GridApi, GridContextMenuContext } from '@/components/zan-grid/grid';
 
+type RowRecord = Record<string, unknown>;
+
+interface RangeColumnSpec {
+  field: string;
+  header?: string;
+  type?: string;
+}
+
+interface SelectedRangeDataShape {
+  columns?: RangeColumnSpec[];
+  rows?: RowRecord[];
+  fieldOrder?: string[];
+}
+
 export interface GridChartCandidate {
   columns: Array<{ field: string; header?: string }>;
-  rows: Array<Record<string, any>>;
+  rows: RowRecord[];
   categoryField: string;
   valueFields: string[];
 }
 
-function buildRangeChartCandidate(selectedRangeData: any): GridChartCandidate | null {
+function buildRangeChartCandidate(selectedRangeData: SelectedRangeDataShape | null | undefined): GridChartCandidate | null {
   if (
     !selectedRangeData ||
     !Array.isArray(selectedRangeData.rows) ||
@@ -18,13 +32,13 @@ function buildRangeChartCandidate(selectedRangeData: any): GridChartCandidate | 
     return null;
   }
 
-  const categoryColumn = selectedRangeData.columns.find((column: any) => column.type !== 'number');
+  const categoryColumn = selectedRangeData.columns.find(column => column.type !== 'number');
   if (!categoryColumn) {
     return null;
   }
 
   const valueColumns = selectedRangeData.columns.filter(
-    (column: any) => column.field !== categoryColumn.field && column.type === 'number'
+    column => column.field !== categoryColumn.field && column.type === 'number'
   );
   if (valueColumns.length === 0) {
     return null;
@@ -32,22 +46,22 @@ function buildRangeChartCandidate(selectedRangeData: any): GridChartCandidate | 
 
   const fieldOrder: string[] = Array.isArray(selectedRangeData.fieldOrder)
     ? selectedRangeData.fieldOrder
-    : selectedRangeData.columns.map((c: any) => c.field);
+    : selectedRangeData.columns.map(c => c.field);
 
   return {
-    columns: selectedRangeData.columns.map((column: any) => ({
+    columns: selectedRangeData.columns.map(column => ({
       field: column.field,
       header: column.header
     })),
-    rows: selectedRangeData.rows.map((row: Record<string, any>) => {
-      const nextRow: Record<string, any> = {};
+    rows: selectedRangeData.rows.map(row => {
+      const nextRow: RowRecord = {};
       fieldOrder.forEach(field => {
         nextRow[field] = row?.[field];
       });
       return nextRow;
     }),
     categoryField: categoryColumn.field,
-    valueFields: valueColumns.map((column: any) => column.field)
+    valueFields: valueColumns.map(column => column.field)
   };
 }
 
@@ -80,7 +94,7 @@ export function buildPivotChartCandidate(gridApi: GridApi | null | undefined): G
       ...valueColumns.map(column => ({ field: column.field, header: column.header || column.field }))
     ],
     rows: pivotData.rows.map((row, index) => {
-      const nextRow: Record<string, any> = {
+      const nextRow: RowRecord = {
         [categoryColumn.field]: row?.[categoryColumn.field] ?? `透视行 ${index + 1}`
       };
       valueColumns.forEach(column => {
@@ -99,7 +113,9 @@ export function resolveContextChartCandidate(
   gridApi: GridApi | null | undefined,
   context?: GridContextMenuContext | null
 ) {
-  const rangeCandidate = buildRangeChartCandidate(context?.selectedRangeData || null);
+  const rangeCandidate = buildRangeChartCandidate(
+    (context?.selectedRangeData as SelectedRangeDataShape | null | undefined) || null
+  );
   if (rangeCandidate) {
     return rangeCandidate;
   }

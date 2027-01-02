@@ -1,14 +1,16 @@
-import { defineComponent, getCurrentInstance, h, onBeforeUnmount, onDeactivated, reactive } from 'vue';
+import { defineComponent, getCurrentInstance, h, onBeforeUnmount, onDeactivated, reactive, type Component } from 'vue';
 import { NConfigProvider, darkTheme } from 'naive-ui';
 import { naiveDateLocales, naiveLocales } from '@/locales/naive';
 import { useAppStore } from '@/store/modules/app';
 import { useThemeStore } from '@/store/modules/theme';
 import { useTaskStore } from '@/store/modules/task';
 
+type UnknownRecord = Record<string, unknown>;
+
 export interface OpenNaiveLayerOptions {
   title: string;
-  component: any;
-  componentProps?: Record<string, any>;
+  component: Component;
+  componentProps?: UnknownRecord;
   area?: [string, string];
   maxmin?: boolean;
   resize?: boolean;
@@ -16,14 +18,14 @@ export interface OpenNaiveLayerOptions {
   shadeClose?: boolean;
   anim?: number;
   move?: boolean;
-  offset?: any;
+  offset?: string | string[];
   closeBtn?: boolean;
-  onErrorContext?: Record<string, any>;
+  onErrorContext?: UnknownRecord;
   onEnd?: () => void;
 }
 
 /**
- * 统一托管当前组件内打开的 zan-layer 弹窗：
+ * 统一托管当前组件内打开的弹层弹窗：
  * 1) 自动包一层与 themeStore 同步的 NConfigProvider；
  * 2) 自动追踪 layerId（关闭时移除，组件卸载时全部关闭，防止闭包/DOM 内存泄漏）；
  * 3) 通过 reactive props 在 layer.open 返回后正确回填 layerId。
@@ -75,7 +77,7 @@ export function useLayerScope() {
     }
     let layerId = '';
 
-    const reactiveProps = reactive<Record<string, any>>({
+    const reactiveProps = reactive<UnknownRecord>({
       ...(options.componentProps || {}),
       layerId: '',
       onLayerResize: (size: { width?: string; height?: string }) => {
@@ -115,7 +117,8 @@ export function useLayerScope() {
       }
     });
 
-    layerId = layer.open({
+    type LayerOpenArg = Parameters<typeof layer.open>[0];
+    const openConfig: LayerOpenArg & { appContext?: unknown } = {
       title: options.title,
       content: () => h(LayerContentHost),
       appContext: instance?.appContext,
@@ -144,7 +147,9 @@ export function useLayerScope() {
         }
         options.onEnd?.();
       }
-    } as any);
+    };
+
+    layerId = layer.open(openConfig);
 
     if (layerId) {
       reactiveProps.layerId = layerId;

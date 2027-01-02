@@ -2,48 +2,49 @@ import { isRef, toRaw } from 'vue';
 import type { PiniaPluginContext } from 'pinia';
 import { SetupStoreId } from '@/enum';
 
-function cloneStoreState<T>(input: T, seen = new WeakMap<object, any>()): T {
-  const raw = (isRef(input) ? input.value : toRaw(input)) as any;
+function cloneStoreState<T>(input: T, seen = new WeakMap<object, unknown>()): T {
+  const raw: unknown = isRef(input) ? input.value : toRaw(input);
   if (raw === null || typeof raw !== 'object') {
-    return raw;
+    return raw as T;
   }
   if (seen.has(raw)) {
-    return seen.get(raw);
+    return seen.get(raw) as T;
   }
   if (raw instanceof Date) {
-    return new Date(raw.getTime()) as any;
+    return new Date(raw.getTime()) as unknown as T;
   }
   if (raw instanceof RegExp) {
-    return new RegExp(raw.source, raw.flags) as any;
+    return new RegExp(raw.source, raw.flags) as unknown as T;
   }
   if (raw instanceof Set) {
-    const out = new Set();
+    const out = new Set<unknown>();
     seen.set(raw, out);
     raw.forEach(item => out.add(cloneStoreState(item, seen)));
-    return out as any;
+    return out as unknown as T;
   }
   if (raw instanceof Map) {
-    const out = new Map();
+    const out = new Map<unknown, unknown>();
     seen.set(raw, out);
     raw.forEach((v, k) => out.set(cloneStoreState(k, seen), cloneStoreState(v, seen)));
-    return out as any;
+    return out as unknown as T;
   }
   if (Array.isArray(raw)) {
-    const out: any[] = [];
+    const out: unknown[] = [];
     seen.set(raw, out);
     for (let i = 0; i < raw.length; i += 1) {
       out[i] = cloneStoreState(raw[i], seen);
     }
-    return out as any;
+    return out as unknown as T;
   }
   const proto = Object.getPrototypeOf(raw);
   if (proto !== null && proto !== Object.prototype) {
-    return raw;
+    return raw as T;
   }
-  const out: Record<string, any> = {};
+  const record = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
   seen.set(raw, out);
-  for (const key of Object.keys(raw)) {
-    out[key] = cloneStoreState(raw[key], seen);
+  for (const key of Object.keys(record)) {
+    out[key] = cloneStoreState(record[key], seen);
   }
   return out as T;
 }

@@ -25,12 +25,28 @@ import {
   type DetailTableSpec
 } from './detail-drawer-helpers';
 
+type UnknownRecord = Record<string, unknown>;
+
+interface RequestErrorShape {
+  message?: string;
+  response?: {
+    data?: {
+      msg?: string;
+    };
+  };
+}
+
+function getErrorMessage(error: unknown, fallback: string): string {
+  const err = error as RequestErrorShape | null | undefined;
+  return err?.response?.data?.msg || err?.message || fallback;
+}
+
 interface Props {
   apiObj: string;
   title?: string;
-  data?: Record<string, any>;
-  chooseRow?: any[];
-  columns?: any[];
+  data?: UnknownRecord;
+  chooseRow?: UnknownRecord[];
+  columns?: UnknownRecord[];
   onClose?: () => void;
   onRefresh?: () => void;
 }
@@ -47,7 +63,7 @@ const props = withDefaults(defineProps<Props>(), {
 const loading = ref(false);
 const actionBusy = ref('');
 const error = ref('');
-const remoteDetail = ref<any>(null);
+const remoteDetail = ref<UnknownRecord | null>(null);
 
 const sections = computed<DetailSection[]>(() =>
   buildDetailSections(remoteDetail.value ?? props.chooseRow?.[0] ?? null, props.columns)
@@ -71,7 +87,10 @@ const detailActions = computed<DetailActionSpec[]>(() => {
   const payload = remoteDetail.value;
   const fromPayload = payload && typeof payload === 'object' && Array.isArray(payload.actions) ? payload.actions : [];
   const fromConfig = Array.isArray(props.data?.actions) ? props.data.actions : [];
-  return [...fromPayload, ...fromConfig].filter((a: any) => a && a.label && a.url);
+  return [...fromPayload, ...fromConfig].filter(
+    (a): a is DetailActionSpec =>
+      Boolean(a && typeof a === 'object' && 'label' in a && 'url' in a && (a as DetailActionSpec).label && (a as DetailActionSpec).url)
+  );
 });
 
 async function runDetailAction(act: DetailActionSpec) {
@@ -84,14 +103,14 @@ async function runDetailAction(act: DetailActionSpec) {
     const body = { ...(row.id !== undefined ? { id: row.id } : {}), ...(act.payload || {}) };
     const res =
       method === 'get'
-        ? await request<any>({ url, method: 'get', params: body })
-        : await request<any>({ url, method: 'post', data: body });
+        ? await request<UnknownRecord>({ url, method: 'get', params: body })
+        : await request<UnknownRecord>({ url, method: 'post', data: body });
     if (res?.error) {
-      const msg = (res.error as any)?.response?.data?.msg || res.error.message || `${act.label}失败`;
-      window.$message?.error(msg);
+      window.$message?.error(getErrorMessage(res.error, `${act.label}失败`));
       return;
     }
-    window.$message?.success((res?.data as any)?.msg || `${act.label}成功`);
+    const successMsg = typeof res?.data?.msg === 'string' && res.data.msg ? res.data.msg : `${act.label}成功`;
+    window.$message?.success(successMsg);
     props.onRefresh?.();
     if (act.closeOnSuccess) {
       props.onClose?.();
@@ -125,19 +144,19 @@ async function loadRemoteDetail() {
     const row = props.chooseRow?.[0] || {};
     const res =
       method === 'get'
-        ? await request<Api.Common.Response<any>>({
+        ? await request<Api.Common.Response<UnknownRecord>>({
             url: targetUrl,
             method: 'get',
             params: buildDetailGetParams(row, props.data?.argsTemplate || props.data?.ArgsTemplate)
           })
-        : await request<Api.Common.Response<any>>({ url: targetUrl, method: 'post', data: row });
+        : await request<Api.Common.Response<UnknownRecord>>({ url: targetUrl, method: 'post', data: row });
     if (res?.error) {
-      error.value = (res.error as any)?.response?.data?.msg || res.error.message || '加载详情失败';
+      error.value = getErrorMessage(res.error, '加载详情失败');
       return;
     }
-    remoteDetail.value = res?.data ?? null;
-  } catch (err: any) {
-    error.value = err?.message || '加载详情失败';
+    remoteDetail.value = res?.data && typeof res.data === 'object' ? (res.data as unknown as UnknownRecord) : null;
+  } catch (err: unknown) {
+    error.value = getErrorMessage(err, '加载详情失败');
   } finally {
     loading.value = false;
   }

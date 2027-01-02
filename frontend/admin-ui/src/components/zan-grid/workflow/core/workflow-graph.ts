@@ -3,11 +3,14 @@ import {
   type WorkflowEdge,
   type WorkflowGroup,
   type WorkflowNode,
+  type WorkflowNodeStatus,
   type WorkflowPort,
   type WorkflowPortDataType,
   type ZanWorkflowGraph
 } from './workflow-types';
 import { clampZoom, DEFAULT_NODE_WIDTH, estimateNodeHeight, snapCoord } from './workflow-geometry';
+
+type UnknownRecord = Record<string, unknown>;
 
 export function canConnectPortTypes(
   fromType: WorkflowPortDataType | string | undefined,
@@ -181,52 +184,53 @@ export function cloneGraph(graph: ZanWorkflowGraph): ZanWorkflowGraph {
   return JSON.parse(JSON.stringify(graph)) as ZanWorkflowGraph;
 }
 
+function normalizePort(raw: unknown, prefix: string, fallbackLabel: string, defaultMultiple: boolean, index: number): WorkflowPort {
+  const p = (raw && typeof raw === 'object' ? raw : {}) as UnknownRecord;
+  return {
+    id: String(p.id || `${prefix}_${index}`),
+    label: String(p.label || fallbackLabel),
+    dataType: (p.dataType || 'any') as WorkflowPortDataType,
+    multiple: defaultMultiple ? p.multiple !== false : Boolean(p.multiple)
+  };
+}
+
 export function normalizeWorkflowGraph(raw: Partial<ZanWorkflowGraph> | null | undefined): ZanWorkflowGraph {
   const vp = raw?.viewport;
   const nodes: WorkflowNode[] = Array.isArray(raw?.nodes)
-    ? raw!.nodes.map((n: any, idx) => {
-        const rawW = Number(n?.w ?? n?.width);
-        const rawH = Number(n?.h ?? n?.height);
-        const rawPreview = n?.preview;
-        const preview =
+    ? raw!.nodes.map((entry, idx) => {
+        const n = (entry && typeof entry === 'object' ? entry : {}) as UnknownRecord;
+        const rawW = Number(n.w ?? n.width);
+        const rawH = Number(n.h ?? n.height);
+        const rawPreview = n.preview;
+        const preview: WorkflowNode['preview'] =
           typeof rawPreview === 'string'
             ? rawPreview
               ? { kind: 'text' as const, value: rawPreview }
               : undefined
-            : rawPreview;
+            : (rawPreview as WorkflowNode['preview']);
         return {
-          id: String(n?.id || `n_${idx + 1}`),
-          type: String(n?.type || n?.kind || 'generic'),
-          category: String(n?.category || 'general'),
-          title: String(n?.title || `节点 ${idx + 1}`),
-          subtitle: n?.subtitle ? String(n.subtitle) : '',
-          x: Number.isFinite(Number(n?.x)) ? Number(n.x) : 80 + idx * 280,
-          y: Number.isFinite(Number(n?.y)) ? Number(n.y) : 140,
+          id: String(n.id || `n_${idx + 1}`),
+          type: String(n.type || n.kind || 'generic'),
+          category: String(n.category || 'general'),
+          title: String(n.title || `节点 ${idx + 1}`),
+          subtitle: n.subtitle ? String(n.subtitle) : '',
+          x: Number.isFinite(Number(n.x)) ? Number(n.x) : 80 + idx * 280,
+          y: Number.isFinite(Number(n.y)) ? Number(n.y) : 140,
           w: Number.isFinite(rawW) && rawW >= 140 ? rawW : DEFAULT_NODE_WIDTH,
           h: Number.isFinite(rawH) && rawH > 0 ? rawH : undefined,
-          color: n?.color ? String(n.color) : '',
-          collapsed: Boolean(n?.collapsed),
-          inputs: Array.isArray(n?.inputs)
-            ? n.inputs.map((p: any, pi: number) => ({
-                id: String(p?.id || `in_${pi}`),
-                label: String(p?.label || '输入'),
-                dataType: (p?.dataType || 'any') as WorkflowPortDataType,
-                multiple: Boolean(p?.multiple)
-              }))
+          color: n.color ? String(n.color) : '',
+          collapsed: Boolean(n.collapsed),
+          inputs: Array.isArray(n.inputs)
+            ? n.inputs.map((p, pi) => normalizePort(p, 'in', '输入', false, pi))
             : [],
-          outputs: Array.isArray(n?.outputs)
-            ? n.outputs.map((p: any, pi: number) => ({
-                id: String(p?.id || `out_${pi}`),
-                label: String(p?.label || '输出'),
-                dataType: (p?.dataType || 'any') as WorkflowPortDataType,
-                multiple: p?.multiple !== false
-              }))
+          outputs: Array.isArray(n.outputs)
+            ? n.outputs.map((p, pi) => normalizePort(p, 'out', '输出', true, pi))
             : [],
-          params: n?.params && typeof n.params === 'object' ? { ...n.params } : {},
-          paramSchema: Array.isArray(n?.paramSchema) ? n.paramSchema : undefined,
-          status: n?.status || 'idle',
-          progress: Number.isFinite(Number(n?.progress)) ? Number(n.progress) : 0,
-          durationMs: Number.isFinite(Number(n?.durationMs)) ? Number(n.durationMs) : 0,
+          params: n.params && typeof n.params === 'object' ? { ...(n.params as UnknownRecord) } : {},
+          paramSchema: Array.isArray(n.paramSchema) ? (n.paramSchema as WorkflowNode['paramSchema']) : undefined,
+          status: (n.status || 'idle') as WorkflowNodeStatus,
+          progress: Number.isFinite(Number(n.progress)) ? Number(n.progress) : 0,
+          durationMs: Number.isFinite(Number(n.durationMs)) ? Number(n.durationMs) : 0,
           preview
         };
       })
@@ -248,16 +252,19 @@ export function normalizeWorkflowGraph(raw: Partial<ZanWorkflowGraph> | null | u
     : [];
 
   const groups: WorkflowGroup[] = Array.isArray(raw?.groups)
-    ? raw!.groups.map((g: any, idx) => ({
-        id: String(g?.id || `g_${idx + 1}`),
-        title: String(g?.title || `分组 ${idx + 1}`),
-        x: Number(g?.x) || 40,
-        y: Number(g?.y) || 40,
-        w: Math.max(160, Number(g?.w ?? g?.width) || 420),
-        h: Math.max(120, Number(g?.h ?? g?.height) || 260),
-        color: g?.color ? String(g.color) : '',
-        collapsed: Boolean(g?.collapsed)
-      }))
+    ? raw!.groups.map((entry, idx) => {
+        const g = (entry && typeof entry === 'object' ? entry : {}) as UnknownRecord;
+        return {
+          id: String(g.id || `g_${idx + 1}`),
+          title: String(g.title || `分组 ${idx + 1}`),
+          x: Number(g.x) || 40,
+          y: Number(g.y) || 40,
+          w: Math.max(160, Number(g.w ?? g.width) || 420),
+          h: Math.max(120, Number(g.h ?? g.height) || 260),
+          color: g.color ? String(g.color) : '',
+          collapsed: Boolean(g.collapsed)
+        };
+      })
     : [];
 
   return {
