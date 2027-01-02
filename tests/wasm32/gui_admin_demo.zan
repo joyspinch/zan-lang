@@ -1,0 +1,164 @@
+using System;
+using Zan.Gui.Native;
+using Zan.Gui.Runtime;
+
+// 管理后台登录演示（业务层零 #if WASM32 —— 同一套代码直接跑桌面与 Wasm 网页端）
+internal class AdminApp {
+    private const string TokenKey = "admin.auth.token";
+    private const string UserKey = "admin.auth.user";
+
+    private string route = "#/login";
+    private string token = "";
+    private string user = "";
+    private string statusMsg = "请登录";
+    private string ordersPayload = "";
+    private string statsPayload = "";
+    private bool loggedIn = false;
+
+    public string Route { get { return this.route; } }
+    public bool LoggedIn { get { return this.loggedIn; } }
+    public string Status { get { return this.statusMsg; } }
+
+    public void Start() {
+        HostRouter.OnChange = (string h) => {
+            this.route = h;
+            this.ReportState();
+        };
+        this.route = HostRouter.Current.Length > 0 ? HostRouter.Current : "#/login";
+
+        // 启动时自动从统一 KV 存储恢复登录态（网页端即 localStorage，重启/刷新后保留）
+        HostStorage.Get(HostStorage.ScopeLocal, AdminApp.TokenKey, (int status, string savedToken) => {
+            if (status == 200 && savedToken.Length > 0) {
+                this.token = savedToken;
+                this.loggedIn = true;
+                this.statusMsg = "已恢复登录";
+                HostStorage.Get(HostStorage.ScopeLocal, AdminApp.UserKey, (int us, string savedUser) => {
+                    if (us == 200) { this.user = savedUser; }
+                    HostRouter.Navigate("#/orders");
+                    this.LoadDashboard();
+                });
+            } else {
+                this.loggedIn = false;
+                this.statusMsg = "未登录";
+                HostRouter.Navigate("#/login");
+                this.ReportState();
+            }
+        });
+    }
+
+    public void Login(string username, string password) {
+        string body = "{\"username\":\"" + username + "\",\"password\":\"" + password + "\"}";
+        this.statusMsg = "登录中...";
+        HostHttp.PostJson("https://admin.example.test/api/login", "", body, 5000, (int status, string resp) => {
+            if (status == 200 && resp.Length > 0) {
+                // 演示接口返回格式: "<token>|<displayName>"
+                int sep = resp.IndexOf("|");
+                string tok = sep > 0 ? resp.Substring(0, sep) : resp;
+                string disp = sep > 0 ? resp.Substring(sep + 1, resp.Length - sep - 1) : username;
+                this.token = tok;
+                this.user = disp;
+                this.loggedIn = true;
+                this.statusMsg = "登录成功";
+                HostStorage.Set(HostStorage.ScopeLocal, AdminApp.TokenKey, tok, (int st, string v) => {
+                    HostStorage.Set(HostStorage.ScopeLocal, AdminApp.UserKey, disp, (int st2, string v2) => {
+                        HostRouter.Navigate("#/orders");
+                        this.LoadDashboard();
+                    });
+                });
+            } else {
+                this.loggedIn = false;
+                this.statusMsg = "登录失败:" + status.ToString();
+                this.ReportState();
+            }
+        });
+    }
+
+    public void LoadDashboard() {
+        if (!this.loggedIn || this.token.Length == 0) { return; }
+        string authHeader = "Authorization: Bearer " + this.token;
+        // 并发请求订单列表与统计概览（网页端乱序返回不阻塞 UI）
+        HostHttp.Get("https://admin.example.test/api/orders", authHeader, 5000, (int st, string body) => {
+            if (st == 200) {
+                this.ordersPayload = body;
+            } else {
+                this.ordersPayload = "ERR:" + st.ToString();
+            }
+            this.ReportState();
+        });
+        HostHttp.Get("https://admin.example.test/api/stats", authHeader, 5000, (int st, string body) => {
+            if (st == 200) {
+                this.statsPayload = body;
+            } else {
+                this.statsPayload = "ERR:" + st.ToString();
+            }
+            this.ReportState();
+        });
+    }
+
+    public void Logout() {
+        this.token = "";
+        this.user = "";
+        this.loggedIn = false;
+        this.ordersPayload = "";
+        this.statsPayload = "";
+        this.statusMsg = "已退出";
+        HostStorage.Remove(HostStorage.ScopeLocal, AdminApp.TokenKey, (int s1, string v1) => {
+            HostStorage.Remove(HostStorage.ScopeLocal, AdminApp.UserKey, (int s2, string v2) => {
+                HostRouter.Navigate("#/login");
+                this.ReportState();
+            });
+        });
+    }
+
+    private void ReportState() {
+        string summary = "state|route=" + this.route
+            + "|auth=" + (this.loggedIn ? "1" : "0")
+            + "|user=" + this.user
+            + "|status=" + this.statusMsg
+            + "|orders=" + this.ordersPayload
+            + "|stats=" + this.statsPayload;
+        PlatformHost.CreateWindow(summary, 1280, 720, false, 0, 0);
+    }
+}
+
+internal class Program {
+    private static AdminApp? app;
+    private static int zeroDiv = 0;
+
+    private static int OnStep() {
+        List<NativeEvent> events = PlatformHost.DrainEvents(0);
+        AdminApp? cur = Program.app;
+        if (cur == null) { return 16; }
+        for (int i = 0; i < events.Count; i = i + 1) {
+            NativeEvent ev = events[i];
+            if (ev.Kind == NativeEvent.KindKeyDown) {
+                // 1=错误密码登录, 2=正确登录, 3=退出登录, X(88)=模拟 Wasm 崩溃
+                if (ev.KeyCode == 49) {
+                    cur.Login("admin", "wrong");
+                } else if (ev.KeyCode == 50) {
+                    cur.Login("admin", "zan123");
+                } else if (ev.KeyCode == 51) {
+                    cur.Logout();
+                } else if (ev.KeyCode == 88) {
+                    int boom = 1 / Program.zeroDiv;
+                    if (boom == 1) { return -1; }
+                }
+            }
+        }
+        return 16;
+    }
+
+    public static void Main() {
+        PlatformHost.Init();
+        AdminApp admin = new AdminApp();
+        Program.app = admin;
+        PlatformHost.OnHostStep = Program.OnStep;
+        admin.Start();
+#if WASM32
+        Zan.Gui.Native.Wasm.WindowHost? wh = Zan.Gui.Native.Wasm.WindowHost.ActiveInstance;
+        if (wh != null) {
+            wh.YieldToHost();
+        }
+#endif
+    }
+}
