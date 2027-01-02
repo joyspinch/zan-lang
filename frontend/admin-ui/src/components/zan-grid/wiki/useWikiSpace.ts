@@ -18,9 +18,16 @@ import {
   resolveInitialActiveSpaceId
 } from './wiki-helpers';
 
+type UnknownRecord = Record<string, unknown>;
+
+function extractResponseMsg(response: unknown, fallback: string): string {
+  const data = (response as { data?: { msg?: unknown } } | undefined)?.data;
+  return typeof data?.msg === 'string' && data.msg ? data.msg : fallback;
+}
+
 export interface WikiSpaceProps {
   apiObj: string;
-  conf: Record<string, any>;
+  conf: UnknownRecord;
 }
 
 export function useWikiSpace(props: WikiSpaceProps) {
@@ -63,9 +70,9 @@ export function useWikiSpace(props: WikiSpaceProps) {
   const historyDrawer = reactive({
     visible: false,
     loading: false,
-    revisions: [] as Array<Record<string, any>>,
+    revisions: [] as UnknownRecord[],
     canRollback: false,
-    previewRev: null as Record<string, any> | null
+    previewRev: null as UnknownRecord | null
   });
 
   const canCreate = computed(() => Boolean(props.conf?.canCreate));
@@ -164,7 +171,7 @@ export function useWikiSpace(props: WikiSpaceProps) {
         data: { ...docForm }
       });
       if (!error) {
-        message.success((response?.data as any)?.msg || '文档已保存');
+        message.success(extractResponseMsg(response, '文档已保存'));
         editMode.value = false;
         await loadSpaces();
         if (docForm.id > 0) await openDoc(docForm.id, 0);
@@ -198,7 +205,7 @@ export function useWikiSpace(props: WikiSpaceProps) {
         data: { id: currentDoc.value.id }
       });
       if (!error) {
-        message.success((response?.data as any)?.msg || 'AI 整理完成');
+        message.success(extractResponseMsg(response, 'AI 整理完成'));
         await openDoc(currentDoc.value.id, 0);
         await loadDocs();
       }
@@ -236,7 +243,7 @@ export function useWikiSpace(props: WikiSpaceProps) {
       data: { id: currentDoc.value.id, rev }
     });
     if (!error && data && typeof data === 'object') {
-      historyDrawer.previewRev = data as Record<string, any>;
+      historyDrawer.previewRev = data as UnknownRecord;
     }
   }
 
@@ -248,7 +255,7 @@ export function useWikiSpace(props: WikiSpaceProps) {
       data: { id: currentDoc.value.id, rev }
     });
     if (!error) {
-      message.success((response?.data as any)?.msg || '已回滚');
+      message.success(extractResponseMsg(response, '已回滚'));
       historyDrawer.visible = false;
       await openDoc(currentDoc.value.id, 0);
       await loadDocs();

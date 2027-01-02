@@ -4,16 +4,18 @@ import {
   type ZanChartTooltipFormatterContext
 } from '@/components/zan-grid/charts'
 
+type UnknownRecord = Record<string, unknown>
+
 export interface GridSelectedRangeColumn {
   field: string
   header?: string
   type?: string
-  [key: string]: any
+  [key: string]: unknown
 }
 
 export interface GridSelectedRangeData {
   columns: GridSelectedRangeColumn[]
-  rows: Array<Record<string, any>>
+  rows: UnknownRecord[]
   fieldOrder: string[]
 }
 
@@ -21,13 +23,13 @@ export type GridChartType = 'bar' | 'line' | 'area' | 'combo'
 
 export interface GridRangeChartCandidate {
   columns: Array<{ field: string; header?: string }>
-  rows: Array<Record<string, any>>
+  rows: UnknownRecord[]
   categoryField: string
   valueFields: string[]
 }
 
 export interface GridPivotChartInput {
-  rows: Array<Record<string, any>>
+  rows: UnknownRecord[]
   columns: Array<{ field: string; header?: string; type?: string; kind?: string }>
 }
 
@@ -35,7 +37,7 @@ export interface GridRangeChartPayload {
   columns?: Array<{ field: string; header?: string }>
   categoryField: string
   valueFields: string[]
-  data: Array<Record<string, any>>
+  data: UnknownRecord[]
   options?: {
     type?: GridChartType
     chartSeriesTypes?: Array<'bar' | 'line' | 'area'>
@@ -110,7 +112,7 @@ export interface GridRangeChartPayload {
 
 export interface GridRangeChartHandle {
   destroy: () => void
-  update: (data: Array<Record<string, any>>) => void
+  update: (data: UnknownRecord[]) => void
   resetZoom: () => void
   toSvgString: () => string
   toDataUrl: (type?: 'image/png' | 'image/svg+xml') => Promise<string>
@@ -142,7 +144,7 @@ export const buildGridRangeChartCandidate = (
       header: column.header
     })),
     rows: selectedRangeData.rows.map((row) => {
-      const nextRow: Record<string, any> = {}
+      const nextRow: UnknownRecord = {}
       selectedRangeData.fieldOrder.forEach((field) => {
         nextRow[field] = row?.[field]
       })
@@ -191,7 +193,7 @@ export const buildGridPivotChartCandidate = (
   const rows = input.rows
     .filter(row => row?.__kind === 'pivot')
     .map((row, rowIndex) => {
-      const nextRow: Record<string, any> = {
+      const nextRow: UnknownRecord = {
         [categoryColumn.field]: row?.[categoryColumn.field] ?? `透视行 ${rowIndex + 1}`
       }
       valueColumns.forEach((column) => {

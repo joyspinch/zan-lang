@@ -17,9 +17,26 @@ import type { ExtraAction, FormTabSpec, PresetAction, SummaryCard } from './dyna
 export { mapToneTagType };
 export type { ExtraAction, FormTabSpec, PresetAction, SummaryCard };
 
+type UnknownRecord = Record<string, unknown>;
+
+function extractResponseMsg(response: unknown, fallback: string): string {
+  const data = (response as { data?: { msg?: unknown } } | undefined)?.data;
+  return typeof data?.msg === 'string' && data.msg ? data.msg : fallback;
+}
+
+function extractErrorMsg(error: unknown, fallback: string): string {
+  if (error && typeof error === 'object') {
+    const response = (error as { response?: { data?: { msg?: unknown } } }).response;
+    if (typeof response?.data?.msg === 'string' && response.data.msg) return response.data.msg;
+    const message = (error as { message?: unknown }).message;
+    if (typeof message === 'string' && message) return message;
+  }
+  return fallback;
+}
+
 export interface UseDynamicFormTabsOptions {
   apiObj: ComputedRef<string>;
-  conf: ComputedRef<Record<string, any>>;
+  conf: ComputedRef<UnknownRecord>;
 }
 
 export function useDynamicFormTabs(options: UseDynamicFormTabsOptions) {
@@ -29,7 +46,7 @@ export function useDynamicFormTabs(options: UseDynamicFormTabsOptions) {
   const loading = ref(false);
   const submitting = ref(false);
   const activeTab = ref('');
-  const formValues = ref<Record<string, any>>({});
+  const formValues = ref<UnknownRecord>({});
   const formRefMap = new Map<string, InstanceType<typeof ZanNaiveFormRenderer>>();
   const readFailed = ref(false);
   const blocked = computed(() => loading.value || submitting.value || readFailed.value);
@@ -117,7 +134,7 @@ export function useDynamicFormTabs(options: UseDynamicFormTabsOptions) {
   }
 
   function hydrateInitialValues() {
-    const next: Record<string, any> = {};
+    const next: UnknownRecord = {};
     for (const tab of tabModels.value) {
       for (const item of tab.fields) {
         if (item.field && item.component !== 'divider' && item.defaultValue !== undefined) {
@@ -216,7 +233,7 @@ export function useDynamicFormTabs(options: UseDynamicFormTabsOptions) {
       });
       if (revision !== currentRevision) return;
       if (!error) {
-        const msg = (response?.data as any)?.msg || '已保存';
+        const msg = extractResponseMsg(response, '已保存');
         message.success(msg);
         lastResult.value = { type: 'success', title: msg, detail: formatSubmitDetail(data) };
         if (tab.resetAfterSubmit) {
@@ -227,7 +244,7 @@ export function useDynamicFormTabs(options: UseDynamicFormTabsOptions) {
           await fetchLiveData(true, all ? undefined : tab.keys);
         }
       } else {
-        const errMsg = (error as any)?.response?.data?.msg || (error as any)?.message || '执行失败';
+        const errMsg = extractErrorMsg(error, '执行失败');
         lastResult.value = { type: 'error', title: errMsg };
       }
     } catch {
@@ -250,7 +267,7 @@ export function useDynamicFormTabs(options: UseDynamicFormTabsOptions) {
     try {
       const url = resolveCrudActionUrl(apiObj.value, action.url);
       const { error, response } = await request({ url, method: 'POST', data: {} });
-      if (currentRevision === revision && !error) message.success((response?.data as any)?.msg || '操作已完成');
+      if (currentRevision === revision && !error) message.success(extractResponseMsg(response, '操作已完成'));
     } finally {
       if (currentRevision === revision) submitting.value = false;
     }
@@ -273,7 +290,7 @@ export function useDynamicFormTabs(options: UseDynamicFormTabsOptions) {
         data: { [action.promptField]: promptState.value.trim() }
       });
       if (!error && revision === currentRevision) {
-        message.success((response?.data as any)?.msg || '执行成功');
+        message.success(extractResponseMsg(response, '执行成功'));
         promptState.visible = false;
       }
       return false;

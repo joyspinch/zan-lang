@@ -12,10 +12,22 @@ import {
 
 export { extractExternalToken, isAdminLoginMode, isSafeExternalRedirectUrl, type QianniuContext };
 
+type UnknownRecord = Record<string, unknown>;
+
+function extractRequestErrorMessage(error: unknown, fallback: string): string {
+  if (error && typeof error === 'object') {
+    const response = (error as { response?: { data?: { msg?: unknown } } }).response;
+    if (typeof response?.data?.msg === 'string' && response.data.msg) return response.data.msg;
+    const message = (error as { message?: unknown }).message;
+    if (typeof message === 'string' && message) return message;
+  }
+  return fallback;
+}
+
 export type ExternalAuthOutcome =
   | { status: 'disabled' }
   | { status: 'admin_mode' }
-  | { status: 'authenticated'; payload: Record<string, any>; source: 'oauth_code' | 'qianniu' }
+  | { status: 'authenticated'; payload: UnknownRecord; source: 'oauth_code' | 'qianniu' }
   | { status: 'redirecting'; url: string }
   | { status: 'error'; message: string }
   | { status: 'idle'; qianniu: QianniuContext };
@@ -32,7 +44,7 @@ declare global {
     };
     my?: {
       postMessage?: (msg: unknown) => void;
-      onMessage?: ((res: Record<string, any>) => void) | null;
+      onMessage?: ((res: UnknownRecord) => void) | null;
     };
   }
 }
@@ -135,7 +147,7 @@ async function fetchQianniuViaAppx(base: QianniuContext): Promise<QianniuContext
     const timer = window.setTimeout(() => finish(base), 1400);
 
     try {
-      window.my!.onMessage = (msg: Record<string, any>) => {
+      window.my!.onMessage = (msg: UnknownRecord) => {
         if (msg && typeof msg === 'object') {
           const nick = String(msg.user_nick || msg.userNick || msg.nick || cachedNick || '').trim();
           const subNick = String(msg.sub_user_nick || msg.subuserNick || nick || cachedSubNick || '').trim();
@@ -239,7 +251,7 @@ export async function runExternalAuthPipeline(
 
     if (oauthCode && externalAuth.exchangeUrl) {
       stripAuthQueryParams(['oauth_code']);
-      const res = await request<Record<string, any>>({
+      const res = await request<UnknownRecord>({
         url: externalAuth.exchangeUrl,
         method: 'post',
         data: { code: oauthCode }
@@ -249,7 +261,7 @@ export async function runExternalAuthPipeline(
         return { status: 'authenticated', payload: res.data, source: 'oauth_code' };
       }
       markExternalAuthAttempted();
-      const msg = (res?.error as any)?.response?.data?.msg || res?.error?.message || 'OAuth 授权交换会话失败';
+      const msg = extractRequestErrorMessage(res?.error, 'OAuth 授权交换会话失败');
       window.$message?.error(msg);
       return { status: 'error', message: msg };
     }
@@ -262,7 +274,7 @@ export async function runExternalAuthPipeline(
     if (externalAuth.containerBridges?.includes('qianniu')) {
       qnCtx = await fetchQianniuAuthContext(Boolean(externalAuth.qianniuAppxBridge));
       if (qnCtx.inQianniu && qnCtx.userNick && externalAuth.qianniuLoginUrl) {
-        const res = await request<Record<string, any>>({
+        const res = await request<UnknownRecord>({
           url: externalAuth.qianniuLoginUrl,
           method: 'post',
           data: {
@@ -283,7 +295,7 @@ export async function runExternalAuthPipeline(
       let targetUrl = String(externalAuth.authorizeUrl || '').trim();
       let resolvedMock = Boolean(externalAuth.mockMode);
       if (!targetUrl && externalAuth.authorizeEndpoint) {
-        const res = await request<Record<string, any>>({
+        const res = await request<UnknownRecord>({
           url: externalAuth.authorizeEndpoint,
           method: 'get'
         });

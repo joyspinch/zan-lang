@@ -8,11 +8,17 @@ import { useShellStore } from '@/store/modules/shell';
 import { usePickerTable, type PickerTabItem } from '../composables/usePickerTable';
 import ShowDataAlert from './ShowDataAlert.vue';
 
+type UnknownRecord = Record<string, unknown>;
+
+function toRecord(value: unknown): UnknownRecord {
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as UnknownRecord) : {};
+}
+
 interface Props {
   apiObj: string;
   title?: string;
-  data?: Record<string, any>;
-  chooseRow?: any[];
+  data?: UnknownRecord;
+  chooseRow?: UnknownRecord[];
   innerKey?: string;
   innerName?: string;
   onClose?: () => void;
@@ -30,14 +36,14 @@ const props = withDefaults(defineProps<Props>(), {
 });
 
 const shellStore = useShellStore();
-const cfg = computed<Record<string, any>>(() => props.data || {});
-const tabs = computed<PickerTabItem[]>(() => (Array.isArray(cfg.value.tabs) ? cfg.value.tabs : []));
+const cfg = computed<UnknownRecord>(() => props.data || {});
+const tabs = computed<PickerTabItem[]>(() => (Array.isArray(cfg.value.tabs) ? (cfg.value.tabs as PickerTabItem[]) : []));
 const rowKeyField = computed(() => String(cfg.value.rowKey || cfg.value.idField || 'id'));
 const multiple = computed(() => cfg.value.multiple !== false);
 
 const submitting = ref(false);
 const checkedKeys = ref<DataTableRowKey[]>([]);
-const selectedRowCache = new Map<string, any>();
+const selectedRowCache = new Map<string, UnknownRecord>();
 
 const { activeTab, keyword, loading, rows, filteredRows, tableColumns, resolveRowKey, loadRows } = usePickerTable({
   cfg,
@@ -55,11 +61,11 @@ const { activeTab, keyword, loading, rows, filteredRows, tableColumns, resolveRo
       .map(r => r?.id ?? r?.[props.innerKey])
       .filter(v => v !== undefined && v !== null)
       .map(String);
-    const params: Record<string, any> = {
+    const params: UnknownRecord = {
       ...shellStore.contextParams,
-      ...(cfg.value.payload && typeof cfg.value.payload === 'object' ? cfg.value.payload : {}),
-      ...(cfg.value.params || {}),
-      ...(currentTab?.params || {}),
+      ...toRecord(cfg.value.payload),
+      ...toRecord(cfg.value.params),
+      ...toRecord(currentTab?.params),
       ...(selectedIds.length > 0 ? { ids: selectedIds.join(','), parentRows: props.chooseRow } : {})
     };
     if (kw && cfg.value.remoteSearch === true) {
@@ -99,9 +105,9 @@ async function handleSubmit() {
       .map(String);
 
     const pickedIdList = checkedKeys.value.map(String);
-    const payload: Record<string, any> = {
+    const payload: UnknownRecord = {
       ...shellStore.contextParams,
-      ...(cfg.value.payload && typeof cfg.value.payload === 'object' ? cfg.value.payload : {}),
+      ...toRecord(cfg.value.payload),
       ...(parentIds.length > 0 ? { parentIds: parentIds.join(','), targetRows: props.chooseRow } : {}),
       ids: pickedIdList.join(','),
       pickedIds: pickedIdList,
@@ -109,7 +115,7 @@ async function handleSubmit() {
       items: pickedRows
     };
 
-    const res = await request<any>({
+    const res = await request<unknown>({
       url: resolveCrudActionUrl(props.apiObj, saveAction),
       method: 'post',
       data: payload
