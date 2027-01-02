@@ -66,6 +66,36 @@ public partial class TypeChecker {
         }
     }
 
+    private bool TryGetOperatorOwner(
+        int rawTypeId,
+        bool unwrapRef,
+        out int ownerTypeId,
+        out int ownerSym,
+        out List<int>? tpSyms,
+        out List<int>? tpArgs
+    ) {
+        ownerTypeId = unwrapRef ? this.Types.UnwrapRef(rawTypeId) : rawTypeId;
+        ownerSym = 0;
+        tpSyms = null;
+        tpArgs = null;
+        if (!this.IsUserOperatorOwnerType(ownerTypeId)) { return false; }
+        ownerSym = this.ResolveNominalOwnerSym(ownerTypeId);
+        if (ownerSym <= 0) { return false; }
+        if (this.Types.GetType(ownerTypeId).Kind == TypeKind.GenericInst) {
+            tpSyms = this.Symbols.GetTypeParamList(ownerSym);
+            tpArgs = this.Types.GetTypeArgs(ownerTypeId);
+        }
+        return true;
+    }
+
+    private int RecordSubstCallableReturn(int nodeId, int resolved, List<int>? tpSyms, List<int>? tpArgs) {
+        int funcType = this.Types.SubstituteType(this.Symbols.GetSymbol(resolved).TypeId, tpSyms, tpArgs);
+        SemaType fti = this.Types.GetType(funcType);
+        int retType = fti.Kind == TypeKind.Func ? fti.ElemTypeId : this.Types.TypeError;
+        this.RecordNode(nodeId, retType, resolved);
+        return retType;
+    }
+
     private bool TryResolveOpOnOwner(
         int nodeId,
         int ownerTypeId,
@@ -75,31 +105,22 @@ public partial class TypeChecker {
         out int outRetType
     ) {
         outRetType = this.Types.TypeError;
-        if (!this.IsUserOperatorOwnerType(ownerTypeId)) { return false; }
-        int ownerSym = this.ResolveNominalOwnerSym(ownerTypeId);
-        if (ownerSym <= 0) { return false; }
-
-        SemaType oti = this.Types.GetType(ownerTypeId);
-        List<int>? tpSyms = oti.Kind == TypeKind.GenericInst ? this.Symbols.GetTypeParamList(ownerSym) : null;
-        List<int>? tpArgs = oti.Kind == TypeKind.GenericInst ? this.Types.GetTypeArgs(ownerTypeId) : null;
-
-        int resolved = 0;
-        if (primaryNameId > 0) {
-            resolved = this.Symbols.ResolveOverloadSubst(ownerSym, primaryNameId, argTypes, tpSyms, tpArgs, null, this.Types);
+        int unwrapped = 0;
+        int ownerSym = 0;
+        List<int>? tpSyms = null;
+        List<int>? tpArgs = null;
+        if (!this.TryGetOperatorOwner(ownerTypeId, false, out unwrapped, out ownerSym, out tpSyms, out tpArgs)) {
+            return false;
         }
+        int resolved = primaryNameId > 0
+            ? this.Symbols.ResolveOverloadSubst(ownerSym, primaryNameId, argTypes, tpSyms, tpArgs, null, this.Types)
+            : 0;
         if (resolved <= 0 && legacyNameId > 0) {
             resolved = this.Symbols.ResolveOverloadSubst(ownerSym, legacyNameId, argTypes, tpSyms, tpArgs, null, this.Types);
         }
         if (resolved <= 0) { return false; }
-
         this.CheckMemberAccessibility(resolved, this.Arena.GetNode(nodeId).Span);
-        Symbol ms = this.Symbols.GetSymbol(resolved);
-        int funcType = this.Types.SubstituteType(ms.TypeId, tpSyms, tpArgs);
-        int retType = this.Types.GetType(funcType).Kind == TypeKind.Func
-            ? this.Types.GetType(funcType).ElemTypeId
-            : this.Types.TypeError;
-        this.RecordNode(nodeId, retType, resolved);
-        outRetType = retType;
+        outRetType = this.RecordSubstCallableReturn(nodeId, resolved, tpSyms, tpArgs);
         return true;
     }
 
@@ -137,11 +158,13 @@ public partial class TypeChecker {
 
     private bool TryCheckCallableOpCall(int callNodeId, int callableTypeId, out int outRetType) {
         outRetType = this.Types.TypeError;
-        int unwrapped = this.Types.UnwrapRef(callableTypeId);
-        if (!this.IsUserOperatorOwnerType(unwrapped)) { return false; }
-        int ownerSym = this.ResolveNominalOwnerSym(unwrapped);
-        if (ownerSym <= 0) { return false; }
-
+        int unwrapped = 0;
+        int ownerSym = 0;
+        List<int>? tpSyms = null;
+        List<int>? tpArgs = null;
+        if (!this.TryGetOperatorOwner(callableTypeId, true, out unwrapped, out ownerSym, out tpSyms, out tpArgs)) {
+            return false;
+        }
         int opCallId = this.Interner.Intern("op_call");
         int opParenId = this.Interner.Intern("op_(");
         List<int> cands = this.Symbols.LookupMembers(ownerSym, opCallId);
@@ -153,30 +176,17 @@ public partial class TypeChecker {
         if (cands.Count == 0) { return false; }
 
         List<int> argTypes = this.CheckArgListSimple(callNodeId);
-        SemaType ti = this.Types.GetType(unwrapped);
-        List<int> tpSyms = ti.Kind == TypeKind.GenericInst ? this.Symbols.GetTypeParamList(ownerSym) : null;
-        List<int> tpArgs = ti.Kind == TypeKind.GenericInst ? this.Types.GetTypeArgs(unwrapped) : null;
-
         int resolved = this.Symbols.ResolveOpCallOverload(ownerSym, usedNameId, unwrapped, argTypes, tpSyms, tpArgs, this.Types);
         if (resolved <= 0) {
-            AstNode callNode = this.Arena.GetNode(callNodeId);
             this.Diag.Error(
                 "S0114",
                 "no matching 'op_call' overload on '" + this.Types.FormatType(unwrapped, this.Symbols, this.Interner) +
                 "' with " + Convert.ToString(argTypes.Count) + " argument(s)",
-                callNode.Span
+                this.Arena.GetNode(callNodeId).Span
             );
-            outRetType = this.Types.TypeError;
             return true;
         }
-
-        Symbol ms = this.Symbols.GetSymbol(resolved);
-        int funcType = this.Types.SubstituteType(ms.TypeId, tpSyms, tpArgs);
-        int retType = this.Types.GetType(funcType).Kind == TypeKind.Func
-            ? this.Types.GetType(funcType).ElemTypeId
-            : this.Types.TypeError;
-        this.RecordNode(callNodeId, retType, resolved);
-        outRetType = retType;
+        outRetType = this.RecordSubstCallableReturn(callNodeId, resolved, tpSyms, tpArgs);
         return true;
     }
 
@@ -186,28 +196,24 @@ public partial class TypeChecker {
             return lhsType;
         }
         TokenKind binOp = this.CompoundAssignToBinaryOp(op);
-        if (binOp == TokenKind.Invalid || !this.IsUserOperatorOwnerType(lhsType)) {
+        int unwrapped = 0;
+        int ownerSym = 0;
+        List<int>? tpSyms = null;
+        List<int>? tpArgs = null;
+        if (binOp == TokenKind.Invalid || !this.TryGetOperatorOwner(lhsType, false, out unwrapped, out ownerSym, out tpSyms, out tpArgs)) {
             return lhsType;
         }
-        int ownerSym = this.ResolveNominalOwnerSym(lhsType);
-        if (ownerSym <= 0) { return lhsType; }
-
         int primaryId = 0;
         int legacyId = 0;
         this.GetBinaryOpNames(binOp, out primaryId, out legacyId);
 
-        SemaType oti = this.Types.GetType(lhsType);
-        List<int> tpSyms = oti.Kind == TypeKind.GenericInst ? this.Symbols.GetTypeParamList(ownerSym) : null;
-        List<int> tpArgs = oti.Kind == TypeKind.GenericInst ? this.Types.GetTypeArgs(lhsType) : null;
-
         int inferred = this.FindBinaryOpSecondParamType(ownerSym, primaryId, tpSyms, tpArgs);
         if (inferred > 0) { return inferred; }
         inferred = this.FindBinaryOpSecondParamType(ownerSym, legacyId, tpSyms, tpArgs);
-        if (inferred > 0) { return inferred; }
-        return lhsType;
+        return inferred > 0 ? inferred : lhsType;
     }
 
-    private int FindBinaryOpSecondParamType(int ownerSym, int opNameId, List<int> tpSyms, List<int> tpArgs) {
+    private int FindBinaryOpSecondParamType(int ownerSym, int opNameId, List<int>? tpSyms, List<int>? tpArgs) {
         if (opNameId <= 0) { return 0; }
         List<int> cands = this.Symbols.LookupMembers(ownerSym, opNameId);
         int matchType = 0;
@@ -257,29 +263,18 @@ public partial class TypeChecker {
 
     private bool TryCheckOpIndex(int indexNodeId, int targetTypeId, List<int> idxTypes, out int outElemType) {
         outElemType = this.Types.TypeError;
-        int unwrapped = this.Types.UnwrapRef(targetTypeId);
-        if (!this.IsUserOperatorOwnerType(unwrapped)) { return false; }
-        int ownerSym = this.ResolveNominalOwnerSym(unwrapped);
-        if (ownerSym <= 0) { return false; }
-
+        int unwrapped = 0;
+        int ownerSym = 0;
+        List<int>? tpSyms = null;
+        List<int>? tpArgs = null;
+        if (!this.TryGetOperatorOwner(targetTypeId, true, out unwrapped, out ownerSym, out tpSyms, out tpArgs)) {
+            return false;
+        }
         int opIndexId = this.Interner.Intern("op_index");
-        List<int> cands = this.Symbols.LookupMembers(ownerSym, opIndexId);
-        if (cands.Count == 0) { return false; }
-
-        SemaType ti = this.Types.GetType(unwrapped);
-        List<int> tpSyms = ti.Kind == TypeKind.GenericInst ? this.Symbols.GetTypeParamList(ownerSym) : null;
-        List<int> tpArgs = ti.Kind == TypeKind.GenericInst ? this.Types.GetTypeArgs(unwrapped) : null;
-
+        if (this.Symbols.LookupMembers(ownerSym, opIndexId).Count == 0) { return false; }
         int resolved = this.Symbols.ResolveOpCallOverload(ownerSym, opIndexId, unwrapped, idxTypes, tpSyms, tpArgs, this.Types);
         if (resolved <= 0) { return false; }
-
-        Symbol ms = this.Symbols.GetSymbol(resolved);
-        int funcType = this.Types.SubstituteType(ms.TypeId, tpSyms, tpArgs);
-        int retType = this.Types.GetType(funcType).Kind == TypeKind.Func
-            ? this.Types.GetType(funcType).ElemTypeId
-            : this.Types.TypeError;
-        this.RecordNode(indexNodeId, retType, resolved);
-        outElemType = retType;
+        outElemType = this.RecordSubstCallableReturn(indexNodeId, resolved, tpSyms, tpArgs);
         return true;
     }
 
@@ -288,14 +283,15 @@ public partial class TypeChecker {
         AstNode idxNode = this.Arena.GetNode(indexNodeId);
         if (idxNode.Kind != AstKind.IndexAccess || idxNode.A < 0) { return false; }
         int targetTypeId = idxNode.A < this.NodeTypes.Length ? this.NodeTypes[idxNode.A] : this.Types.TypeError;
-        int unwrapped = this.Types.UnwrapRef(targetTypeId);
-        if (!this.IsUserOperatorOwnerType(unwrapped)) { return false; }
-        int ownerSym = this.ResolveNominalOwnerSym(unwrapped);
-        if (ownerSym <= 0) { return false; }
-
+        int unwrapped = 0;
+        int ownerSym = 0;
+        List<int>? tpSyms = null;
+        List<int>? tpArgs = null;
+        if (!this.TryGetOperatorOwner(targetTypeId, true, out unwrapped, out ownerSym, out tpSyms, out tpArgs)) {
+            return false;
+        }
         int opIndexSetId = this.Interner.Intern("op_index_set");
-        List<int> cands = this.Symbols.LookupMembers(ownerSym, opIndexSetId);
-        if (cands.Count == 0) { return false; }
+        if (this.Symbols.LookupMembers(ownerSym, opIndexSetId).Count == 0) { return false; }
 
         List<int> args = new List<int>();
         if (idxNode.B >= 0 && idxNode.B < this.NodeTypes.Length) {
@@ -308,10 +304,6 @@ public partial class TypeChecker {
             }
         }
         args.Add(this.Types.UnwrapRef(rhsTypeId));
-
-        SemaType ti = this.Types.GetType(unwrapped);
-        List<int> tpSyms = ti.Kind == TypeKind.GenericInst ? this.Symbols.GetTypeParamList(ownerSym) : null;
-        List<int> tpArgs = ti.Kind == TypeKind.GenericInst ? this.Types.GetTypeArgs(unwrapped) : null;
 
         int resolved = this.Symbols.ResolveOpCallOverload(ownerSym, opIndexSetId, unwrapped, args, tpSyms, tpArgs, this.Types);
         if (resolved <= 0) { return false; }

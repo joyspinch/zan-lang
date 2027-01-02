@@ -76,6 +76,33 @@ public class AstCache {
         pos = pos + 1;
     }
 
+    private static bool TryReadRelChild(byte[] data, int limit, ref int pos, int curIdx, int mask, int bitHas, int bitPrev1, int bitPrev2, out int rel) {
+        rel = -1;
+        if ((mask & bitHas) == 0) { return true; }
+        if (bitPrev1 != 0 && (mask & bitPrev1) != 0) { rel = curIdx - 1; return true; }
+        if (bitPrev2 != 0 && (mask & bitPrev2) != 0) { rel = curIdx - 2; return true; }
+        ulong u = 0UL;
+        if (!AstCache.TryReadVarUInt(data, limit, ref pos, out u)) { return false; }
+        rel = curIdx - (int)AstCache.ZigZagDecode(u);
+        return true;
+    }
+
+    private static long DescEncodedSize(long dk) {
+        int pk = (int)(dk & 65535L);
+        int pm = (int)((dk >> 16) & 16777215L);
+        int po = (int)((dk >> 40) & 65535L);
+        long sz = (long)AstCache.VarUIntSize((ulong)pk) + (long)AstCache.VarUIntSize((ulong)pm);
+        return (pm & 32) != 0 ? (sz + (long)AstCache.VarUIntSize((ulong)po)) : sz;
+    }
+
+    private static void WriteDesc(byte[] buf, ref int pos, long dk) {
+        int pk = (int)(dk & 65535L);
+        int pm = (int)((dk >> 16) & 16777215L);
+        AstCache.WriteVarUInt(buf, ref pos, (ulong)pk);
+        AstCache.WriteVarUInt(buf, ref pos, (ulong)pm);
+        if ((pm & 32) != 0) { AstCache.WriteVarUInt(buf, ref pos, (ulong)(int)((dk >> 40) & 65535L)); }
+    }
+
     private static bool TryReadVarUInt(byte[] data, int dataLen, ref int pos, out ulong val) {
         val = 0UL;
         int shift = 0;
@@ -325,38 +352,14 @@ public class AstCache {
                 pos = pos + 8;
             }
             int relA = -1;
-            if ((mask & 1) != 0) {
-                if ((mask & 131072) != 0) {
-                    relA = i - 1;
-                } else if ((mask & 1048576) != 0) {
-                    relA = i - 2;
-                } else {
-                    ulong aU = 0UL;
-                    if (!AstCache.TryReadVarUInt(data, treeEnd, ref pos, out aU)) { return false; }
-                    relA = i - (int)AstCache.ZigZagDecode(aU);
-                }
-            }
             int relB = -1;
-            if ((mask & 2) != 0) {
-                if ((mask & 262144) != 0) {
-                    relB = i - 1;
-                } else {
-                    ulong bU = 0UL;
-                    if (!AstCache.TryReadVarUInt(data, treeEnd, ref pos, out bU)) { return false; }
-                    relB = i - (int)AstCache.ZigZagDecode(bU);
-                }
-            }
             int relC = -1;
-            if ((mask & 128) != 0) {
-                ulong cU = 0UL;
-                if (!AstCache.TryReadVarUInt(data, treeEnd, ref pos, out cU)) { return false; }
-                relC = i - (int)AstCache.ZigZagDecode(cU);
-            }
             int relD = -1;
-            if ((mask & 256) != 0) {
-                ulong dU = 0UL;
-                if (!AstCache.TryReadVarUInt(data, treeEnd, ref pos, out dU)) { return false; }
-                relD = i - (int)AstCache.ZigZagDecode(dU);
+            if (!AstCache.TryReadRelChild(data, treeEnd, ref pos, i, mask, 1, 131072, 1048576, out relA) ||
+                !AstCache.TryReadRelChild(data, treeEnd, ref pos, i, mask, 2, 262144, 0, out relB) ||
+                !AstCache.TryReadRelChild(data, treeEnd, ref pos, i, mask, 128, 0, 0, out relC) ||
+                !AstCache.TryReadRelChild(data, treeEnd, ref pos, i, mask, 256, 0, 0, out relD)) {
+                return false;
             }
             int relListStart = 0;
             int listLen = 0;
@@ -737,23 +740,12 @@ public class AstCache {
         for (int p = 0; p < palCount; p = p + 1) {
             long dk = descList[descOrder[p]];
             descToTag[dk] = p;
-            int pk = (int)(dk & 65535L);
-            int pm = (int)((dk >> 16) & 16777215L);
-            int po = (int)((dk >> 40) & 65535L);
-            palBytes = palBytes + (long)AstCache.VarUIntSize((ulong)pk) + (long)AstCache.VarUIntSize((ulong)pm);
-            if ((pm & 32) != 0) { palBytes = palBytes + (long)AstCache.VarUIntSize((ulong)po); }
+            palBytes = palBytes + AstCache.DescEncodedSize(dk);
         }
         long tagBytes = (long)nodeCount;
         for (int d = palCount; d < totalDesc; d = d + 1) {
             int rawIdx = descOrder[d];
-            long dk = descList[rawIdx];
-            int freq = descFreqs[rawIdx];
-            int pk = (int)(dk & 65535L);
-            int pm = (int)((dk >> 16) & 16777215L);
-            int po = (int)((dk >> 40) & 65535L);
-            long escBytes = (long)AstCache.VarUIntSize((ulong)pk) + (long)AstCache.VarUIntSize((ulong)pm);
-            if ((pm & 32) != 0) { escBytes = escBytes + (long)AstCache.VarUIntSize((ulong)po); }
-            tagBytes = tagBytes + escBytes * (long)freq;
+            tagBytes = tagBytes + AstCache.DescEncodedSize(descList[rawIdx]) * (long)descFreqs[rawIdx];
         }
 
         long treeBytes = tagBytes + treeFieldBytes;
@@ -797,13 +789,7 @@ public class AstCache {
 
         AstCache.WriteVarUInt(buf, ref pos, (ulong)palCount);
         for (int p = 0; p < palCount; p = p + 1) {
-            long dk = descList[descOrder[p]];
-            int pk = (int)(dk & 65535L);
-            int pm = (int)((dk >> 16) & 16777215L);
-            int po = (int)((dk >> 40) & 65535L);
-            AstCache.WriteVarUInt(buf, ref pos, (ulong)pk);
-            AstCache.WriteVarUInt(buf, ref pos, (ulong)pm);
-            if ((pm & 32) != 0) { AstCache.WriteVarUInt(buf, ref pos, (ulong)po); }
+            AstCache.WriteDesc(buf, ref pos, descList[descOrder[p]]);
         }
 
         int spanPos = pos + (int)treeBytes;

@@ -328,111 +328,119 @@ public class Lexer {
 
     // ---- Preprocessor ----
 
+    public static bool StepPpCoreDirective(
+        string directive,
+        string src,
+        int len,
+        ref int pos,
+        List<int> condStack,
+        HashSet<string>? defines,
+        out string errCode,
+        out string errMsg,
+        out int defAct,
+        out string defSym
+    ) {
+        errCode = "";
+        errMsg = "";
+        defAct = 0;
+        defSym = "";
+        bool parentActive = condStack.Count == 0 || (condStack[condStack.Count - 1] & 2) != 0;
+        if (directive == "if" || directive == "ifdef" || directive == "ifndef") {
+            if (condStack.Count == 64) {
+                errCode = "E0001";
+                errMsg = "conditional-compilation nesting too deep (max 64)";
+            }
+            bool cond = false;
+            if (directive == "if") {
+                cond = parentActive && Lexer.EvalPpOr(src, len, ref pos, defines);
+            } else {
+                string sym = Lexer.ReadPpIdent(src, len, ref pos);
+                bool def = sym.Length > 0 && defines != null && defines.Contains(sym);
+                cond = parentActive && (directive == "ifdef" ? def : !def);
+            }
+            condStack.Add((parentActive ? 1 : 0) | (cond ? 2 : 0) | (cond ? 4 : 0));
+            Lexer.EndPpDirectiveLine(src, len, ref pos, true);
+            return true;
+        }
+        if (directive == "elif" || directive == "else") {
+            bool isElif = directive == "elif";
+            if (condStack.Count == 0) {
+                errCode = isElif ? "L0011" : "L0013";
+                errMsg = isElif ? "#elif without matching #if" : "#else without matching #if";
+                Lexer.EndPpDirectiveLine(src, len, ref pos, true);
+                return true;
+            }
+            int idx = condStack.Count - 1;
+            int frame = condStack[idx];
+            if ((frame & 8) != 0) {
+                errCode = isElif ? "L0012" : "L0014";
+                errMsg = isElif ? "#elif after #else" : "duplicate #else directive";
+                Lexer.EndPpDirectiveLine(src, len, ref pos, true);
+                return true;
+            }
+            bool pAct = (frame & 1) != 0;
+            bool taken = (frame & 4) != 0;
+            if (isElif) {
+                bool cond = pAct && !taken && Lexer.EvalPpOr(src, len, ref pos, defines);
+                condStack[idx] = (pAct ? 1 : 0) | (cond ? 2 : 0) | ((taken || cond) ? 4 : 0);
+            } else {
+                condStack[idx] = (pAct ? 1 : 0) | ((pAct && !taken) ? 2 : 0) | 12;
+            }
+            Lexer.EndPpDirectiveLine(src, len, ref pos, true);
+            return true;
+        }
+        if (directive == "endif") {
+            if (condStack.Count == 0) {
+                errCode = "L0015";
+                errMsg = "#endif without matching #if";
+            } else {
+                condStack.RemoveAt(condStack.Count - 1);
+            }
+            Lexer.EndPpDirectiveLine(src, len, ref pos, true);
+            return true;
+        }
+        if (directive == "define" || directive == "undef") {
+            if (parentActive) {
+                string sym = Lexer.ReadPpIdent(src, len, ref pos);
+                if (sym.Length > 0) {
+                    defAct = directive == "define" ? 1 : -1;
+                    defSym = sym;
+                }
+            }
+            Lexer.SkipToEol(src, len, ref pos);
+            return true;
+        }
+        return false;
+    }
+
     private void HandlePreprocessorDirective() {
         int start = this.pos;
         this.pos = this.pos + 1; // skip '#'
-        this.SkipPpSpaces();
-
+        Lexer.SkipPpSpaces(this.src, this.len, ref this.pos);
         int wordStart = this.pos;
         while (this.pos < this.len && Lexer.IsIdentPart(this.src[this.pos] & 255)) {
             this.pos = this.pos + 1;
         }
         string directive = this.src.Substring(wordStart, this.pos - wordStart);
-        this.SkipPpSpaces();
+        Lexer.SkipPpSpaces(this.src, this.len, ref this.pos);
 
-        if (directive == "if") {
-            if (this.condStack.Count == 64) {
-                this.diag.Error("E0001", "conditional-compilation nesting too deep (max 64)", this.MakeSpan(start, this.pos));
+        int errEnd = this.pos;
+        string errCode = "";
+        string errMsg = "";
+        int defAct = 0;
+        string defSym = "";
+        if (Lexer.StepPpCoreDirective(directive, this.src, this.len, ref this.pos, this.condStack, this.defines,
+            out errCode, out errMsg, out defAct, out defSym)) {
+            if (errCode.Length > 0) {
+                this.diag.Error(errCode, errMsg, this.MakeSpan(start, errEnd));
             }
-            bool parentActive = this.IsPpActive();
-            bool cond = parentActive && this.EvalPpOr();
-            int frame = (parentActive ? 1 : 0) | (cond ? 2 : 0) | (cond ? 4 : 0);
-            this.condStack.Add(frame);
-            this.EndPpDirectiveLine(true);
-            return;
-        }
-        if (directive == "ifdef" || directive == "ifndef") {
-            if (this.condStack.Count == 64) {
-                this.diag.Error("E0001", "conditional-compilation nesting too deep (max 64)", this.MakeSpan(start, this.pos));
-            }
-            bool parentActive = this.IsPpActive();
-            string sym = this.ReadPpIdent();
-            bool def = sym.Length > 0 && this.IsDefined(sym);
-            bool cond = parentActive && (directive == "ifdef" ? def : !def);
-            int frame = (parentActive ? 1 : 0) | (cond ? 2 : 0) | (cond ? 4 : 0);
-            this.condStack.Add(frame);
-            this.EndPpDirectiveLine(true);
-            return;
-        }
-        if (directive == "elif") {
-            if (this.condStack.Count == 0) {
-                this.diag.Error("L0011", "#elif without matching #if", this.MakeSpan(start, this.pos));
-                this.EndPpDirectiveLine(true);
-                return;
-            }
-            int idx = this.condStack.Count - 1;
-            int frame = this.condStack[idx];
-            if ((frame & 8) != 0) {
-                this.diag.Error("L0012", "#elif after #else", this.MakeSpan(start, this.pos));
-                this.EndPpDirectiveLine(true);
-                return;
-            }
-            bool parentActive = (frame & 1) != 0;
-            bool alreadyTaken = (frame & 4) != 0;
-            bool cond = parentActive && !alreadyTaken && this.EvalPpOr();
-            int nextFrame = (parentActive ? 1 : 0) | (cond ? 2 : 0) | ((alreadyTaken || cond) ? 4 : 0);
-            this.condStack[idx] = nextFrame;
-            this.EndPpDirectiveLine(true);
-            return;
-        }
-        if (directive == "else") {
-            if (this.condStack.Count == 0) {
-                this.diag.Error("L0013", "#else without matching #if", this.MakeSpan(start, this.pos));
-                this.EndPpDirectiveLine(true);
-                return;
-            }
-            int idx = this.condStack.Count - 1;
-            int frame = this.condStack[idx];
-            if ((frame & 8) != 0) {
-                this.diag.Error("L0014", "duplicate #else directive", this.MakeSpan(start, this.pos));
-                this.EndPpDirectiveLine(true);
-                return;
-            }
-            bool parentActive = (frame & 1) != 0;
-            bool alreadyTaken = (frame & 4) != 0;
-            bool active = parentActive && !alreadyTaken;
-            this.condStack[idx] = (parentActive ? 1 : 0) | (active ? 2 : 0) | 4 | 8;
-            this.EndPpDirectiveLine(true);
-            return;
-        }
-        if (directive == "endif") {
-            if (this.condStack.Count == 0) {
-                this.diag.Error("L0015", "#endif without matching #if", this.MakeSpan(start, this.pos));
-            } else {
-                this.condStack.RemoveAt(this.condStack.Count - 1);
-            }
-            this.EndPpDirectiveLine(true);
-            return;
-        }
-        if (directive == "define") {
-            if (this.IsPpActive()) {
-                string sym = this.ReadPpIdent();
-                if (sym.Length > 0) { this.Define(sym); }
-            }
-            this.SkipToEol();
-            return;
-        }
-        if (directive == "undef") {
-            if (this.IsPpActive()) {
-                string sym = this.ReadPpIdent();
-                if (sym.Length > 0) { this.Undef(sym); }
-            }
-            this.SkipToEol();
+            if (defAct > 0) { this.Define(defSym); }
+            else if (defAct < 0) { this.Undef(defSym); }
             return;
         }
         if (directive == "error" || directive == "warning") {
             int msgStart = this.pos;
-            this.SkipToEol();
+            Lexer.SkipToEol(this.src, this.len, ref this.pos);
             if (this.IsPpActive()) {
                 int lineEnd = this.pos;
                 if (lineEnd > msgStart && (this.src[lineEnd - 1] & 255) == 10) { lineEnd = lineEnd - 1; }
@@ -455,14 +463,13 @@ public class Lexer {
         }
         if (directive == "pragma") {
             int pStart = this.pos;
-            this.SkipToEol();
+            Lexer.SkipToEol(this.src, this.len, ref this.pos);
             if (this.IsPpActive()) {
                 this.HandlePragmaWarning(start, this.src.Substring(pStart, this.pos - pStart));
             }
             return;
         }
-        // #region, #endregion, #line: ignore rest of line
-        this.SkipToEol();
+        Lexer.SkipToEol(this.src, this.len, ref this.pos);
     }
 
     private void HandlePragmaWarning(int directiveStart, string tail) {
@@ -679,11 +686,7 @@ public class Lexer {
         return false;
     }
 
-    private void SkipPpSpaces() { Lexer.SkipPpSpaces(this.src, this.len, ref this.pos); }
-    private void SkipToEol() { Lexer.SkipToEol(this.src, this.len, ref this.pos); }
-    private void EndPpDirectiveLine(bool honorConditional) { Lexer.EndPpDirectiveLine(this.src, this.len, ref this.pos, honorConditional); }
-    private string ReadPpIdent() { return Lexer.ReadPpIdent(this.src, this.len, ref this.pos); }
-    private bool EvalPpOr() { return Lexer.EvalPpOr(this.src, this.len, ref this.pos, this.defines); }
+
 
     // ---- Main token dispatch ----
 
@@ -836,11 +839,7 @@ public class Lexer {
                 this.pos = p;
                 int flags = this.LexIntSuffix();
                 int textId = this.interner.InternSlice(src, start, digits);
-                if (decOverflow) {
-                    this.diag.Error("E0005", "integer literal is too large for 'ulong'", this.MakeSpan(start, this.pos));
-                } else if ((flags & TokenFlags.Long()) != 0 && (flags & TokenFlags.Unsigned()) == 0 && uval > 9223372036854775807UL) {
-                    this.diag.Error("E0006", "integer literal is too large for 'long'", this.MakeSpan(start, this.pos));
-                }
+                this.CheckIntOverflow(uval, flags, decOverflow, start);
                 return new Token(TokenKind.IntLit, this.MakeSpan(start, this.pos), textId, (long)uval, 0.0, flags);
             }
         }
@@ -848,33 +847,44 @@ public class Lexer {
         return this.LexNumberSlow(start);
     }
 
-    private Token LexNumberSlow(int start) {
-        int flags = 0;
-        StringBuilder clean = new StringBuilder();
-        bool isFloat = false;
+    private int ScanDigitsWithUnderscores(StringBuilder clean) {
+        int digits = 0;
         while (!this.AtEnd()) {
             int c = this.PeekByte(0);
             if (Lexer.IsDigit(c)) {
                 clean.Append((char)c);
                 this.AdvanceByte();
+                digits = digits + 1;
             } else if (c == 95) {
                 this.AdvanceByte();
             } else {
                 break;
             }
         }
+        return digits;
+    }
 
-        // Fractional part: keep 9.ToString() / 9.Format() / 0..10 as int,
-        // while allowing 9.5, 9., 9.e2, 9.e+2, 9.f, 9.d, 9.m (matching Stage0 C).
+    private void CheckIntOverflow(ulong uval, int flags, bool overflow, int start) {
+        if (overflow) {
+            this.diag.Error("E0005", "integer literal is too large for 'ulong'", this.MakeSpan(start, this.pos));
+        } else if ((flags & TokenFlags.Long()) != 0 && (flags & TokenFlags.Unsigned()) == 0 && uval > 9223372036854775807UL) {
+            this.diag.Error("E0006", "integer literal is too large for 'long'", this.MakeSpan(start, this.pos));
+        }
+    }
+
+    private Token LexNumberSlow(int start) {
+        int flags = 0;
+        StringBuilder clean = new StringBuilder();
+        bool isFloat = false;
+        this.ScanDigitsWithUnderscores(clean);
+
         int afterDot = this.PeekByte(1);
         int afterSuf = this.PeekByte(2);
         bool dotMember = Lexer.IsIdentStart(afterDot);
-        if ((afterDot == 101 || afterDot == 69) &&
-            (Lexer.IsDigit(afterSuf) || afterSuf == 43 || afterSuf == 45)) {
+        if ((afterDot == 101 || afterDot == 69) && (Lexer.IsDigit(afterSuf) || afterSuf == 43 || afterSuf == 45)) {
             dotMember = false;
         }
-        if ((afterDot == 102 || afterDot == 70 || afterDot == 100 || afterDot == 68 ||
-             afterDot == 109 || afterDot == 77) &&
+        if ((afterDot == 102 || afterDot == 70 || afterDot == 100 || afterDot == 68 || afterDot == 109 || afterDot == 77) &&
             !Lexer.IsIdentPart(afterSuf)) {
             dotMember = false;
         }
@@ -882,25 +892,9 @@ public class Lexer {
             isFloat = true;
             clean.Append('.');
             this.AdvanceByte();
-            int fracDigits = 0;
-            while (!this.AtEnd()) {
-                int c = this.PeekByte(0);
-                if (Lexer.IsDigit(c)) {
-                    clean.Append((char)c);
-                    this.AdvanceByte();
-                    fracDigits = fracDigits + 1;
-                } else if (c == 95) {
-                    this.AdvanceByte();
-                } else {
-                    break;
-                }
-            }
-            if (fracDigits == 0) {
-                clean.Append('0');
-            }
+            if (this.ScanDigitsWithUnderscores(clean) == 0) { clean.Append('0'); }
         }
 
-        // Exponent part
         bool badFloat = false;
         int expCh = this.PeekByte(0);
         if (expCh == 101 || expCh == 69) {
@@ -909,23 +903,10 @@ public class Lexer {
             this.AdvanceByte();
             int signCh = this.PeekByte(0);
             if (signCh == 43 || signCh == 45) {
-                clean.Append(signCh == 43 ? "+" : "-");
+                clean.Append((char)signCh);
                 this.AdvanceByte();
             }
-            int expDigits = 0;
-            while (!this.AtEnd()) {
-                int c = this.PeekByte(0);
-                if (Lexer.IsDigit(c)) {
-                    clean.Append((char)c);
-                    this.AdvanceByte();
-                    expDigits = expDigits + 1;
-                } else if (c == 95) {
-                    this.AdvanceByte();
-                } else {
-                    break;
-                }
-            }
-            if (expDigits == 0) {
+            if (this.ScanDigitsWithUnderscores(clean) == 0) {
                 badFloat = true;
                 this.diag.Error("L0004", "invalid exponent in numeric literal", this.MakeSpan(start, this.pos));
             }
@@ -959,11 +940,7 @@ public class Lexer {
 
         bool decOverflow = false;
         ulong decUval = this.ParseDecimalUlong(text, out decOverflow);
-        if (decOverflow) {
-            this.diag.Error("E0005", "integer literal is too large for 'ulong'", this.MakeSpan(start, this.pos));
-        } else if ((flags & TokenFlags.Long()) != 0 && (flags & TokenFlags.Unsigned()) == 0 && decUval > 9223372036854775807UL) {
-            this.diag.Error("E0006", "integer literal is too large for 'long'", this.MakeSpan(start, this.pos));
-        }
+        this.CheckIntOverflow(decUval, flags, decOverflow, start);
         return new Token(TokenKind.IntLit, this.MakeSpan(start, this.pos), textId, (long)decUval, 0.0, flags);
     }
 
@@ -1003,11 +980,7 @@ public class Lexer {
             this.diag.Error("L0005", "expected digits after numeric radix prefix", this.MakeSpan(start, this.pos));
         }
         int flags = radixFlag | this.LexIntSuffix();
-        if (overflow) {
-            this.diag.Error("E0005", "integer literal is too large for 'ulong'", this.MakeSpan(start, this.pos));
-        } else if ((flags & TokenFlags.Long()) != 0 && (flags & TokenFlags.Unsigned()) == 0 && uval > 9223372036854775807UL) {
-            this.diag.Error("E0006", "integer literal is too large for 'long'", this.MakeSpan(start, this.pos));
-        }
+        this.CheckIntOverflow(uval, flags, overflow, start);
         int tid = this.interner.InternSlice(src, start, this.pos - start);
         return new Token(TokenKind.IntLit, this.MakeSpan(start, this.pos), tid, (long)uval, 0.0, flags);
     }
@@ -1081,6 +1054,19 @@ public class Lexer {
         }
     }
 
+    private int ReadHexEscape(int maxDigits, int exactDigits, int escStart, string errMsg) {
+        int val = 0;
+        int count = 0;
+        while (count < maxDigits && !this.AtEnd() && Lexer.IsHexDigit(this.PeekByte(0))) {
+            val = (val << 4) | Lexer.HexVal(this.AdvanceByte());
+            count = count + 1;
+        }
+        if (exactDigits == 0 ? (count == 0) : (count != exactDigits)) {
+            this.diag.Error("L0003", errMsg, this.MakeSpan(escStart, this.pos));
+        }
+        return val;
+    }
+
     private int ReadEscapeSequence(int escStart) {
         if (this.AtEnd()) {
             this.diag.Error("L0002", "unterminated escape sequence", this.MakeSpan(escStart, this.pos));
@@ -1099,42 +1085,9 @@ public class Lexer {
             case 98:  return 8;    // \b
             case 102: return 12;   // \f
             case 118: return 11;   // \v
-            case 120: {            // \xHH
-                int val = 0;
-                int count = 0;
-                while (count < 4 && !this.AtEnd() && Lexer.IsHexDigit(this.PeekByte(0))) {
-                    val = (val << 4) | Lexer.HexVal(this.AdvanceByte());
-                    count = count + 1;
-                }
-                if (count == 0) {
-                    this.diag.Error("L0003", "invalid \\x escape sequence", this.MakeSpan(escStart, this.pos));
-                }
-                return val;
-            }
-            case 117: {            // \uHHHH
-                int val = 0;
-                int count = 0;
-                while (count < 4 && !this.AtEnd() && Lexer.IsHexDigit(this.PeekByte(0))) {
-                    val = (val << 4) | Lexer.HexVal(this.AdvanceByte());
-                    count = count + 1;
-                }
-                if (count != 4) {
-                    this.diag.Error("L0003", "expected 4 hex digits after \\u", this.MakeSpan(escStart, this.pos));
-                }
-                return val;
-            }
-            case 85: {             // \UHHHHHHHH
-                int val = 0;
-                int count = 0;
-                while (count < 8 && !this.AtEnd() && Lexer.IsHexDigit(this.PeekByte(0))) {
-                    val = (val << 4) | Lexer.HexVal(this.AdvanceByte());
-                    count = count + 1;
-                }
-                if (count != 8) {
-                    this.diag.Error("L0003", "expected 8 hex digits after \\U", this.MakeSpan(escStart, this.pos));
-                }
-                return val;
-            }
+            case 120: return this.ReadHexEscape(4, 0, escStart, "invalid \\x escape sequence");
+            case 117: return this.ReadHexEscape(4, 4, escStart, "expected 4 hex digits after \\u");
+            case 85:  return this.ReadHexEscape(8, 8, escStart, "expected 8 hex digits after \\U");
             default:
                 this.diag.Error("L0003", "unrecognized escape sequence", this.MakeSpan(escStart, this.pos));
                 return c;
@@ -1545,6 +1498,19 @@ public class Lexer {
         return this.LexInterpolatedChunk(start, true, isVerbatim);
     }
 
+    private StringBuilder EnsureInterpSb(ref StringBuilder? sb, int segStart) {
+        StringBuilder b = sb ?? new StringBuilder();
+        sb = b;
+        if (this.pos > segStart) { b.Append(this.src, segStart, this.pos - segStart); }
+        return b;
+    }
+
+    private int InternInterpSeg(StringBuilder? sb, int segStart, int segEnd) {
+        if (sb == null) { return this.interner.InternSlice(this.src, segStart, segEnd - segStart); }
+        if (segEnd > segStart) { sb.Append(this.src, segStart, segEnd - segStart); }
+        return this.interner.Intern(sb.ToString());
+    }
+
     private Token LexInterpolatedChunk(int start, bool isStart, bool isVerbatim) {
         StringBuilder? sb = null;
         int segStart = this.pos;
@@ -1552,76 +1518,35 @@ public class Lexer {
 
         while (!this.AtEnd()) {
             int c = this.PeekByte(0);
-            if (c == 34) {
-                if (isVerbatim && this.PeekByte(1) == 34) {
-                    if (sb == null) { sb = new StringBuilder(); }
-                    if (this.pos > segStart) { sb.Append(this.src, segStart, this.pos - segStart); }
-                    sb.Append('"');
-                    this.pos = this.pos + 2;
-                    segStart = this.pos;
-                    continue;
-                }
-                int segEnd = this.pos;
-                this.pos = segEnd + 1;
-                int tid = 0;
-                if (sb == null) {
-                    tid = this.interner.InternSlice(this.src, segStart, segEnd - segStart);
-                } else {
-                    if (segEnd > segStart) { sb.Append(this.src, segStart, segEnd - segStart); }
-                    tid = this.interner.Intern(sb.ToString());
-                }
-                if (isStart) {
-                    // No `{expr}` interpolations at all: plain string literal.
-                    return new Token(TokenKind.StringLit, this.MakeSpan(start, this.pos), tid, 0L, 0.0, flags);
-                }
-                if (this.interpStack.Count > 0) {
-                    this.interpStack.RemoveAt(this.interpStack.Count - 1);
-                }
-                return new Token(TokenKind.InterpEnd, this.MakeSpan(start, this.pos), tid, 0L, 0.0, flags);
-            }
-            if (c == 123) { // '{'
-                if (this.PeekByte(1) == 123) {
-                    if (sb == null) { sb = new StringBuilder(); }
-                    if (this.pos > segStart) { sb.Append(this.src, segStart, this.pos - segStart); }
-                    sb.Append('{');
-                    this.pos = this.pos + 2;
-                    segStart = this.pos;
-                    continue;
-                }
-                int segEnd = this.pos;
-                this.pos = segEnd + 1; // consume '{'
-                if (isStart) {
-                    this.interpStack.Add(new InterpFrame(isVerbatim ? 1 : 0, 0, 0));
-                }
-                int tid = 0;
-                if (sb == null) {
-                    tid = this.interner.InternSlice(this.src, segStart, segEnd - segStart);
-                } else {
-                    if (segEnd > segStart) { sb.Append(this.src, segStart, segEnd - segStart); }
-                    tid = this.interner.Intern(sb.ToString());
-                }
-                TokenKind k = isStart ? TokenKind.InterpStart : TokenKind.InterpMid;
-                return new Token(k, this.MakeSpan(start, this.pos), tid, 0L, 0.0, flags);
-            }
-            if (c == 125 && this.PeekByte(1) == 125) { // '}}'
-                if (sb == null) { sb = new StringBuilder(); }
-                if (this.pos > segStart) { sb.Append(this.src, segStart, this.pos - segStart); }
-                sb.Append('}');
+            if ((isVerbatim && c == 34 && this.PeekByte(1) == 34) ||
+                ((c == 123 || c == 125) && this.PeekByte(1) == c)) {
+                this.EnsureInterpSb(ref sb, segStart).Append((char)c);
                 this.pos = this.pos + 2;
                 segStart = this.pos;
                 continue;
             }
-            if (!isVerbatim && c == 10) {
-                this.diag.Error("L0002", "unterminated interpolated string literal", this.MakeSpan(start, this.pos));
-                break;
+            if (c == 34) {
+                int segEnd = this.pos;
+                this.pos = segEnd + 1;
+                int tid = this.InternInterpSeg(sb, segStart, segEnd);
+                if (!isStart && this.interpStack.Count > 0) {
+                    this.interpStack.RemoveAt(this.interpStack.Count - 1);
+                }
+                return new Token(isStart ? TokenKind.StringLit : TokenKind.InterpEnd, this.MakeSpan(start, this.pos), tid, 0L, 0.0, flags);
             }
+            if (c == 123) {
+                int segEnd = this.pos;
+                this.pos = segEnd + 1;
+                if (isStart) { this.interpStack.Add(new InterpFrame(isVerbatim ? 1 : 0, 0, 0)); }
+                int tid = this.InternInterpSeg(sb, segStart, segEnd);
+                return new Token(isStart ? TokenKind.InterpStart : TokenKind.InterpMid, this.MakeSpan(start, this.pos), tid, 0L, 0.0, flags);
+            }
+            if (!isVerbatim && c == 10) { break; }
             if (!isVerbatim && c == 92) {
-                if (sb == null) { sb = new StringBuilder(); }
-                if (this.pos > segStart) { sb.Append(this.src, segStart, this.pos - segStart); }
+                StringBuilder b = this.EnsureInterpSb(ref sb, segStart);
                 int escStart = this.pos;
                 this.pos = this.pos + 1;
-                int cp = this.ReadEscapeSequence(escStart);
-                Lexer.AppendUtf8(sb, cp);
+                Lexer.AppendUtf8(b, this.ReadEscapeSequence(escStart));
                 flags = flags | TokenFlags.HasEscapes();
                 segStart = this.pos;
             } else {
@@ -1633,13 +1558,7 @@ public class Lexer {
         if (!isStart && this.interpStack.Count > 0) {
             this.interpStack.RemoveAt(this.interpStack.Count - 1);
         }
-        int errTid = 0;
-        if (sb == null) {
-            errTid = this.interner.InternSlice(this.src, segStart, this.pos - segStart);
-        } else {
-            if (this.pos > segStart) { sb.Append(this.src.Substring(segStart, this.pos - segStart)); }
-            errTid = this.interner.Intern(sb.ToString());
-        }
+        int errTid = this.InternInterpSeg(sb, segStart, this.pos);
         return new Token(isStart ? TokenKind.StringLit : TokenKind.InterpEnd, this.MakeSpan(start, this.pos), errTid, 0L, 0.0, flags);
     }
 

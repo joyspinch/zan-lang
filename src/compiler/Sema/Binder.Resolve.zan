@@ -91,15 +91,9 @@ public partial class Binder {
                         int c1 = this.Arena.GetChild(typeNodeId, 1);
                         AstNode n0 = this.Arena.GetNode(c0);
                         bool firstIsLen = n0.Kind == AstKind.LitInt || n0.Kind == AstKind.Unary;
-                        if (!firstIsLen && n0.Kind == AstKind.TypeNamed && n0.NameId > 0) {
-                            int sym0 = this.ResolveTypeName(n0.NameId, currentNamespaceId, enclosingTypeSymId, currentMethodSymId, unitCtx);
-                            if (sym0 > 0) {
-                                Symbol s0 = this.Symbols.GetSymbol(sym0);
-                                if (s0.Kind == SymbolKind.TypeParam && (s0.Flags & AstFlags.Const()) != 0) {
-                                    firstIsLen = true;
-                                    lenParamSym = sym0;
-                                }
-                            }
+                        if (!firstIsLen && n0.Kind == AstKind.TypeNamed &&
+                            this.TryResolveConstTypeParam(n0.NameId, currentNamespaceId, enclosingTypeSymId, currentMethodSymId, unitCtx, out lenParamSym)) {
+                            firstIsLen = true;
                         }
                         elemNode = firstIsLen ? c1 : c0;
                         lenNode = firstIsLen ? c0 : c1;
@@ -120,18 +114,12 @@ public partial class Binder {
                     return this.Types.MakeInlineArray(elemTy, iaLen);
                 }
                 if (genBaseText == "Vec" && tn.ListLen == 2) {
-                    int c0 = this.Arena.GetChild(typeNodeId, 0);
-                    int c1 = this.Arena.GetChild(typeNodeId, 1);
-                    AstNode n0 = this.Arena.GetNode(c0);
-                    int elemTy = this.ResolveTypeNode(c1, currentNamespaceId, enclosingTypeSymId, currentMethodSymId, unitCtx);
-                    if (n0.Kind == AstKind.TypeNamed && n0.NameId > 0) {
-                        int sym0 = this.ResolveTypeName(n0.NameId, currentNamespaceId, enclosingTypeSymId, currentMethodSymId, unitCtx);
-                        if (sym0 > 0) {
-                            Symbol s0 = this.Symbols.GetSymbol(sym0);
-                            if (s0.Kind == SymbolKind.TypeParam && (s0.Flags & AstFlags.Const()) != 0) {
-                                return this.Types.MakeSimdVecParam(elemTy, sym0);
-                            }
-                        }
+                    AstNode n0 = this.Arena.GetNode(this.Arena.GetChild(typeNodeId, 0));
+                    int elemTy = this.ResolveTypeNode(this.Arena.GetChild(typeNodeId, 1), currentNamespaceId, enclosingTypeSymId, currentMethodSymId, unitCtx);
+                    int laneSym = 0;
+                    if (n0.Kind == AstKind.TypeNamed &&
+                        this.TryResolveConstTypeParam(n0.NameId, currentNamespaceId, enclosingTypeSymId, currentMethodSymId, unitCtx, out laneSym)) {
+                        return this.Types.MakeSimdVecParam(elemTy, laneSym);
                     }
                     int lanes = (n0.Kind == AstKind.LitInt && n0.IntVal > 0L) ? (int)n0.IntVal : 4;
                     return this.Types.MakeSimdVec(elemTy, lanes);
@@ -208,12 +196,9 @@ public partial class Binder {
                         return this.Types.MakeInlineArray(elemType, (int)ln.IntVal);
                     }
                     if ((ln.Kind == AstKind.Ident || ln.Kind == AstKind.TypeNamed) && ln.NameId > 0) {
-                        int symL = this.ResolveTypeName(ln.NameId, currentNamespaceId, enclosingTypeSymId, currentMethodSymId, unitCtx);
-                        if (symL > 0) {
-                            Symbol sl = this.Symbols.GetSymbol(symL);
-                            if (sl.Kind == SymbolKind.TypeParam && (sl.Flags & AstFlags.Const()) != 0) {
-                                return this.Types.MakeInlineArrayParam(elemType, symL);
-                            }
+                        int symL = 0;
+                        if (this.TryResolveConstTypeParam(ln.NameId, currentNamespaceId, enclosingTypeSymId, currentMethodSymId, unitCtx, out symL)) {
+                            return this.Types.MakeInlineArrayParam(elemType, symL);
                         }
                         int constSym = enclosingTypeSymId > 0 ? this.Symbols.LookupMember(enclosingTypeSymId, ln.NameId) : 0;
                         if (constSym > 0) {
@@ -276,84 +261,68 @@ public partial class Binder {
         return parentId > 0 ? parentId : 0;
     }
 
-    private int LookupTypeInNamespace(int nsNameId, int nameId) {
-        if (nsNameId <= 0 || nameId <= 0) { return 0; }
-        long key = (((long)nsNameId) << 32) | ((long)nameId & 4294967295L);
+    private bool TryResolveConstTypeParam(
+        int nameId,
+        int currentNamespaceId,
+        int enclosingTypeSymId,
+        int currentMethodSymId,
+        UnitContext? unitCtx,
+        out int outSym
+    ) {
+        outSym = 0;
+        if (nameId <= 0) { return false; }
+        int sym = this.ResolveTypeName(nameId, currentNamespaceId, enclosingTypeSymId, currentMethodSymId, unitCtx);
+        if (sym <= 0) { return false; }
+        Symbol s = this.Symbols.GetSymbol(sym);
+        if (s.Kind != SymbolKind.TypeParam || (s.Flags & AstFlags.Const()) == 0) { return false; }
+        outSym = sym;
+        return true;
+    }
+
+    private int LookupNamespaceEntry(int nsNameId, int childNameId, bool wantNamespace) {
+        if (nsNameId <= 0 || childNameId <= 0) { return 0; }
+        long key = (((long)nsNameId) << 32) | ((long)childNameId & 4294967295L);
+        Dictionary<long, int> cache = wantNamespace ? this.nsSubCache : this.nsTypeCache;
         bool finalized = this.Symbols.IsMembersFinalized();
         if (finalized) {
             int cached = 0;
-            if (this.nsTypeCache.TryGetValue(key, out cached)) {
-                return cached > 0 ? cached : 0;
-            }
+            if (cache.TryGetValue(key, out cached)) { return cached > 0 ? cached : 0; }
         }
         int found = 0;
         int nsSym = this.Symbols.LookupNamespace(nsNameId);
         if (nsSym > 0) {
-            int idx = this.Symbols.LookupNamedMemberHead(nsSym, nameId);
+            int idx = this.Symbols.LookupNamedMemberHead(nsSym, childNameId);
             while (idx >= 0) {
                 int mid = this.Symbols.GetNamedMemberSym(idx);
-                if (this.Symbols.GetSymbol(mid).IsTypeSymbol()) {
+                Symbol ms = this.Symbols.GetSymbol(mid);
+                if (wantNamespace ? (ms.Kind == SymbolKind.Namespace) : ms.IsTypeSymbol()) {
                     found = mid;
                     break;
                 }
                 idx = this.Symbols.GetNamedMemberNext(idx);
             }
             if (found == 0) {
-                string nameText = this.Interner.Get(nameId);
-                if (Binder.LastDotIndex(nameText) >= 0) {
+                string childText = this.Interner.Get(childNameId);
+                if (Binder.LastDotIndex(childText) >= 0) {
                     string nsText = this.Interner.Get(nsNameId);
                     if (nsText.Length > 0) {
-                        int cand = this.Symbols.LookupFullName(this.Interner.Intern(nsText + "." + nameText));
-                        if (cand > 0 && this.Symbols.GetSymbol(cand).IsTypeSymbol()) {
-                            found = cand;
+                        int fullId = this.Interner.Intern(nsText + "." + childText);
+                        if (wantNamespace) {
+                            found = this.Symbols.LookupNamespace(fullId);
+                        } else {
+                            int cand = this.Symbols.LookupFullName(fullId);
+                            if (cand > 0 && this.Symbols.GetSymbol(cand).IsTypeSymbol()) { found = cand; }
                         }
                     }
                 }
             }
         }
-        if (finalized) {
-            this.nsTypeCache[key] = found > 0 ? found : -1;
-        }
+        if (finalized) { cache[key] = found > 0 ? found : -1; }
         return found;
     }
 
-    private int LookupSubNamespace(int nsNameId, int subNameId) {
-        if (nsNameId <= 0 || subNameId <= 0) { return 0; }
-        long key = (((long)nsNameId) << 32) | ((long)subNameId & 4294967295L);
-        bool finalized = this.Symbols.IsMembersFinalized();
-        if (finalized) {
-            int cached = 0;
-            if (this.nsSubCache.TryGetValue(key, out cached)) {
-                return cached > 0 ? cached : 0;
-            }
-        }
-        int found = 0;
-        int nsSym = this.Symbols.LookupNamespace(nsNameId);
-        if (nsSym > 0) {
-            int idx = this.Symbols.LookupNamedMemberHead(nsSym, subNameId);
-            while (idx >= 0) {
-                int mid = this.Symbols.GetNamedMemberSym(idx);
-                if (this.Symbols.GetSymbol(mid).Kind == SymbolKind.Namespace) {
-                    found = mid;
-                    break;
-                }
-                idx = this.Symbols.GetNamedMemberNext(idx);
-            }
-            if (found == 0) {
-                string subText = this.Interner.Get(subNameId);
-                if (Binder.LastDotIndex(subText) >= 0) {
-                    string nsText = this.Interner.Get(nsNameId);
-                    if (nsText.Length > 0) {
-                        found = this.Symbols.LookupNamespace(this.Interner.Intern(nsText + "." + subText));
-                    }
-                }
-            }
-        }
-        if (finalized) {
-            this.nsSubCache[key] = found > 0 ? found : -1;
-        }
-        return found;
-    }
+    private int LookupTypeInNamespace(int nsNameId, int nameId) { return this.LookupNamespaceEntry(nsNameId, nameId, false); }
+    private int LookupSubNamespace(int nsNameId, int subNameId) { return this.LookupNamespaceEntry(nsNameId, subNameId, true); }
 
     // Preserve the first candidate for arity diagnostics when no import fits.
     // Expression and qualifier lookups have no requested arity.
