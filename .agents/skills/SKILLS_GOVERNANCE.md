@@ -53,5 +53,5 @@
 ## 维护依据
 
 - 编译器与运行时查 `docs/BUILD_TOOLCHAIN.md`、`docs/OBJECT_LAYOUT.md`、编译器帮助、实现和用例。主仓测试与独立包回归分开验证，见 `docs/PACKAGE_MIGRATION.md`。业务项目依赖见 `docs/PM_GITHUB.md`。
-- 桌面 Zan.Gui 2.x 的同名 HTML 和 CSS 由 `zan-gui-gen` 编译。入口见 `gui-design/references/html-window.md`，外观和回归分别见 `skin-materials.md` 与 `gui-verification.md`。浏览器 DOM 的 `--target web` 见 `zan-development/references/web-publish.md`。
+- 桌面 Zan.Gui 2.x 的同名 HTML 和 CSS 由 `zan-gui-gen` 编译。入口见 `gui-design/references/html-window.md`，外观和回归分别见 `skin-materials.md` 与 `gui-verification.md`。浏览器与小程序发布统一使用 `--target wasm32 --wasm-platform`。
 - 技能内形如 `<zan-gui>/tests/...` 的路径相对对应独立包仓根目录。根据包清单的 `source` 定位实际仓库。`packages/` 只供主仓恢复和消费。

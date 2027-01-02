@@ -58,7 +58,7 @@ build/zanc src -o app.exe
 build/zanc src --auto-stdlib --strict-null -o build/app.exe
 ```
 
-Zan.Gui 2.x 的 [包清单](https://github.com/joyspinch/zan-gui/blob/main/zan.pkg) 声明 `zan-gui-gen`。让生成器处理同目录的 HTML 与 CSS，输入仍为 Zan 文件或源码目录。`--no-pkg-gen` 会跳过包生成器，只有已经提供生成代码等情况才适用。升级包时确认编译器实际调用的生成器同版。浏览器 DOM 发布另见 `--target web`。
+Zan.Gui 2.x 的 [包清单](https://github.com/joyspinch/zan-gui/blob/main/zan.pkg) 声明 `zan-gui-gen`。让生成器处理同目录的 HTML 与 CSS，输入仍为 Zan 文件或源码目录。`--no-pkg-gen` 会跳过包生成器，只有已经提供生成代码等情况才适用。升级包时确认编译器实际调用的生成器同版。浏览器与小游戏/小程序发布统一使用 `--target wasm32 --wasm-platform <web|wx-minigame|wx-miniprogram|tt-minigame|tt-miniprogram>`。
 
 ### 1.3 交叉编译与移动端
 
@@ -570,174 +570,13 @@ GUI 窗口 HTML 与片段在发布时逐项声明，每项传入 `--embed <文�
 | ios-arm64 | Apple iOS | iPhone/iPad；配 --emit-ipa 或 -o <app.ipa> 出免证书 Ad-hoc 签名 IPA |
 | ohos-x64 / ohos-arm64 | musl 静态 | OpenHarmony；zanc2 配 --emit-hap 或 -o <app.hap> 出 HAP（libentry.so 为 NAPI 共享库） |
 
-### Web 原生 DOM 发布
+### Web 与小程序发布（`--target wasm32 --wasm-platform`）
 
-使用解压后的 SDK 时，见[跨平台发布与部署指南](../examples/web_counter/README.md)。在源码仓库根目录可直接执行以下命令。
+使用 `--target wasm32 --wasm-platform <web|wx-minigame|wx-miniprogram|tt-minigame|tt-miniprogram>` 将 `Zan.Gui` 应用打包为浏览器或小游戏/小程序产物（含 `.gz`/`.br` 压缩与 `--remote-asset` + `--cdn-base` 远程资源分包）：
 
-```powershell
-build/zanc examples/web_counter/Counter.zan --auto-stdlib --target web --publish -o dist/web
-python -m http.server 8080 --bind 127.0.0.1 --directory dist/web
+```bash
+build/zanc app.zan --auto-stdlib --target wasm32 --wasm-platform web --publish -o dist/web
 ```
-
-打开 `http://localhost:8080/`。把输出目录整体部署到 HTTP(S) 静态站点即可，也可部署在子路径下。服务器按 JavaScript 模块提供 `.js`，建议为 `.wasm` 设置 `application/wasm`。浏览器须支持 ES 模块和 WebAssembly。无需跨源隔离、SharedArrayBuffer、Worker、WebGL 或 Node.js 服务。双击 `file://` 可能受到模块及 fetch 的来源限制。
-
-- `-o` 表示独立目录，默认 `dist/web`。产物含 `index.html`、`app.css`、`zan-web.js`、`app.wasm` 及视图旁 `assets/` 下的公开资源。静态内容可在 WASM 下载前显示。只在 `assets/` 放可公开的文件，其他本地依赖请改为该目录下的相对 URL。重复发布覆盖同名文件，保留目录中的其他文件，部署时宜用干净目录。
-- 在显式输入的 `.zan` 源文件中声明一个继承 `Form` 的页面。支持 `[HtmlView("Page.html")]` 或同名 `.html`，支持完整文档和片段。HTML 同名 `.css` 自动发布，普通 CSS、内嵌 `<style>` 和标准 HTML 由浏览器处理。带 `data-zan-design` 的页面会加载基础主题变量和表单样式。`gui-empty`、`gui-components` 模板和 `examples/web_counter` 可参考。
-- `Main` 调用 `new Page().Show()`，无 `Main` 时自动生成。可用 `OnLoad()` 或 `OnLoad(Form form)` 初始化。`Main` 和事件处理器应及时返回，浏览器主线程接管事件循环。`#if WEB` 可选择浏览器代码，`#if !WEB` 可隔离原生窗口初始化及其 `using`。此目标同时定义 `WASM` 和 `WASI`。
-- `@click="Save"` 等事件连接同一视图类中的无参或单 `string` 参数方法。支持 `click`、`dblclick`、`input`、`change`、`submit`、`focus`、`blur`、`keydown` 和 `keyup`。参数优先取 `data-arg`，否则取按键名称或控件值。输入框回车也触发 `@submit`。事件按编号分派，开发者无需写 JS。
-- `bind="name"` 读写 `string`、`int`、`double`、`bool` 字段。支持原生文本框、选择框、复选框、滑块和 Zan `checkbox`、`switch`、`radio-group`（`data-options` 用 `|` 分隔，绑定选项序号）。单向绑定支持 `:text`、`:class`、`:visible`、`:disabled`、`:checked`、`:value`。支持用作 Zan 标识符的元素 ID 进行 `.Text` 和 `.Visible` 赋值。字符串写入 `textContent` 或 `value`。动态绑定在加载和事件处理后同步，首屏文字请直接写在 HTML 中。
-- `--check-only` 检查视图与事件绑定。`--emit-deps <path>` 包含模板、CSS、资产和 Web 宿主。`web` 使用内置 WASI 工具链生成浏览器模块，`-c`、非可执行文件输出、自定义 sysroot、`--linker clang` 和 `--check-leaks` 不适用。
-- 当前支持单个声明式表单、浏览器异步请求、文本和对象列表。任意动态建树、多窗口、完整桌面控件和 CSS 方言、原生文件系统、后台线程及 3D 渲染不在此目标的支持范围。需要整页 GUI 主循环或游戏循环的应用继续使用 `--target wasm32` 及其 Canvas 宿主。
-
-#### 可复用组件和按需加载
-
-```powershell
-build/zanc examples/web_components/Tracker.zan --auto-stdlib --target web --publish --web-component book-tracker -o build/tracker
-build/zanc examples/web_components/Board.zan --auto-stdlib --target web --publish --web-module build/tracker --pwa -o dist/web-components
-```
-
-- `--web-component <tag>` 编译一个 `WebComponent` 和同名 HTML 片段，定义 `WEB_COMPONENT`。标签使用含连字符的小写自定义元素名，例如 `book-tracker`。输出为 `component.html`、`app.css` 和 `app.wasm`。可加 `--web-canvas`。路由、资源目录、`--pwa` 和 `--web-module` 由父页面管理。
-- `--web-module <dir>` 每次引入一个可信组件目录，可重复指定，标签须唯一。`--check-only` 也会核对 CSS 与 WASM 摘要。`--emit-deps` 记录组件三件文件和专用宿主。页面嵌入模板并按标签发布 `modules/<tag>/app.css` 和 `app.wasm`，发布模式生成 gzip 副本。不要使用 `<base>`。
-- `param-step="5"` 传常量，`:param-title="title"` 绑定标量字段。组件先收到 `OnParameter(name, value)`，再执行 `OnMount()`。参数值均为字符串。`Emit(message)` 通过 `@message` 回传。每次从 DOM 移除已挂载的组件都会执行 `OnUnmount()`。同一标签共享编译结果，每个实例有独立内存和 Shadow DOM。
-- 默认立即加载，`loading="lazy"` 等待进入视口，`loading="manual"` 等待点击 `data-zan-load` 或调用 `load()`。下载失败后可重试。浏览器需支持自定义元素和 Shadow DOM。完整示例与离线验收见[阅读手账](../examples/web_components/README.md)。
-
-#### 局部 Canvas 控件
-
-```powershell
-build/zanc examples/web_canvas/Reading.zan --auto-stdlib --target web --web-canvas --publish -o dist/web-canvas
-```
-
-`--web-canvas` 只用于 `--target web`，可与 `--pwa` 组合。它定义 `WEB_CANVAS` 和 `ZAN_GUI_CPU_ONLY`，
-允许加载 `Zan.Gui` 标准控件，并把呈现代码合入同一份 JS 和 WASM。普通网页可省略此选项以减小下载量。
-[今日阅读](../examples/web_canvas/README.md) 展示如何在原生滑块和数字旁嵌入 `Progress.Ring()`。
-
-- 在模板外使用 `<canvas :surface="ring" aria-hidden="true"></canvas>`，每个画布单独绑定一个 `WebCanvas` 字段。
-  在 `OnLoad()` 中用 `new WebCanvas(control)` 初始化，在 CSS 中指定宽高。事件、键盘和等价文字放在 DOM 中。
-- 更新控件后用 `Invalidate()` 合并到下一帧。`Animate(this.Tick)` 接受 `bool Tick(int elapsedMs)`，首帧为 0，
-  后续间隔上限为 100 毫秒，返回 `false` 时停止，传 `null` 取消。帧回调只更新控件，不触发 DOM 同步。
-- 浏览器主线程用 CPU 呈现。设备像素比上限 4，逻辑尺寸和位图均限制单边 4096，位图最多 4194304 像素。
-  超限或缺少 Canvas 2D 时该画布标记 `data-zan-canvas="error"`，表单保持可用。支持可见性观察的浏览器会暂停离屏动画。
-
-#### 静态站点路由和传输
-
-`build/zanc templates/web/web-orders/src/Orders.zan --auto-stdlib --target web --publish -o dist/orders`
-可发布[书店发货台](../templates/web/web-orders/README.md)。`<a href="#/orders?open=1">` 使用浏览器历史，
-`data-route="/orders"` 按路径精确匹配，忽略查询串。无路由片段时显示 `/`，未知路径显示 `data-route="*"`。
-普通 `#章节` 保留原生锚点行为。路由区域放在行模板外，切换时保留 DOM，隐藏内容仍会下载。
-`OnRoute(string route)` 可选，支持异步，在初次接管及片段路由变化时收到 `/orders?open=1` 形式的路径，
-保留 URL 转义。`Form.Navigate("/orders")` 只修改当前页面的片段。敏感信息不要放入 URL。
-
-`--publish` 在不带调试信息时压缩 WASM 重定位指令，并为四个入口文件生成 `.gz` 副本。
-非发布构建会同步更新输出目录中已有的对应 `.gz`。这些固定文件名由编译器管理，`assets/` 原样复制。
-配置静态服务器按 `Accept-Encoding` 协商，压缩响应保留原 MIME 并设置 `Content-Encoding: gzip`，
-两种响应都设置 `Vary: Accept-Encoding`。`application/wasm` 支持边下载边编译，流式 API 缺失或
-MIME 不符时从同一响应读取字节。无需浏览器直接请求 `.gz`。
-
-#### PWA 离线发布和安装
-
-```powershell
-build/zanc templates/web/web-orders/src/Orders.zan --auto-stdlib --target web --publish --pwa -o dist/orders-pwa
-python -m http.server 8080 --bind 127.0.0.1 --directory dist/orders-pwa
-```
-
-`--pwa` 要求 Web 发布模式。默认静态页面不会注册 Service Worker。启用后发布器生成
-`manifest.webmanifest`、`zan-sw.js` 和两张默认 PNG，安装名称取页面 `<title>` 或视图类名。
-可在 HTML 旁的 `assets/` 放 `icon-192.png` 和 `icon-512.png` 分别替换默认图标，使用对应边长的正方形 PNG。
-不要在页面中另设 `<base>` 或重复声明 manifest。应用的身份和作用域都是部署目录，启动地址为 `./index.html`。
-
-- 在线访问一次 HTTPS 站点或本机回环地址。等 Service Worker 激活后，目录首页和 `index.html` 及其 `#` 路由可离线打开。安装入口由浏览器和系统提供。禁用 Service Worker 时仍可在线使用普通页面。浏览器清理站点数据后需要联网重新缓存。
-- 缓存包含四个入口文件、清单、图标及本次发布的全部 `assets/`，按目录和版本隔离。大文件会增加首次安装流量和空间。外链、业务接口、POST、Range 和自定义查询串不在预缓存范围。离线提交和后端同步由应用实现。
-- 整套文件一起部署。`zan-sw.js` 使用 JavaScript MIME 和 `Cache-Control: no-cache`，清单使用 `application/manifest+json`。不要让 CDN 改写文件内容或丢弃版本参数。浏览器检测到更新后逐个校验解压后的 SHA-256。下载或校验失败会保留旧版，成功后关闭所有旧页面和已安装应用窗口，再打开使用新版。
-- 安装时跳过 `modules/`。Service Worker 接管页面后，模块 CSS 和 WASM 首次联网请求时逐个校验摘要并缓存，成功后可离线重开。更新版本后需重新加载所需模块。
-- 撤销离线功能时，在上一次 PWA 输出目录中去掉 `--pwa` 重新发布，连同生成的注销脚本 `zan-sw.js` 一起上线并保留在原 URL，供回访用户更新。仅删除脚本可能使旧缓存继续生效。注销只清理该应用的离线缓存，保留本机业务数据。
-
-#### 浏览器存储
-
-在 `async void OnLoad()` 或异步事件中使用 `Zan.Gui.Markup.Forms` 下的 `WebStorage`。键和值都是字符串。项目包含 `zan.proj` 时，将 `"Native"` 加入 `capabilities`，以声明宿主等待接口 `Form.Park` 的 `extern` 调用。完整用法见[订单模板](../templates/web/web-orders/README.md)。
-
-```zan
-WebReply saved = await WebStorage.SetAsync(WebStore.Local, "view", "compact");
-WebReply current = await WebStorage.GetAsync(WebStore.Local, "view");
-WebReply removed = await WebStorage.RemoveAsync(WebStore.Local, "view");
-```
-
-`WebStore.Local` 适合小型偏好，`WebStore.Session` 适合当前标签页内的临时状态，`WebStore.IndexedDB` 适合按键存取较大记录。前两者的浏览器底层读写仍是同步操作，避免用它们频繁读写大文本。IndexedDB 在事务提交后返回成功。不同操作独立完成，依赖上一次结果的操作要依次 `await`。
-
-`WebReply.Status` 为宿主本地状态码，存储操作不会发送 HTTP 请求。`200` 成功，读取时 `Body` 是原值（包括空字符串），删除不存在的键也成功。`404` 表示读取的键不存在，`422` 表示已有值不是字符串，`503` 表示存储不可用、被禁用或发生其他错误，`507` 表示配额不足。只有成功读取时才使用 `Body`。首次打开数据库被阻止或超过 5 秒时返回 `503`。
-
-按当前页面的源和目录划分存储。Web Storage 键前缀是 `zan-web:<目录路径>:`，IndexedDB 库名为该前缀加 `v1`，表名为 `items`。查询串和片段不改变目录。前缀只用于避免误覆盖，同源脚本仍能读取数据。不要写入凭证或用本机记录做身份校验。浏览器可能清理本机数据，重要记录应由服务端持久化。
-
-#### 增量绑定、请求和列表
-
-同一元素的 `bind` 先写入字段，再运行 `@input` 或 `@change`，最后统一刷新。WASM 比较上次的字段值，只向浏览器传输变化值。同一字段供多个元素使用时只传一次。中文输入法组字期间延迟处理。每次刷新仍要比较已绑定的字段和列表项，大列表建议分页。
-
-```html
-<button @click="Load">加载一条</button>
-<output :text="message"></output>
-<ul :items="entries"><li>尚未加载</li></ul>
-```
-
-在视图文件中导入 `System`、`System.Collections.Generic` 和 `Zan.Gui.Markup.Forms`，在 `Form` 子类内加入以下成员。
-
-```zan
-private List<string> entries = new List<string>();
-private string message = "";
-
-private void Load() {
-    this.message = "正在加载";
-    Form.GetText("assets/news.txt", this.Received);
-}
-
-private void Received(int status, string body) {
-    if (status >= 200 && status < 300) {
-        this.entries.Add(body);
-        this.message = "已加载";
-    } else {
-        this.message = status == 0 ? "网络请求失败" : "HTTP " + Convert.ToString(status);
-    }
-}
-```
-
-`Form.GetText` 在浏览器中发起异步 GET，立即返回。相对地址按页面 URL 解析，跨域遵循 Fetch/CORS。回调收到 HTTP 状态和 UTF-8 文本，包括 4xx、5xx 响应体。网络、跨域或读取失败返回 `0` 和空字符串。多个请求按实际完成顺序回调，每次回调后自动刷新。需要只展示最后一次查询结果时，由应用区分请求。
-
-`:items` 用于 `ul` 或 `ol`，字段须为已初始化的 `List<string>`。首轮绑定替换静态占位内容，之后按下标更新 `li`，保留已有节点并在尾部增删。内容只写入 `textContent`，不会解释为 HTML。列表容器的内容交给 `:items` 管理，不要在同一元素上另设 `:text` 或 `.Text`。
-
-#### 异步事件和 JSON 请求
-
-绑定到 HTML 的事件或 `OnLoad` 可声明为 `async void`。编译器为这类页面启用浏览器协程支持。`await Form.SendAsync(request)` 挂起当前处理器，页面仍能处理其他事件。可用 `await Task.Delay(ms)` 延时。避免同步等待、`.Result` 或阻塞主线程。请求和响应目前均为文本。
-
-```zan
-private async void Save() {
-    WebRequest request = new WebRequest("api/books");
-    request.TimeoutMs = 5000;
-    request.Header("X-View", "books");
-    request.Json(Json.Serialize<Book>(this.books[0]));
-    WebReply reply = await Form.SendAsync(request);
-    if (reply.Status == 201) {
-        this.books.Add(Json.Deserialize<Book>(reply.Body));
-    }
-}
-```
-
-上例需要 `using Zan.Json;`、非空的 `List<Book> books` 和返回新书 JSON 的服务端。`Json` 设置 POST 和 `application/json`，也可分别指定 `Method`、`Body` 和 `Header`。默认 GET，`TimeoutMs` 为正时限时。每个 `WebRequest` 只发一次，可保留引用供另一事件调用 `Cancel()`。显式取消返回 `-1`，超时返回 `-2`，正文为空，迟到响应被忽略。HTTP 响应保留原始状态码。回调写法使用 `Form.Send(request, this.Received)`。
-
-#### 对象列表和条件渲染
-
-```html
-<ol>
-  <template data-for="books" data-key="Id">
-    <li><button @click="Pick" :text="Title"></button><span :if="Favorite">收藏</span></li>
-  </template>
-</ol>
-```
-
-`data-for` 指向已初始化的 `List<T>` 字段，`data-key` 指向对象的公开成员。主键转成字符串后须唯一、非空且稳定。每行只有一个根元素，行内不使用固定 `id`、嵌套模板或 `bind`。行内单向属性读取当前对象的成员，事件调用页面方法。`Pick(string key)` 接收行主键，显式 `data-arg` 优先。重排或删除时按主键保留已有 DOM 节点。`:if` 按布尔值移出和重新插入节点，`:visible` 保留节点并切换 `hidden`。完整例子见 [Books.zan](../tests/wasm32/web_app/Books.zan) 和 [Books.html](../tests/wasm32/web_app/Books.html)。
-
-#### 发布资源与缓存
-
-发布器按实际输出字节的 SHA-256 前 16 位十六进制字符添加 `?v=`。模块 URL 附带 `wasm` 参数，宿主据此请求 `app.wasm?v=…`。HTML 的 `src`、`href`、`poster` 以及同名 CSS 的 `url(...)` 支持 `assets/`、`./assets/` 下的文件，保留 `#` 片段。已有查询串、外部 URL、`srcset`、内嵌样式和代码里的请求地址由作者管理。
-
-建议让 `index.html` 每次重新验证，CDN 缓存键包含完整查询串。文件名固定，版本参数无法找回已被覆盖的旧文件。应整体切换目录，需长期保留历史版本时为各版使用独立路径。
 
 ## 4. 环境变量
 

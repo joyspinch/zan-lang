@@ -102,7 +102,7 @@ regenerated separately when it is missing.
 3. **`zan_example {topic: "server-mvc"}`** — the files of a shipped, build-verified
    program (no topic = catalog: GUI designer windows, games, console, HTTP and
    MVC servers, IoT, DLL libraries). For a browser page, request `web-counter`.
-   Follow `examples/web_counter/README.md` to publish with `--target web --publish`
+   Package a Zan.Gui app for Web or mini-programs with `--target wasm32 --wasm-platform web --publish`
    and serve the resulting HTML, CSS, JavaScript, WASM and assets over HTTP(S).
 4. **`search_text` / `find_files`** → `path:line`, then **`read_file {path,
    from_line, max_lines}`** → that numbered window. One window, not the file,

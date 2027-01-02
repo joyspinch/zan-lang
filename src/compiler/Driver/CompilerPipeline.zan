@@ -33,7 +33,6 @@ public class CompilerPipeline {
     private bool quietStdout;
     private bool mobilePackage;
     private bool wasmPackage;
-    private WebPublisher? web;
     private List<string> entryFiles;
     private List<string> sourceFiles;
     private List<string> genWorkDirs;
@@ -123,40 +122,6 @@ public class CompilerPipeline {
         }
         this.mobilePackage = MobilePostLink.Wanted(opts);
         this.wasmPackage = WasmPostLink.Wanted(opts);
-        if ((opts.WebComponent != "" || opts.WebModules.Count > 0) && !this.target.IsWeb) {
-            this.diag.Error("D0005", "--web-component and --web-module require --target web", SourceSpan.Invalid());
-            return this.Fail(1);
-        }
-        if (opts.WebComponent != "" && (opts.Pwa || opts.WebModules.Count > 0)) {
-            this.diag.Error("D0005", "use --pwa and --web-module on the containing page, not with --web-component", SourceSpan.Invalid());
-            return this.Fail(1);
-        }
-        if (opts.WebCanvas && !this.target.IsWeb) {
-            this.diag.Error("D0005", "--web-canvas requires --target web", SourceSpan.Invalid());
-            return this.Fail(1);
-        }
-        if (opts.Pwa && (!this.target.IsWeb || !opts.Publish)) {
-            this.diag.Error("D0005", "--pwa requires --target web --publish", SourceSpan.Invalid());
-            return this.Fail(1);
-        }
-        if (this.target.IsWeb) {
-            if (opts.EmitKind != "exe" || opts.CompileOnly || opts.EmitIrStdout || opts.Linker == "clang" ||
-                opts.Sysroot.Length > 0 || this.mobilePackage || opts.NoPrelude || opts.CheckLeaks) {
-                this.diag.Error("D0005", "--target web requires an executable with the bundled WASI toolchain and page lifetime (no --check-leaks)", SourceSpan.Invalid());
-                return this.Fail(1);
-            }
-            WebPublisher webPub = new WebPublisher();
-            webPub.Pwa = opts.Pwa;
-            webPub.Canvas = opts.WebCanvas;
-            webPub.Component = opts.WebComponent;
-            webPub.ModuleDirs = opts.WebModules;
-            this.web = webPub;
-            if (opts.WebComponent != "") { opts.Defines.Add("WEB_COMPONENT"); }
-            if (opts.WebCanvas) {
-                opts.Defines.Add("WEB_CANVAS");
-                opts.Defines.Add("ZAN_GUI_CPU_ONLY");
-            }
-        }
         if (this.mobilePackage) {
             string mobileErr = "";
             if (!MobilePostLink.Validate(opts, this.target, out mobileErr)) {
@@ -271,7 +236,7 @@ public class CompilerPipeline {
             (opts.GenMetaPath == null || opts.GenMetaPath.Length == 0) &&
             !opts.EmitMir && !opts.EmitIrStdout &&
             (opts.EmitIrPath == null || opts.EmitIrPath.Length == 0) &&
-            !this.target.IsWeb && !this.mobilePackage && !this.wasmPackage && !opts.SplitDebug &&
+            !this.mobilePackage && !this.wasmPackage && !opts.SplitDebug &&
             (opts.EmbedSpecs == null || opts.EmbedSpecs.Count == 0) &&
             (opts.ZmodInputs == null || opts.ZmodInputs.Count == 0) &&
             (opts.LinkObjects == null || opts.LinkObjects.Count == 0) &&
@@ -412,8 +377,6 @@ public class CompilerPipeline {
 
         if (opts.EmitDepsPath != null && opts.EmitDepsPath.Length > 0) {
             List<string> deps = this.CollectManifestDependencies();
-            WebPublisher? webDeps = this.web;
-            if (webDeps != null) { deps = webDeps.Dependencies(deps); }
             CompilerPipeline.EmitDependencies(opts.EmitDepsPath, deps);
         }
 
@@ -796,13 +759,6 @@ public class CompilerPipeline {
             return CompileResult.Ok("", "", "", MirOptStats.Zero(), this.diag.WarningCount(), this.metrics);
         }
 
-        WebPublisher? webGen = this.web;
-        if (webGen != null) {
-            webGen.Generate(this.arena, this.interner, this.sourceMap, this.unitRoots, this.entryFiles,
-                this.target, this.diag, parser, opts.OutputPath);
-            if (this.diag.HasErrors()) { return this.Fail(1); }
-        }
-
         // Metadata and zmod exports classify declarations by generator package
         // even with --no-pkg-gen. Ordinary checks can skip discovery entirely.
         this.pkgGenerators = (!opts.NoPkgGen || opts.GenMetaPath.Length > 0 || opts.EmitKind == "zmod")
@@ -1179,10 +1135,7 @@ public class CompilerPipeline {
         string emitKind = (opts.EmitKind != null && opts.EmitKind.Length > 0) ? opts.EmitKind : "exe";
         // Bare metal has no OS to link an executable against: the firmware build links the object.
         if (this.target.IsBareMetal && (emitKind == "exe" || emitKind == "dll" || emitKind == "lib")) { emitKind = "obj"; }
-        WebPublisher? webOut = this.web;
-        string outPath = webOut != null
-            ? webOut.DirectoryPath + "/app.wasm"
-            : (this.wasmPackage ? WasmPostLink.LinkedPath(opts) : CompilerPipeline.ResolveOutputPath(opts, this.target, emitKind));
+        string outPath = this.wasmPackage ? WasmPostLink.LinkedPath(opts) : CompilerPipeline.ResolveOutputPath(opts, this.target, emitKind);
         CompilerPipeline.EnsureParentDirectory(outPath);
         if (opts.EmitIrPath != null && opts.EmitIrPath.Length > 0) {
             CompilerPipeline.EnsureParentDirectory(opts.EmitIrPath);
@@ -1285,7 +1238,6 @@ public class CompilerPipeline {
             cgOpts.VerifyModule = opts.EmitDebugInfo || emitIrOnly || emitBcOnly ||
                 Environment.GetEnvironmentVariable("ZAN_VERIFY_LLVM") == "1";
             cgOpts.EmitDebugInfo = opts.EmitDebugInfo;
-            cgOpts.WebReactor = this.target.IsWeb;
             cgOpts.CheckLeaks = opts.CheckLeaks;
             cgOpts.ArcGuard = opts.ArcGuard;
             cgOpts.ArcProfile = opts.ArcProfile;
@@ -1533,10 +1485,7 @@ public class CompilerPipeline {
             return this.Fail(1);
         }
 
-        WebPublisher? webFinal = this.web;
-        if (webFinal != null) {
-            if (!webFinal.Publish(this.diag, opts.Publish)) { return this.Fail(1); }
-        } else if (this.mobilePackage) {
+        if (this.mobilePackage) {
             // Driver libraries travel inside the package instead of next to the output.
             string pkgErr = "";
             List<string> pkgWarnings = new List<string>();
@@ -1920,9 +1869,6 @@ public class CompilerPipeline {
         ModuleLoader loader = new ModuleLoader(target, opts != null ? opts.Defines : null);
         loader.HeaderCacheDir = frontendCacheDir;
         loader.HeaderCacheSig = frontendCompilerSig;
-        if (target.IsWeb) {
-            WebPublisher.ProvideNamespaces(loader.ProvidedNamespaces, opts != null && opts.WebCanvas);
-        }
         loader.NoPullInFilter = opts != null && opts.NoPullInFilter;
         // Keep a bounded snapshot across header, reference and parser scans. The
         // index and all unselected text die when resolution returns.

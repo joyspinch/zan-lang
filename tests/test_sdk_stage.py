@@ -63,14 +63,14 @@ class SdkStageTests(unittest.TestCase):
         dest = self.base / "stage"
         for name in ("libc.a", "crt1.o", "libclang_rt.builtins-wasm32.a", "zanrt_ehtag.o"):
             self.write(build / "wasm32" / name)
-        for name in ("Form.zan", "zan-dom.css"):
+        for name in ("index.html", "zan-gui-miniprogram.js", "zan-gui-page.js", "zan-gui-canvas2d.js", "zan-platform-bridge.js"):
             path = Path("wasm32/web") / name
             (build / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / "toolchain" / path, build / path)
         command = (POWERSHELL, "-NoProfile", "-File", ROOT / "scripts/stage_dev_toolchain.ps1",
                    "-Build", build, "-Dest", dest, "-PreflightOnly")
-        self.assertIn("zan-dom.js", self.call(*command, success=False).stderr)
-        self.write(build / "wasm32/web/zan-dom.js", "stale")
+        self.assertIn("zan-gui-worker.js", self.call(*command, success=False).stderr)
+        self.write(build / "wasm32/web/zan-gui-worker.js", "stale")
         self.assertIn("stale wasm32", self.call(*command, success=False).stderr)
         self.assertFalse(dest.exists())
 

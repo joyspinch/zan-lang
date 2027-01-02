@@ -175,8 +175,8 @@ Build and run a program with the host C toolchain (cc on PATH):
 Set up MCP + AI Agent rules in a project:
   /path/to/${name}/tools/zan-mcp --init-agent <project-path>
 
-Publish a static page with WebAssembly (see examples/web_counter/README.md):
-  ./toolchain/zanc examples/web_counter/Counter.zan --auto-stdlib --target web --publish -o ../counter-site
+Package a Zan.Gui app for WebAssembly (Web / WeChat / Douyin):
+  ./toolchain/zanc app.zan --auto-stdlib --target wasm32 --wasm-platform web --publish -o ../app-web
 EOF
 
 if [ -f "$root/scripts/prepare_sdk_ai.py" ]; then

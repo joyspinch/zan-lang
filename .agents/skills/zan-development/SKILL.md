@@ -142,7 +142,7 @@ Run the actual executable or the project's test entry point. Record the exit sta
 ## 7. Choose the UI path
 
 - For desktop `Zan.Gui` 2.x, compile the Zan window class. The package generator reads matching HTML and CSS. See [desktop HTML and CSS](references/html-windows.md).
-- For a browser DOM page, reusable Web component, embedded control or PWA, use [Web publishing](references/web-publish.md). Verify the published directory over HTTP(S). A `wasm32` build alone does not exercise DOM events.
+- For Web or mini-program packaging of a `Zan.Gui` app, use `--target wasm32 --wasm-platform <web|wx-minigame|wx-miniprogram|tt-minigame|tt-miniprogram>`.
 
 ## 8. Report
 

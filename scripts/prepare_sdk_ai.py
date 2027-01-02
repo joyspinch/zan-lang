@@ -371,15 +371,6 @@ def generate_llms_txt(sdk: Path, version: str = "") -> Path:
     for rel, desc in start_entries:
         if staged(rel):
             lines.append(f"- [{rel}]({rel}): {desc}")
-    web_entries = (
-        ("templates/web/web-orders/README.md", "Build a routed WebAssembly order desk", "with --target web --publish"),
-        ("examples/web_counter/README.md", "Publish a static HTML/CSS page with WebAssembly", "using --target web --publish"),
-        ("examples/web_canvas/README.md", "Embed Zan.Gui controls in a static page", "using --target web --web-canvas --publish"),
-        ("examples/web_components/README.md", "Publish reusable Web Components and lazy WASM modules", "using --web-component and --web-module"),
-    )
-    for rel, label, suffix in web_entries:
-        if staged(rel):
-            lines.append(f"- [{label}]({rel}) {suffix}")
     lines.append("")
 
     lines.append("## Rules for AI agents")

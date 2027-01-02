@@ -2,11 +2,10 @@
 """
 Compile and verify zero ARC memory leaks across every shipped example under examples/.
 
-Symmetric to scripts/test_all_templates.py, this runner compiles all 15 example
-projects (17 build targets across CLI, 3D, GUI desktop, and WebAssembly) into
-isolated scratch directories under build/test_all_examples/, executes headless
-runtime probes with `--check-leaks` for native targets, and verifies non-empty
-published bundles for `--target web --publish` targets.
+Symmetric to scripts/test_all_templates.py, this runner compiles shipped example
+projects (CLI, 3D, and GUI desktop) into isolated scratch directories under
+build/test_all_examples/, and executes headless runtime probes with
+`--check-leaks` for native targets.
 
   python3 scripts/test_all_examples.py                         # all 15 examples (17 targets)
   python3 scripts/test_all_examples.py --filter 'gui_*'        # glob subset
@@ -270,61 +269,6 @@ def build_specs() -> list[dict]:
             "extra": [],
             "runs": [{"args": ["--bench", "20"], "rc": (0,), "expect_sub": "RESULT: PASS"}],
         },
-        {
-            "id": "web_canvas",
-            "kind": "web",
-            "srcs": [str((ex / "web_canvas" / "Reading.zan").resolve())],
-            "proj": ROOT,
-            "extra": ["--target", "web", "--web-canvas", "--publish"],
-            "artifact_rel": "site/app.wasm",
-            "out_arg_rel": "site",
-        },
-        {
-            "id": "web_components/Tracker",
-            "kind": "web_module",
-            "srcs": [str((ex / "web_components" / "Tracker.zan").resolve())],
-            "proj": ROOT,
-            "extra": ["--target", "web", "--publish", "--web-component", "book-tracker"],
-            "artifact_rel": "tracker",
-            "out_arg_rel": "tracker",
-        },
-        {
-            "id": "web_components/Board",
-            "kind": "web",
-            "srcs": [str((ex / "web_components" / "Board.zan").resolve())],
-            "proj": ROOT,
-            "extra_fn": lambda work_root: [
-                "--target",
-                "web",
-                "--publish",
-                "--web-module",
-                str(work_root / "web_components_Tracker" / "tracker"),
-            ],
-            "artifact_rel": "site/app.wasm",
-            "out_arg_rel": "site",
-        },
-        {
-            "id": "web_counter/native",
-            "kind": "native",
-            "srcs": [str((ex / "web_counter" / "Counter.zan").resolve())],
-            "proj": ex / "web_counter",
-            "extra": [
-                "--embed",
-                f"{ex / 'web_counter' / 'Counter.html'}=Counter.html",
-                "--embed",
-                f"{ex / 'web_counter' / 'Counter.css'}=Counter.css",
-            ],
-            "runs": [],
-        },
-        {
-            "id": "web_counter/web",
-            "kind": "web",
-            "srcs": [str((ex / "web_counter" / "Counter.zan").resolve())],
-            "proj": ex / "web_counter",
-            "extra": ["--target", "web", "--publish"],
-            "artifact_rel": "site/app.wasm",
-            "out_arg_rel": "site",
-        },
     ]
     for s in specs:
         s["pkg_flags"] = pkg_flags
@@ -360,12 +304,6 @@ def main() -> int:
 
     specs = build_specs()
     selected = [s for s in specs if not opts.filter or fnmatch.fnmatchcase(s["id"], opts.filter)]
-    # Ensure web_components/Tracker runs before web_components/Board if Board is selected
-    if any(s["id"] == "web_components/Board" for s in selected) and not any(
-        s["id"] == "web_components/Tracker" for s in selected
-    ):
-        tracker = next(s for s in specs if s["id"] == "web_components/Tracker")
-        selected.insert(0, tracker)
 
     if not selected:
         print(f"No example targets matched --filter '{opts.filter}'", file=sys.stderr)

@@ -37,7 +37,7 @@ def required_files(platform, packages):
     llvm = "LLVM-C.dll" if windows else ("libLLVM.dylib" if platform.startswith("macos") else "libLLVM.so")
     return {
         "VERSION", "stdlib/System/IO/File.zan", "runtime/Core/CoreAbi.zan", "accel/HwCpu.zan",
-        "templates/console/console-args/template.manifest", "examples/web_counter/Counter.zan",
+        "templates/console/console-args/template.manifest",
         "bootstrap/compiler_sources.txt", "knowledge/symbols.json", "ai/AGENTS.md",
         f"tools/zan-mcp{ext}", f"toolchain/{llvm}",
         f"toolchain/runtime-bundles/{platform}/zan-runtime.sha256",
