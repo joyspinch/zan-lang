@@ -11,7 +11,7 @@ namespace Zan.Compiler.Sema;
 /// exceptions that escape its surrounding try blocks. Root 0 represents deferred work
 /// whose caller is unknown. It must never inherit a catch from registration time.
 /// </summary>
-public class ParseRiskChecker {
+public class ParseRiskChecker : SemaCheckContext {
     // Three observation contexts (3 * 21 = 63 bits) fit in a ulong. Process
     // additional thrown types in batches so unrelated classes never share a catch bit.
     private const int ContextWidth = 21;
@@ -22,10 +22,6 @@ public class ParseRiskChecker {
     private bool firstPass;
     private ExceptionHandlers handlers;
     private ReceiverDispatch dispatch;
-    private AstArena arena;
-    private SemaResult sema;
-    private StringInterner interner;
-    private DiagEngine diag;
     private int[] callbackSigs;
     private bool[] user;
     private List<int>?[] edges; // (target node, escaping mask) pairs
@@ -77,11 +73,8 @@ public class ParseRiskChecker {
     private List<int> batchItems = new List<int>();
     private int branch;
 
-    private ParseRiskChecker(AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag, ReceiverDispatch dispatch) {
-        this.arena = arena;
-        this.sema = sema;
-        this.interner = interner;
-        this.diag = diag;
+    private ParseRiskChecker(AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag, ReceiverDispatch dispatch)
+        : base(arena, sema, interner, diag) {
         this.dispatch = dispatch;
         this.handlers = new ExceptionHandlers(arena, sema, interner, this.thrownTypes);
         this.callbackSigs = new int[0];
@@ -160,11 +153,17 @@ public class ParseRiskChecker {
         this.user = new bool[count];
         HashSet<string> entries = new HashSet<string>();
         for (int i = 0; i < entryFiles.Count; i = i + 1) {
-            entries.Add(Path.GetFullPath(entryFiles[i]).Replace('\\', '/'));
+            entries.Add(CompilerPath.NormPath(entryFiles[i]));
         }
         int fc = sourceMap.FileCount();
-        bool[] fileKnown = new bool[fc];
         bool[] fileInc = new bool[fc];
+        for (int fid = 0; fid < fc; fid = fid + 1) {
+            SourceFile? sf = sourceMap.GetFile(fid);
+            if (sf != null && !sf.Path.StartsWith('<') && !sf.Path.EndsWith(".generated.zan")) {
+                string p = CompilerPath.NormPath(sf.Path);
+                fileInc[fid] = entries.Contains(p) || (!sf.IsPackageDependency && !p.Contains("/stdlib/"));
+            }
+        }
         for (int id = 1; id < count; id = id + 1) {
             Symbol s = this.sema.Symbols.GetSymbol(id);
             if (s.FullNameId == taskFullId) { this.taskTypeSym = id; }
@@ -172,26 +171,12 @@ public class ParseRiskChecker {
             if (s.Kind == SymbolKind.Param && s.AstNodeId < 0 && s.ParentSymId > 0 && this.user[s.ParentSymId]) {
                 this.dispatch.RecordSetterValue(s);
             }
-            if (s.Kind != SymbolKind.Method && s.Kind != SymbolKind.Ctor && s.Kind != SymbolKind.Field &&
-                s.Kind != SymbolKind.Property && s.Kind != SymbolKind.Dtor) { continue; }
-            if (s.AstNodeId < 0 || s.AstNodeId >= this.arena.NodeCount()) { continue; }
-            AstNode decl = this.arena.GetNode(s.AstNodeId);
-            int fileId = decl.Span.FileId;
-            bool include = false;
-            if (fileId >= 0 && fileId < fc) {
-                if (fileKnown[fileId]) {
-                    include = fileInc[fileId];
-                } else {
-                    SourceFile? sf = sourceMap.GetFile(fileId);
-                    if (sf != null && !sf.Path.StartsWith('<') && !sf.Path.EndsWith(".generated.zan")) {
-                        string p = Path.GetFullPath(sf.Path).Replace('\\', '/');
-                        include = entries.Contains(p) || (!sf.IsPackageDependency && !p.Contains("/stdlib/"));
-                    }
-                    fileKnown[fileId] = true;
-                    fileInc[fileId] = include;
-                }
+            if ((s.Kind == SymbolKind.Method || s.Kind == SymbolKind.Ctor || s.Kind == SymbolKind.Field ||
+                 s.Kind == SymbolKind.Property || s.Kind == SymbolKind.Dtor) &&
+                s.AstNodeId >= 0 && s.AstNodeId < this.arena.NodeCount()) {
+                int fileId = this.arena.GetNode(s.AstNodeId).Span.FileId;
+                this.user[id] = fileId >= 0 && fileId < fc && fileInc[fileId];
             }
-            this.user[id] = include;
         }
         List<int> types = new List<int>();
         HashSet<int> seen = new HashSet<int>();
@@ -265,18 +250,15 @@ public class ParseRiskChecker {
                 string problem = "thrown " + name + (escapes != 0 ? " can escape Main" : " may escape without a known handler");
                 string fix = "catch " + name + " or a base type at the request, callback or task wait boundary";
                 SourceSpan at = this.arena.GetNode(site).Span;
-                if (strictThrows && escapes != 0) { this.diag.Error("E3113", problem, at, fix); }
-                else { this.diag.Warning("W2216", problem, at, fix); }
+                this.EmitDiag(strictThrows && escapes != 0, false, "E3113", "W2216", problem, at, fix);
                 continue;
             }
             if (risk == ExceptionHandlers.ThrownString) {
-                SourceSpan throwSpan = this.arena.GetNode(site).Span;
-                string fix = "handle it with catch (string) or catch, or throw and handle an Exception";
-                if (strictStrings && escapes != 0) {
-                    this.diag.Error("E3112", "thrown string can escape Main. catch (Exception) does not handle strings", throwSpan, fix);
-                } else {
-                    this.diag.Warning("W2215", "thrown string may escape. catch (Exception) does not handle strings", throwSpan, fix);
-                }
+                string sMsg = (strictStrings && escapes != 0)
+                    ? "thrown string can escape Main. catch (Exception) does not handle strings"
+                    : "thrown string may escape. catch (Exception) does not handle strings";
+                this.EmitDiag(strictStrings && escapes != 0, false, "E3112", "W2215", sMsg,
+                    this.arena.GetNode(site).Span, "handle it with catch (string) or catch, or throw and handle an Exception");
                 continue;
             }
             string types = risk == ExceptionHandlers.ParseFailures ? "FormatException or OverflowException" :
@@ -285,9 +267,7 @@ public class ParseRiskChecker {
             string message = (guid ? "new Guid(string)" : "Parse") + " may throw " + types +
                 (escapes != 0 ? " that escapes Main" : " without a known handler");
             string hint = (guid ? "use Guid.TryParse" : "use TryParse") + " and handle failure, or catch " + types + " at the input boundary";
-            SourceSpan span = this.arena.GetNode(site).Span;
-            if (strict && escapes != 0) { this.diag.Error("E3110", message, span, hint); }
-            else { this.diag.Warning("W2212", message, span, hint); }
+            this.EmitDiag(strict && escapes != 0, false, "E3110", "W2212", message, this.arena.GetNode(site).Span, hint);
         }
     }
 

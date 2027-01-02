@@ -1,0 +1,453 @@
+using System;
+using System.Collections.Generic;
+using Zan.Compiler.Base;
+using Zan.Compiler.Frontend;
+
+namespace Zan.Compiler.Sema;
+
+/// <summary>
+/// Shared semantic checker context providing cached user/library file classification,
+/// type/symbol formatting &amp; unwrapping, base/interface override contract verification,
+/// delegate call unwrapping, implicit boxing detection, 'this'-capture AST scanning,
+/// and Tarjan SCC graph decomposition across Sema/Checks passes.
+/// </summary>
+public class SemaCheckContext {
+    internal AstArena arena;
+    internal SemaResult sema;
+    internal StringInterner interner;
+    internal DiagEngine diag;
+    internal SourceMap? sourceMap;
+
+    private bool[] userFileCache;
+    private bool[] userFileKnown;
+    private HashSet<string>? entryPaths;
+    private Dictionary<int, bool>? libFileCache;
+
+    internal SemaCheckContext(
+        AstArena arena,
+        SemaResult sema,
+        StringInterner interner,
+        DiagEngine diag,
+        SourceMap? sourceMap = null,
+        List<string>? entryFiles = null
+    ) {
+        this.arena = arena;
+        this.sema = sema;
+        this.interner = interner;
+        this.diag = diag;
+        SourceMap? sm = sourceMap != null ? sourceMap : (diag != null ? diag.GetSourceMap() : null);
+        this.sourceMap = sm;
+        int fc = sm != null ? sm.FileCount() : 0;
+        this.userFileCache = new bool[fc];
+        this.userFileKnown = new bool[fc];
+        if (entryFiles != null) {
+            HashSet<string> ep = new HashSet<string>();
+            for (int i = 0; i < entryFiles.Count; i = i + 1) {
+                ep.Add(CompilerPath.NormPath(entryFiles[i]));
+            }
+            this.entryPaths = ep;
+            this.libFileCache = new Dictionary<int, bool>();
+        }
+    }
+
+    internal static bool CanRun(AstArena? arena, SemaResult? sema, DiagEngine? diag) {
+        return arena != null && sema != null && sema.Symbols != null && sema.Types != null && diag != null;
+    }
+
+    internal static bool CanRunWithSource(AstArena? arena, SemaResult? sema, DiagEngine? diag, SourceMap? sourceMap) {
+        return SemaCheckContext.CanRun(arena, sema, diag) && sourceMap != null;
+    }
+
+    // ---- File / Node / Symbol Classification ---------------------------------
+
+    public static bool IsUserFile(SourceMap? sourceMap, int fileId) {
+        if (sourceMap == null || fileId < 0) { return false; }
+        SourceFile? sf = sourceMap.GetFile(fileId);
+        if (sf == null || sf.Path == null || sf.Path.StartsWith('<') || sf.Path.EndsWith(".generated.zan")) {
+            return false;
+        }
+        string p = sf.Path.Replace("\\", "/");
+        return !sf.IsPackageDependency && !sf.IsRuntimeSource &&
+            !p.Contains("/stdlib/") && !p.Contains("/src/runtime/") && !p.StartsWith("src/runtime/");
+    }
+
+    internal bool IsCheckedUserFile(int fileId) {
+        if (fileId < 0) { return false; }
+        if (fileId < this.userFileKnown.Length) {
+            if (this.userFileKnown[fileId]) { return this.userFileCache[fileId]; }
+            bool ok = SemaCheckContext.IsUserFile(this.sourceMap, fileId);
+            this.userFileKnown[fileId] = true;
+            this.userFileCache[fileId] = ok;
+            return ok;
+        }
+        return SemaCheckContext.IsUserFile(this.sourceMap, fileId);
+    }
+
+    internal bool IsUserNode(int nodeId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return false; }
+        return this.IsCheckedUserFile(this.arena.GetNode(nodeId).Span.FileId);
+    }
+
+    internal bool IsUserDecl(in Symbol s) {
+        return s.AstNodeId >= 0 && this.IsUserNode(s.AstNodeId);
+    }
+
+    internal SourceFile? GetSourceFile(int fileId) {
+        SourceMap? sm = this.sourceMap;
+        return (sm != null && fileId >= 0) ? sm.GetFile(fileId) : null;
+    }
+
+    internal bool IsLibFile(int fileId) {
+        Dictionary<int, bool>? cache = this.libFileCache;
+        if (cache == null) {
+            return !this.IsCheckedUserFile(fileId);
+        }
+        bool cached = false;
+        if (cache.TryGetValue(fileId, out cached)) { return cached; }
+        bool isLib = false;
+        SourceFile? sf = this.GetSourceFile(fileId);
+        if (sf == null || sf.Path.StartsWith("<builtin") || sf.Path.StartsWith("<control-catalog") ||
+            sf.Path.EndsWith(".generated.zan")) {
+            isLib = true;
+        } else {
+            string p = CompilerPath.NormPath(sf.Path);
+            HashSet<string>? ep = this.entryPaths;
+            if (ep == null || !ep.Contains(p)) {
+                isLib = sf.IsPackageDependency || p.Contains("/stdlib/");
+            }
+        }
+        cache[fileId] = isLib;
+        return isLib;
+    }
+
+    internal bool IsLibNode(int nodeId) {
+        return nodeId < 0 || nodeId >= this.arena.NodeCount() || this.IsLibFile(this.arena.GetNode(nodeId).Span.FileId);
+    }
+
+    internal bool IsLibSymbol(in Symbol s) {
+        return s.AstNodeId < 0 || this.IsLibNode(s.AstNodeId);
+    }
+
+    // ---- Type, Symbol & AST Inspection ---------------------------------------
+
+    internal int UnwrapType(int typeId) {
+        return typeId > 0 ? this.sema.Types.UnwrapNullable(this.sema.Types.UnwrapRef(typeId)) : 0;
+    }
+
+    internal int UnwrapTypeSym(int typeId) {
+        int u = this.UnwrapType(typeId);
+        return u > 0 ? this.sema.Types.GetType(u).SymId : 0;
+    }
+
+    internal string FormatType(int typeId) {
+        return this.sema.Types.FormatType(typeId, this.sema.Symbols, this.interner);
+    }
+
+    internal string SymName(int symId, string fallback = "") {
+        if (symId <= 0 || this.interner == null) { return fallback; }
+        Symbol s = this.sema.Symbols.GetSymbol(symId);
+        return s.NameId > 0 ? this.interner.Get(s.NameId) : fallback;
+    }
+
+    internal string SymFullName(int symId) {
+        if (symId <= 0 || this.interner == null) { return ""; }
+        Symbol s = this.sema.Symbols.GetSymbol(symId);
+        if (s.FullNameId > 0) { return this.interner.Get(s.FullNameId); }
+        return s.NameId > 0 ? this.interner.Get(s.NameId) : "";
+    }
+
+    internal bool IsNodeTypeNamed(int nodeId, string expectedName) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return false; }
+        int sym = this.UnwrapTypeSym(this.sema.GetNodeType(nodeId));
+        return sym > 0 && this.SymName(sym) == expectedName;
+    }
+
+    internal bool IsStringNode(int nodeId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return false; }
+        int t = this.sema.Types.UnwrapNullable(this.sema.GetNodeType(nodeId));
+        return t > 0 && this.sema.Types.GetType(t).Kind == TypeKind.String;
+    }
+
+    internal int UnwrapNamedArg(int argId) {
+        if (argId < 0 || argId >= this.arena.NodeCount()) { return argId; }
+        AstNode a = this.arena.GetNode(argId);
+        return (a.Kind == AstKind.NamedArg && a.A >= 0) ? a.A : argId;
+    }
+
+    internal int ResolveCalledSymbol(int nodeId, in AstNode n) {
+        int s = this.sema.GetNodeSymbol(nodeId);
+        if (s <= 0 && n.A >= 0) { s = this.sema.GetNodeSymbol(n.A); }
+        return s;
+    }
+
+    internal int MethodReturnType(in Symbol m, bool unwrapAsyncTask) {
+        if (m.TypeId <= 0) { return 0; }
+        SemaType ft = this.sema.Types.GetType(m.TypeId);
+        if (ft.Kind != TypeKind.Func || ft.ElemTypeId <= 0) { return 0; }
+        int rt = ft.ElemTypeId;
+        if (unwrapAsyncTask && (m.Flags & AstFlags.Async()) != 0) {
+            SemaType tt = this.sema.Types.GetType(rt);
+            if (tt.Kind != TypeKind.Task) { return 0; }
+            rt = tt.ElemTypeId;
+        }
+        return rt;
+    }
+
+    internal bool IsComputedProperty(in Symbol ms) {
+        if (ms.AstNodeId < 0 || ms.AstNodeId >= this.arena.NodeCount()) { return false; }
+        AstNode pn = this.arena.GetNode(ms.AstNodeId);
+        return pn.Kind == AstKind.PropertyDecl && pn.B >= 0 && this.arena.GetNode(pn.B).A >= 0;
+    }
+
+    internal void EmitDiag(
+        bool asError,
+        bool suppressWarn,
+        string errCode,
+        string warnCode,
+        string msg,
+        SourceSpan span,
+        string hint = ""
+    ) {
+        if (asError) {
+            this.diag.Error(errCode, msg, span, hint);
+        } else if (!suppressWarn) {
+            this.diag.Warning(warnCode, msg, span, hint);
+        }
+    }
+
+    // ---- Scope, Hierarchy, Override & Delegate Contracts ---------------------
+
+    internal bool HasAncestorExtraFlag(int symId, int extraFlagMask) {
+        int cur = symId;
+        int guard = 0;
+        while (cur > 0 && guard < 32) {
+            Symbol s = this.sema.Symbols.GetSymbol(cur);
+            if (!s.IsValid()) { break; }
+            if ((s.ExtraFlags & extraFlagMask) != 0) { return true; }
+            if (s.ParentSymId == cur) { break; }
+            cur = s.ParentSymId;
+            guard = guard + 1;
+        }
+        return false;
+    }
+
+    internal bool IsMemberOfClass(in Symbol s, int clsSymId) {
+        if (clsSymId <= 0 || s.ParentSymId <= 0) { return false; }
+        int cur = clsSymId;
+        int guard = 0;
+        while (cur > 0 && guard < 32) {
+            if (cur == s.ParentSymId) { return true; }
+            Symbol cs = this.sema.Symbols.GetSymbol(cur);
+            if (cs.BaseSymId == cur) { break; }
+            cur = cs.BaseSymId;
+            guard = guard + 1;
+        }
+        return false;
+    }
+
+    internal bool SubtreeCapturesThis(int nodeId, int clsSymId) {
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return false; }
+        AstNode n = this.arena.GetNode(nodeId);
+        if (n.Kind == AstKind.ClassDecl || n.Kind == AstKind.StructDecl || n.Kind == AstKind.MethodDecl) {
+            return false;
+        }
+        if (n.Kind == AstKind.ThisExpr || n.Kind == AstKind.BaseExpr) {
+            return true;
+        }
+        if (n.Kind == AstKind.Ident) {
+            int sym = this.sema.GetNodeSymbol(nodeId);
+            if (sym > 0) {
+                Symbol s = this.sema.Symbols.GetSymbol(sym);
+                if (!s.IsStatic() && (s.Kind == SymbolKind.Field || s.Kind == SymbolKind.Property || s.Kind == SymbolKind.Method) &&
+                    this.IsMemberOfClass(s, clsSymId)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (n.Kind == AstKind.MemberAccess) {
+            return this.SubtreeCapturesThis(n.A, clsSymId);
+        }
+        if (this.SubtreeCapturesThis(n.A, clsSymId) ||
+            this.SubtreeCapturesThis(n.B, clsSymId) ||
+            this.SubtreeCapturesThis(n.C, clsSymId) ||
+            this.SubtreeCapturesThis(n.D, clsSymId)) {
+            return true;
+        }
+        for (int i = 0; i < n.ListLen; i = i + 1) {
+            if (this.SubtreeCapturesThis(this.arena.GetChild(nodeId, i), clsSymId)) { return true; }
+        }
+        return false;
+    }
+
+    internal bool HasContractedBaseMethod(in Symbol self, int extraFlagMask, bool checkAncestors) {
+        if (self.ParentSymId <= 0) { return false; }
+        Symbol owner = this.sema.Symbols.GetSymbol(self.ParentSymId);
+        if (owner.Kind != SymbolKind.Class && owner.Kind != SymbolKind.Struct) { return false; }
+        int baseSym = owner.BaseSymId;
+        int guard = 0;
+        while (baseSym > 0 && guard < 64) {
+            if (this.FindContractedMethod(baseSym, self, extraFlagMask, checkAncestors, true) > 0) {
+                return true;
+            }
+            baseSym = this.sema.Symbols.GetSymbol(baseSym).BaseSymId;
+            guard = guard + 1;
+        }
+        return false;
+    }
+
+    internal bool HasContractedInterfaceMethod(in Symbol self, int extraFlagMask, bool checkAncestors) {
+        if (self.ParentSymId <= 0) { return false; }
+        Symbol owner = this.sema.Symbols.GetSymbol(self.ParentSymId);
+        if (owner.Kind != SymbolKind.Class && owner.Kind != SymbolKind.Struct) { return false; }
+        int ifaceCount = this.sema.Symbols.GetInterfaceCount(self.ParentSymId);
+        for (int i = 0; i < ifaceCount; i = i + 1) {
+            int itype = this.sema.Symbols.GetInterface(self.ParentSymId, i);
+            int isym = itype > 0 ? this.sema.Types.GetType(itype).SymId : 0;
+            if (isym > 0 && this.FindContractedMethod(isym, self, extraFlagMask, checkAncestors, false) > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private int FindContractedMethod(int ownerSym, in Symbol self, int extraFlagMask, bool checkAncestors, bool exactSignature) {
+        int n = this.sema.Symbols.GetMemberCount(ownerSym);
+        for (int i = 0; i < n; i = i + 1) {
+            int mid = this.sema.Symbols.GetMember(ownerSym, i);
+            Symbol m = this.sema.Symbols.GetSymbol(mid);
+            if (m.Kind != SymbolKind.Method || m.NameId != self.NameId) { continue; }
+            bool hasFlag = checkAncestors
+                ? this.HasAncestorExtraFlag(mid, extraFlagMask)
+                : ((m.ExtraFlags & extraFlagMask) != 0);
+            if (!hasFlag) { continue; }
+            if (exactSignature) {
+                if (m.TypeId != self.TypeId) { continue; }
+            } else if (this.sema.Symbols.GetParamCount(mid) != this.sema.Symbols.GetParamCount(self.Id)) {
+                continue;
+            }
+            return mid;
+        }
+        return 0;
+    }
+
+    internal bool TryGetDelegateCalleeSym(int typeId, out int delegateSymId) {
+        delegateSymId = 0;
+        int tid = this.UnwrapType(typeId);
+        if (tid <= 0) { return false; }
+        SemaType ti = this.sema.Types.GetType(tid);
+        if (ti.Kind == TypeKind.Func) { return true; }
+        if (ti.Kind == TypeKind.Delegate) {
+            delegateSymId = ti.SymId;
+            return true;
+        }
+        if (ti.Kind == TypeKind.GenericInst && ti.ElemTypeId > 0) {
+            SemaType def = this.sema.Types.GetType(ti.ElemTypeId);
+            if (def.Kind == TypeKind.Delegate) {
+                delegateSymId = def.SymId;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    internal bool TryResolveDelegateCall(in AstNode callNode, out int targetExpr, out int delegateSymId) {
+        targetExpr = callNode.A;
+        delegateSymId = 0;
+        if (targetExpr < 0) { return false; }
+        if (this.TryGetDelegateCalleeSym(this.sema.GetNodeType(targetExpr), out delegateSymId)) {
+            return true;
+        }
+        AstNode calleeNode = this.arena.GetNode(targetExpr);
+        if (calleeNode.Kind == AstKind.MemberAccess && calleeNode.A >= 0 &&
+            calleeNode.NameId > 0 && this.interner.Get(calleeNode.NameId) == "Invoke") {
+            targetExpr = calleeNode.A;
+            return this.TryGetDelegateCalleeSym(this.sema.GetNodeType(targetExpr), out delegateSymId);
+        }
+        return false;
+    }
+
+    internal bool TryDetectImplicitBoxing(int targetTypeId, int exprNodeId, out string srcName, out string dstName) {
+        srcName = "";
+        dstName = "";
+        if (targetTypeId <= 0 || exprNodeId < 0) { return false; }
+        int dst = this.UnwrapType(targetTypeId);
+        if (dst <= 0) { return false; }
+        SemaType dti = this.sema.Types.GetType(dst);
+        bool isBoxTarget = dti.Kind == TypeKind.Object || dti.Kind == TypeKind.Interface ||
+            (dti.Kind == TypeKind.GenericInst && dti.ElemTypeId > 0 &&
+             this.sema.Types.GetType(dti.ElemTypeId).Kind == TypeKind.Interface);
+        if (!isBoxTarget) { return false; }
+        int srcRaw = this.sema.GetNodeType(exprNodeId);
+        if (srcRaw <= 0) { return false; }
+        int src = this.sema.Types.UnwrapRef(srcRaw);
+        if (src <= 0 || src == this.sema.Types.TypeNull || this.sema.Types.IsError(src) || !this.sema.Types.IsValueType(src)) {
+            return false;
+        }
+        srcName = this.FormatType(src);
+        dstName = this.FormatType(dst);
+        return true;
+    }
+
+    // ---- Tarjan Strongly Connected Components --------------------------------
+
+    internal static List<List<int>> ComputeTarjanSccs(int nodeCount, List<List<int>> adj) {
+        int[] disc = new int[nodeCount];
+        int[] low = new int[nodeCount];
+        bool[] onStack = new bool[nodeCount];
+        for (int i = 0; i < nodeCount; i = i + 1) {
+            disc[i] = -1;
+            low[i] = -1;
+        }
+        List<int> stack = new List<int>();
+        List<List<int>> sccs = new List<List<int>>();
+        int timer = 0;
+        for (int i = 0; i < nodeCount; i = i + 1) {
+            if (disc[i] == -1) {
+                SemaCheckContext.TarjanDfs(i, adj, disc, low, onStack, stack, sccs, ref timer);
+            }
+        }
+        return sccs;
+    }
+
+    private static void TarjanDfs(
+        int v,
+        List<List<int>> adj,
+        int[] disc,
+        int[] low,
+        bool[] onStack,
+        List<int> stack,
+        List<List<int>> sccs,
+        ref int timer
+    ) {
+        disc[v] = timer;
+        low[v] = timer;
+        timer = timer + 1;
+        stack.Add(v);
+        onStack[v] = true;
+
+        List<int> edges = adj[v];
+        for (int i = 0; i < edges.Count; i = i + 1) {
+            int w = edges[i];
+            if (w < 0 || w >= disc.Length) { continue; }
+            if (disc[w] == -1) {
+                SemaCheckContext.TarjanDfs(w, adj, disc, low, onStack, stack, sccs, ref timer);
+                if (low[w] < low[v]) { low[v] = low[w]; }
+            } else if (onStack[w] && disc[w] < low[v]) {
+                low[v] = disc[w];
+            }
+        }
+
+        if (low[v] == disc[v]) {
+            List<int> comp = new List<int>();
+            while (stack.Count > 0) {
+                int w = stack[stack.Count - 1];
+                stack.RemoveAt(stack.Count - 1);
+                onStack[w] = false;
+                comp.Add(w);
+                if (w == v) { break; }
+            }
+            sccs.Add(comp);
+        }
+    }
+}

@@ -14,12 +14,7 @@ namespace Zan.Compiler.Sema;
 ///   - Closed-world reflection trimming safety without [Reflectable] (E3126 / W2230)
 ///   - Production --publish debug residue (Debug.Print, debug switches, bare Console.Write*) (E3127 / W2231)
 /// </summary>
-public class SafetyIronRulesChecker {
-    private AstArena arena;
-    private SemaResult sema;
-    private StringInterner interner;
-    private DiagEngine diag;
-    private SourceMap sourceMap;
+public class SafetyIronRulesChecker : SemaCheckContext {
     private bool strictNumeric;
     private bool strictFloatEq;
     private bool strictSecrets;
@@ -30,8 +25,6 @@ public class SafetyIronRulesChecker {
     private int curRetTypeId;
     private int methodDepth;
     private Dictionary<int, int> localOriginTypeSym;
-    private bool[] userFileCache = new bool[0];
-    private bool[] userFileKnown = new bool[0];
 
     private static readonly string PatTmpExact = "/tm" + "p";
     private static readonly string PatTmpSlash = "/tm" + "p/";
@@ -52,14 +45,17 @@ public class SafetyIronRulesChecker {
         AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag, SourceMap sourceMap,
         bool strictNumeric, bool strictFloatEq, bool strictSecrets, bool strictReflect,
         bool publishMode, bool strictPublishDebug, bool isLearn
-    ) {
-        this.arena = arena; this.sema = sema; this.interner = interner; this.diag = diag; this.sourceMap = sourceMap;
-        this.strictNumeric = strictNumeric; this.strictFloatEq = strictFloatEq; this.strictSecrets = strictSecrets;
-        this.strictReflect = strictReflect; this.publishMode = publishMode; this.strictPublishDebug = strictPublishDebug;
-        this.isLearn = isLearn; this.curRetTypeId = 0; this.methodDepth = 0; this.localOriginTypeSym = new Dictionary<int, int>();
-        int fc = sourceMap.FileCount();
-        this.userFileCache = new bool[fc];
-        this.userFileKnown = new bool[fc];
+    ) : base(arena, sema, interner, diag, sourceMap) {
+        this.strictNumeric = strictNumeric;
+        this.strictFloatEq = strictFloatEq;
+        this.strictSecrets = strictSecrets;
+        this.strictReflect = strictReflect;
+        this.publishMode = publishMode;
+        this.strictPublishDebug = strictPublishDebug;
+        this.isLearn = isLearn;
+        this.curRetTypeId = 0;
+        this.methodDepth = 0;
+        this.localOriginTypeSym = new Dictionary<int, int>();
     }
 
     public static void Check(
@@ -67,7 +63,7 @@ public class SafetyIronRulesChecker {
         bool strictNumeric, bool strictFloatEq, bool strictSecrets, bool strictReflect,
         bool publishMode, bool strictPublishDebug, bool isLearn
     ) {
-        if (arena == null || sema == null || sema.Symbols == null || sema.Types == null || diag == null || sourceMap == null) return;
+        if (!SemaCheckContext.CanRunWithSource(arena, sema, diag, sourceMap)) { return; }
         new SafetyIronRulesChecker(
             arena, sema, interner, diag, sourceMap,
             strictNumeric, strictFloatEq, strictSecrets, strictReflect, publishMode, strictPublishDebug, isLearn
@@ -75,43 +71,42 @@ public class SafetyIronRulesChecker {
     }
 
     private void Run() {
-        if (this.sema.UnitRoots == null) return;
+        if (this.sema.UnitRoots == null) { return; }
         for (int i = 0; i < this.sema.UnitRoots.Count; i = i + 1) {
             int unitId = this.sema.UnitRoots[i];
-            if (this.IsCheckedUserFile(this.arena.GetNode(unitId).A)) this.Visit(unitId, false);
+            if (this.IsCheckedUserFile(this.arena.GetNode(unitId).A)) {
+                this.Visit(unitId, false);
+            }
         }
     }
 
-    private int UnwrapType(int tid) => this.sema.Types.UnwrapNullable(this.sema.Types.UnwrapRef(tid));
-
-    private void EmitDiag(bool asError, string errCode, string warnCode, string msg, string hint, SourceSpan span) {
-        if (asError) this.diag.Error(errCode, msg, span, hint);
-        else if (!this.isLearn) this.diag.Warning(warnCode, msg, span, hint);
+    private void ReportRule(bool asError, string errCode, string warnCode, string msg, string hint, SourceSpan span) {
+        this.EmitDiag(asError, this.isLearn, errCode, warnCode, msg, span, hint);
     }
 
     private void CheckNameInit(int nameId, int rhsNodeId, SourceSpan span) {
         this.CheckSecretNameInit(nameId, rhsNodeId, span);
-        if (this.publishMode) this.CheckDebugSwitchInit(nameId, rhsNodeId, span);
+        if (this.publishMode) { this.CheckDebugSwitchInit(nameId, rhsNodeId, span); }
     }
 
     private void TrackReflectOrigin(int sym, int rhsNodeId) {
-        if (sym <= 0 || rhsNodeId < 0) return;
+        if (sym <= 0 || rhsNodeId < 0) { return; }
         AstKind rk = this.arena.GetNode(rhsNodeId).Kind;
-        if (rk != AstKind.TypeOf && rk != AstKind.Call && rk != AstKind.NewObj && rk != AstKind.Ident) return;
+        if (rk != AstKind.TypeOf && rk != AstKind.Call && rk != AstKind.NewObj && rk != AstKind.Ident) { return; }
         if (rk == AstKind.Ident && this.localOriginTypeSym.Count == 0) {
             int symTid = this.UnwrapType(this.sema.Symbols.GetSymbol(sym).TypeId);
-            if (symTid <= 0) return;
+            if (symTid <= 0) { return; }
             SemaType st = this.sema.Types.GetType(symTid);
-            if (st.Kind != TypeKind.Object && st.SymId <= 0) return;
+            if (st.Kind != TypeKind.Object && st.SymId <= 0) { return; }
         }
         int origin = this.InferReflectTargetSym(rhsNodeId);
-        if (origin > 0) this.localOriginTypeSym[sym] = origin;
+        if (origin > 0) { this.localOriginTypeSym[sym] = origin; }
     }
 
     private void Visit(int nodeId, bool inAttr) {
-        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) return;
+        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return; }
         AstNode n = this.arena.GetNode(nodeId);
-        if (n.Kind == AstKind.AttrNode) return;
+        if (n.Kind == AstKind.AttrNode) { return; }
 
         if (n.Kind == AstKind.MethodDecl || n.Kind == AstKind.CtorDecl || n.Kind == AstKind.OperatorDecl) {
             int prevRet = this.curRetTypeId;
@@ -123,23 +118,12 @@ public class SafetyIronRulesChecker {
             } else if (this.localOriginTypeSym.Count > 0) {
                 this.localOriginTypeSym.Clear();
             }
-            this.curRetTypeId = 0;
             int ms = this.sema.GetNodeSymbol(nodeId);
-            if (ms > 0) {
-                Symbol sym = this.sema.Symbols.GetSymbol(ms);
-                SemaType ft = this.sema.Types.GetType(sym.TypeId);
-                if (ft.Kind == TypeKind.Func && ft.ElemTypeId > 0) {
-                    int r = ft.ElemTypeId;
-                    if ((sym.Flags & AstFlags.Async()) != 0 && this.sema.Types.GetType(r).Kind == TypeKind.Task) {
-                        r = this.sema.Types.GetType(r).ElemTypeId;
-                    }
-                    this.curRetTypeId = r;
-                }
-            }
-            if (n.A >= 0) this.Visit(n.A, false);
-            if (n.B >= 0) this.Visit(n.B, false);
-            if (n.C >= 0) this.Visit(n.C, false);
-            for (int i = 0; i < n.ListLen; i = i + 1) this.Visit(this.arena.GetChild(nodeId, i), false);
+            this.curRetTypeId = ms > 0 ? this.MethodReturnType(this.sema.Symbols.GetSymbol(ms), true) : 0;
+            if (n.A >= 0) { this.Visit(n.A, false); }
+            if (n.B >= 0) { this.Visit(n.B, false); }
+            if (n.C >= 0) { this.Visit(n.C, false); }
+            for (int i = 0; i < n.ListLen; i = i + 1) { this.Visit(this.arena.GetChild(nodeId, i), false); }
             this.methodDepth = this.methodDepth - 1;
             this.curRetTypeId = prevRet;
             this.localOriginTypeSym = prevOrigins;
@@ -150,13 +134,13 @@ public class SafetyIronRulesChecker {
             case AstKind.FieldDecl:
                 if (n.B >= 0) {
                     int fs = this.sema.GetNodeSymbol(nodeId);
-                    if (fs > 0) this.CheckNarrowing(this.sema.Symbols.GetSymbol(fs).TypeId, n.B, n.Span);
+                    if (fs > 0) { this.CheckNarrowing(this.sema.Symbols.GetSymbol(fs).TypeId, n.B, n.Span); }
                     this.CheckNameInit(n.NameId, n.B, n.Span);
                 }
                 break;
             case AstKind.VarDecl:
                 if (n.B >= 0) {
-                    if (n.A >= 0) this.CheckNarrowing(this.sema.GetNodeType(nodeId), n.B, n.Span);
+                    if (n.A >= 0) { this.CheckNarrowing(this.sema.GetNodeType(nodeId), n.B, n.Span); }
                     this.CheckNameInit(n.NameId, n.B, n.Span);
                     this.TrackReflectOrigin(this.sema.GetNodeSymbol(nodeId), n.B);
                 }
@@ -165,19 +149,19 @@ public class SafetyIronRulesChecker {
                 if (n.Op == TokenKind.Eq && n.A >= 0 && n.B >= 0) {
                     this.CheckNarrowing(this.sema.GetNodeType(n.A), n.B, n.Span);
                     AstNode lhs = this.arena.GetNode(n.A);
-                    if (lhs.Kind == AstKind.Ident || lhs.Kind == AstKind.MemberAccess) this.CheckNameInit(lhs.NameId, n.B, n.Span);
-                    if (lhs.Kind == AstKind.Ident) this.TrackReflectOrigin(this.sema.GetNodeSymbol(n.A), n.B);
+                    if (lhs.Kind == AstKind.Ident || lhs.Kind == AstKind.MemberAccess) { this.CheckNameInit(lhs.NameId, n.B, n.Span); }
+                    if (lhs.Kind == AstKind.Ident) { this.TrackReflectOrigin(this.sema.GetNodeSymbol(n.A), n.B); }
                 }
                 break;
             case AstKind.ReturnStmt:
-                if (n.A >= 0 && this.curRetTypeId > 0) this.CheckNarrowing(this.curRetTypeId, n.A, n.Span);
+                if (n.A >= 0 && this.curRetTypeId > 0) { this.CheckNarrowing(this.curRetTypeId, n.A, n.Span); }
                 break;
             case AstKind.Binary:
                 this.CheckMixedSignedUnsigned(n);
                 this.CheckFloatDirectEquality(n);
                 break;
             case AstKind.LitString:
-                if (!inAttr && n.NameId > 0) this.CheckStringLiteralRisk(this.interner.Get(n.NameId), n.Span);
+                if (!inAttr && n.NameId > 0) { this.CheckStringLiteralRisk(this.interner.Get(n.NameId), n.Span); }
                 break;
             case AstKind.Call:
                 this.CheckCallNode(nodeId, n);
@@ -186,41 +170,39 @@ public class SafetyIronRulesChecker {
                 break;
         }
 
-        if (n.A >= 0 && n.Kind != AstKind.Unit) this.Visit(n.A, inAttr);
-        if (n.B >= 0) this.Visit(n.B, inAttr);
-        if (n.C >= 0) this.Visit(n.C, inAttr);
-        if (n.D >= 0) this.Visit(n.D, inAttr);
-        for (int i = 0; i < n.ListLen; i = i + 1) this.Visit(this.arena.GetChild(nodeId, i), inAttr);
+        if (n.A >= 0 && n.Kind != AstKind.Unit) { this.Visit(n.A, inAttr); }
+        if (n.B >= 0) { this.Visit(n.B, inAttr); }
+        if (n.C >= 0) { this.Visit(n.C, inAttr); }
+        if (n.D >= 0) { this.Visit(n.D, inAttr); }
+        for (int i = 0; i < n.ListLen; i = i + 1) { this.Visit(this.arena.GetChild(nodeId, i), inAttr); }
     }
 
-    // ---- 1. Implicit narrowing numeric conversion (E3121 / W2226) --------------
-
     private void CheckNarrowing(int targetTypeId, int exprNodeId, SourceSpan span) {
-        if (targetTypeId <= 0 || exprNodeId < 0) return;
+        if (targetTypeId <= 0 || exprNodeId < 0) { return; }
         AstNode expr = this.arena.GetNode(exprNodeId);
-        if (expr.Kind == AstKind.Cast) return;
+        if (expr.Kind == AstKind.Cast) { return; }
         int dst = this.UnwrapType(targetTypeId);
         int src = this.UnwrapType(this.sema.GetNodeType(exprNodeId));
-        if (dst <= 0 || src <= 0 || dst == src || !this.sema.Types.IsNumeric(dst) || !this.sema.Types.IsNumeric(src)) return;
+        if (dst <= 0 || src <= 0 || dst == src || !this.sema.Types.IsNumeric(dst) || !this.sema.Types.IsNumeric(src)) { return; }
         TypeKind dk = this.sema.Types.GetType(dst).Kind;
-        if (dk == TypeKind.Decimal || this.sema.Types.GetType(src).Kind == TypeKind.Decimal || this.sema.Types.CanImplicitWiden(src, dst)) return;
+        if (dk == TypeKind.Decimal || this.sema.Types.GetType(src).Kind == TypeKind.Decimal || this.sema.Types.CanImplicitWiden(src, dst)) { return; }
 
         if (this.sema.Types.IsInteger(dst) && this.sema.Types.IsInteger(src)) {
             long litVal = 0L;
-            if (this.TryGetSimpleIntLiteral(exprNodeId, out litVal) && this.IntFitsInType(litVal, dk)) return;
+            if (this.TryGetSimpleIntLiteral(exprNodeId, out litVal) && this.IntFitsInType(litVal, dk)) { return; }
         }
-        if (dk == TypeKind.F32 && expr.Kind == AstKind.LitFloat) return;
+        if (dk == TypeKind.F32 && expr.Kind == AstKind.LitFloat) { return; }
 
-        string srcName = this.sema.Types.FormatType(src, this.sema.Symbols, this.interner);
-        string dstName = this.sema.Types.FormatType(dst, this.sema.Symbols, this.interner);
-        this.EmitDiag(this.strictNumeric, "E3121", "W2226",
+        string srcName = this.FormatType(src);
+        string dstName = this.FormatType(dst);
+        this.ReportRule(this.strictNumeric, "E3121", "W2226",
             "implicit narrowing conversion from '" + srcName + "' to '" + dstName + "' may truncate value or lose precision",
             "use an explicit cast '(" + dstName + ")expr' after range validation", span);
     }
 
     private bool TryGetSimpleIntLiteral(int exprNodeId, out long val) {
         val = 0L;
-        if (exprNodeId < 0) return false;
+        if (exprNodeId < 0) { return false; }
         AstNode n = this.arena.GetNode(exprNodeId);
         if (n.Kind == AstKind.LitInt || n.Kind == AstKind.LitChar) { val = n.IntVal; return true; }
         if (n.Kind == AstKind.Unary && n.Op == TokenKind.Minus && n.A >= 0) {
@@ -244,8 +226,6 @@ public class SafetyIronRulesChecker {
         _ => false
     };
 
-    // ---- 2. Mixed signed/unsigned integer operations (E3122 / W2227) ----------
-
     private void CheckMixedSignedUnsigned(in AstNode n) {
         bool isArithOrCmp = n.Op == TokenKind.Plus || n.Op == TokenKind.Minus ||
             n.Op == TokenKind.Star || n.Op == TokenKind.Slash || n.Op == TokenKind.Percent ||
@@ -253,30 +233,30 @@ public class SafetyIronRulesChecker {
             n.Op == TokenKind.EqEq || n.Op == TokenKind.BangEq ||
             n.Op == TokenKind.Less || n.Op == TokenKind.LessEq ||
             n.Op == TokenKind.Greater || n.Op == TokenKind.GreaterEq;
-        if (!isArithOrCmp || n.A < 0 || n.B < 0) return;
+        if (!isArithOrCmp || n.A < 0 || n.B < 0) { return; }
 
         int lt = this.UnwrapType(this.sema.GetNodeType(n.A));
         int rt = this.UnwrapType(this.sema.GetNodeType(n.B));
-        if (lt <= 0 || rt <= 0) return;
+        if (lt <= 0 || rt <= 0) { return; }
         TypeKind lk = this.sema.Types.GetType(lt).Kind;
         TypeKind rk = this.sema.Types.GetType(rt).Kind;
-        bool lSigned = IsSignedIntKind(lk); bool lUnsigned = IsUnsignedIntKind(lk);
-        bool rSigned = IsSignedIntKind(rk); bool rUnsigned = IsUnsignedIntKind(rk);
-        if (!((lSigned && rUnsigned) || (lUnsigned && rSigned))) return;
+        bool lSigned = SafetyIronRulesChecker.IsSignedIntKind(lk);
+        bool lUnsigned = SafetyIronRulesChecker.IsUnsignedIntKind(lk);
+        bool rSigned = SafetyIronRulesChecker.IsSignedIntKind(rk);
+        bool rUnsigned = SafetyIronRulesChecker.IsUnsignedIntKind(rk);
+        if (!((lSigned && rUnsigned) || (lUnsigned && rSigned))) { return; }
 
         int signedNode = lSigned ? n.A : n.B;
         int unsignedNode = lUnsigned ? n.A : n.B;
         TypeKind sKind = lSigned ? lk : rk;
         TypeKind uKind = lUnsigned ? lk : rk;
-        if ((uKind == TypeKind.U8 || uKind == TypeKind.U16) && (sKind == TypeKind.I32 || sKind == TypeKind.I64 || sKind == TypeKind.NInt)) return;
+        if ((uKind == TypeKind.U8 || uKind == TypeKind.U16) && (sKind == TypeKind.I32 || sKind == TypeKind.I64 || sKind == TypeKind.NInt)) { return; }
         long litVal = 0L;
-        if (this.TryGetSimpleIntLiteral(signedNode, out litVal) && litVal >= 0L) return;
-        if (this.TryGetSimpleIntLiteral(unsignedNode, out litVal) && litVal >= 0L && litVal <= 2147483647L) return;
+        if (this.TryGetSimpleIntLiteral(signedNode, out litVal) && litVal >= 0L) { return; }
+        if (this.TryGetSimpleIntLiteral(unsignedNode, out litVal) && litVal >= 0L && litVal <= 2147483647L) { return; }
 
-        string lName = this.sema.Types.FormatType(lt, this.sema.Symbols, this.interner);
-        string rName = this.sema.Types.FormatType(rt, this.sema.Symbols, this.interner);
-        this.EmitDiag(this.strictNumeric, "E3122", "W2227",
-            "mixed signed/unsigned integer operation between '" + lName + "' and '" + rName + "'",
+        this.ReportRule(this.strictNumeric, "E3122", "W2227",
+            "mixed signed/unsigned integer operation between '" + this.FormatType(lt) + "' and '" + this.FormatType(rt) + "'",
             "convert both operands explicitly to the same signed or unsigned integer type", n.Span);
     }
 
@@ -286,77 +266,71 @@ public class SafetyIronRulesChecker {
     private static bool IsUnsignedIntKind(TypeKind k) =>
         k == TypeKind.U8 || k == TypeKind.U16 || k == TypeKind.U32 || k == TypeKind.U64 || k == TypeKind.NUInt;
 
-    // ---- 3. Direct floating-point == / != comparison (E3124 / W2228) ----------
-
     private void CheckFloatDirectEquality(in AstNode n) {
-        if ((n.Op != TokenKind.EqEq && n.Op != TokenKind.BangEq) || n.A < 0 || n.B < 0) return;
+        if ((n.Op != TokenKind.EqEq && n.Op != TokenKind.BangEq) || n.A < 0 || n.B < 0) { return; }
         int lt = this.UnwrapType(this.sema.GetNodeType(n.A));
         int rt = this.UnwrapType(this.sema.GetNodeType(n.B));
-        if (lt <= 0 || rt <= 0 || !this.sema.Types.IsNumeric(lt) || !this.sema.Types.IsNumeric(rt)) return;
+        if (lt <= 0 || rt <= 0 || !this.sema.Types.IsNumeric(lt) || !this.sema.Types.IsNumeric(rt)) { return; }
         TypeKind lk = this.sema.Types.GetType(lt).Kind;
         TypeKind rk = this.sema.Types.GetType(rt).Kind;
-        if (lk != TypeKind.F32 && lk != TypeKind.F64 && rk != TypeKind.F32 && rk != TypeKind.F64) return;
-        if (this.IsZeroLiteral(n.A) || this.IsZeroLiteral(n.B)) return;
+        if (lk != TypeKind.F32 && lk != TypeKind.F64 && rk != TypeKind.F32 && rk != TypeKind.F64) { return; }
+        if (this.IsZeroLiteral(n.A) || this.IsZeroLiteral(n.B)) { return; }
         AstNode la = this.arena.GetNode(n.A);
         AstNode rb = this.arena.GetNode(n.B);
-        if (la.Kind == AstKind.Ident && rb.Kind == AstKind.Ident && la.NameId > 0 && la.NameId == rb.NameId) return;
+        if (la.Kind == AstKind.Ident && rb.Kind == AstKind.Ident && la.NameId > 0 && la.NameId == rb.NameId) { return; }
 
         string opStr = n.Op == TokenKind.EqEq ? "==" : "!=";
-        this.EmitDiag(this.strictFloatEq, "E3124", "W2228",
+        this.ReportRule(this.strictFloatEq, "E3124", "W2228",
             "direct floating-point '" + opStr + "' comparison is fragile due to rounding error",
             "compare with an explicit tolerance such as 'Math.Abs(a - b) <= 1e-6'", n.Span);
     }
 
     private bool IsZeroLiteral(int nodeId) {
-        if (nodeId < 0) return false;
+        if (nodeId < 0) { return false; }
         AstNode n = this.arena.GetNode(nodeId);
-        if (n.Kind == AstKind.LitInt) return n.IntVal == 0L;
-        if (n.Kind == AstKind.LitFloat) return n.GetFloatVal() == 0.0;
+        if (n.Kind == AstKind.LitInt) { return n.IntVal == 0L; }
+        if (n.Kind == AstKind.LitFloat) { return n.GetFloatVal() == 0.0; }
         return n.Kind == AstKind.Unary && n.Op == TokenKind.Minus && n.A >= 0 && this.IsZeroLiteral(n.A);
     }
 
-    // ---- 4. Hardcoded /tmp/, local paths & suspected secrets (E3125 / W2229) --
-
     private void CheckStringLiteralRisk(string val, SourceSpan span) {
-        if (val == null || val.Length < 4) return;
+        if (val == null || val.Length < 4) { return; }
         if (val == PatTmpExact || val.StartsWith(PatTmpSlash) || val.Contains(PatTmpSlash)) {
-            this.EmitDiag(this.strictSecrets, "E3125", "W2229",
+            this.ReportRule(this.strictSecrets, "E3125", "W2229",
                 "hardcoded temporary path '" + PatTmpSlash + "' in source literal",
                 "use Path.GetTempPath() or a project-scoped build/cache directory instead", span);
             return;
         }
         int c0 = val[0];
-        if (c0 == '/' || c0 == 'C') {
-            if (val.StartsWith(PatUsersSlash) || val.StartsWith(PatHomeSlash) ||
-                val.StartsWith(PatWinUsersBs) || val.StartsWith(PatWinUsersFs)) {
-                this.EmitDiag(this.strictSecrets, "E3125", "W2229",
-                    "hardcoded machine-specific absolute user path in source literal",
-                    "inject paths via configuration, CLI arguments, or environment variables", span);
-                return;
-            }
+        if ((c0 == '/' || c0 == 'C') &&
+            (val.StartsWith(PatUsersSlash) || val.StartsWith(PatHomeSlash) ||
+             val.StartsWith(PatWinUsersBs) || val.StartsWith(PatWinUsersFs))) {
+            this.ReportRule(this.strictSecrets, "E3125", "W2229",
+                "hardcoded machine-specific absolute user path in source literal",
+                "inject paths via configuration, CLI arguments, or environment variables", span);
+            return;
         }
 
-        if (val.Length < 20) return;
+        if (val.Length < 20) { return; }
         bool isSecretToken =
-            (c0 == 's' && val.StartsWith(PatSk) && IsTokenBody(val, 3)) ||
+            (c0 == 's' && val.StartsWith(PatSk) && SafetyIronRulesChecker.IsTokenBody(val, 3)) ||
             (c0 == 'g' && (val.StartsWith(PatGhp) || val.StartsWith(PatGho) || (val.Length >= 24 && val.StartsWith(PatGhPat)))) ||
-            (c0 == 'A' && ((val.StartsWith(PatAkia) && IsUpperAlnum(val, 4, 16)) || (val.Length >= 30 && val.StartsWith(PatAiza)))) ||
+            (c0 == 'A' && ((val.StartsWith(PatAkia) && SafetyIronRulesChecker.IsUpperAlnum(val, 4, 16)) || (val.Length >= 30 && val.StartsWith(PatAiza)))) ||
             (c0 == 'x' && (val.StartsWith(PatXoxb) || val.StartsWith(PatXoxp))) ||
             (val.Contains("-----BEGIN ") && val.Contains("PRIVATE KEY-----"));
-
         if (isSecretToken) {
-            this.EmitDiag(this.strictSecrets, "E3125", "W2229",
+            this.ReportRule(this.strictSecrets, "E3125", "W2229",
                 "suspected hardcoded secret or credential token in source literal",
                 "load secrets from environment variables or a secret manager instead of embedding them in source", span);
         }
     }
 
     private void CheckSecretNameInit(int nameId, int rhsNodeId, SourceSpan span) {
-        if (nameId <= 0 || rhsNodeId < 0) return;
+        if (nameId <= 0 || rhsNodeId < 0) { return; }
         AstNode rhs = this.arena.GetNode(rhsNodeId);
-        if (rhs.Kind != AstKind.LitString || rhs.NameId <= 0) return;
+        if (rhs.Kind != AstKind.LitString || rhs.NameId <= 0) { return; }
         string val = this.interner.Get(rhs.NameId);
-        if (val.Length < 8) return;
+        if (val.Length < 8) { return; }
         string name = this.interner.Get(nameId).ToLower();
         bool sensitiveName = name.Contains("api_key") || name.Contains("apikey") ||
             name.Contains("secret_key") || name.Contains("secretkey") ||
@@ -364,13 +338,15 @@ public class SafetyIronRulesChecker {
             name.Contains("access_token") || name.Contains("accesstoken") ||
             name.Contains("auth_token") || name.Contains("authtoken") ||
             name == "password" || name == "passwd" || name.EndsWith("_password") || name.EndsWith("password");
-        if (!sensitiveName) return;
+        if (!sensitiveName) { return; }
 
         string lowVal = val.ToLower();
         if (lowVal.Contains("example") || lowVal.Contains("dummy") || lowVal.Contains("test") ||
             lowVal.Contains("placeholder") || lowVal.Contains("your_") || lowVal.Contains("changeme") ||
-            lowVal.Contains("env") || val.Contains('<') || val.Contains('>') || val.Contains('$') || val.Contains('{')) return;
-        this.EmitDiag(this.strictSecrets, "E3125", "W2229",
+            lowVal.Contains("env") || val.Contains('<') || val.Contains('>') || val.Contains('$') || val.Contains('{')) {
+            return;
+        }
+        this.ReportRule(this.strictSecrets, "E3125", "W2229",
             "suspected hardcoded secret assigned to '" + this.interner.Get(nameId) + "'",
             "read credentials from environment variables or secure config storage", span);
     }
@@ -378,77 +354,68 @@ public class SafetyIronRulesChecker {
     private static bool IsTokenBody(string s, int start) {
         for (int i = start; i < s.Length; i = i + 1) {
             int c = s[i] & 255;
-            if (!((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45)) return false;
+            if (!((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45)) { return false; }
         }
         return true;
     }
 
     private static bool IsUpperAlnum(string s, int start, int len) {
-        if (start + len > s.Length) return false;
+        if (start + len > s.Length) { return false; }
         for (int i = start; i < start + len; i = i + 1) {
             int c = s[i] & 255;
-            if (!((c >= 48 && c <= 57) || (c >= 65 && c <= 90))) return false;
+            if (!((c >= 48 && c <= 57) || (c >= 65 && c <= 90))) { return false; }
         }
         return true;
     }
 
-    // ---- 5. Call checks: narrowing args + reflection trim + publish debug -----
-
     private void CheckCallNode(int nodeId, in AstNode n) {
-        int called = this.sema.GetNodeSymbol(nodeId);
-        if (called <= 0 && n.A >= 0) called = this.sema.GetNodeSymbol(n.A);
+        int called = this.ResolveCalledSymbol(nodeId, n);
         if (called > 0) {
             Symbol cs = this.sema.Symbols.GetSymbol(called);
             if (cs.Kind == SymbolKind.Method || cs.Kind == SymbolKind.Ctor) {
                 int pc = this.sema.Symbols.GetParamCount(called);
                 for (int i = 0; i < n.ListLen && i < pc; i = i + 1) {
-                    int argId = this.arena.GetChild(nodeId, i);
-                    AstNode arg = this.arena.GetNode(argId);
-                    if (arg.Kind == AstKind.NamedArg && arg.A >= 0) { argId = arg.A; arg = this.arena.GetNode(argId); }
+                    int argId = this.UnwrapNamedArg(this.arena.GetChild(nodeId, i));
                     Symbol ps = this.sema.Symbols.GetSymbol(this.sema.Symbols.GetParam(called, i));
-                    this.CheckNarrowing(ps.TypeId, argId, arg.Span);
+                    this.CheckNarrowing(ps.TypeId, argId, this.arena.GetNode(argId).Span);
                 }
             }
         }
         this.CheckReflectionCall(n);
-        if (this.publishMode) this.CheckPublishDebugCall(n);
+        if (this.publishMode) { this.CheckPublishDebugCall(n); }
     }
 
     private void CheckReflectionCall(in AstNode n) {
-        if (n.A < 0) return;
+        if (n.A < 0) { return; }
         AstNode callee = this.arena.GetNode(n.A);
-        if (callee.Kind != AstKind.MemberAccess || callee.A < 0 || callee.NameId <= 0) return;
+        if (callee.Kind != AstKind.MemberAccess || callee.A < 0 || callee.NameId <= 0) { return; }
         string mName = this.interner.Get(callee.NameId);
-        if (!IsReflectionMemberCall(mName)) return;
+        if (!SafetyIronRulesChecker.IsReflectionMemberCall(mName)) { return; }
 
-        int recvTid = this.UnwrapType(this.sema.GetNodeType(callee.A));
-        if (recvTid <= 0) return;
-        int recvSym = this.sema.Types.GetType(recvTid).SymId;
-        if (recvSym <= 0) return;
-        string recvFull = this.interner.Get(this.sema.Symbols.GetSymbol(recvSym).FullNameId);
-        if (recvFull != "System.TypeInfo" && recvFull != "System.Type") return;
+        int recvSym = this.UnwrapTypeSym(this.sema.GetNodeType(callee.A));
+        if (recvSym <= 0) { return; }
+        string recvFull = this.SymFullName(recvSym);
+        if (recvFull != "System.TypeInfo" && recvFull != "System.Type") { return; }
 
         int targetTypeSym = this.InferReflectTargetSym(callee.A);
-        if (targetTypeSym <= 0) return;
+        if (targetTypeSym <= 0) { return; }
         Symbol ts = this.sema.Symbols.GetSymbol(targetTypeSym);
-        if (!ts.IsValid() || (ts.Kind != SymbolKind.Class && ts.Kind != SymbolKind.Struct)) return;
-        if (ts.AstNodeId < 0 || ts.AstNodeId >= this.arena.NodeCount()) return;
-        AstNode tdecl = this.arena.GetNode(ts.AstNodeId);
-        if (!tdecl.Span.IsValid() || !this.IsCheckedUserFile(tdecl.Span.FileId)) return;
-        if ((ts.ExtraFlags & (SymExtraFlags.Reflectable() | SymExtraFlags.ReflectClosedDispatch())) != 0) return;
+        if (!ts.IsValid() || (ts.Kind != SymbolKind.Class && ts.Kind != SymbolKind.Struct) || !this.IsUserDecl(ts)) {
+            return;
+        }
+        if ((ts.ExtraFlags & (SymExtraFlags.Reflectable() | SymExtraFlags.ReflectClosedDispatch())) != 0) { return; }
 
-        string tName = this.interner.Get(ts.NameId);
-        this.EmitDiag(this.strictReflect, "E3126", "W2230",
+        string tName = this.SymName(targetTypeSym);
+        this.ReportRule(this.strictReflect, "E3126", "W2230",
             "reflection call '" + mName + "' targets '" + tName + "' which is not marked [Reflectable]",
             "add [Reflectable] on '" + tName + "' so --publish closed-world trimming preserves its metadata and methods", n.Span);
     }
 
     private int InferReflectTargetSym(int exprNodeId) {
-        if (exprNodeId < 0 || exprNodeId >= this.arena.NodeCount()) return 0;
+        if (exprNodeId < 0 || exprNodeId >= this.arena.NodeCount()) { return 0; }
         AstNode en = this.arena.GetNode(exprNodeId);
         if (en.Kind == AstKind.TypeOf && en.A >= 0) {
-            int tid = this.sema.Types.UnwrapNullable(this.sema.GetNodeType(en.A));
-            return tid > 0 ? this.sema.Types.GetType(tid).SymId : 0;
+            return this.UnwrapTypeSym(this.sema.GetNodeType(en.A));
         }
         if (en.Kind == AstKind.Call && en.A >= 0) {
             AstNode c = this.arena.GetNode(en.A);
@@ -457,20 +424,19 @@ public class SafetyIronRulesChecker {
             }
         }
         if (en.Kind == AstKind.NewObj) {
-            int tid = this.sema.Types.UnwrapNullable(this.sema.GetNodeType(exprNodeId));
-            return tid > 0 ? this.sema.Types.GetType(tid).SymId : 0;
+            return this.UnwrapTypeSym(this.sema.GetNodeType(exprNodeId));
         }
         if (en.Kind == AstKind.Ident) {
             int sym = this.sema.GetNodeSymbol(exprNodeId);
             int tracked = 0;
-            if (sym > 0 && this.localOriginTypeSym.TryGetValue(sym, out tracked) && tracked > 0) return tracked;
+            if (sym > 0 && this.localOriginTypeSym.TryGetValue(sym, out tracked) && tracked > 0) { return tracked; }
         }
         int exprTid = this.UnwrapType(this.sema.GetNodeType(exprNodeId));
         if (exprTid > 0) {
             SemaType ti = this.sema.Types.GetType(exprTid);
             if ((ti.Kind == TypeKind.Class || ti.Kind == TypeKind.Struct || ti.Kind == TypeKind.GenericInst) && ti.SymId > 0) {
-                string full = this.interner.Get(this.sema.Symbols.GetSymbol(ti.SymId).FullNameId);
-                if (full != "System.TypeInfo" && full != "System.Type" && full != "System.Object") return ti.SymId;
+                string full = this.SymFullName(ti.SymId);
+                if (full != "System.TypeInfo" && full != "System.Type" && full != "System.Object") { return ti.SymId; }
             }
         }
         return 0;
@@ -481,61 +447,43 @@ public class SafetyIronRulesChecker {
         mName == "GetMemberValue" || mName == "GetMethodName" || mName == "GetFieldName" ||
         mName.StartsWith("Invoke") || mName.StartsWith("GetField") || mName.StartsWith("SetField");
 
-    // ---- 6. Publish-mode debug residue (E3127 / W2231) ------------------------
-
     private void CheckPublishDebugCall(in AstNode n) {
-        if (n.A < 0) return;
+        if (n.A < 0) { return; }
         AstNode callee = this.arena.GetNode(n.A);
         if (callee.Kind == AstKind.Ident && callee.NameId > 0) {
             string fn = this.interner.Get(callee.NameId);
             if (fn == "print" || fn == "println") {
-                this.EmitDiag(this.strictPublishDebug, "E3127", "W2231",
+                this.ReportRule(this.strictPublishDebug, "E3127", "W2231",
                     "bare debug output '" + fn + "(...)' in --publish build",
                     "replace with structured logging or remove before release", n.Span);
             }
             return;
         }
-        if (callee.Kind != AstKind.MemberAccess || callee.A < 0 || callee.NameId <= 0) return;
+        if (callee.Kind != AstKind.MemberAccess || callee.A < 0 || callee.NameId <= 0) { return; }
         string mName = this.interner.Get(callee.NameId);
         AstNode recv = this.arena.GetNode(callee.A);
-        if (recv.Kind != AstKind.Ident || recv.NameId <= 0) return;
+        if (recv.Kind != AstKind.Ident || recv.NameId <= 0) { return; }
         string rName = this.interner.Get(recv.NameId);
         if (rName == "Debug" && (mName == "Print" || mName == "WriteLine" || mName == "Write" || mName == "Assert")) {
-            this.EmitDiag(true, "E3127", "W2231",
+            this.ReportRule(true, "E3127", "W2231",
                 "debug call 'Debug." + mName + "(...)' left in --publish build",
                 "remove temporary debug call or guard with #if DEBUG", n.Span);
         } else if (rName == "Console" && (mName == "WriteLine" || mName == "Write")) {
-            this.EmitDiag(this.strictPublishDebug, "E3127", "W2231",
+            this.ReportRule(this.strictPublishDebug, "E3127", "W2231",
                 "bare 'Console." + mName + "(...)' left in --publish build",
                 "route production output through structured logging or pass --no-strict-publish-debug for CLI tools", n.Span);
         }
     }
 
     private void CheckDebugSwitchInit(int nameId, int rhsNodeId, SourceSpan span) {
-        if (nameId <= 0 || rhsNodeId < 0) return;
+        if (nameId <= 0 || rhsNodeId < 0) { return; }
         AstNode rhs = this.arena.GetNode(rhsNodeId);
-        if (rhs.Kind != AstKind.LitBool || rhs.IntVal == 0L) return;
+        if (rhs.Kind != AstKind.LitBool || rhs.IntVal == 0L) { return; }
         string nm = this.interner.Get(nameId).ToLower();
         if (nm == "debug" || nm == "isdebug" || nm == "is_debug" || nm == "debugmode" || nm == "debug_mode" || nm == "enabledebug" || nm == "enable_debug") {
-            this.EmitDiag(true, "E3127", "W2231",
+            this.ReportRule(true, "E3127", "W2231",
                 "hardcoded debug switch '" + this.interner.Get(nameId) + " = true' in --publish build",
                 "set debug flag to false or drive it from build-time #if DEBUG / runtime config", span);
         }
-    }
-
-    private bool IsCheckedUserFile(int fileId) {
-        if (fileId < 0 || fileId >= this.userFileKnown.Length) return false;
-        if (this.userFileKnown[fileId]) return this.userFileCache[fileId];
-        bool ok = false;
-        if (NullFlowChecker.IsUserFile(this.sourceMap, fileId)) {
-            SourceFile? sf = this.sourceMap.GetFile(fileId);
-            if (sf != null && !sf.IsRuntimeSource) {
-                string p = sf.Path.Replace("\\", "/");
-                ok = !p.Contains("/src/runtime/") && !p.StartsWith("src/runtime/");
-            }
-        }
-        this.userFileKnown[fileId] = true;
-        this.userFileCache[fileId] = ok;
-        return ok;
     }
 }

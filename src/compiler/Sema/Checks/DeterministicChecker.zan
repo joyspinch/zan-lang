@@ -1,36 +1,24 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
 using Zan.Compiler.Base;
 using Zan.Compiler.Frontend;
 
 namespace Zan.Compiler.Sema;
 
 /// <summary>
-/// S25 [Deterministic] effect checker (E3107).
+/// S25 [Deterministic] effect checker (S0132).
 /// In `[Deterministic]` namespaces, types, or methods:
 ///   - forbids platform libm transcendentals (`Math.Sin/Cos/Tan/Pow/Exp/Log/...`,
 ///     `MathF.*`, `Math.FusedMultiplyAdd`) with fix-it hints pointing to `DetMath`;
 ///   - forbids wall-clock/timers (`DateTime.Now/UtcNow/LocalNow`, `Stopwatch.*`);
 ///   - forbids unseeded/OS entropy (`new Random()`, `RandomNumberGenerator.*`, `Guid.NewGuid*`);
-///   - forbids OS/IO/process/threading/concurrency/UI/network/database calls (`File.*`,
-///     `Directory.*`, `Console.*`, `Environment.*`, `Process.*`, `Thread.*`, `Task.*`,
-///     `Parallel.*`, `Mutex`, `Channel`, `Zan.Gui.*`, `Zan.Net.*`, `Zan.Data.*`, etc.) and `lock`;
+///   - forbids OS/IO/process/threading/concurrency/UI/network/database calls and `lock`;
 ///   - enforces cross-boundary `[Deterministic]` annotations on virtual/interface overrides
 ///     and external calls while performing intra-module effect inference across direct user helpers.
 /// </summary>
-public class DeterministicChecker {
-    private AstArena arena;
-    private SemaResult sema;
-    private StringInterner interner;
-    private DiagEngine diag;
-    private SourceMap sourceMap;
-    private HashSet<string> entryPaths;
-    private Dictionary<int, bool> libFileCache;
+public class DeterministicChecker : SemaCheckContext {
     private HashSet<int> verifiedFuncs;
     private HashSet<int> visitingFuncs;
-    private int curCallableSym;
-    private bool curIsExplicitDet;
 
     private DeterministicChecker(
         AstArena arena,
@@ -39,23 +27,9 @@ public class DeterministicChecker {
         DiagEngine diag,
         SourceMap sourceMap,
         List<string> entryFiles
-    ) {
-        this.arena = arena;
-        this.sema = sema;
-        this.interner = interner;
-        this.diag = diag;
-        this.sourceMap = sourceMap;
-        this.entryPaths = new HashSet<string>();
-        if (entryFiles != null) {
-            for (int i = 0; i < entryFiles.Count; i = i + 1) {
-                this.entryPaths.Add(CompilerPath.NormPath(entryFiles[i]));
-            }
-        }
-        this.libFileCache = new Dictionary<int, bool>();
+    ) : base(arena, sema, interner, diag, sourceMap, entryFiles) {
         this.verifiedFuncs = new HashSet<int>();
         this.visitingFuncs = new HashSet<int>();
-        this.curCallableSym = 0;
-        this.curIsExplicitDet = false;
     }
 
     public static void Check(
@@ -66,11 +40,8 @@ public class DeterministicChecker {
         SourceMap sourceMap,
         List<string> entryFiles
     ) {
-        if (arena == null || sema == null || sema.Symbols == null || sema.Types == null || diag == null) {
-            return;
-        }
-        DeterministicChecker c = new DeterministicChecker(arena, sema, interner, diag, sourceMap, entryFiles);
-        c.Run();
+        if (!SemaCheckContext.CanRun(arena, sema, diag)) { return; }
+        new DeterministicChecker(arena, sema, interner, diag, sourceMap, entryFiles).Run();
     }
 
     private void Run() {
@@ -83,31 +54,24 @@ public class DeterministicChecker {
             if (s.AstNodeId < 0 || s.AstNodeId >= this.arena.NodeCount()) { continue; }
             AstNode decl = this.arena.GetNode(s.AstNodeId);
 
-            bool isDet = this.IsSymInDeterministicScope(sid);
-            if (isDet) {
-                if (this.IsLibSymbol(s)) { continue; }
-                this.CheckCallableTree(sid, true);
+            if (this.IsDetSym(sid)) {
+                if (!this.IsLibSymbol(s)) {
+                    this.CheckCallableTree(sid);
+                }
             } else if (s.Kind == SymbolKind.Method && decl.Kind == AstKind.MethodDecl) {
-                this.CheckOverrideContract(sid, s, decl);
+                string name = this.SymName(sid);
+                if (this.HasContractedBaseMethod(s, SymExtraFlags.Deterministic(), true)) {
+                    this.ReportError("override '" + name + "' of [Deterministic] method must also be marked [Deterministic]",
+                        decl.Span, "add [Deterministic] attribute to '" + name + "'");
+                } else if (this.HasContractedInterfaceMethod(s, SymExtraFlags.Deterministic(), true)) {
+                    this.ReportError("implementation '" + name + "' of [Deterministic] interface method must also be marked [Deterministic]",
+                        decl.Span, "add [Deterministic] attribute to '" + name + "'");
+                }
             }
         }
     }
 
-    private bool IsSymInDeterministicScope(int symId) {
-        int cur = symId;
-        int guard = 0;
-        while (cur > 0 && guard < 32) {
-            Symbol s = this.sema.Symbols.GetSymbol(cur);
-            if (!s.IsValid()) { break; }
-            if ((s.ExtraFlags & SymExtraFlags.Deterministic()) != 0) {
-                return true;
-            }
-            if (s.ParentSymId == cur) { break; }
-            cur = s.ParentSymId;
-            guard = guard + 1;
-        }
-        return false;
-    }
+    private bool IsDetSym(int symId) => this.HasAncestorExtraFlag(symId, SymExtraFlags.Deterministic());
 
     private bool IsSymInNonDeterministicScope(int symId) {
         int cur = symId;
@@ -115,9 +79,7 @@ public class DeterministicChecker {
         while (cur > 0 && guard < 32) {
             Symbol s = this.sema.Symbols.GetSymbol(cur);
             if (!s.IsValid()) { break; }
-            if (this.sema.Symbols.IsNonDeterministic(cur)) {
-                return true;
-            }
+            if (this.sema.Symbols.IsNonDeterministic(cur)) { return true; }
             if (s.Kind == SymbolKind.Class && s.BaseSymId > 0) {
                 int b = s.BaseSymId;
                 int bGuard = 0;
@@ -136,101 +98,24 @@ public class DeterministicChecker {
         return false;
     }
 
-    private void CheckOverrideContract(int sid, in Symbol s, in AstNode decl) {
-        if (s.ParentSymId <= 0) { return; }
-        Symbol owner = this.sema.Symbols.GetSymbol(s.ParentSymId);
-        if (owner.Kind != SymbolKind.Class && owner.Kind != SymbolKind.Struct) { return; }
-        string name = this.interner.Get(s.NameId);
-
-        int baseSym = owner.BaseSymId;
-        int guard = 0;
-        while (baseSym > 0 && guard < 64) {
-            if (this.FindDeterministicMember(baseSym, s, true) > 0) {
-                this.ReportError(
-                    "override '" + name + "' of [Deterministic] method must also be marked [Deterministic]",
-                    decl.Span,
-                    "add [Deterministic] attribute to '" + name + "'"
-                );
-                return;
-            }
-            baseSym = this.sema.Symbols.GetSymbol(baseSym).BaseSymId;
-            guard = guard + 1;
-        }
-
-        int ifaceCount = this.sema.Symbols.GetInterfaceCount(s.ParentSymId);
-        for (int i = 0; i < ifaceCount; i = i + 1) {
-            int itype = this.sema.Symbols.GetInterface(s.ParentSymId, i);
-            int isym = itype > 0 ? this.sema.Types.GetType(itype).SymId : 0;
-            if (isym <= 0) { continue; }
-            if (this.FindDeterministicMember(isym, s, false) > 0) {
-                this.ReportError(
-                    "implementation '" + name + "' of [Deterministic] interface method must also be marked [Deterministic]",
-                    decl.Span,
-                    "add [Deterministic] attribute to '" + name + "'"
-                );
-                return;
-            }
-        }
+    private void ReportError(string msg, SourceSpan span, string? fixHint = null) {
+        this.diag.ReportRich(DiagSeverity.Error, "S0132", "deterministic", msg, span, fixHint != null ? fixHint : "", null, null);
     }
 
-    private int FindDeterministicMember(int ownerSym, in Symbol self, bool exactSignature) {
-        int n = this.sema.Symbols.GetMemberCount(ownerSym);
-        for (int i = 0; i < n; i = i + 1) {
-            int mid = this.sema.Symbols.GetMember(ownerSym, i);
-            Symbol m = this.sema.Symbols.GetSymbol(mid);
-            if (m.Kind != SymbolKind.Method || m.NameId != self.NameId) { continue; }
-            if (!this.IsSymInDeterministicScope(mid)) { continue; }
-            if (exactSignature) {
-                if (m.TypeId != self.TypeId) { continue; }
-            } else if (this.sema.Symbols.GetParamCount(mid) != this.sema.Symbols.GetParamCount(self.Id)) {
-                continue;
-            }
-            return mid;
-        }
-        return 0;
-    }
-
-    private void ReportError(string msg, SourceSpan span, string? fixHint) {
-        this.diag.ReportRich(
-            DiagSeverity.Error,
-            "S0132",
-            "deterministic",
-            msg,
-            span,
-            fixHint != null ? fixHint : "",
-            null,
-            null
-        );
-    }
-
-    private void CheckCallableTree(int symId, bool explicitDet) {
+    private void CheckCallableTree(int symId) {
         if (symId <= 0 || this.verifiedFuncs.Contains(symId) || this.visitingFuncs.Contains(symId)) {
             return;
         }
         Symbol s = this.sema.Symbols.GetSymbol(symId);
-        if (!s.IsValid() || s.AstNodeId < 0 || s.AstNodeId >= this.arena.NodeCount()) {
-            return;
-        }
+        if (!s.IsValid() || s.AstNodeId < 0 || s.AstNodeId >= this.arena.NodeCount()) { return; }
         AstNode decl = this.arena.GetNode(s.AstNodeId);
-        int bodyId = -1;
-        if (decl.Kind == AstKind.MethodDecl || decl.Kind == AstKind.CtorDecl || decl.Kind == AstKind.DtorDecl) {
-            bodyId = decl.B;
-        }
+        int bodyId = (decl.Kind == AstKind.MethodDecl || decl.Kind == AstKind.CtorDecl || decl.Kind == AstKind.DtorDecl) ? decl.B : -1;
         if (bodyId < 0) {
             this.verifiedFuncs.Add(symId);
             return;
         }
-
         this.visitingFuncs.Add(symId);
-        int prevCallable = this.curCallableSym;
-        bool prevExplicit = this.curIsExplicitDet;
-        this.curCallableSym = symId;
-        this.curIsExplicitDet = explicitDet;
-
         this.Visit(bodyId);
-
-        this.curCallableSym = prevCallable;
-        this.curIsExplicitDet = prevExplicit;
         this.visitingFuncs.Remove(symId);
         this.verifiedFuncs.Add(symId);
     }
@@ -244,11 +129,7 @@ public class DeterministicChecker {
             case AstKind.StructDecl:
                 return;
             case AstKind.LockStmt:
-                this.ReportError(
-                    "'lock' statement is not allowed in [Deterministic] code (avoid thread synchronization in deterministic simulation)",
-                    n.Span,
-                    null
-                );
+                this.ReportError("'lock' statement is not allowed in [Deterministic] code (avoid thread synchronization in deterministic simulation)", n.Span);
                 break;
             case AstKind.Call:
                 this.CheckCallNode(nodeId, n);
@@ -262,7 +143,6 @@ public class DeterministicChecker {
             default:
                 break;
         }
-
         this.Visit(n.A);
         this.Visit(n.B);
         this.Visit(n.C);
@@ -282,101 +162,45 @@ public class DeterministicChecker {
             }
         }
         int tid = this.sema.GetNodeType(nodeId);
-        if (tid > 0) {
-            SemaType ti = this.sema.Types.GetType(tid);
-            if (ti.SymId > 0) {
-                Symbol ts = this.sema.Symbols.GetSymbol(ti.SymId);
-                string tFull = ts.FullNameId > 0 ? this.interner.Get(ts.FullNameId) : this.interner.Get(ts.NameId);
-                if (this.IsSymInNonDeterministicScope(ti.SymId)) {
-                    this.ReportError("'" + tFull + "' is marked [NonDeterministic] and cannot be used in [Deterministic] code", n.Span, null);
-                    return;
-                }
-                string? reason = DeterministicChecker.CheckForbiddenTypeFullName(tFull);
-                if (reason != null) {
-                    this.ReportError(reason, n.Span, null);
-                }
-            }
+        if (tid <= 0) { return; }
+        int tSym = this.sema.Types.GetType(tid).SymId;
+        if (tSym <= 0) { return; }
+        string tFull = this.SymFullName(tSym);
+        if (this.IsSymInNonDeterministicScope(tSym)) {
+            this.ReportError("'" + tFull + "' is marked [NonDeterministic] and cannot be used in [Deterministic] code", n.Span);
+            return;
         }
+        string? reason = DeterministicChecker.CheckForbiddenTypeFullName(tFull);
+        if (reason != null) { this.ReportError(reason, n.Span); }
     }
 
     private void CheckMemberAccessNode(int nodeId, in AstNode n) {
         int memSym = this.sema.GetNodeSymbol(nodeId);
         if (memSym <= 0) { return; }
         Symbol ms = this.sema.Symbols.GetSymbol(memSym);
-        if (!ms.IsValid()) { return; }
-        if (ms.Kind == SymbolKind.Method) {
-            return; // Handled on the Call node unless captured as delegate.
-        }
-        if (ms.Kind != SymbolKind.Property && ms.Kind != SymbolKind.Field) {
-            return;
-        }
-        string memName = ms.NameId > 0 ? this.interner.Get(ms.NameId) : "";
-        string ownerFull = "";
-        if (ms.ParentSymId > 0) {
-            Symbol own = this.sema.Symbols.GetSymbol(ms.ParentSymId);
-            if (own.FullNameId > 0) {
-                ownerFull = this.interner.Get(own.FullNameId);
-            }
-        }
+        if (!ms.IsValid() || (ms.Kind != SymbolKind.Property && ms.Kind != SymbolKind.Field)) { return; }
+        string memName = this.SymName(memSym);
+        string ownerFull = ms.ParentSymId > 0 ? this.SymFullName(ms.ParentSymId) : "";
         if (this.IsSymInNonDeterministicScope(memSym)) {
             string label = ownerFull.Length > 0 ? (ownerFull + "." + memName) : memName;
-            this.ReportError(
-                "'" + label + "' is marked [NonDeterministic] and cannot be accessed in [Deterministic] code",
-                n.Span,
-                null
-            );
+            this.ReportError("'" + label + "' is marked [NonDeterministic] and cannot be accessed in [Deterministic] code", n.Span);
             return;
         }
-        if (ownerFull == "System.DateTime" &&
-            (memName == "Now" || memName == "UtcNow" || memName == "LocalNow")) {
-            this.ReportError(
-                "wall-clock property 'DateTime." + memName + "' is not allowed in [Deterministic] code",
-                n.Span,
-                "inject fixed simulation tick/time as an explicit parameter"
-            );
+        if (ownerFull == "System.DateTime" && (memName == "Now" || memName == "UtcNow" || memName == "LocalNow")) {
+            this.ReportError("wall-clock property 'DateTime." + memName + "' is not allowed in [Deterministic] code",
+                n.Span, "inject fixed simulation tick/time as an explicit parameter");
             return;
         }
-        if (ownerFull == "System.Environment" &&
-            (memName == "TickCount" || memName == "TickCount64" || memName == "ProcessorCount")) {
-            this.ReportError(
-                "non-deterministic property 'Environment." + memName + "' is not allowed in [Deterministic] code",
-                n.Span,
-                null
-            );
+        if (ownerFull == "System.Environment" && (memName == "TickCount" || memName == "TickCount64" || memName == "ProcessorCount")) {
+            this.ReportError("non-deterministic property 'Environment." + memName + "' is not allowed in [Deterministic] code", n.Span);
             return;
         }
         string? nsReason = DeterministicChecker.CheckForbiddenTypeFullName(ownerFull);
-        if (nsReason != null) {
-            this.ReportError(nsReason, n.Span, null);
-        }
-    }
-
-    private bool TryGetDelegateCalleeSym(int typeId, out int delegateSymId) {
-        delegateSymId = 0;
-        if (typeId <= 0) { return false; }
-        int tid = this.sema.Types.UnwrapNullable(this.sema.Types.UnwrapRef(typeId));
-        if (tid <= 0) { return false; }
-        SemaType ti = this.sema.Types.GetType(tid);
-        if (ti.Kind == TypeKind.Func) {
-            return true;
-        }
-        if (ti.Kind == TypeKind.Delegate) {
-            delegateSymId = ti.SymId;
-            return true;
-        }
-        if (ti.Kind == TypeKind.GenericInst && ti.ElemTypeId > 0) {
-            SemaType def = this.sema.Types.GetType(ti.ElemTypeId);
-            if (def.Kind == TypeKind.Delegate) {
-                delegateSymId = def.SymId;
-                return true;
-            }
-        }
-        return false;
+        if (nsReason != null) { this.ReportError(nsReason, n.Span); }
     }
 
     private void CheckCallNode(int nodeId, in AstNode n) {
-        int sym = this.sema.GetNodeSymbol(nodeId);
-        if (sym <= 0 && n.A >= 0) { sym = this.sema.GetNodeSymbol(n.A); }
+        int sym = this.ResolveCalledSymbol(nodeId, n);
         if (sym > 0) {
             Symbol cs = this.sema.Symbols.GetSymbol(sym);
             if (cs.IsValid() && (cs.Kind == SymbolKind.Method || cs.Kind == SymbolKind.Ctor)) {
@@ -384,177 +208,91 @@ public class DeterministicChecker {
                 return;
             }
         }
-
-        // §0.2: Unannotated delegate invocations (`cb(...)` or `cb.Invoke(...)`) are conservatively
-        // treated as non-deterministic unless the delegate type itself carries [Deterministic].
-        int calleeTid = n.A >= 0 ? this.sema.GetNodeType(n.A) : 0;
+        int targetExpr = -1;
         int delSym = 0;
-        bool isDelegateCall = this.TryGetDelegateCalleeSym(calleeTid, out delSym);
-        if (!isDelegateCall && n.A >= 0) {
-            AstNode calleeNode = this.arena.GetNode(n.A);
-            if (calleeNode.Kind == AstKind.MemberAccess && calleeNode.A >= 0 &&
-                calleeNode.NameId > 0 && this.interner.Get(calleeNode.NameId) == "Invoke") {
-                int recvTid = this.sema.GetNodeType(calleeNode.A);
-                isDelegateCall = this.TryGetDelegateCalleeSym(recvTid, out delSym);
-            }
-        }
-        if (isDelegateCall) {
-            if (delSym <= 0 || !this.IsSymInDeterministicScope(delSym)) {
-                this.ReportError(
-                    "delegate invocation inside [Deterministic] code must target a [Deterministic] delegate type",
-                    n.Span,
-                    "use a direct [Deterministic] method call or mark the delegate type with [Deterministic]"
-                );
-            }
+        if (this.TryResolveDelegateCall(n, out targetExpr, out delSym) && (delSym <= 0 || !this.IsDetSym(delSym))) {
+            this.ReportError(
+                "delegate invocation inside [Deterministic] code must target a [Deterministic] delegate type",
+                n.Span,
+                "use a direct [Deterministic] method call or mark the delegate type with [Deterministic]"
+            );
         }
     }
 
     private void CheckTargetCallable(in Symbol cs, int argCount, SourceSpan span) {
-        if (this.IsSymInDeterministicScope(cs.Id)) {
-            if (!this.IsLibSymbol(cs)) {
-                this.CheckCallableTree(cs.Id, true);
-            }
+        if (this.IsDetSym(cs.Id)) {
+            if (!this.IsLibSymbol(cs)) { this.CheckCallableTree(cs.Id); }
             return;
         }
-
-        string ownerFull = "";
-        string ownerShort = "";
-        if (cs.ParentSymId > 0) {
-            Symbol own = this.sema.Symbols.GetSymbol(cs.ParentSymId);
-            if (own.IsValid()) {
-                if (own.FullNameId > 0) { ownerFull = this.interner.Get(own.FullNameId); }
-                if (own.NameId > 0) { ownerShort = this.interner.Get(own.NameId); }
-            }
-        }
-        string memName = cs.NameId > 0 ? this.interner.Get(cs.NameId) : "<method>";
+        string ownerFull = cs.ParentSymId > 0 ? this.SymFullName(cs.ParentSymId) : "";
+        string ownerShort = this.SymName(cs.ParentSymId);
+        string memName = this.SymName(cs.Id, "<method>");
 
         if (this.IsSymInNonDeterministicScope(cs.Id)) {
             string label = ownerFull.Length > 0 ? (ownerFull + "." + memName) : memName;
-            this.ReportError(
-                "'" + label + "' is marked [NonDeterministic] and cannot be called from [Deterministic] code",
-                span,
-                null
-            );
+            this.ReportError("'" + label + "' is marked [NonDeterministic] and cannot be called from [Deterministic] code", span);
             return;
         }
-
         if (this.IsLibSymbol(cs)) {
             this.CheckLibraryCall(cs, ownerFull, ownerShort, memName, argCount, span);
             return;
         }
-
-        // Cross-interface or virtual/abstract call boundary must carry [Deterministic] explicitly.
-        bool isBoundary = (cs.Flags & (AstFlags.Virtual() | AstFlags.Abstract() | AstFlags.Override())) != 0;
-        if (!isBoundary && cs.ParentSymId > 0) {
-            Symbol own = this.sema.Symbols.GetSymbol(cs.ParentSymId);
-            if (own.Kind == SymbolKind.Interface) { isBoundary = true; }
-        }
+        bool isBoundary = (cs.Flags & (AstFlags.Virtual() | AstFlags.Abstract() | AstFlags.Override())) != 0 ||
+            (cs.ParentSymId > 0 && this.sema.Symbols.GetSymbol(cs.ParentSymId).Kind == SymbolKind.Interface);
         if (isBoundary || (cs.Flags & AstFlags.Extern()) != 0 || (cs.ExtraFlags & SymExtraFlags.DllImport()) != 0) {
-            this.ReportError(
-                "boundary call to '" + memName + "' inside [Deterministic] code must be marked [Deterministic]",
-                span,
-                "mark '" + memName + "' with [Deterministic]"
-            );
+            this.ReportError("boundary call to '" + memName + "' inside [Deterministic] code must be marked [Deterministic]",
+                span, "mark '" + memName + "' with [Deterministic]");
             return;
         }
-
-        // Intra-module concrete helper call: infer determinism by inspecting its body transitively.
-        this.CheckCallableTree(cs.Id, false);
+        this.CheckCallableTree(cs.Id);
     }
 
-    private void CheckLibraryCall(
-        in Symbol cs,
-        string ownerFull,
-        string ownerShort,
-        string memName,
-        int argCount,
-        SourceSpan span
-    ) {
-        // 1. Platform libm & FMA calls (1-2 ULP cross-OS divergence breaks deterministic lockstep).
+    private void CheckLibraryCall(in Symbol cs, string ownerFull, string ownerShort, string memName, int argCount, SourceSpan span) {
         if (ownerFull == "System.Math" || ownerFull == "System.MathF") {
             if (DeterministicChecker.IsNonDetLibmMethod(ownerFull, memName, argCount)) {
-                string alt = (memName == "FusedMultiplyAdd")
+                string alt = memName == "FusedMultiplyAdd"
                     ? "write explicit 'x * y + z' IEEE-754 operations"
                     : "use pure-Zan 'DetMath." + memName + "(...)'";
-                this.ReportError(
-                    "platform libm/FMA call '" + ownerShort + "." + memName + "' is non-deterministic across targets",
-                    span,
-                    alt
-                );
-                return;
+                this.ReportError("platform libm/FMA call '" + ownerShort + "." + memName + "' is non-deterministic across targets", span, alt);
             }
             return;
         }
-
-        // 2. Wall-clock / high-res timer calls.
-        if (ownerFull == "System.DateTime" &&
-            (memName == "Now" || memName == "UtcNow" || memName == "LocalNow")) {
-            this.ReportError(
-                "wall-clock call 'DateTime." + memName + "' is not allowed in [Deterministic] code",
-                span,
-                "pass simulation step time as an explicit parameter"
-            );
+        if (ownerFull == "System.DateTime" && (memName == "Now" || memName == "UtcNow" || memName == "LocalNow")) {
+            this.ReportError("wall-clock call 'DateTime." + memName + "' is not allowed in [Deterministic] code",
+                span, "pass simulation step time as an explicit parameter");
             return;
         }
         if (ownerFull == "System.Stopwatch" || ownerFull == "System.Diagnostics.Stopwatch" || ownerFull == "System.TimeZoneInfo") {
-            this.ReportError(
-                "wall-clock/timezone API '" + ownerShort + "." + memName + "' is not allowed in [Deterministic] code",
-                span,
-                null
-            );
+            this.ReportError("wall-clock/timezone API '" + ownerShort + "." + memName + "' is not allowed in [Deterministic] code", span);
             return;
         }
-
-        // 3. Unseeded or OS-entropy random / GUID generation.
         if (ownerFull == "System.Random" && cs.Kind == SymbolKind.Ctor && argCount == 0) {
-            this.ReportError(
-                "unseeded 'new Random()' draws OS entropy and is not allowed in [Deterministic] code",
-                span,
-                "use 'new Random(seed)' or 'Zan.Game.Foundation.DeterministicRandom(seed)'"
-            );
+            this.ReportError("unseeded 'new Random()' draws OS entropy and is not allowed in [Deterministic] code",
+                span, "use 'new Random(seed)' or 'Zan.Game.Foundation.DeterministicRandom(seed)'");
             return;
         }
         if (ownerFull == "System.RandomNumberGenerator") {
-            this.ReportError(
-                "OS CSPRNG 'RandomNumberGenerator." + memName + "' is not allowed in [Deterministic] code",
-                span,
-                "use a seeded 'DeterministicRandom'"
-            );
+            this.ReportError("OS CSPRNG 'RandomNumberGenerator." + memName + "' is not allowed in [Deterministic] code",
+                span, "use a seeded 'DeterministicRandom'");
             return;
         }
-        if (ownerFull == "System.Guid" &&
-            (memName == "NewGuid" || memName == "NewGuidString" || memName == "NewV4")) {
-            this.ReportError(
-                "non-deterministic 'Guid." + memName + "' is not allowed in [Deterministic] code",
-                span,
-                null
-            );
+        if (ownerFull == "System.Guid" && (memName == "NewGuid" || memName == "NewGuidString" || memName == "NewV4")) {
+            this.ReportError("non-deterministic 'Guid." + memName + "' is not allowed in [Deterministic] code", span);
             return;
         }
-
-        // 4. IO, Process, Environment, Concurrency, UI, Network, Database namespaces.
         string? typeReason = DeterministicChecker.CheckForbiddenTypeFullName(ownerFull);
         if (typeReason != null) {
-            this.ReportError(typeReason, span, null);
+            this.ReportError(typeReason, span);
             return;
         }
-
-        // 5. External [DllImport] P/Invoke is non-deterministic unless explicitly marked [Deterministic].
         if ((cs.ExtraFlags & SymExtraFlags.DllImport()) != 0) {
-            this.ReportError(
-                "native DllImport call '" + ownerShort + "." + memName + "' is not allowed in [Deterministic] code",
-                span,
-                null
-            );
+            this.ReportError("native DllImport call '" + ownerShort + "." + memName + "' is not allowed in [Deterministic] code", span);
         }
     }
 
     private static bool IsNonDetLibmMethod(string ownerFull, string memName, int argCount) {
         if (memName == "FusedMultiplyAdd") { return true; }
-        if (ownerFull == "System.Math" && memName == "Round" && argCount >= 2) {
-            // 2-arg Math.Round calls Math.Pow
-            return true;
-        }
+        if (ownerFull == "System.Math" && memName == "Round" && argCount >= 2) { return true; }
         return memName == "Sin" || memName == "Cos" || memName == "Tan" ||
                memName == "Asin" || memName == "Acos" || memName == "Atan" || memName == "Atan2" ||
                memName == "Pow" || memName == "Exp" || memName == "Log" || memName == "Log10" ||
@@ -564,8 +302,6 @@ public class DeterministicChecker {
 
     private static string? CheckForbiddenTypeFullName(string ownerFull) {
         if (ownerFull == null || ownerFull.Length == 0) { return null; }
-
-        // IO / OS / Process / Console / Raw Interop
         if (ownerFull == "System.Console" || ownerFull == "System.Environment" ||
             ownerFull == "System.Diagnostics.Process" || ownerFull == "System.Diagnostics.ProcessSpawn" ||
             ownerFull == "System.Marshal" || ownerFull == "System.Interop" || ownerFull == "System.InlineAsm" ||
@@ -574,8 +310,6 @@ public class DeterministicChecker {
             ownerFull == "System.IO.StreamReader" || ownerFull == "System.IO.StreamWriter") {
             return "OS/IO API '" + ownerFull + "' is not allowed in [Deterministic] simulation code";
         }
-
-        // Threading / Locks / Atomics / Tasks / Parallel / Channels / Concurrent Collections
         if (ownerFull == "System.Parallel" || ownerFull == "System.Atomic" || ownerFull == "System.Volatile" ||
             ownerFull == "System.Threading.Thread" || ownerFull == "System.Threading.Parallel" ||
             ownerFull == "System.Threading.Mutex" || ownerFull == "System.Threading.RwLock" ||
@@ -588,34 +322,11 @@ public class DeterministicChecker {
             ownerFull.StartsWith("System.Collections.Concurrent.")) {
             return "threading/concurrency API '" + ownerFull + "' is not allowed in [Deterministic] code";
         }
-
-        // UI / Rendering / Network / DB coupling
         if (ownerFull.StartsWith("Gui.") || ownerFull.StartsWith("Zan.Gui.") ||
             ownerFull.StartsWith("System.Net.") || ownerFull.StartsWith("Zan.Net.") ||
             ownerFull.StartsWith("Zan.Data.")) {
             return "presentation/network/storage module '" + ownerFull + "' cannot be referenced from [Deterministic] simulation code";
         }
-
         return null;
-    }
-
-    private bool IsLibSymbol(in Symbol s) {
-        if (s.AstNodeId < 0) { return true; }
-        int fileId = this.arena.GetNode(s.AstNodeId).Span.FileId;
-        bool cached = false;
-        if (this.libFileCache.TryGetValue(fileId, out cached)) { return cached; }
-        bool isLib = false;
-        SourceFile? sf = this.sourceMap != null ? this.sourceMap.GetFile(fileId) : null;
-        if (sf == null || sf.Path.StartsWith("<builtin") || sf.Path.StartsWith("<control-catalog") ||
-            sf.Path.EndsWith(".generated.zan")) {
-            isLib = true;
-        } else {
-            string p = CompilerPath.NormPath(sf.Path);
-            if (!this.entryPaths.Contains(p)) {
-                isLib = sf.IsPackageDependency || p.Contains("/stdlib/");
-            }
-        }
-        this.libFileCache[fileId] = isLib;
-        return isLib;
     }
 }

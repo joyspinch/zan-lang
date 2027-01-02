@@ -6,96 +6,64 @@ using Zan.Compiler.Frontend;
 namespace Zan.Compiler.Sema;
 
 /// <summary>
-/// S8 nullable-reference flow into non-nullable targets, beyond the local-variable
-/// initializer the type checker already covers (S0203): call / constructor arguments,
-/// `return` values, assignments (locals, fields, properties) and field / property
-/// initializers. A source is possibly null when its recorded type is a nullable reference
-/// (`Foo?`) that flow narrowing did not prove non-null -- the type checker records a
-/// guarded `Foo?` local as `Foo` -- and it carries no postfix `!`. Unannotated reference
-/// types are oblivious by default (null literals into them stay legal, as before); under
-/// --strict-null they are non-nullable in user code, so a `null` literal flowing into them
-/// is reported as well and every report is the error E3108 instead of the warning S0203.
-/// Generic parameters (`T`), `ref`/`out` arguments, `params` arrays and the parameters / fields
-/// of stdlib and package declarations (not annotated yet, so oblivious) are not checked.
-/// Runs after type checking over user (non-stdlib/package) code only.
+/// S8 nullable-reference flow into non-nullable targets: call / constructor arguments,
+/// `return` values, assignments (locals, fields, properties), field / property
+/// initializers, and constructor exit field initialization under --strict-null.
 /// </summary>
-public class NullFlowChecker {
-    private AstArena arena;
-    private SemaResult sema;
-    private StringInterner interner;
-    private DiagEngine diag;
-    private SourceMap sourceMap;
+public class NullFlowChecker : SemaCheckContext {
     private bool strict;
-    private Dictionary<int, bool> userFileCache;
     private int curMethodSym;
 
-    private NullFlowChecker(AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag,
-                            SourceMap sourceMap, bool strict) {
-        this.arena = arena;
-        this.sema = sema;
-        this.interner = interner;
-        this.diag = diag;
-        this.sourceMap = sourceMap;
+    private NullFlowChecker(
+        AstArena arena,
+        SemaResult sema,
+        StringInterner interner,
+        DiagEngine diag,
+        SourceMap sourceMap,
+        bool strict
+    ) : base(arena, sema, interner, diag, sourceMap) {
         this.strict = strict;
-        this.userFileCache = new Dictionary<int, bool>();
         this.curMethodSym = 0;
     }
 
-    public static void Check(AstArena arena, SemaResult sema, StringInterner interner, DiagEngine diag,
-                             SourceMap sourceMap, bool strict) {
-        if (arena == null || sema == null || sema.Symbols == null || sema.Types == null || diag == null) {
-            return;
-        }
-        NullFlowChecker c = new NullFlowChecker(arena, sema, interner, diag, sourceMap, strict);
-        c.Run();
+    public static void Check(
+        AstArena arena,
+        SemaResult sema,
+        StringInterner interner,
+        DiagEngine diag,
+        SourceMap sourceMap,
+        bool strict
+    ) {
+        if (!SemaCheckContext.CanRun(arena, sema, diag)) { return; }
+        new NullFlowChecker(arena, sema, interner, diag, sourceMap, strict).Run();
     }
 
-    /// <summary>User code = a real source file outside the standard library and imported dependencies (not a builtin or generated unit).</summary>
-    public static bool IsUserFile(SourceMap? sourceMap, int fileId) {
-        if (sourceMap == null || fileId < 0) { return false; }
-        SourceFile? sf = sourceMap.GetFile(fileId);
-        if (sf == null || sf.Path == null || sf.Path.StartsWith('<') || sf.Path.EndsWith(".generated.zan")) {
-            return false;
-        }
-        string p = sf.Path.Replace("\\", "/");
-        return !sf.IsPackageDependency && !sf.IsRuntimeSource && !p.Contains("/stdlib/") && !p.Contains("/src/runtime/");
-    }
-
-    private bool IsUserNode(int nodeId) {
-        int fileId = this.arena.GetNode(nodeId).Span.FileId;
-        bool cached = false;
-        if (this.userFileCache.TryGetValue(fileId, out cached)) { return cached; }
-        bool user = NullFlowChecker.IsUserFile(this.sourceMap, fileId);
-        this.userFileCache[fileId] = user;
-        return user;
-    }
+    public static bool IsUserFile(SourceMap? sourceMap, int fileId) => SemaCheckContext.IsUserFile(sourceMap, fileId);
 
     private void Run() {
         int count = this.sema.Symbols.SymbolCount();
         for (int sid = 1; sid < count; sid = sid + 1) {
             Symbol s = this.sema.Symbols.GetSymbol(sid);
-            if (s.AstNodeId < 0 || s.AstNodeId >= this.arena.NodeCount()) { continue; }
-            if (!this.IsUserNode(s.AstNodeId)) { continue; }
+            if (!this.IsUserDecl(s)) { continue; }
             AstNode decl = this.arena.GetNode(s.AstNodeId);
             if (s.Kind == SymbolKind.Field && decl.Kind == AstKind.FieldDecl && decl.B >= 0) {
                 this.curMethodSym = 0;
                 if (this.NeedsFlowDiag(decl.B, s.TypeId)) {
-                    this.EmitFlowDiag(decl.B, s.TypeId, "field '" + this.interner.Get(s.NameId) + "'");
+                    this.EmitFlowDiag(decl.B, s.TypeId, "field '" + this.SymName(sid) + "'");
                 }
                 this.Walk(decl.B, 0);
             } else if (s.Kind == SymbolKind.Property && decl.Kind == AstKind.PropertyDecl && decl.D >= 0) {
                 this.curMethodSym = 0;
                 if (this.NeedsFlowDiag(decl.D, s.TypeId)) {
-                    this.EmitFlowDiag(decl.D, s.TypeId, "property '" + this.interner.Get(s.NameId) + "'");
+                    this.EmitFlowDiag(decl.D, s.TypeId, "property '" + this.SymName(sid) + "'");
                 }
                 this.Walk(decl.D, 0);
             } else if ((s.Kind == SymbolKind.Method || s.Kind == SymbolKind.Ctor) && decl.B >= 0 &&
                        (decl.Kind == AstKind.MethodDecl || decl.Kind == AstKind.CtorDecl)) {
                 this.curMethodSym = sid;
-                int retTarget = s.Kind == SymbolKind.Method ? this.ReturnTarget(s) : 0;
-                AstNode body = this.arena.GetNode(decl.B);
-                if (body.Kind != AstKind.Block && retTarget > 0 && this.NeedsFlowDiag(decl.B, retTarget)) {
-                    this.EmitFlowDiag(decl.B, retTarget, "return value of '" + this.interner.Get(s.NameId) + "'");
+                int retTarget = s.Kind == SymbolKind.Method ? this.MethodReturnType(s, true) : 0;
+                if (this.arena.GetNode(decl.B).Kind != AstKind.Block && retTarget > 0 && this.NeedsFlowDiag(decl.B, retTarget)) {
+                    this.EmitFlowDiag(decl.B, retTarget, "return value of '" + this.SymName(sid) + "'");
                 }
                 this.Walk(decl.B, retTarget);
             }
@@ -105,21 +73,6 @@ public class NullFlowChecker {
         }
     }
 
-    // Declared return type (the T of an async Task<T>); 0 when there is nothing to check.
-    private int ReturnTarget(in Symbol m) {
-        SemaType ft = this.sema.Types.GetType(m.TypeId);
-        if (ft.Kind != TypeKind.Func || ft.ElemTypeId <= 0) { return 0; }
-        int rt = ft.ElemTypeId;
-        if ((m.Flags & AstFlags.Async()) != 0) {
-            SemaType tt = this.sema.Types.GetType(rt);
-            if (tt.Kind != TypeKind.Task) { return 0; }
-            rt = tt.ElemTypeId;
-        }
-        return rt;
-    }
-
-    // retTarget: the enclosing method's return target, 0 inside lambdas (their returns
-    // belong to the delegate) or for void / unknown.
     private void Walk(int nodeId, int retTarget) {
         if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return; }
         AstNode n = this.arena.GetNode(nodeId);
@@ -127,24 +80,19 @@ public class NullFlowChecker {
             case AstKind.MethodDecl:
             case AstKind.ClassDecl:
             case AstKind.StructDecl:
-                return; // local functions / nested types are their own symbols
+                return;
             case AstKind.LambdaExpr:
                 retTarget = 0;
                 break;
             case AstKind.ReturnStmt:
                 if (retTarget > 0 && n.A >= 0 && this.NeedsFlowDiag(n.A, retTarget)) {
-                    string mn = this.curMethodSym > 0 ? this.interner.Get(this.sema.Symbols.GetSymbol(this.curMethodSym).NameId) : "method";
-                    this.EmitFlowDiag(n.A, retTarget, "return value of '" + mn + "'");
+                    this.EmitFlowDiag(n.A, retTarget, "return value of '" + this.SymName(this.curMethodSym, "method") + "'");
                 }
                 break;
             case AstKind.Assign:
-                if (n.Op == TokenKind.Eq && n.A >= 0 && n.B >= 0) {
-                    this.CheckAssign(n);
-                }
+                if (n.Op == TokenKind.Eq && n.A >= 0 && n.B >= 0) { this.CheckAssign(n); }
                 break;
             case AstKind.VarDecl:
-                // Typed initializers from `T?` sources are S0203 in the type checker already;
-                // only the strict-mode null literal is new here.
                 if (this.strict && n.A >= 0 && n.B >= 0 && this.arena.GetNode(n.B).Kind == AstKind.LitNull) {
                     int vSym = this.sema.GetNodeSymbol(nodeId);
                     int vType = vSym > 0 ? this.sema.Symbols.GetSymbol(vSym).TypeId : this.sema.GetNodeType(nodeId);
@@ -170,8 +118,7 @@ public class NullFlowChecker {
     }
 
     private void CheckAssign(in AstNode n) {
-        AstNode lhs = this.arena.GetNode(n.A);
-        if (lhs.Kind == AstKind.IndexAccess) { return; }
+        if (this.arena.GetNode(n.A).Kind == AstKind.IndexAccess) { return; }
         int lhsSym = this.sema.GetNodeSymbol(n.A);
         if (lhsSym <= 0) { return; }
         Symbol ls = this.sema.Symbols.GetSymbol(lhsSym);
@@ -179,20 +126,16 @@ public class NullFlowChecker {
         if (ls.Kind != SymbolKind.Local && ls.Kind != SymbolKind.Param && !(member && this.IsUserDecl(ls))) {
             return;
         }
-        int target = ls.TypeId; // declared type, not the narrowed node type
-        if (!this.NeedsFlowDiag(n.B, target)) { return; }
+        if (!this.NeedsFlowDiag(n.B, ls.TypeId)) { return; }
         string kind = ls.Kind == SymbolKind.Field ? "field" : ls.Kind == SymbolKind.Property ? "property" : "variable";
-        this.EmitFlowDiag(n.B, target, kind + " '" + this.interner.Get(ls.NameId) + "'");
+        this.EmitFlowDiag(n.B, ls.TypeId, kind + " '" + this.SymName(lhsSym) + "'");
     }
 
     private void CheckArgs(int nodeId, in AstNode n) {
-        int called = this.sema.GetNodeSymbol(nodeId);
-        if (called <= 0 && n.Kind == AstKind.Call && n.A >= 0) { called = this.sema.GetNodeSymbol(n.A); }
+        int called = n.Kind == AstKind.Call ? this.ResolveCalledSymbol(nodeId, n) : this.sema.GetNodeSymbol(nodeId);
         if (called <= 0) { return; }
         Symbol cs = this.sema.Symbols.GetSymbol(called);
-        if (cs.Kind != SymbolKind.Method && cs.Kind != SymbolKind.Ctor) { return; }
-        // stdlib/package signatures are not annotated yet: their parameters are oblivious.
-        if (!this.IsUserDecl(cs)) { return; }
+        if ((cs.Kind != SymbolKind.Method && cs.Kind != SymbolKind.Ctor) || !this.IsUserDecl(cs)) { return; }
         int pc = this.sema.Symbols.GetParamCount(called);
         if (pc == 0) { return; }
         int shift = 0;
@@ -206,43 +149,33 @@ public class NullFlowChecker {
             if (argId < 0) { continue; }
             AstNode arg = this.arena.GetNode(argId);
             if (arg.Kind == AstKind.NamedArg || arg.Kind == AstKind.RefExpr) { continue; }
-            Symbol ps = this.sema.Symbols.GetSymbol(this.sema.Symbols.GetParam(called, i + shift));
+            int pSym = this.sema.Symbols.GetParam(called, i + shift);
+            Symbol ps = this.sema.Symbols.GetSymbol(pSym);
             if ((ps.Flags & (AstFlags.Params() | AstFlags.Ref() | AstFlags.Out())) != 0) { continue; }
             if (this.NeedsFlowDiag(argId, ps.TypeId)) {
-                string mName = this.interner.Get(cs.Kind == SymbolKind.Ctor ? this.sema.Symbols.GetSymbol(cs.ParentSymId).NameId : cs.NameId);
-                this.EmitFlowDiag(argId, ps.TypeId, "parameter '" + this.interner.Get(ps.NameId) + "' of '" + mName + "'");
+                string mName = this.SymName(cs.Kind == SymbolKind.Ctor ? cs.ParentSymId : called);
+                this.EmitFlowDiag(argId, ps.TypeId, "parameter '" + this.SymName(pSym) + "' of '" + mName + "'");
             }
         }
     }
 
-    private bool IsUserDecl(in Symbol s) {
-        return s.AstNodeId >= 0 && s.AstNodeId < this.arena.NodeCount() && this.IsUserNode(s.AstNodeId);
-    }
-
     private bool IsTypeExpr(int nodeId) {
-        if (nodeId < 0) { return false; }
-        int sym = this.sema.GetNodeSymbol(nodeId);
-        if (sym <= 0) { return false; }
-        return this.sema.Symbols.GetSymbol(sym).IsTypeSymbol();
+        int sym = nodeId >= 0 ? this.sema.GetNodeSymbol(nodeId) : 0;
+        return sym > 0 && this.sema.Symbols.GetSymbol(sym).IsTypeSymbol();
     }
-
-    // --- the flow rule -----------------------------------------------------------
 
     private bool NeedsFlowDiag(int exprId, int targetType) {
-        if (exprId < 0 || targetType <= 0 || !this.IsNonNullableRef(targetType)) { return false; }
-        AstNode e = this.arena.GetNode(exprId);
-        if (e.Kind == AstKind.LitNull) {
-            return this.strict;
-        }
+        if (exprId < 0 || targetType <= 0 || !this.IsRefKind(targetType)) { return false; }
+        if (this.arena.GetNode(exprId).Kind == AstKind.LitNull) { return this.strict; }
         int st = this.sema.GetNodeType(exprId);
         return st > 0 && this.IsNullableRef(st) && !this.HasPostfixBang(exprId);
     }
 
     private void EmitFlowDiag(int exprId, int targetType, string what) {
         AstNode e = this.arena.GetNode(exprId);
-        bool nullLit = e.Kind == AstKind.LitNull;
-        string target = this.sema.Types.FormatType(targetType, this.sema.Symbols, this.interner);
-        string msg = (nullLit ? "null" : "possibly null value") + " flows into non-nullable " + what + " of type '" + target + "'";
+        string target = this.FormatType(targetType);
+        string msg = (e.Kind == AstKind.LitNull ? "null" : "possibly null value") +
+            " flows into non-nullable " + what + " of type '" + target + "'";
         string hint = "declare the target as '" + target + "?' if null is a valid value; otherwise check for null first, use '??', or assert with a postfix '!'";
         if (this.strict) {
             this.diag.Error("E3108", msg + " (--strict-null)", e.Span, hint);
@@ -254,10 +187,6 @@ public class NullFlowChecker {
     private bool IsNullableRef(int typeId) {
         SemaType t = this.sema.Types.GetType(typeId);
         return t.Kind == TypeKind.Nullable && t.ElemTypeId > 0 && this.IsRefKind(t.ElemTypeId);
-    }
-
-    private bool IsNonNullableRef(int typeId) {
-        return this.IsRefKind(typeId);
     }
 
     private bool IsRefKind(int typeId) {
@@ -285,13 +214,10 @@ public class NullFlowChecker {
         }
     }
 
-    // `expr!` (null-forgiving): the parser keeps no node for the postfix bang, so look at the
-    // source text right after the expression, as the type checker does.
     private bool HasPostfixBang(int exprId) {
-        if (this.sourceMap == null) { return false; }
         SourceSpan sp = this.arena.GetNode(exprId).Span;
         if (sp.FileId < 0 || sp.Start < 0 || sp.Length <= 0) { return false; }
-        SourceFile? sf = this.sourceMap.GetFile(sp.FileId);
+        SourceFile? sf = this.GetSourceFile(sp.FileId);
         if (sf == null || sf.Text == null) { return false; }
         int pos = sp.Start + sp.Length;
         int len = sf.Text.Length;
@@ -299,152 +225,136 @@ public class NullFlowChecker {
         return pos < len && sf.Text[pos] == '!' && (pos + 1 >= len || sf.Text[pos + 1] != '=');
     }
 
-    // --- S8 constructor non-nullable field initialization check (CS8618) ----------
-
     private void CheckConstructorNonNullFields() {
         int count = this.sema.Symbols.SymbolCount();
         List<int> requiredMembers = new List<int>();
         List<int> ctors = new List<int>();
         for (int sid = 1; sid < count; sid = sid + 1) {
             Symbol ts = this.sema.Symbols.GetSymbol(sid);
-            if (ts.Kind != SymbolKind.Class && ts.Kind != SymbolKind.Struct) { continue; }
-            if (ts.IsStatic()) { continue; }
-            if (ts.AstNodeId < 0 || ts.AstNodeId >= this.arena.NodeCount()) { continue; }
-            if (!this.IsUserNode(ts.AstNodeId)) { continue; }
-
+            if ((ts.Kind != SymbolKind.Class && ts.Kind != SymbolKind.Struct) || ts.IsStatic() || !this.IsUserDecl(ts)) {
+                continue;
+            }
             requiredMembers.Clear();
             ctors.Clear();
             int mCount = this.sema.Symbols.GetMemberCount(sid);
             for (int i = 0; i < mCount; i = i + 1) {
                 int mid = this.sema.Symbols.GetMember(sid, i);
                 Symbol ms = this.sema.Symbols.GetSymbol(mid);
-                if (ms.Kind == SymbolKind.Ctor && !ms.IsStatic()) {
-                    if (ms.AstNodeId >= 0 && ms.AstNodeId < this.arena.NodeCount() &&
-                        this.arena.GetNode(ms.AstNodeId).Kind == AstKind.CtorDecl) {
-                        ctors.Add(mid);
+                if (ms.AstNodeId < 0 || ms.AstNodeId >= this.arena.NodeCount()) { continue; }
+                AstNode md = this.arena.GetNode(ms.AstNodeId);
+                if (ms.Kind == SymbolKind.Ctor && !ms.IsStatic() && md.Kind == AstKind.CtorDecl) {
+                    ctors.Add(mid);
+                } else if (ms.Kind == SymbolKind.Field && !ms.IsStatic() &&
+                           (ms.Flags & (AstFlags.Const() | AstFlags.Extern())) == 0 &&
+                           this.IsRefKind(ms.TypeId) && md.Kind == AstKind.FieldDecl && md.B < 0) {
+                    int ftSym = this.sema.Types.GetType(ms.TypeId).SymId;
+                    if (ftSym <= 0 || !this.SymName(ftSym).StartsWith("ZanEvent_")) {
+                        requiredMembers.Add(mid);
                     }
-                } else if (ms.Kind == SymbolKind.Field) {
-                    if (ms.IsStatic() || (ms.Flags & (AstFlags.Const() | AstFlags.Extern())) != 0) { continue; }
-                    if (!this.IsNonNullableRef(ms.TypeId)) { continue; }
-                    SemaType ft = this.sema.Types.GetType(ms.TypeId);
-                    if (ft.SymId > 0 && this.interner.Get(this.sema.Symbols.GetSymbol(ft.SymId).NameId).StartsWith("ZanEvent_")) { continue; }
-                    if (ms.AstNodeId < 0 || ms.AstNodeId >= this.arena.NodeCount()) { continue; }
-                    AstNode fd = this.arena.GetNode(ms.AstNodeId);
-                    if (fd.Kind != AstKind.FieldDecl || fd.B >= 0) { continue; }
-                    requiredMembers.Add(mid);
-                } else if (ms.Kind == SymbolKind.Property) {
-                    if (ms.IsStatic() || (ms.Flags & (AstFlags.Const() | AstFlags.Abstract() | AstFlags.Extern())) != 0) { continue; }
-                    if (!this.IsNonNullableRef(ms.TypeId)) { continue; }
-                    if (ms.AstNodeId < 0 || ms.AstNodeId >= this.arena.NodeCount()) { continue; }
-                    AstNode pd = this.arena.GetNode(ms.AstNodeId);
-                    if (pd.Kind != AstKind.PropertyDecl || pd.D >= 0 || pd.B < 0) { continue; }
-                    AstNode gm = this.arena.GetNode(pd.B);
-                    if (gm.B >= 0) { continue; } // computed property
-                    if (pd.C >= 0 && this.arena.GetNode(pd.C).B >= 0) { continue; } // custom setter
+                } else if (ms.Kind == SymbolKind.Property && !ms.IsStatic() &&
+                           (ms.Flags & (AstFlags.Const() | AstFlags.Abstract() | AstFlags.Extern())) == 0 &&
+                           this.IsRefKind(ms.TypeId) && md.Kind == AstKind.PropertyDecl && md.D < 0 && md.B >= 0 &&
+                           this.arena.GetNode(md.B).B < 0 && (md.C < 0 || this.arena.GetNode(md.C).B < 0)) {
                     requiredMembers.Add(mid);
                 }
             }
-
             if (requiredMembers.Count == 0) { continue; }
-            string typeName = this.interner.Get(ts.NameId);
+            string typeName = this.SymName(sid);
 
             if (ctors.Count == 0) {
                 if ((ts.Flags & AstFlags.Abstract()) != 0) { continue; }
                 for (int r = 0; r < requiredMembers.Count; r = r + 1) {
-                    Symbol ms = this.sema.Symbols.GetSymbol(requiredMembers[r]);
-                    string kind = ms.Kind == SymbolKind.Property ? "property" : "field";
-                    string mName = this.interner.Get(ms.NameId);
-                    string tName = this.sema.Types.FormatType(ms.TypeId, this.sema.Symbols, this.interner);
-                    this.diag.Error(
-                        "E3108",
-                        "non-nullable " + kind + " '" + mName + "' of type '" + tName +
-                            "' in '" + typeName + "' must contain a non-null value when exiting constructor (--strict-null)",
-                        this.arena.GetNode(ms.AstNodeId).Span,
-                        "initialize '" + mName + "' inline, assign it in a constructor, or declare it as '" + tName + "?'"
-                    );
+                    this.EmitUninitializedMember(requiredMembers[r], typeName, SourceSpan.Invalid(), false);
                 }
                 continue;
             }
 
             for (int c = 0; c < ctors.Count; c = c + 1) {
-                Symbol cs = this.sema.Symbols.GetSymbol(ctors[c]);
-                AstNode cn = this.arena.GetNode(cs.AstNodeId);
-                if (cn.A >= 0 && this.ChainsToThisCtor(cn.A)) { continue; }
-                if (cn.B < 0) { continue; }
+                AstNode cn = this.arena.GetNode(this.sema.Symbols.GetSymbol(ctors[c]).AstNodeId);
+                if ((cn.A >= 0 && this.ChainsToThisCtor(cn.A)) || cn.B < 0) { continue; }
                 HashSet<int> assigned = new HashSet<int>();
                 HashSet<int>? returnAssigned = null;
                 bool hasReturn = false;
                 bool fallsThrough = this.CollectCtorAssigned(cn.B, sid, assigned, ref hasReturn, ref returnAssigned);
-                if (!fallsThrough && !hasReturn) { continue; } // constructor always throws
-                HashSet<int>? finalAssigned = null;
+                if (!fallsThrough && !hasReturn) { continue; }
+                HashSet<int>? finalAssigned = fallsThrough ? assigned : returnAssigned;
                 if (fallsThrough && hasReturn) {
                     finalAssigned = this.CloneIntSet(assigned);
                     this.IntersectIntoIntSet(finalAssigned, returnAssigned);
-                } else if (fallsThrough) {
-                    finalAssigned = assigned;
-                } else {
-                    finalAssigned = returnAssigned;
                 }
                 for (int r = 0; r < requiredMembers.Count; r = r + 1) {
                     int mid = requiredMembers[r];
-                    if (finalAssigned != null && finalAssigned.Contains(mid)) { continue; }
-                    Symbol ms = this.sema.Symbols.GetSymbol(mid);
-                    string kind = ms.Kind == SymbolKind.Property ? "property" : "field";
-                    string mName = this.interner.Get(ms.NameId);
-                    string tName = this.sema.Types.FormatType(ms.TypeId, this.sema.Symbols, this.interner);
-                    this.diag.Error(
-                        "E3108",
-                        "non-nullable " + kind + " '" + mName + "' of type '" + tName +
-                            "' is not initialized on all exit paths of constructor '" + typeName + "' (--strict-null)",
-                        cn.Span,
-                        "assign '" + mName + "' on every constructor path, add a field initializer, or declare it as '" + tName + "?'"
-                    );
+                    if (finalAssigned == null || !finalAssigned.Contains(mid)) {
+                        this.EmitUninitializedMember(mid, typeName, cn.Span, true);
+                    }
                 }
             }
+        }
+    }
+
+    private void EmitUninitializedMember(int memberSymId, string typeName, SourceSpan ctorSpan, bool explicitCtor) {
+        Symbol ms = this.sema.Symbols.GetSymbol(memberSymId);
+        string kind = ms.Kind == SymbolKind.Property ? "property" : "field";
+        string mName = this.SymName(memberSymId);
+        string tName = this.FormatType(ms.TypeId);
+        if (explicitCtor) {
+            this.diag.Error(
+                "E3108",
+                "non-nullable " + kind + " '" + mName + "' of type '" + tName +
+                    "' is not initialized on all exit paths of constructor '" + typeName + "' (--strict-null)",
+                ctorSpan,
+                "assign '" + mName + "' on every constructor path, add a field initializer, or declare it as '" + tName + "?'"
+            );
+        } else {
+            this.diag.Error(
+                "E3108",
+                "non-nullable " + kind + " '" + mName + "' of type '" + tName +
+                    "' in '" + typeName + "' must contain a non-null value when exiting constructor (--strict-null)",
+                this.arena.GetNode(ms.AstNodeId).Span,
+                "initialize '" + mName + "' inline, assign it in a constructor, or declare it as '" + tName + "?'"
+            );
         }
     }
 
     private bool ChainsToThisCtor(int chainCallId) {
         if (chainCallId < 0 || chainCallId >= this.arena.NodeCount()) { return false; }
         AstNode call = this.arena.GetNode(chainCallId);
-        if (call.Kind != AstKind.Call || call.A < 0 || call.A >= this.arena.NodeCount()) { return false; }
-        return this.arena.GetNode(call.A).Kind == AstKind.ThisExpr;
+        return call.Kind == AstKind.Call && call.A >= 0 && call.A < this.arena.NodeCount() &&
+            this.arena.GetNode(call.A).Kind == AstKind.ThisExpr;
     }
 
     private HashSet<int> CloneIntSet(HashSet<int>? src) {
         HashSet<int> dst = new HashSet<int>();
-        if (src == null) { return dst; }
-        foreach (int v in src) {
-            dst.Add(v);
+        if (src != null) {
+            foreach (int v in src) { dst.Add(v); }
         }
         return dst;
     }
 
     private void CopyIntoIntSet(HashSet<int> dst, HashSet<int>? src) {
         dst.Clear();
-        if (src == null) { return; }
-        foreach (int v in src) {
-            dst.Add(v);
+        if (src != null) {
+            foreach (int v in src) { dst.Add(v); }
         }
     }
 
     private void IntersectIntoIntSet(HashSet<int>? dst, HashSet<int>? other) {
         if (dst == null) { return; }
-        if (other == null) {
-            dst.Clear();
-            return;
-        }
+        if (other == null) { dst.Clear(); return; }
         List<int> drop = new List<int>();
         foreach (int v in dst) {
             if (!other.Contains(v)) { drop.Add(v); }
         }
-        for (int i = 0; i < drop.Count; i = i + 1) {
-            dst.Remove(drop[i]);
-        }
+        for (int i = 0; i < drop.Count; i = i + 1) { dst.Remove(drop[i]); }
     }
 
-    private bool CollectCtorAssigned(int nodeId, int ownerTypeSym, HashSet<int> assigned,
-                                     ref bool hasReturn, ref HashSet<int>? returnAssigned) {
+    private bool CollectCtorAssigned(
+        int nodeId,
+        int ownerTypeSym,
+        HashSet<int> assigned,
+        ref bool hasReturn,
+        ref HashSet<int>? returnAssigned
+    ) {
         if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return true; }
         AstNode n = this.arena.GetNode(nodeId);
         switch (n.Kind) {
@@ -459,14 +369,10 @@ public class NullFlowChecker {
                 this.CollectCtorExprAssigned(n.A, ownerTypeSym, assigned);
                 return true;
             case AstKind.VarDecl:
-                if (n.B >= 0) {
-                    this.CollectCtorExprAssigned(n.B, ownerTypeSym, assigned);
-                }
+                if (n.B >= 0) { this.CollectCtorExprAssigned(n.B, ownerTypeSym, assigned); }
                 return true;
             case AstKind.ReturnStmt:
-                if (n.A >= 0) {
-                    this.CollectCtorExprAssigned(n.A, ownerTypeSym, assigned);
-                }
+                if (n.A >= 0) { this.CollectCtorExprAssigned(n.A, ownerTypeSym, assigned); }
                 if (!hasReturn) {
                     returnAssigned = this.CloneIntSet(assigned);
                     hasReturn = true;
@@ -489,14 +395,8 @@ public class NullFlowChecker {
                     this.CopyIntoIntSet(assigned, thenSet);
                     return true;
                 }
-                if (thenFalls) {
-                    this.CopyIntoIntSet(assigned, thenSet);
-                    return true;
-                }
-                if (elseFalls) {
-                    this.CopyIntoIntSet(assigned, elseSet);
-                    return true;
-                }
+                if (thenFalls) { this.CopyIntoIntSet(assigned, thenSet); return true; }
+                if (elseFalls) { this.CopyIntoIntSet(assigned, elseSet); return true; }
                 return false;
             }
             case AstKind.LockStmt:
@@ -504,32 +404,23 @@ public class NullFlowChecker {
                 return this.CollectCtorAssigned(n.B, ownerTypeSym, assigned, ref hasReturn, ref returnAssigned);
             case AstKind.UsingStmt:
                 if (n.A >= 0) { this.CollectCtorExprAssigned(n.A, ownerTypeSym, assigned); }
-                if (n.B >= 0) { return this.CollectCtorAssigned(n.B, ownerTypeSym, assigned, ref hasReturn, ref returnAssigned); }
-                return true;
+                return n.B < 0 || this.CollectCtorAssigned(n.B, ownerTypeSym, assigned, ref hasReturn, ref returnAssigned);
             case AstKind.UnsafeStmt:
                 return this.CollectCtorAssigned(n.A, ownerTypeSym, assigned, ref hasReturn, ref returnAssigned);
             case AstKind.TryStmt: {
                 HashSet<int> preTry = this.CloneIntSet(assigned);
                 HashSet<int> trySet = this.CloneIntSet(assigned);
-                bool tryFalls = this.CollectCtorAssigned(n.A, ownerTypeSym, trySet, ref hasReturn, ref returnAssigned);
-                bool anyFalls = tryFalls;
-                HashSet<int>? merged = tryFalls ? trySet : null;
+                bool anyFalls = this.CollectCtorAssigned(n.A, ownerTypeSym, trySet, ref hasReturn, ref returnAssigned);
+                HashSet<int>? merged = anyFalls ? trySet : null;
                 for (int i = 0; i < n.ListLen; i = i + 1) {
                     AstNode cc = this.arena.GetNode(this.arena.GetChild(nodeId, i));
                     HashSet<int> catchSet = this.CloneIntSet(preTry);
-                    bool catchFalls = this.CollectCtorAssigned(cc.C, ownerTypeSym, catchSet, ref hasReturn, ref returnAssigned);
-                    if (catchFalls) {
-                        if (merged == null) {
-                            merged = catchSet;
-                        } else {
-                            this.IntersectIntoIntSet(merged, catchSet);
-                        }
+                    if (this.CollectCtorAssigned(cc.C, ownerTypeSym, catchSet, ref hasReturn, ref returnAssigned)) {
+                        if (merged == null) { merged = catchSet; } else { this.IntersectIntoIntSet(merged, catchSet); }
                         anyFalls = true;
                     }
                 }
-                if (anyFalls && merged != null) {
-                    this.CopyIntoIntSet(assigned, merged);
-                }
+                if (anyFalls && merged != null) { this.CopyIntoIntSet(assigned, merged); }
                 if (n.B >= 0) {
                     HashSet<int> finSet = new HashSet<int>();
                     bool finHasRet = false;
@@ -552,9 +443,7 @@ public class NullFlowChecker {
         if (exprId < 0 || exprId >= this.arena.NodeCount()) { return; }
         AstNode e = this.arena.GetNode(exprId);
         if (e.Kind == AstKind.Assign && e.Op == TokenKind.Eq && e.A >= 0) {
-            if (e.B >= 0) {
-                this.CollectCtorExprAssigned(e.B, ownerTypeSym, assigned);
-            }
+            if (e.B >= 0) { this.CollectCtorExprAssigned(e.B, ownerTypeSym, assigned); }
             AstNode lhs = this.arena.GetNode(e.A);
             bool isThisMember = lhs.Kind == AstKind.Ident ||
                 (lhs.Kind == AstKind.MemberAccess && lhs.A >= 0 && this.arena.GetNode(lhs.A).Kind == AstKind.ThisExpr);
