@@ -1,7 +1,5 @@
 using System;
-using System.Collections.Generic;
 using System.IO;
-using System.Text;
 
 namespace Zan.Compiler.Base;
 
@@ -27,6 +25,22 @@ public class ZmodArtifact {
         return CompilerHash.ToHex128(hA, hB);
     }
 
+    private static void MixUnitHeader(
+        ref ulong hA,
+        ref ulong hB,
+        string schema,
+        string triple,
+        string cpu,
+        string features,
+        string pipeline
+    ) {
+        CompilerHash.MixString(ref hA, ref hB, schema != null ? schema : "");
+        CompilerHash.MixString(ref hA, ref hB, triple != null ? triple : "");
+        CompilerHash.MixString(ref hA, ref hB, cpu != null ? cpu : "");
+        CompilerHash.MixString(ref hA, ref hB, features != null ? features : "");
+        CompilerHash.MixString(ref hA, ref hB, pipeline != null ? pipeline : "");
+    }
+
     /// <summary>Computes a deterministic 128-bit key for a partitioned LLVM codegen unit.</summary>
     public static string ComputeUnitKey(
         string schema,
@@ -38,11 +52,7 @@ public class ZmodArtifact {
     ) {
         ulong hA = CompilerHash.FnvOffsetA;
         ulong hB = CompilerHash.FnvOffsetB;
-        CompilerHash.MixString(ref hA, ref hB, schema != null ? schema : "");
-        CompilerHash.MixString(ref hA, ref hB, triple != null ? triple : "");
-        CompilerHash.MixString(ref hA, ref hB, cpu != null ? cpu : "");
-        CompilerHash.MixString(ref hA, ref hB, features != null ? features : "");
-        CompilerHash.MixString(ref hA, ref hB, pipeline != null ? pipeline : "");
+        ZmodArtifact.MixUnitHeader(ref hA, ref hB, schema, triple, cpu, features, pipeline);
         CompilerHash.MixString(ref hA, ref hB, irText != null ? irText : "");
         return CompilerHash.ToHex128(hA, hB);
     }
@@ -60,11 +70,7 @@ public class ZmodArtifact {
         ulong hA = CompilerHash.FnvOffsetA;
         ulong hB = CompilerHash.FnvOffsetB;
         CompilerHash.MixString(ref hA, ref hB, "bc1");
-        CompilerHash.MixString(ref hA, ref hB, schema != null ? schema : "");
-        CompilerHash.MixString(ref hA, ref hB, triple != null ? triple : "");
-        CompilerHash.MixString(ref hA, ref hB, cpu != null ? cpu : "");
-        CompilerHash.MixString(ref hA, ref hB, features != null ? features : "");
-        CompilerHash.MixString(ref hA, ref hB, pipeline != null ? pipeline : "");
+        ZmodArtifact.MixUnitHeader(ref hA, ref hB, schema, triple, cpu, features, pipeline);
         CompilerHash.MixNativeBytes(ref hA, ref hB, ptr, len);
         return CompilerHash.ToHex128(hA, hB);
     }
@@ -94,6 +100,32 @@ public class ZmodArtifact {
         return CompilerLz4.IsCompressedHeader(hdr) || ZmodArtifact.IsValidObjectHeaderBytes(hdr);
     }
 
+    public static bool TryRestoreCachedObjectFile(string cachedPath, string destPath) {
+        if (cachedPath == null || cachedPath.Length == 0 || !File.Exists(cachedPath) || FileInfo.GetLength(cachedPath) < 16L) {
+            return false;
+        }
+        byte[] payload = new byte[0];
+        if (!CompilerPath.TryReadMaybeLz4(cachedPath, out payload) || payload.Length < 16 || !ZmodArtifact.IsValidObjectHeaderBytes(payload)) {
+            return false;
+        }
+        CompilerPath.EnsureParentDir(destPath);
+        if (File.Exists(destPath)) { File.Delete(destPath); }
+        File.WriteAllBytes(destPath, payload);
+        return File.Exists(destPath) && FileInfo.GetLength(destPath) == (long)payload.Length;
+    }
+
+    public static bool StoreCachedObjectFile(string cachedPath, string srcPath, bool skipIfExists) {
+        if (cachedPath == null || cachedPath.Length == 0 || srcPath == null || srcPath.Length == 0 || !File.Exists(srcPath)) {
+            return false;
+        }
+        if (skipIfExists && File.Exists(cachedPath)) { return true; }
+        try {
+            return CompilerPath.WriteBytesAtomic(cachedPath, File.ReadAllBytes(srcPath), true);
+        } catch (Exception) {
+            return false;
+        }
+    }
+
     /// <summary>Restores a cached unit object into <paramref name="destPath"/> if present and valid.</summary>
     public static bool HasUnitObject(string cacheDir, string unitKey) {
         if (cacheDir == null || cacheDir.Length == 0 || unitKey == null || unitKey.Length == 0) {
@@ -107,34 +139,7 @@ public class ZmodArtifact {
         if (cacheDir == null || cacheDir.Length == 0 || unitKey == null || unitKey.Length == 0) {
             return false;
         }
-        string cached = ZmodArtifact.UnitObjectCachePath(cacheDir, unitKey);
-        if (!File.Exists(cached) || FileInfo.GetLength(cached) < 16L) {
-            return false;
-        }
-        byte[]? data = null;
-        try {
-            data = File.ReadAllBytes(cached);
-        } catch (Exception) {
-            return false;
-        }
-        if (data == null || data.Length < 16) { return false; }
-        byte[] payload = data;
-        if (CompilerLz4.IsCompressed(data)) {
-            byte[] raw = new byte[0];
-            if (!CompilerLz4.TryDecompress(data, out raw) || !ZmodArtifact.IsValidObjectHeaderBytes(raw)) {
-                return false;
-            }
-            payload = raw;
-        } else if (!ZmodArtifact.IsValidObjectHeaderBytes(data)) {
-            return false;
-        }
-        string dstDir = Path.GetDirectoryName(destPath);
-        if (dstDir != null && dstDir.Length > 0 && !Directory.Exists(dstDir)) {
-            Directory.CreateDirectory(dstDir);
-        }
-        if (File.Exists(destPath)) { File.Delete(destPath); }
-        File.WriteAllBytes(destPath, payload);
-        return File.Exists(destPath) && FileInfo.GetLength(destPath) == (long)payload.Length;
+        return ZmodArtifact.TryRestoreCachedObjectFile(ZmodArtifact.UnitObjectCachePath(cacheDir, unitKey), destPath);
     }
 
     /// <summary>Atomically stores a unit object file into the partitioned unit cache (LZ4-compressed when smaller).</summary>
@@ -145,25 +150,7 @@ public class ZmodArtifact {
         if (srcPath == null || srcPath.Length == 0 || !File.Exists(srcPath) || FileInfo.GetLength(srcPath) < 16L) {
             return;
         }
-        string unitsDir = ZmodArtifact.NormalizeDir(cacheDir) + "/units";
-        if (!Directory.Exists(unitsDir)) {
-            Directory.CreateDirectory(unitsDir);
-        }
-        string cached = ZmodArtifact.UnitObjectCachePath(cacheDir, unitKey);
-        if (File.Exists(cached)) { return; }
-        string tmpPath = cached + ".tmp." + Stopwatch.GetTimestamp().ToString();
-        try {
-            byte[] raw = File.ReadAllBytes(srcPath);
-            byte[] comp = new byte[0];
-            if (CompilerLz4.TryCompress(raw, out comp)) {
-                File.WriteAllBytes(tmpPath, comp);
-            } else {
-                File.Copy(srcPath, tmpPath);
-            }
-            File.Move(tmpPath, cached, true);
-        } catch (Exception) {
-            if (File.Exists(tmpPath)) { File.Delete(tmpPath); }
-        }
+        ZmodArtifact.StoreCachedObjectFile(ZmodArtifact.UnitObjectCachePath(cacheDir, unitKey), srcPath, true);
     }
 
     /// <summary>Writes a binary .zmod module artifact containing module key, metadata, dependencies, optional object payload, and optional CTRT contract summary.</summary>
@@ -198,77 +185,53 @@ public class ZmodArtifact {
         int totalLen = tableBytes + modkBytes.Length + metaBytes.Length + depsBytes.Length + objPayload.Length + ctrtBytes.Length;
         byte[] buf = new byte[totalLen];
 
-        // Header: "ZMOD", version=1, sectionCount
-        buf[0] = (byte)90;  // 'Z'
-        buf[1] = (byte)77;  // 'M'
-        buf[2] = (byte)79;  // 'O'
-        buf[3] = (byte)68;  // 'D'
+        buf[0] = (byte)90; // 'Z'
+        buf[1] = (byte)77; // 'M'
+        buf[2] = (byte)79; // 'O'
+        buf[3] = (byte)68; // 'D'
         ZmodArtifact.WriteU32(buf, 4, FormatVersion);
         ZmodArtifact.WriteU32(buf, 8, sectionCount);
 
         int cursor = tableBytes;
         int entryOff = HeaderSize;
-
-        ZmodArtifact.WriteSectionEntry(buf, entryOff, "MODK", cursor, modkBytes.Length);
-        ZmodArtifact.CopyBytes(modkBytes, buf, cursor);
-        cursor = cursor + modkBytes.Length;
-        entryOff = entryOff + SectionEntrySize;
-
-        ZmodArtifact.WriteSectionEntry(buf, entryOff, "META", cursor, metaBytes.Length);
-        ZmodArtifact.CopyBytes(metaBytes, buf, cursor);
-        cursor = cursor + metaBytes.Length;
-        entryOff = entryOff + SectionEntrySize;
-
-        ZmodArtifact.WriteSectionEntry(buf, entryOff, "DEPS", cursor, depsBytes.Length);
-        ZmodArtifact.CopyBytes(depsBytes, buf, cursor);
-        cursor = cursor + depsBytes.Length;
-        entryOff = entryOff + SectionEntrySize;
-
+        ZmodArtifact.AppendSection(buf, ref entryOff, ref cursor, "MODK", modkBytes);
+        ZmodArtifact.AppendSection(buf, ref entryOff, ref cursor, "META", metaBytes);
+        ZmodArtifact.AppendSection(buf, ref entryOff, ref cursor, "DEPS", depsBytes);
         if (objPayload.Length > 0) {
-            ZmodArtifact.WriteSectionEntry(buf, entryOff, "OBJ0", cursor, objPayload.Length);
-            ZmodArtifact.CopyBytes(objPayload, buf, cursor);
-            cursor = cursor + objPayload.Length;
-            entryOff = entryOff + SectionEntrySize;
+            ZmodArtifact.AppendSection(buf, ref entryOff, ref cursor, "OBJ0", objPayload);
         }
-
         if (ctrtBytes.Length > 0) {
-            ZmodArtifact.WriteSectionEntry(buf, entryOff, "CTRT", cursor, ctrtBytes.Length);
-            ZmodArtifact.CopyBytes(ctrtBytes, buf, cursor);
+            ZmodArtifact.AppendSection(buf, ref entryOff, ref cursor, "CTRT", ctrtBytes);
         }
+        return CompilerPath.WriteBytesAtomic(path, buf, false);
+    }
 
-        string dir = Path.GetDirectoryName(path);
-        if (dir != null && dir.Length > 0 && !Directory.Exists(dir)) {
-            Directory.CreateDirectory(dir);
-        }
-        string tmpPath = path + ".tmp." + Stopwatch.GetTimestamp().ToString();
-        try {
-            File.WriteAllBytes(tmpPath, buf);
-            File.Move(tmpPath, path, true);
-            return File.Exists(path);
-        } catch (Exception) {
-            if (File.Exists(tmpPath)) { File.Delete(tmpPath); }
+    private static bool TryReadValidZmod(string path, out byte[] data, out int count) {
+        data = new byte[0];
+        count = 0;
+        if (path == null || path.Length == 0 || !File.Exists(path)) { return false; }
+        byte[] raw = File.ReadAllBytes(path);
+        if (raw == null || raw.Length < HeaderSize) { return false; }
+        if ((raw[0] & 255) != 90 || (raw[1] & 255) != 77 ||
+            (raw[2] & 255) != 79 || (raw[3] & 255) != 68) {
             return false;
         }
+        int ver = ZmodArtifact.ReadU32(raw, 4);
+        int secCount = ZmodArtifact.ReadU32(raw, 8);
+        if (ver != FormatVersion || secCount <= 0 || secCount > 64) { return false; }
+        if (raw.Length < HeaderSize + secCount * SectionEntrySize) { return false; }
+        data = raw;
+        count = secCount;
+        return true;
     }
 
     /// <summary>Verifies a .zmod artifact header and outputs its module key and section count.</summary>
     public static bool TryVerifyArtifact(string path, out string moduleKey, out int sectionCount) {
         moduleKey = "";
-        sectionCount = 0;
-        if (path == null || path.Length == 0 || !File.Exists(path)) { return false; }
-        byte[] data = File.ReadAllBytes(path);
-        if (data == null || data.Length < HeaderSize) { return false; }
-        if ((data[0] & 255) != 90 || (data[1] & 255) != 77 ||
-            (data[2] & 255) != 79 || (data[3] & 255) != 68) {
-            return false;
-        }
-        int ver = ZmodArtifact.ReadU32(data, 4);
-        int count = ZmodArtifact.ReadU32(data, 8);
-        if (ver != FormatVersion || count <= 0 || count > 64) { return false; }
-        if (data.Length < HeaderSize + count * SectionEntrySize) { return false; }
-        sectionCount = count;
+        byte[] data = new byte[0];
+        if (!ZmodArtifact.TryReadValidZmod(path, out data, out sectionCount)) { return false; }
         string mk = "";
-        if (ZmodArtifact.TryReadTextFromBytes(data, count, "MODK", out mk)) {
+        if (ZmodArtifact.TryReadTextFromBytes(data, sectionCount, "MODK", out mk)) {
             moduleKey = mk;
         }
         return true;
@@ -277,31 +240,17 @@ public class ZmodArtifact {
     /// <summary>Reads a named UTF-8 text section (e.g. "META", "DEPS", "MODK") from a .zmod artifact.</summary>
     public static bool TryReadTextSection(string path, string tag, out string text) {
         text = "";
-        if (path == null || path.Length == 0 || !File.Exists(path)) { return false; }
-        byte[] data = File.ReadAllBytes(path);
-        if (data == null || data.Length < HeaderSize) { return false; }
-        if ((data[0] & 255) != 90 || (data[1] & 255) != 77 ||
-            (data[2] & 255) != 79 || (data[3] & 255) != 68) {
-            return false;
-        }
-        int ver = ZmodArtifact.ReadU32(data, 4);
-        int count = ZmodArtifact.ReadU32(data, 8);
-        if (ver != FormatVersion || count <= 0 || count > 64) { return false; }
+        byte[] data = new byte[0];
+        int count = 0;
+        if (!ZmodArtifact.TryReadValidZmod(path, out data, out count)) { return false; }
         return ZmodArtifact.TryReadTextFromBytes(data, count, tag, out text);
     }
 
     /// <summary>Extracts the OBJ0 object payload from a .zmod artifact to <paramref name="destObjPath"/>.</summary>
     public static bool TryExtractObject(string path, string destObjPath) {
-        if (path == null || path.Length == 0 || !File.Exists(path)) { return false; }
-        byte[] data = File.ReadAllBytes(path);
-        if (data == null || data.Length < HeaderSize) { return false; }
-        if ((data[0] & 255) != 90 || (data[1] & 255) != 77 ||
-            (data[2] & 255) != 79 || (data[3] & 255) != 68) {
-            return false;
-        }
-        int ver = ZmodArtifact.ReadU32(data, 4);
-        int count = ZmodArtifact.ReadU32(data, 8);
-        if (ver != FormatVersion || count <= 0 || count > 64) { return false; }
+        byte[] data = new byte[0];
+        int count = 0;
+        if (!ZmodArtifact.TryReadValidZmod(path, out data, out count)) { return false; }
         int off = 0;
         int len = 0;
         if (!ZmodArtifact.FindSection(data, count, "OBJ0", out off, out len) || len <= 0 || off < 0 || off + len > data.Length) {
@@ -327,8 +276,7 @@ public class ZmodArtifact {
     private static bool FindSection(byte[] data, int count, string tag, out int off, out int len) {
         off = 0;
         len = 0;
-        if (tag == null || tag.Length != 4) { return false; }
-        if (data.Length < HeaderSize + count * SectionEntrySize) { return false; }
+        if (tag == null || tag.Length != 4 || data.Length < HeaderSize + count * SectionEntrySize) { return false; }
         int t0 = tag[0] & 255;
         int t1 = tag[1] & 255;
         int t2 = tag[2] & 255;
@@ -348,19 +296,18 @@ public class ZmodArtifact {
         return false;
     }
 
-    private static void WriteSectionEntry(byte[] buf, int entryOff, string tag, int off, int len) {
+    private static void AppendSection(byte[] buf, ref int entryOff, ref int cursor, string tag, byte[] payload) {
         buf[entryOff] = (byte)(tag[0] & 255);
         buf[entryOff + 1] = (byte)(tag[1] & 255);
         buf[entryOff + 2] = (byte)(tag[2] & 255);
         buf[entryOff + 3] = (byte)(tag[3] & 255);
-        ZmodArtifact.WriteU32(buf, entryOff + 4, off);
-        ZmodArtifact.WriteU32(buf, entryOff + 8, len);
-    }
-
-    private static void CopyBytes(byte[] src, byte[] dst, int dstOff) {
-        if (src.Length > 0) {
-            NativeMemory.Copy((nint)dst + (nint)dstOff, (nint)src, src.Length);
+        ZmodArtifact.WriteU32(buf, entryOff + 4, cursor);
+        ZmodArtifact.WriteU32(buf, entryOff + 8, payload.Length);
+        if (payload.Length > 0) {
+            NativeMemory.Copy((nint)buf + (nint)cursor, (nint)payload, payload.Length);
         }
+        cursor = cursor + payload.Length;
+        entryOff = entryOff + SectionEntrySize;
     }
 
     private static void WriteU32(byte[] buf, int off, int val) {
@@ -377,11 +324,7 @@ public class ZmodArtifact {
             ((buf[off + 3] & 255) << 24);
     }
 
-    private static string NormalizeDir(string cacheDir) {
-        return CompilerPath.TrimTrailingSlash(cacheDir.Replace("\\", "/"));
-    }
-
     private static string UnitObjectCachePath(string cacheDir, string unitKey) {
-        return ZmodArtifact.NormalizeDir(cacheDir) + "/units/" + unitKey + ".o";
+        return CompilerPath.NormDir(cacheDir) + "/units/" + unitKey + ".o";
     }
 }

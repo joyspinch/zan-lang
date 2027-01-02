@@ -1,6 +1,6 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
+using System.Text;
 using Zan.Compiler.Base;
 using Zan.Compiler.Frontend;
 using Zan.Compiler.Sema;
@@ -32,7 +32,6 @@ public class ApiGraphEmitter {
         jw.PropInt("pointerBits", effTarget.PointerBits);
         jw.EndObject();
 
-        // 1. Collect user compilation units, namespaces, and Rule-18 imports.
         List<int> userUnits = new List<int>();
         List<string> unitPaths = new List<string>();
         HashSet<string> nsSet = new HashSet<string>();
@@ -50,38 +49,24 @@ public class ApiGraphEmitter {
                 ApiGraphEmitter.CollectUnitNamespaces(arena, uid, interner, nsSet, namespaces);
             }
         }
-        ApiGraphEmitter.SortStrings(namespaces);
-
-        // Sort unit indices deterministically by file path.
-        List<int> unitOrder = ApiGraphEmitter.SortedOrderByKey(unitPaths);
-
-        jw.BeginPropArray("namespaces");
-        for (int i = 0; i < namespaces.Count; i = i + 1) {
-            jw.ElemStr(namespaces[i]);
-        }
-        jw.EndArray();
+        AnalysisSymbolHelper.SortStrings(namespaces);
+        List<int> unitOrder = AnalysisSymbolHelper.SortedOrderByKey(unitPaths);
+        AnalysisSymbolHelper.WriteStringArray(jw, "namespaces", namespaces);
 
         jw.BeginPropArray("imports");
         for (int idx = 0; idx < unitOrder.Count; idx = idx + 1) {
             int pos = unitOrder[idx];
             int uid = userUnits[pos];
-            string fPath = unitPaths[pos];
-            string fileNs = ApiGraphEmitter.GetPrimaryUnitNamespace(arena, uid, interner);
             List<string> unitUsings = ApiGraphEmitter.GetUnitUsings(arena, uid, interner);
-            ApiGraphEmitter.SortStrings(unitUsings);
+            AnalysisSymbolHelper.SortStrings(unitUsings);
             jw.BeginObject();
-            jw.PropStr("file", fPath);
-            jw.PropStr("namespace", fileNs);
-            jw.BeginPropArray("usings");
-            for (int u = 0; u < unitUsings.Count; u = u + 1) {
-                jw.ElemStr(unitUsings[u]);
-            }
-            jw.EndArray();
+            jw.PropStr("file", unitPaths[pos]);
+            jw.PropStr("namespace", ApiGraphEmitter.GetPrimaryUnitNamespace(arena, uid, interner));
+            AnalysisSymbolHelper.WriteStringArray(jw, "usings", unitUsings);
             jw.EndObject();
         }
         jw.EndArray();
 
-        // 2. Collect and sort all user nominal types from SymbolTable.
         List<int> typeSymIds = new List<int>();
         List<string> typeKeys = new List<string>();
         if (sema != null && sema.Symbols != null) {
@@ -89,20 +74,17 @@ public class ApiGraphEmitter {
             for (int sid = 1; sid < symCount; sid = sid + 1) {
                 Symbol sym = sema.Symbols.GetSymbol(sid);
                 if (!ApiGraphEmitter.IsEmitableType(sym)) { continue; }
-                string fPath = ApiGraphEmitter.GetSymbolFilePath(sym, arena, sourceMap);
+                string fPath = AnalysisSymbolHelper.GetSymbolFilePath(sym, arena, sourceMap);
                 if (fPath.StartsWith("<builtin:")) { continue; }
-                string fullName = ApiGraphEmitter.GetSymbolFullName(sym, interner);
                 typeSymIds.Add(sid);
-                typeKeys.Add(fullName);
+                typeKeys.Add(AnalysisSymbolHelper.GetSymbolFullName(sym, interner));
             }
         }
-        List<int> typeOrder = ApiGraphEmitter.SortedOrderByKey(typeKeys);
+        List<int> typeOrder = AnalysisSymbolHelper.SortedOrderByKey(typeKeys);
 
         jw.BeginPropArray("types");
         for (int idx = 0; idx < typeOrder.Count; idx = idx + 1) {
-            int pos = typeOrder[idx];
-            int sid = typeSymIds[pos];
-            ApiGraphEmitter.AppendTypeJson(jw, sid, arena, sema, sourceMap, interner);
+            ApiGraphEmitter.AppendTypeJson(jw, typeSymIds[typeOrder[idx]], arena, sema, sourceMap, interner);
         }
         jw.EndArray();
         jw.EndObject();
@@ -121,24 +103,13 @@ public class ApiGraphEmitter {
     ) {
         error = "";
         if (outputPath == null || outputPath.Length == 0) { return true; }
-        string json = ApiGraphEmitter.BuildJson(arena, sema, sourceMap, interner, target);
-        if (outputPath == "-") {
-            Console.WriteLine(json);
-            return true;
-        }
-        string dir = Path.GetDirectoryName(outputPath);
-        if (dir != null && dir.Length > 0 && !Directory.Exists(dir)) {
-            Directory.CreateDirectory(dir);
-        }
-        File.WriteAllText(outputPath, json);
+        AnalysisSymbolHelper.WriteOutputText(outputPath, ApiGraphEmitter.BuildJson(arena, sema, sourceMap, interner, target));
         return true;
     }
 
     private static bool IsEmitableType(in Symbol sym) {
-        return sym.Kind == SymbolKind.Class ||
-               sym.Kind == SymbolKind.Struct ||
-               sym.Kind == SymbolKind.Interface ||
-               sym.Kind == SymbolKind.Enum ||
+        return sym.Kind == SymbolKind.Class || sym.Kind == SymbolKind.Struct ||
+               sym.Kind == SymbolKind.Interface || sym.Kind == SymbolKind.Enum ||
                sym.Kind == SymbolKind.Delegate;
     }
 
@@ -154,35 +125,27 @@ public class ApiGraphEmitter {
         TypeInterner types = sema.Types;
         Symbol sym = syms.GetSymbol(symId);
         string name = sym.NameId > 0 ? interner.Get(sym.NameId) : "";
-        string fullName = ApiGraphEmitter.GetSymbolFullName(sym, interner);
-        string nsName = ApiGraphEmitter.ExtractNamespace(fullName, name);
-        string fPath = ApiGraphEmitter.GetSymbolFilePath(sym, arena, sourceMap);
-        int line = ApiGraphEmitter.GetSymbolLine(sym, arena, sourceMap);
+        string fullName = AnalysisSymbolHelper.GetSymbolFullName(sym, interner);
+        string kindLabel = AnalysisSymbolHelper.SymbolKindLabel(sym.Kind, false);
 
         jw.BeginObject();
         jw.PropStr("fullName", fullName);
         jw.PropStr("name", name);
-        jw.PropStr("namespace", nsName);
-        jw.PropStr("kind", ApiGraphEmitter.TypeKindLabel(sym.Kind));
-        jw.PropStr("visibility", ApiGraphEmitter.VisibilityLabel(sym.Flags));
+        jw.PropStr("namespace", AnalysisSymbolHelper.ExtractNamespace(fullName, name));
+        jw.PropStr("kind", kindLabel.Length > 0 ? kindLabel : "type");
+        jw.PropStr("visibility", AnalysisSymbolHelper.VisibilityLabel(sym.Flags));
         jw.PropBool("isStatic", (sym.Flags & AstFlags.Static()) != 0);
         jw.PropBool("isAbstract", (sym.Flags & AstFlags.Abstract()) != 0);
         jw.PropBool("isSealed", (sym.Flags & AstFlags.Sealed()) != 0);
         jw.PropBool("isPartial", (sym.Flags & AstFlags.Partial()) != 0);
-        jw.PropStr("file", fPath);
-        jw.PropInt("line", line);
-
-        string baseStr = "";
-        if (sym.BaseTypeId > 0 && types != null) {
-            baseStr = types.FormatType(sym.BaseTypeId, syms, interner);
-        }
-        jw.PropStr("baseType", baseStr);
+        jw.PropStr("file", AnalysisSymbolHelper.GetSymbolFilePath(sym, arena, sourceMap));
+        jw.PropInt("line", AnalysisSymbolHelper.GetSymbolLine(sym, arena, sourceMap));
+        jw.PropStr("baseType", (sym.BaseTypeId > 0 && types != null) ? types.FormatType(sym.BaseTypeId, syms, interner) : "");
 
         jw.BeginPropArray("interfaces");
         int iCount = syms.GetInterfaceCount(symId);
         for (int i = 0; i < iCount; i = i + 1) {
-            int itid = syms.GetInterface(symId, i);
-            jw.ElemStr(types.FormatType(itid, syms, interner));
+            jw.ElemStr(types.FormatType(syms.GetInterface(symId, i), syms, interner));
         }
         jw.EndArray();
 
@@ -212,23 +175,19 @@ public class ApiGraphEmitter {
         jw.BeginPropArray("fields");
         int mCount = syms.GetMemberCount(typeSymId);
         for (int i = 0; i < mCount; i = i + 1) {
-            int mid = syms.GetMember(typeSymId, i);
-            Symbol ms = syms.GetSymbol(mid);
+            Symbol ms = syms.GetSymbol(syms.GetMember(typeSymId, i));
             if (ms.Kind != SymbolKind.Field && ms.Kind != SymbolKind.Property && ms.Kind != SymbolKind.EnumMember) {
                 continue;
             }
-            string mName = ms.NameId > 0 ? interner.Get(ms.NameId) : "";
-            string mType = types.FormatType(ms.TypeId, syms, interner);
-            int mLine = ApiGraphEmitter.GetSymbolLine(ms, arena, sourceMap);
             jw.BeginObject();
-            jw.PropStr("name", mName);
-            jw.PropStr("kind", ApiGraphEmitter.MemberKindLabel(ms.Kind));
-            jw.PropStr("type", mType);
-            jw.PropStr("visibility", ApiGraphEmitter.VisibilityLabel(ms.Flags));
+            jw.PropStr("name", ms.NameId > 0 ? interner.Get(ms.NameId) : "");
+            jw.PropStr("kind", AnalysisSymbolHelper.SymbolKindLabel(ms.Kind, false));
+            jw.PropStr("type", types.FormatType(ms.TypeId, syms, interner));
+            jw.PropStr("visibility", AnalysisSymbolHelper.VisibilityLabel(ms.Flags));
             jw.PropBool("isStatic", ms.IsStatic());
             jw.PropBool("isReadonly", (ms.Flags & AstFlags.Readonly()) != 0);
             jw.PropBool("isConst", (ms.Flags & AstFlags.Const()) != 0);
-            jw.PropInt("line", mLine);
+            jw.PropInt("line", AnalysisSymbolHelper.GetSymbolLine(ms, arena, sourceMap));
             jw.EndObject();
         }
         jw.EndArray();
@@ -254,15 +213,7 @@ public class ApiGraphEmitter {
             }
 
             string mName = ms.NameId > 0 ? interner.Get(ms.NameId) : "";
-            int retTypeId = ms.TypeId;
-            if (ms.Kind != SymbolKind.Ctor && retTypeId > 0) {
-                SemaType fnTi = types.GetType(retTypeId);
-                if (fnTi.Kind == TypeKind.Func && fnTi.ElemTypeId > 0) {
-                    retTypeId = fnTi.ElemTypeId;
-                }
-            }
-            string retStr = ms.Kind == SymbolKind.Ctor ? "void" : types.FormatType(retTypeId, syms, interner);
-            int mLine = ApiGraphEmitter.GetSymbolLine(ms, arena, sourceMap);
+            string retStr = AnalysisSymbolHelper.FormatCallableReturnType(ms, syms, types, interner);
 
             StringBuilder sig = new StringBuilder();
             sig.Append(retStr);
@@ -273,17 +224,14 @@ public class ApiGraphEmitter {
             int pCount = syms.GetParamCount(mid);
             jw.BeginObject();
             jw.PropStr("name", mName);
-            jw.PropStr("kind", ApiGraphEmitter.MemberKindLabel(ms.Kind));
+            jw.PropStr("kind", AnalysisSymbolHelper.SymbolKindLabel(ms.Kind, false));
             jw.PropStr("returnType", retStr);
             jw.BeginPropArray("params");
             for (int p = 0; p < pCount; p = p + 1) {
-                int pid = syms.GetParam(mid, p);
-                Symbol ps = syms.GetSymbol(pid);
+                Symbol ps = syms.GetSymbol(syms.GetParam(mid, p));
                 string pName = ps.NameId > 0 ? interner.Get(ps.NameId) : ("p" + Convert.ToString(p));
                 string pType = types.FormatType(ps.TypeId, syms, interner);
-                if (p > 0) {
-                    sig.Append(", ");
-                }
+                if (p > 0) { sig.Append(", "); }
                 if ((ps.Flags & AstFlags.Out()) != 0) { sig.Append("out "); }
                 else if ((ps.Flags & AstFlags.Ref()) != 0) { sig.Append("ref "); }
                 else if ((ps.Flags & AstFlags.Params()) != 0) { sig.Append("params "); }
@@ -299,12 +247,12 @@ public class ApiGraphEmitter {
             sig.Append(')');
             jw.EndArray();
             jw.PropStr("signature", sig.ToString());
-            jw.PropStr("visibility", ApiGraphEmitter.VisibilityLabel(ms.Flags));
+            jw.PropStr("visibility", AnalysisSymbolHelper.VisibilityLabel(ms.Flags));
             jw.PropBool("isStatic", ms.IsStatic());
             jw.PropBool("isVirtual", (ms.Flags & AstFlags.Virtual()) != 0);
             jw.PropBool("isOverride", (ms.Flags & AstFlags.Override()) != 0);
             jw.PropBool("isExtern", (ms.Flags & AstFlags.Extern()) != 0);
-            jw.PropInt("line", mLine);
+            jw.PropInt("line", AnalysisSymbolHelper.GetSymbolLine(ms, arena, sourceMap));
             jw.EndObject();
         }
         jw.EndArray();
@@ -322,9 +270,7 @@ public class ApiGraphEmitter {
             AstNode cn = arena.GetNode(arena.GetChild(unitNodeId, i));
             if (cn.Kind == AstKind.Namespace && cn.NameId > 0) {
                 string ns = interner.Get(cn.NameId);
-                if (ns.Length > 0 && nsSet.Add(ns)) {
-                    outList.Add(ns);
-                }
+                if (ns.Length > 0 && nsSet.Add(ns)) { outList.Add(ns); }
             }
         }
     }
@@ -348,113 +294,9 @@ public class ApiGraphEmitter {
             AstNode cn = arena.GetNode(arena.GetChild(unitNodeId, i));
             if (cn.Kind == AstKind.Using && cn.NameId > 0) {
                 string u = interner.Get(cn.NameId);
-                if (u.Length > 0 && seen.Add(u)) {
-                    list.Add(u);
-                }
+                if (u.Length > 0 && seen.Add(u)) { list.Add(u); }
             }
         }
         return list;
-    }
-
-    private static string GetSymbolFullName(in Symbol sym, StringInterner interner) {
-        if (sym.FullNameId > 0) { return interner.Get(sym.FullNameId); }
-        if (sym.NameId > 0) { return interner.Get(sym.NameId); }
-        return "";
-    }
-
-    private static string ExtractNamespace(string fullName, string simpleName) {
-        if (fullName == null || simpleName == null) { return ""; }
-        if (fullName.Length <= simpleName.Length + 1) { return ""; }
-        if (fullName.EndsWith("." + simpleName)) {
-            return fullName.Substring(0, fullName.Length - simpleName.Length - 1);
-        }
-        return "";
-    }
-
-    private static string GetSymbolFilePath(in Symbol sym, AstArena arena, SourceMap sourceMap) {
-        if (sym.AstNodeId < 0 || arena == null || sourceMap == null) { return ""; }
-        AstNode n = arena.GetNode(sym.AstNodeId);
-        if (!n.Span.IsValid()) { return ""; }
-        SourceFile? sf = sourceMap.GetFile(n.Span.FileId);
-        return sf != null ? sf.Path : "";
-    }
-
-    private static int GetSymbolLine(in Symbol sym, AstArena arena, SourceMap sourceMap) {
-        if (sym.AstNodeId < 0 || arena == null || sourceMap == null) { return 0; }
-        AstNode n = arena.GetNode(sym.AstNodeId);
-        if (!n.Span.IsValid()) { return 0; }
-        SourceFile? sf = sourceMap.GetFile(n.Span.FileId);
-        return sf != null ? sf.ResolveLineCol(n.Span.Start).Line : 0;
-    }
-
-    private static string TypeKindLabel(SymbolKind kind) {
-        switch (kind) {
-            case SymbolKind.Class: return "class";
-            case SymbolKind.Struct: return "struct";
-            case SymbolKind.Interface: return "interface";
-            case SymbolKind.Enum: return "enum";
-            case SymbolKind.Delegate: return "delegate";
-            default: return "type";
-        }
-    }
-
-    private static string MemberKindLabel(SymbolKind kind) {
-        switch (kind) {
-            case SymbolKind.Field: return "field";
-            case SymbolKind.Property: return "property";
-            case SymbolKind.EnumMember: return "enumMember";
-            case SymbolKind.Method: return "method";
-            case SymbolKind.Ctor: return "constructor";
-            default: return "member";
-        }
-    }
-
-    private static string VisibilityLabel(int flags) {
-        if ((flags & AstFlags.Public()) != 0) { return "public"; }
-        if ((flags & AstFlags.Protected()) != 0) { return "protected"; }
-        if ((flags & AstFlags.Internal()) != 0) { return "internal"; }
-        if ((flags & AstFlags.Private()) != 0) { return "private"; }
-        return "internal";
-    }
-
-    private static int CompareStrings(string a, string b) {
-        if (a == b) { return 0; }
-        if (a == null) { return -1; }
-        if (b == null) { return 1; }
-        int n = a.Length < b.Length ? a.Length : b.Length;
-        for (int i = 0; i < n; i = i + 1) {
-            int ca = a[i] & 255;
-            int cb = b[i] & 255;
-            if (ca != cb) { return ca < cb ? -1 : 1; }
-        }
-        return a.Length < b.Length ? -1 : 1;
-    }
-
-    private static void SortStrings(List<string> list) {
-        for (int i = 1; i < list.Count; i = i + 1) {
-            string key = list[i];
-            int j = i - 1;
-            while (j >= 0 && ApiGraphEmitter.CompareStrings(list[j], key) > 0) {
-                list[j + 1] = list[j];
-                j = j - 1;
-            }
-            list[j + 1] = key;
-        }
-    }
-
-    private static List<int> SortedOrderByKey(List<string> keys) {
-        List<int> order = new List<int>();
-        for (int i = 0; i < keys.Count; i = i + 1) { order.Add(i); }
-        for (int i = 1; i < order.Count; i = i + 1) {
-            int idx = order[i];
-            string key = keys[idx];
-            int j = i - 1;
-            while (j >= 0 && ApiGraphEmitter.CompareStrings(keys[order[j]], key) > 0) {
-                order[j + 1] = order[j];
-                j = j - 1;
-            }
-            order[j + 1] = idx;
-        }
-        return order;
     }
 }

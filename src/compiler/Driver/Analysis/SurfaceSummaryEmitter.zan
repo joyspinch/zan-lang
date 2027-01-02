@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 using Zan.Compiler.Base;
 using Zan.Compiler.Frontend;
 using Zan.Compiler.Sema;
@@ -7,56 +8,49 @@ using Zan.Compiler.Sema;
 namespace Zan.Compiler.Driver;
 
 /// <summary>
-/// S4 (--summary) and S2 (--query &lt;symbol&gt;) analyzer and emitters:
-/// computes program-wide call graph (with interface/override dispatch),
+/// S4 (--summary), S2 (--query &lt;symbol&gt;), S7 (--check-capabilities), and .zmod CTRT
+/// analyzer and emitters: computes program-wide call graph (with interface/override dispatch),
 /// catch-aware escaping exceptions, capabilities, allocations, and lambda captures.
 /// </summary>
 public class SurfaceSummaryEmitter {
+    private class SummaryMethodInfo {
+        public int SymId;
+        public int DeclId;
+        public int OwnerSymId;
+        public int OwnerDeclId;
+        public string Label = "";
+        public string OwnerName = "";
+        public string MethodName = "";
+        public string OwnerNs = "";
+        public bool IsStdlib;
+        public int CapKind = -1;
+        public List<int> Calls = new List<int>();
+        public List<int> CallLines = new List<int>();
+        public List<bool> CallCrossPkgVirt = new List<bool>();
+        public List<List<string>> CallCaughtTypes = new List<List<string>>();
+        public List<int> ValRefs = new List<int>();
+        public List<string> DirectThrowNames = new List<string>();
+        public List<int> DirectThrowLines = new List<int>();
+        public List<bool> DirectThrowCaught = new List<bool>();
+        public Dictionary<string, string> Escapes = new Dictionary<string, string>();
+        public List<string> EscapeKeys = new List<string>();
+        public Dictionary<int, string> Caps = new Dictionary<int, string>();
+        public List<int> CapKeys = new List<int>();
+        public Dictionary<int, string> OwnCaps = new Dictionary<int, string>();
+        public List<int> OwnCapKeys = new List<int>();
+    }
+
     private AstArena arena;
     private StringInterner interner;
     private SemaResult sema;
     private SourceMap sourceMap;
     private int explicitFileCount;
 
-    // Indexed method table across the whole loaded program.
-    private List<int> mSymIds;
-    private List<int> mDeclIds;
-    private List<int> mOwnerSymIds;
-    private List<int> mOwnerDeclIds;
-    private List<string> mLabels;
-    private List<string> mOwnerNames;
-    private List<string> mMethodNames;
-    private List<string> mOwnerNs;
-    private List<bool> mIsStdlib;
-    private List<int> mCapKind; // -1 none, 0..5 Net/File/Process/Registry/Clipboard/Native
+    private List<SummaryMethodInfo> methods;
     private Dictionary<int, int> symToMethodIdx;
     private Dictionary<int, int> declToMethodIdx;
     private Dictionary<int, int> declToTypeSymId;
-
-    // Direct calls & method-group value refs per method index.
-    private List<List<int>> mCalls;
-    private List<List<int>> mCallLines;
-    private List<List<int>> mValRefs;
-    // Direct throws per method index (uncaught at method body level).
-    private List<List<string>> mDirectThrowNames;
-    private List<List<int>> mDirectThrowLines;
-    private List<List<bool>> mDirectThrowCaught;
-    // Try-catch guarded call edges: for each call edge, list of caught base type names ("" = catch-all).
-    private List<List<List<string>>> mCallCaughtTypes;
-    private List<bool> mRethrowsInCatch;
-    private List<List<string>> mInCatchThrowNames;
-
-    // Converged escaping exceptions per method: exType -> via chain.
-    private List<Dictionary<string, string>> mEscapes;
-    private List<List<string>> mEscapeKeys;
-    // Converged capabilities per method: capIdx -> via chain.
-    private List<Dictionary<int, string>> mCaps;
-    private List<List<int>> mCapKeys;
-    // Package-local capabilities (excluding cross-package virtual/interface overrides injected by downstream consumers).
     private string[] fileToManifest;
-    private List<List<bool>> mCallCrossPkgVirt;
-    private List<Dictionary<int, string>> mOwnCaps;
-    private List<List<int>> mOwnCapKeys;
 
     public SurfaceSummaryEmitter(
         AstArena arena,
@@ -70,36 +64,11 @@ public class SurfaceSummaryEmitter {
         this.sema = sema;
         this.sourceMap = sourceMap;
         this.explicitFileCount = explicitFileCount;
-        this.mSymIds = new List<int>();
-        this.mDeclIds = new List<int>();
-        this.mOwnerSymIds = new List<int>();
-        this.mOwnerDeclIds = new List<int>();
-        this.mLabels = new List<string>();
-        this.mOwnerNames = new List<string>();
-        this.mMethodNames = new List<string>();
-        this.mOwnerNs = new List<string>();
-        this.mIsStdlib = new List<bool>();
-        this.mCapKind = new List<int>();
+        this.methods = new List<SummaryMethodInfo>();
         this.symToMethodIdx = new Dictionary<int, int>();
         this.declToMethodIdx = new Dictionary<int, int>();
         this.declToTypeSymId = new Dictionary<int, int>();
-        this.mCalls = new List<List<int>>();
-        this.mCallLines = new List<List<int>>();
-        this.mValRefs = new List<List<int>>();
-        this.mDirectThrowNames = new List<List<string>>();
-        this.mDirectThrowLines = new List<List<int>>();
-        this.mDirectThrowCaught = new List<List<bool>>();
-        this.mCallCaughtTypes = new List<List<List<string>>>();
-        this.mRethrowsInCatch = new List<bool>();
-        this.mInCatchThrowNames = new List<List<string>>();
-        this.mEscapes = new List<Dictionary<string, string>>();
-        this.mEscapeKeys = new List<List<string>>();
-        this.mCaps = new List<Dictionary<int, string>>();
-        this.mCapKeys = new List<List<int>>();
         this.fileToManifest = new string[0];
-        this.mCallCrossPkgVirt = new List<List<bool>>();
-        this.mOwnCaps = new List<Dictionary<int, string>>();
-        this.mOwnCapKeys = new List<List<int>>();
     }
 
     public static void EmitSummary(
@@ -111,7 +80,7 @@ public class SurfaceSummaryEmitter {
         int explicitFileCount
     ) {
         SurfaceSummaryEmitter em = new SurfaceSummaryEmitter(arena, interner, sema, sourceMap, explicitFileCount);
-        em.AnalyzeProgram(unitRoots);
+        em.AnalyzeProgram();
         em.PrintSummary(unitRoots);
     }
 
@@ -125,14 +94,13 @@ public class SurfaceSummaryEmitter {
         string queryName
     ) {
         SurfaceSummaryEmitter em = new SurfaceSummaryEmitter(arena, interner, sema, sourceMap, explicitFileCount);
-        em.AnalyzeProgram(unitRoots);
+        em.AnalyzeProgram();
         return em.PrintQuery(queryName);
     }
 
     /// <summary>
-    /// P0-2: Export deterministic zan-zmod-contracts-v1 JSON summarizing public type
-    /// contracts and public/protected method contracts, escaping throws, and capabilities
-    /// for embedding in .zmod CTRT sections.
+    /// Export deterministic zan-zmod-contracts-v1 JSON summarizing public type contracts and
+    /// public/protected method contracts, escaping throws, and capabilities for .zmod CTRT sections.
     /// </summary>
     public static string ExportZmodContractsJson(
         AstArena arena,
@@ -143,8 +111,22 @@ public class SurfaceSummaryEmitter {
         int explicitFileCount
     ) {
         SurfaceSummaryEmitter em = new SurfaceSummaryEmitter(arena, interner, sema, sourceMap, explicitFileCount);
-        em.AnalyzeProgram(unitRoots);
+        em.AnalyzeProgram();
         return em.BuildZmodContractsJson();
+    }
+
+    private static List<string> SortedCopyStrings(List<string> src) {
+        List<string> res = new List<string>(src.Count);
+        for (int i = 0; i < src.Count; i = i + 1) { res.Add(src[i]); }
+        AnalysisSymbolHelper.SortStrings(res);
+        return res;
+    }
+
+    private static List<int> SortedCopyInts(List<int> src) {
+        List<int> res = new List<int>(src.Count);
+        for (int i = 0; i < src.Count; i = i + 1) { res.Add(src[i]); }
+        AnalysisSymbolHelper.SortInts(res);
+        return res;
     }
 
     private string BuildZmodContractsJson() {
@@ -153,83 +135,71 @@ public class SurfaceSummaryEmitter {
         jw.PropStr("schema", "zan-zmod-contracts-v1");
         jw.BeginPropArray("types");
 
-        // 1. Collect non-stdlib public types sorted by qualified name.
         List<string> typeNames = new List<string>();
         Dictionary<string, int> typeNameToSym = new Dictionary<string, int>();
         if (this.sema != null && this.sema.Symbols != null) {
             int symCount = this.sema.Symbols.SymbolCount();
             for (int sid = 1; sid < symCount; sid = sid + 1) {
                 Symbol s = this.sema.Symbols.GetSymbol(sid);
-                if (!s.IsValid()) { continue; }
-                if (s.Kind != SymbolKind.Class && s.Kind != SymbolKind.Struct &&
-                    s.Kind != SymbolKind.Interface && s.Kind != SymbolKind.Enum) { continue; }
+                if (!s.IsValid() || (s.Kind != SymbolKind.Class && s.Kind != SymbolKind.Struct &&
+                    s.Kind != SymbolKind.Interface && s.Kind != SymbolKind.Enum)) {
+                    continue;
+                }
                 if (s.AstNodeId < 0 || s.AstNodeId >= this.arena.NodeCount()) { continue; }
                 AstNode d = this.arena.GetNode(s.AstNodeId);
-                if (this.IsStdlibSpan(d.Span)) { continue; }
-                if ((d.Flags & (AstFlags.Private() | AstFlags.Internal())) != 0) { continue; }
-                string tName = s.FullNameId > 0 ? this.interner.Get(s.FullNameId) : (s.NameId > 0 ? this.interner.Get(s.NameId) : "");
+                if (this.IsStdlibSpan(d.Span) || (d.Flags & (AstFlags.Private() | AstFlags.Internal())) != 0) {
+                    continue;
+                }
+                string tName = AnalysisSymbolHelper.GetSymbolFullName(s, this.interner);
                 if (tName.Length == 0 || typeNameToSym.ContainsKey(tName)) { continue; }
                 typeNames.Add(tName);
                 typeNameToSym[tName] = sid;
             }
         }
-        SurfaceSummaryEmitter.SortStrings(typeNames);
+        AnalysisSymbolHelper.SortStrings(typeNames);
         for (int i = 0; i < typeNames.Count; i = i + 1) {
-            int sid = typeNameToSym[typeNames[i]];
             jw.BeginObject();
             jw.PropStr("name", typeNames[i]);
             jw.BeginPropArray("contracts");
-            SurfaceSummaryEmitter.WriteCsvTagsJson(jw, this.FormatContractFlags(sid, true));
+            SurfaceSummaryEmitter.WriteCsvTagsJson(jw, this.FormatContractFlags(typeNameToSym[typeNames[i]], true));
             jw.EndArray();
             jw.EndObject();
         }
         jw.EndArray();
 
-        // 2. Collect non-stdlib public/protected methods & constructors sorted by label.
         jw.BeginPropArray("methods");
         List<string> methodKeys = new List<string>();
         Dictionary<string, int> methodKeyToIdx = new Dictionary<string, int>();
-        for (int i = 0; i < this.mSymIds.Count; i = i + 1) {
-            if (this.mIsStdlib[i]) { continue; }
-            AstNode md = this.arena.GetNode(this.mDeclIds[i]);
-            int oDeclId = this.mOwnerDeclIds[i];
+        for (int i = 0; i < this.methods.Count; i = i + 1) {
+            SummaryMethodInfo mi = this.methods[i];
+            if (mi.IsStdlib) { continue; }
+            AstNode md = this.arena.GetNode(mi.DeclId);
             bool allVisible = false;
-            if (oDeclId >= 0 && oDeclId < this.arena.NodeCount()) {
-                AstNode od = this.arena.GetNode(oDeclId);
+            if (mi.OwnerDeclId >= 0 && mi.OwnerDeclId < this.arena.NodeCount()) {
+                AstNode od = this.arena.GetNode(mi.OwnerDeclId);
                 if ((od.Flags & (AstFlags.Private() | AstFlags.Internal())) != 0) { continue; }
                 allVisible = od.Kind == AstKind.InterfaceDecl || od.Kind == AstKind.EnumDecl;
             }
             if (!allVisible && (md.Flags & (AstFlags.Public() | AstFlags.Protected())) == 0) { continue; }
-            string ns = this.mOwnerNs[i];
-            string qualLabel = (ns != null && ns.Length > 0) ? (ns + "." + this.mLabels[i]) : this.mLabels[i];
+            string qualLabel = mi.OwnerNs.Length > 0 ? (mi.OwnerNs + "." + mi.Label) : mi.Label;
             if (methodKeyToIdx.ContainsKey(qualLabel)) { continue; }
             methodKeys.Add(qualLabel);
             methodKeyToIdx[qualLabel] = i;
         }
-        SurfaceSummaryEmitter.SortStrings(methodKeys);
+        AnalysisSymbolHelper.SortStrings(methodKeys);
         for (int i = 0; i < methodKeys.Count; i = i + 1) {
-            int idx = methodKeyToIdx[methodKeys[i]];
+            SummaryMethodInfo mi = this.methods[methodKeyToIdx[methodKeys[i]]];
             jw.BeginObject();
             jw.PropStr("symbol", methodKeys[i]);
             jw.BeginPropArray("contracts");
-            SurfaceSummaryEmitter.WriteCsvTagsJson(jw, this.FormatContractFlags(this.mSymIds[idx], false));
+            SurfaceSummaryEmitter.WriteCsvTagsJson(jw, this.FormatContractFlags(mi.SymId, false));
             jw.EndArray();
-            jw.BeginPropArray("throws");
-            List<string> throwsList = new List<string>();
-            for (int k = 0; k < this.mEscapeKeys[idx].Count; k = k + 1) { throwsList.Add(this.mEscapeKeys[idx][k]); }
-            SurfaceSummaryEmitter.SortStrings(throwsList);
-            for (int k = 0; k < throwsList.Count; k = k + 1) {
-                jw.ElemStr(throwsList[k]);
-            }
-            jw.EndArray();
+            AnalysisSymbolHelper.WriteStringArray(jw, "throws", SurfaceSummaryEmitter.SortedCopyStrings(mi.EscapeKeys));
             jw.BeginPropArray("capabilities");
-            List<int> capIds = new List<int>();
-            for (int k = 0; k < this.mCapKeys[idx].Count; k = k + 1) { capIds.Add(this.mCapKeys[idx][k]); }
-            SurfaceSummaryEmitter.SortInts(capIds);
+            List<int> capIds = SurfaceSummaryEmitter.SortedCopyInts(mi.CapKeys);
             for (int k = 0; k < capIds.Count; k = k + 1) {
                 string cn = SurfaceSummaryEmitter.CapName(capIds[k]);
-                if (cn.Length == 0) { continue; }
-                jw.ElemStr(cn);
+                if (cn.Length > 0) { jw.ElemStr(cn); }
             }
             jw.EndArray();
             jw.EndObject();
@@ -244,8 +214,7 @@ public class SurfaceSummaryEmitter {
         List<string> parts = csv.Split(',');
         for (int i = 0; i < parts.Count; i = i + 1) {
             string t = parts[i].Trim();
-            if (t.Length == 0) { continue; }
-            jw.ElemStr(t);
+            if (t.Length > 0) { jw.ElemStr(t); }
         }
     }
 
@@ -261,11 +230,34 @@ public class SurfaceSummaryEmitter {
         }
     }
 
-    private void AnalyzeProgram(List<int> unitRoots) {
+    private static bool TryAddCap(Dictionary<int, string> map, List<int> keys, int cap, string chain) {
+        if (map.ContainsKey(cap)) { return false; }
+        map[cap] = chain;
+        keys.Add(cap);
+        return true;
+    }
+
+    private static bool PropagateCapSet(
+        string callerLabel,
+        Dictionary<int, string> dstMap,
+        List<int> dstKeys,
+        Dictionary<int, string> srcMap,
+        List<int> srcKeys
+    ) {
+        bool changed = false;
+        for (int k = 0; k < srcKeys.Count; k = k + 1) {
+            int cap = srcKeys[k];
+            if (SurfaceSummaryEmitter.TryAddCap(dstMap, dstKeys, cap, callerLabel + " -> " + srcMap[cap])) {
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    private void AnalyzeProgram() {
         if (this.sema == null || this.sema.Symbols == null) { return; }
         int symCount = this.sema.Symbols.SymbolCount();
 
-        // 1. Collect every type symbol (for S4 contract column) and every method & constructor.
         for (int sid = 1; sid < symCount; sid = sid + 1) {
             Symbol s = this.sema.Symbols.GetSymbol(sid);
             if (!s.IsValid()) { continue; }
@@ -275,14 +267,16 @@ public class SurfaceSummaryEmitter {
                 }
                 continue;
             }
-            if (s.Kind != SymbolKind.Method && s.Kind != SymbolKind.Ctor) { continue; }
-            if (s.AstNodeId < 0 || s.AstNodeId >= this.arena.NodeCount()) { continue; }
-            if (s.ParentSymId <= 0) { continue; }
+            if ((s.Kind != SymbolKind.Method && s.Kind != SymbolKind.Ctor) ||
+                s.AstNodeId < 0 || s.AstNodeId >= this.arena.NodeCount() || s.ParentSymId <= 0) {
+                continue;
+            }
             Symbol owner = this.sema.Symbols.GetSymbol(s.ParentSymId);
-            if (!owner.IsValid()) { continue; }
-            if (owner.Kind != SymbolKind.Class && owner.Kind != SymbolKind.Struct && owner.Kind != SymbolKind.Interface) { continue; }
+            if (!owner.IsValid() || (owner.Kind != SymbolKind.Class && owner.Kind != SymbolKind.Struct && owner.Kind != SymbolKind.Interface)) {
+                continue;
+            }
 
-            int idx = this.mSymIds.Count;
+            int idx = this.methods.Count;
             string oName = owner.NameId > 0 ? this.interner.Get(owner.NameId) : "?";
             string mName = s.Kind == SymbolKind.Ctor ? oName : (s.NameId > 0 ? this.interner.Get(s.NameId) : "?");
             string oNs = this.GetOwnerNamespace(s.ParentSymId);
@@ -290,59 +284,38 @@ public class SurfaceSummaryEmitter {
                 ? this.arena.GetNode(owner.AstNodeId).Span
                 : SourceSpan.Invalid();
             bool isStd = this.IsStdlibSpan(ownerSpan);
-            string label = this.FormatMethodLabel(oName, mName, s.AstNodeId);
 
-            this.mSymIds.Add(sid);
-            this.mDeclIds.Add(s.AstNodeId);
-            this.mOwnerSymIds.Add(s.ParentSymId);
-            this.mOwnerDeclIds.Add(owner.AstNodeId);
-            this.mLabels.Add(label);
-            this.mOwnerNames.Add(oName);
-            this.mMethodNames.Add(mName);
-            this.mOwnerNs.Add(oNs);
-            this.mIsStdlib.Add(isStd);
-            this.mCapKind.Add(this.DetectCapability(s.AstNodeId, oName, oNs, isStd));
+            SummaryMethodInfo mi = new SummaryMethodInfo();
+            mi.SymId = sid;
+            mi.DeclId = s.AstNodeId;
+            mi.OwnerSymId = s.ParentSymId;
+            mi.OwnerDeclId = owner.AstNodeId;
+            mi.Label = this.FormatMethodLabel(oName, mName, s.AstNodeId);
+            mi.OwnerName = oName;
+            mi.MethodName = mName;
+            mi.OwnerNs = oNs;
+            mi.IsStdlib = isStd;
+            mi.CapKind = this.DetectCapability(s.AstNodeId, oName, oNs, isStd);
+            this.methods.Add(mi);
             this.symToMethodIdx[sid] = idx;
             this.declToMethodIdx[s.AstNodeId] = idx;
-
-            this.mCalls.Add(new List<int>());
-            this.mCallLines.Add(new List<int>());
-            this.mValRefs.Add(new List<int>());
-            this.mDirectThrowNames.Add(new List<string>());
-            this.mDirectThrowLines.Add(new List<int>());
-            this.mDirectThrowCaught.Add(new List<bool>());
-            this.mCallCaughtTypes.Add(new List<List<string>>());
-            this.mRethrowsInCatch.Add(false);
-            this.mInCatchThrowNames.Add(new List<string>());
-            this.mEscapes.Add(new Dictionary<string, string>());
-            this.mEscapeKeys.Add(new List<string>());
-            this.mCaps.Add(new Dictionary<int, string>());
-            this.mCapKeys.Add(new List<int>());
-            this.mCallCrossPkgVirt.Add(new List<bool>());
-            this.mOwnCaps.Add(new Dictionary<int, string>());
-            this.mOwnCapKeys.Add(new List<int>());
         }
 
-        // Build virtual/interface dispatch map: baseMethodIdx -> list of implementing/overriding methodIdx.
         Dictionary<int, List<int>> virtTargets = new Dictionary<int, List<int>>();
-        for (int i = 0; i < this.mSymIds.Count; i = i + 1) {
-            int oSym = this.mOwnerSymIds[i];
-            Symbol owner = this.sema.Symbols.GetSymbol(oSym);
+        for (int i = 0; i < this.methods.Count; i = i + 1) {
+            SummaryMethodInfo mi = this.methods[i];
+            Symbol owner = this.sema.Symbols.GetSymbol(mi.OwnerSymId);
             if (!owner.IsValid() || (owner.Kind != SymbolKind.Class && owner.Kind != SymbolKind.Struct)) { continue; }
-            string mName = this.mMethodNames[i];
-            AstNode mNode = this.arena.GetNode(this.mDeclIds[i]);
-            int pCount = mNode.ListLen;
+            int pCount = this.arena.GetNode(mi.DeclId).ListLen;
 
-            // Walk base classes.
             int bSym = owner.BaseSymId;
             int guard = 0;
             while (bSym > 0 && guard < 32) {
                 guard = guard + 1;
-                this.LinkDispatchTargets(virtTargets, bSym, mName, pCount, i);
+                this.LinkDispatchTargets(virtTargets, bSym, mi.MethodName, pCount, i);
                 bSym = this.sema.Symbols.GetSymbol(bSym).BaseSymId;
             }
-            // Walk implemented interfaces (including those on base classes).
-            int walkSym = oSym;
+            int walkSym = mi.OwnerSymId;
             int wGuard = 0;
             while (walkSym > 0 && wGuard < 32) {
                 wGuard = wGuard + 1;
@@ -352,7 +325,7 @@ public class SurfaceSummaryEmitter {
                     if (iTypeId > 0 && this.sema.Types != null) {
                         int iSym = this.sema.Types.GetType(iTypeId).SymId;
                         if (iSym > 0) {
-                            this.LinkDispatchTargets(virtTargets, iSym, mName, pCount, i);
+                            this.LinkDispatchTargets(virtTargets, iSym, mi.MethodName, pCount, i);
                         }
                     }
                 }
@@ -360,127 +333,61 @@ public class SurfaceSummaryEmitter {
             }
         }
 
-        // 2. Scan each method body for calls, throws, catch guards, and method-group refs.
-        // Skip compiler-synthesized <builtin:*> prelude bodies (range-check stubs like
-        // String.Substring -> ZanCoreRt.ReportRangeFailure) so synthetic runtime checks
-        // do not pollute domain exception propagation.
-        for (int i = 0; i < this.mDeclIds.Count; i = i + 1) {
-            AstNode md = this.arena.GetNode(this.mDeclIds[i]);
+        for (int i = 0; i < this.methods.Count; i = i + 1) {
+            AstNode md = this.arena.GetNode(this.methods[i].DeclId);
             if (md.B >= 0 && !this.IsBuiltinPreludeSpan(md.Span)) {
-                List<string> caughtStack = new List<string>();
-                this.ScanBody(i, md.B, caughtStack, false, virtTargets);
+                this.ScanBody(i, md.B, new List<string>(), false, virtTargets);
             }
         }
 
-        // 3. Seed direct escaping exceptions and direct capabilities.
-        for (int i = 0; i < this.mSymIds.Count; i = i + 1) {
-            List<string> dt = this.mDirectThrowNames[i];
-            List<bool> dc = this.mDirectThrowCaught[i];
-            for (int k = 0; k < dt.Count; k = k + 1) {
-                string ex = dt[k];
-                if (!dc[k] && ex != "(rethrow)" && ex != "(rethrown value)") {
-                    if (!this.mEscapes[i].ContainsKey(ex)) {
-                        this.mEscapes[i][ex] = this.mLabels[i];
-                        this.mEscapeKeys[i].Add(ex);
-                    }
+        for (int i = 0; i < this.methods.Count; i = i + 1) {
+            SummaryMethodInfo mi = this.methods[i];
+            for (int k = 0; k < mi.DirectThrowNames.Count; k = k + 1) {
+                string ex = mi.DirectThrowNames[k];
+                if (!mi.DirectThrowCaught[k] && ex != "(rethrow)" && ex != "(rethrown value)" && !mi.Escapes.ContainsKey(ex)) {
+                    mi.Escapes[ex] = mi.Label;
+                    mi.EscapeKeys.Add(ex);
                 }
             }
-            int cap = this.mCapKind[i];
-            if (cap >= 0) {
-                if (!this.mCaps[i].ContainsKey(cap)) {
-                    this.mCaps[i][cap] = this.mLabels[i];
-                    this.mCapKeys[i].Add(cap);
-                }
-                if (!this.mOwnCaps[i].ContainsKey(cap)) {
-                    this.mOwnCaps[i][cap] = this.mLabels[i];
-                    this.mOwnCapKeys[i].Add(cap);
-                }
+            if (mi.CapKind >= 0) {
+                SurfaceSummaryEmitter.TryAddCap(mi.Caps, mi.CapKeys, mi.CapKind, mi.Label);
+                SurfaceSummaryEmitter.TryAddCap(mi.OwnCaps, mi.OwnCapKeys, mi.CapKind, mi.Label);
             }
         }
 
-        // 4. Fixed-point propagation of exceptions and capabilities across call graph.
         bool changed = true;
         int iter = 0;
         while (changed && iter < 64) {
             changed = false;
             iter = iter + 1;
-            for (int i = 0; i < this.mSymIds.Count; i = i + 1) {
-                List<int> calls = this.mCalls[i];
-                List<List<string>> guards = this.mCallCaughtTypes[i];
-                List<bool> crossVirt = this.mCallCrossPkgVirt[i];
-                for (int c = 0; c < calls.Count; c = c + 1) {
-                    int callee = calls[c];
-                    List<string> caughtHere = guards[c];
-                    // Propagate exceptions unless caught by enclosing try-catch without rethrow.
-                    List<string> keys = this.mEscapeKeys[callee];
-                    if (keys.Count > 0) {
-                        Dictionary<string, string> cEsc = this.mEscapes[callee];
-                        for (int k = 0; k < keys.Count; k = k + 1) {
-                            string ex = keys[k];
-                            if (this.IsExceptionCaught(ex, caughtHere)) { continue; }
-                            if (!this.mEscapes[i].ContainsKey(ex)) {
-                                this.mEscapes[i][ex] = this.mLabels[i] + " -> " + cEsc[ex];
-                                this.mEscapeKeys[i].Add(ex);
-                                changed = true;
-                            }
+            for (int i = 0; i < this.methods.Count; i = i + 1) {
+                SummaryMethodInfo caller = this.methods[i];
+                for (int c = 0; c < caller.Calls.Count; c = c + 1) {
+                    SummaryMethodInfo callee = this.methods[caller.Calls[c]];
+                    List<string> caughtHere = caller.CallCaughtTypes[c];
+                    for (int k = 0; k < callee.EscapeKeys.Count; k = k + 1) {
+                        string ex = callee.EscapeKeys[k];
+                        if (!this.IsExceptionCaught(ex, caughtHere) && !caller.Escapes.ContainsKey(ex)) {
+                            caller.Escapes[ex] = caller.Label + " -> " + callee.Escapes[ex];
+                            caller.EscapeKeys.Add(ex);
+                            changed = true;
                         }
                     }
-                    // Whole-program capabilities propagate regardless of catch.
-                    List<int> cKeys = this.mCapKeys[callee];
-                    if (cKeys.Count > 0) {
-                        Dictionary<int, string> cCap = this.mCaps[callee];
-                        for (int k = 0; k < cKeys.Count; k = k + 1) {
-                            int cap = cKeys[k];
-                            if (!this.mCaps[i].ContainsKey(cap)) {
-                                this.mCaps[i][cap] = this.mLabels[i] + " -> " + cCap[cap];
-                                this.mCapKeys[i].Add(cap);
-                                changed = true;
-                            }
-                        }
+                    if (SurfaceSummaryEmitter.PropagateCapSet(caller.Label, caller.Caps, caller.CapKeys, callee.Caps, callee.CapKeys)) {
+                        changed = true;
                     }
-                    // Package-local capabilities exclude cross-package virtual/interface overrides.
-                    if (!crossVirt[c]) {
-                        List<int> oKeys = this.mOwnCapKeys[callee];
-                        if (oKeys.Count > 0) {
-                            Dictionary<int, string> oCap = this.mOwnCaps[callee];
-                            for (int k = 0; k < oKeys.Count; k = k + 1) {
-                                int cap = oKeys[k];
-                                if (!this.mOwnCaps[i].ContainsKey(cap)) {
-                                    this.mOwnCaps[i][cap] = this.mLabels[i] + " -> " + oCap[cap];
-                                    this.mOwnCapKeys[i].Add(cap);
-                                    changed = true;
-                                }
-                            }
-                        }
+                    if (!caller.CallCrossPkgVirt[c] &&
+                        SurfaceSummaryEmitter.PropagateCapSet(caller.Label, caller.OwnCaps, caller.OwnCapKeys, callee.OwnCaps, callee.OwnCapKeys)) {
+                        changed = true;
                     }
                 }
-                // Method-group value references propagate capabilities only (not throws).
-                List<int> vrefs = this.mValRefs[i];
-                for (int r = 0; r < vrefs.Count; r = r + 1) {
-                    int target = vrefs[r];
-                    List<int> rKeys = this.mCapKeys[target];
-                    if (rKeys.Count > 0) {
-                        Dictionary<int, string> rCap = this.mCaps[target];
-                        for (int k = 0; k < rKeys.Count; k = k + 1) {
-                            int cap = rKeys[k];
-                            if (!this.mCaps[i].ContainsKey(cap)) {
-                                this.mCaps[i][cap] = this.mLabels[i] + " -> " + rCap[cap];
-                                this.mCapKeys[i].Add(cap);
-                                changed = true;
-                            }
-                        }
+                for (int r = 0; r < caller.ValRefs.Count; r = r + 1) {
+                    SummaryMethodInfo target = this.methods[caller.ValRefs[r]];
+                    if (SurfaceSummaryEmitter.PropagateCapSet(caller.Label, caller.Caps, caller.CapKeys, target.Caps, target.CapKeys)) {
+                        changed = true;
                     }
-                    List<int> roKeys = this.mOwnCapKeys[target];
-                    if (roKeys.Count > 0) {
-                        Dictionary<int, string> roCap = this.mOwnCaps[target];
-                        for (int k = 0; k < roKeys.Count; k = k + 1) {
-                            int cap = roKeys[k];
-                            if (!this.mOwnCaps[i].ContainsKey(cap)) {
-                                this.mOwnCaps[i][cap] = this.mLabels[i] + " -> " + roCap[cap];
-                                this.mOwnCapKeys[i].Add(cap);
-                                changed = true;
-                            }
-                        }
+                    if (SurfaceSummaryEmitter.PropagateCapSet(caller.Label, caller.OwnCaps, caller.OwnCapKeys, target.OwnCaps, target.OwnCapKeys)) {
+                        changed = true;
                     }
                 }
             }
@@ -496,12 +403,11 @@ public class SurfaceSummaryEmitter {
     ) {
         int mc = this.sema.Symbols.GetMemberCount(baseTypeSymId);
         for (int i = 0; i < mc; i = i + 1) {
-            int mSid = this.sema.Symbols.GetMember(baseTypeSymId, i);
             int baseIdx = -1;
-            if (!this.symToMethodIdx.TryGetValue(mSid, out baseIdx)) { continue; }
+            if (!this.symToMethodIdx.TryGetValue(this.sema.Symbols.GetMember(baseTypeSymId, i), out baseIdx)) { continue; }
             if (baseIdx == implIdx) { continue; }
-            if (this.mMethodNames[baseIdx] != methodName) { continue; }
-            if (this.arena.GetNode(this.mDeclIds[baseIdx]).ListLen != paramCount) { continue; }
+            SummaryMethodInfo baseMi = this.methods[baseIdx];
+            if (baseMi.MethodName != methodName || this.arena.GetNode(baseMi.DeclId).ListLen != paramCount) { continue; }
             List<int> list;
             if (!virtTargets.TryGetValue(baseIdx, out list)) {
                 list = new List<int>();
@@ -516,40 +422,38 @@ public class SurfaceSummaryEmitter {
     }
 
     private string GetMethodManifest(int methodIdx) {
-        if (this.fileToManifest == null || methodIdx < 0 || methodIdx >= this.mDeclIds.Count) { return ""; }
-        SourceSpan sp = this.arena.GetNode(this.mDeclIds[methodIdx]).Span;
+        if (this.fileToManifest == null || methodIdx < 0 || methodIdx >= this.methods.Count) { return ""; }
+        SourceSpan sp = this.arena.GetNode(this.methods[methodIdx].DeclId).Span;
         if (!sp.IsValid() || sp.FileId < 0 || sp.FileId >= this.fileToManifest.Length) { return ""; }
         string m = this.fileToManifest[sp.FileId];
         return m != null ? m : "";
     }
 
+    private static void PushCallEdge(SummaryMethodInfo caller, int targetIdx, int line, bool crossPkg, List<string> caughtStack) {
+        caller.Calls.Add(targetIdx);
+        caller.CallLines.Add(line);
+        caller.CallCrossPkgVirt.Add(crossPkg);
+        List<string> snap = new List<string>(caughtStack.Count);
+        for (int i = 0; i < caughtStack.Count; i = i + 1) { snap.Add(caughtStack[i]); }
+        caller.CallCaughtTypes.Add(snap);
+    }
+
     private void AddCallEdge(int fromIdx, int toIdx, int line, List<string> caughtStack, Dictionary<int, List<int>> virtTargets) {
         if (toIdx < 0) { return; }
-        this.mCalls[fromIdx].Add(toIdx);
-        this.mCallLines[fromIdx].Add(line);
-        this.mCallCrossPkgVirt[fromIdx].Add(false);
-        List<string> snap = new List<string>();
-        for (int i = 0; i < caughtStack.Count; i = i + 1) { snap.Add(caughtStack[i]); }
-        this.mCallCaughtTypes[fromIdx].Add(snap);
+        SummaryMethodInfo caller = this.methods[fromIdx];
+        SurfaceSummaryEmitter.PushCallEdge(caller, toIdx, line, false, caughtStack);
 
         List<int> impls;
         if (virtTargets.TryGetValue(toIdx, out impls)) {
             string fromM = this.GetMethodManifest(fromIdx);
             for (int k = 0; k < impls.Count; k = k + 1) {
                 int impl = impls[k];
-                this.mCalls[fromIdx].Add(impl);
-                this.mCallLines[fromIdx].Add(line);
                 bool crossPkg = false;
                 if (fromM.Length > 0) {
                     string implM = this.GetMethodManifest(impl);
-                    if (implM.Length > 0 && fromM != implM) {
-                        crossPkg = true;
-                    }
+                    crossPkg = implM.Length > 0 && fromM != implM;
                 }
-                this.mCallCrossPkgVirt[fromIdx].Add(crossPkg);
-                List<string> snap2 = new List<string>();
-                for (int i = 0; i < caughtStack.Count; i = i + 1) { snap2.Add(caughtStack[i]); }
-                this.mCallCaughtTypes[fromIdx].Add(snap2);
+                SurfaceSummaryEmitter.PushCallEdge(caller, impl, line, crossPkg, caughtStack);
             }
         }
     }
@@ -565,46 +469,29 @@ public class SurfaceSummaryEmitter {
         AstNode n = this.arena.GetNode(nodeId);
 
         if (n.Kind == AstKind.LambdaExpr) {
-            // Lambda body throws do NOT escape the enclosing method; capabilities still count.
-            if (n.A >= 0) {
-                this.ScanBody(methodIdx, n.A, caughtStack, true, virtTargets);
-            }
+            if (n.A >= 0) { this.ScanBody(methodIdx, n.A, caughtStack, true, virtTargets); }
             return;
         }
 
         if (n.Kind == AstKind.TryStmt) {
-            // Collect catch types (excluding catches that directly rethrow!).
             int savedLen = caughtStack.Count;
             for (int i = 0; i < n.ListLen; i = i + 1) {
                 int ccId = this.arena.GetChild(nodeId, i);
                 if (ccId < 0 || ccId >= this.arena.NodeCount()) { continue; }
                 AstNode cc = this.arena.GetNode(ccId);
-                if (cc.Kind != AstKind.CatchClause) { continue; }
-                if (this.BlockDirectlyRethrows(cc.C)) { continue; }
-                if (cc.A < 0) {
-                    caughtStack.Add("*");
-                } else {
-                    caughtStack.Add(this.FormatAstType(cc.A));
-                }
+                if (cc.Kind != AstKind.CatchClause || this.BlockDirectlyRethrows(cc.C)) { continue; }
+                caughtStack.Add(cc.A < 0 ? "*" : this.FormatAstType(cc.A));
             }
-            if (n.A >= 0) {
-                this.ScanBody(methodIdx, n.A, caughtStack, insideLambda, virtTargets);
-            }
-            while (caughtStack.Count > savedLen) {
-                caughtStack.RemoveAt(caughtStack.Count - 1);
-            }
+            if (n.A >= 0) { this.ScanBody(methodIdx, n.A, caughtStack, insideLambda, virtTargets); }
+            while (caughtStack.Count > savedLen) { caughtStack.RemoveAt(caughtStack.Count - 1); }
             for (int i = 0; i < n.ListLen; i = i + 1) {
                 int ccId = this.arena.GetChild(nodeId, i);
                 if (ccId >= 0 && ccId < this.arena.NodeCount()) {
                     AstNode cc = this.arena.GetNode(ccId);
-                    if (cc.C >= 0) {
-                        this.ScanBody(methodIdx, cc.C, caughtStack, insideLambda, virtTargets);
-                    }
+                    if (cc.C >= 0) { this.ScanBody(methodIdx, cc.C, caughtStack, insideLambda, virtTargets); }
                 }
             }
-            if (n.B >= 0) {
-                this.ScanBody(methodIdx, n.B, caughtStack, insideLambda, virtTargets);
-            }
+            if (n.B >= 0) { this.ScanBody(methodIdx, n.B, caughtStack, insideLambda, virtTargets); }
             return;
         }
 
@@ -612,19 +499,13 @@ public class SurfaceSummaryEmitter {
             string exName = "(rethrow)";
             if (n.A >= 0 && n.A < this.arena.NodeCount()) {
                 AstNode val = this.arena.GetNode(n.A);
-                if (val.Kind == AstKind.NewObj && val.A >= 0) {
-                    exName = this.FormatAstType(val.A);
-                } else {
-                    exName = "(rethrown value)";
-                }
+                exName = (val.Kind == AstKind.NewObj && val.A >= 0) ? this.FormatAstType(val.A) : "(rethrown value)";
             }
-            int line = this.GetLine(n.Span);
-            this.mDirectThrowNames[methodIdx].Add(exName);
-            this.mDirectThrowLines[methodIdx].Add(line);
-            this.mDirectThrowCaught[methodIdx].Add(this.IsExceptionCaught(exName, caughtStack));
-            if (n.A >= 0) {
-                this.ScanBody(methodIdx, n.A, caughtStack, insideLambda, virtTargets);
-            }
+            SummaryMethodInfo mi = this.methods[methodIdx];
+            mi.DirectThrowNames.Add(exName);
+            mi.DirectThrowLines.Add(this.GetLine(n.Span));
+            mi.DirectThrowCaught.Add(this.IsExceptionCaught(exName, caughtStack));
+            if (n.A >= 0) { this.ScanBody(methodIdx, n.A, caughtStack, insideLambda, virtTargets); }
             return;
         }
 
@@ -633,21 +514,17 @@ public class SurfaceSummaryEmitter {
             if (calleeSym <= 0 && n.A >= 0) { calleeSym = this.sema.GetNodeSymbol(n.A); }
             int calleeIdx = -1;
             bool hasCalleeIdx = calleeSym > 0 && this.symToMethodIdx.TryGetValue(calleeSym, out calleeIdx);
+            SummaryMethodInfo mi = this.methods[methodIdx];
             if (hasCalleeIdx) {
-                int line = this.GetLine(n.Span);
-                if (insideLambda) {
-                    this.mValRefs[methodIdx].Add(calleeIdx);
-                } else {
-                    this.AddCallEdge(methodIdx, calleeIdx, line, caughtStack, virtTargets);
-                }
+                if (insideLambda) { mi.ValRefs.Add(calleeIdx); }
+                else { this.AddCallEdge(methodIdx, calleeIdx, this.GetLine(n.Span), caughtStack, virtTargets); }
             }
-            if (calleeSym > 0 && !this.mIsStdlib[methodIdx]) {
+            if (calleeSym > 0 && !mi.IsStdlib) {
                 int directCap = this.DetectDirectCallSymCapability(calleeSym);
                 if (directCap >= 0) {
                     this.RecordDirectCap(methodIdx, directCap, hasCalleeIdx ? calleeIdx : -1);
                 }
             }
-            // Scan receiver (not callee method itself as value ref) and arguments.
             if (n.A >= 0 && n.A < this.arena.NodeCount()) {
                 AstNode cal = this.arena.GetNode(n.A);
                 if (cal.Kind == AstKind.MemberAccess && cal.A >= 0) {
@@ -662,35 +539,11 @@ public class SurfaceSummaryEmitter {
             return;
         }
 
-        if (n.Kind == AstKind.NewObj) {
-            int ctorSym = this.sema.GetNodeSymbol(nodeId);
-            int calleeIdx = -1;
-            bool hasCalleeIdx = ctorSym > 0 && this.symToMethodIdx.TryGetValue(ctorSym, out calleeIdx);
-            if (hasCalleeIdx) {
-                int line = this.GetLine(n.Span);
-                if (insideLambda) {
-                    this.mValRefs[methodIdx].Add(calleeIdx);
-                } else {
-                    this.AddCallEdge(methodIdx, calleeIdx, line, caughtStack, virtTargets);
-                }
-            }
-            if (ctorSym > 0 && !this.mIsStdlib[methodIdx]) {
-                int directCap = this.DetectDirectCallSymCapability(ctorSym);
-                if (directCap >= 0) {
-                    this.RecordDirectCap(methodIdx, directCap, hasCalleeIdx ? calleeIdx : -1);
-                }
-            }
-            for (int i = 0; i < n.ListLen; i = i + 1) {
-                this.ScanBody(methodIdx, this.arena.GetChild(nodeId, i), caughtStack, insideLambda, virtTargets);
-            }
-            return;
-        }
-
         if (n.Kind == AstKind.MemberAccess || n.Kind == AstKind.Ident) {
             int symId = this.sema.GetNodeSymbol(nodeId);
             int targetIdx = -1;
             if (symId > 0 && this.symToMethodIdx.TryGetValue(symId, out targetIdx)) {
-                this.mValRefs[methodIdx].Add(targetIdx);
+                this.methods[methodIdx].ValRefs.Add(targetIdx);
             }
         }
 
@@ -722,10 +575,7 @@ public class SurfaceSummaryEmitter {
         if (caughtTypes == null || caughtTypes.Count == 0) { return false; }
         for (int i = 0; i < caughtTypes.Count; i = i + 1) {
             string ct = caughtTypes[i];
-            if (ct == "*" || ct == "Exception" || ct == "System.Exception" || ct == exName) {
-                return true;
-            }
-            if (this.IsExceptionSubtype(exName, ct)) {
+            if (ct == "*" || ct == "Exception" || ct == "System.Exception" || ct == exName || this.IsExceptionSubtype(exName, ct)) {
                 return true;
             }
         }
@@ -758,52 +608,36 @@ public class SurfaceSummaryEmitter {
         return 0;
     }
 
-    // Record a direct capability hit on the non-stdlib caller instead of tagging the
-    // shared stdlib callee (e.g. NativeMemory.Copy), so unrelated stdlib wrappers
-    // like System.Buffer are never falsely poisoned by another package's raw call.
     private void RecordDirectCap(int methodIdx, int directCap, int calleeIdx) {
         if (directCap < 0) { return; }
-        string chain = calleeIdx >= 0 ? (this.mLabels[methodIdx] + " -> " + this.mLabels[calleeIdx]) : this.mLabels[methodIdx];
-        if (!this.mCaps[methodIdx].ContainsKey(directCap)) {
-            this.mCaps[methodIdx][directCap] = chain;
-            this.mCapKeys[methodIdx].Add(directCap);
-        }
-        if (!this.mOwnCaps[methodIdx].ContainsKey(directCap)) {
-            this.mOwnCaps[methodIdx][directCap] = chain;
-            this.mOwnCapKeys[methodIdx].Add(directCap);
-        }
+        SummaryMethodInfo mi = this.methods[methodIdx];
+        string chain = calleeIdx >= 0 ? (mi.Label + " -> " + this.methods[calleeIdx].Label) : mi.Label;
+        SurfaceSummaryEmitter.TryAddCap(mi.Caps, mi.CapKeys, directCap, chain);
+        SurfaceSummaryEmitter.TryAddCap(mi.OwnCaps, mi.OwnCapKeys, directCap, chain);
     }
 
     private int DetectDirectCallSymCapability(int symId) {
         if (symId <= 0 || this.sema == null || this.sema.Symbols == null) { return -1; }
         Symbol cs = this.sema.Symbols.GetSymbol(symId);
-        if (!cs.IsValid()) { return -1; }
-        if (cs.ParentSymId > 0) {
-            Symbol own = this.sema.Symbols.GetSymbol(cs.ParentSymId);
-            if (own.IsValid() && own.FullNameId > 0) {
-                string ownFull = this.interner.Get(own.FullNameId);
-                if (ownFull.StartsWith("System.Net") || ownFull.StartsWith("Zan.Net")) { return 0; }
-                if (ownFull == "System.IO.File" || ownFull == "System.IO.Directory" ||
-                    ownFull == "System.IO.FileStream" || ownFull == "System.IO.StreamReader" ||
-                    ownFull == "System.IO.StreamWriter" || ownFull == "System.IO.FileInfo" ||
-                    ownFull == "System.IO.DirectoryInfo" || ownFull == "System.IO.FileSystemWatcher") {
-                    return 1;
-                }
-                if (ownFull == "System.Diagnostics.Process") { return 2; }
-                if (ownFull == "System.Interop.NativeMemory" || ownFull == "System.NativeMemory") {
-                    // Pure IEEE-754 scalar bitcasts touch no raw memory or FFI.
-                    string mName = cs.NameId > 0 ? this.interner.Get(cs.NameId) : "";
-                    if (mName == "AsI32" || mName == "AsF32" || mName == "AsI64" || mName == "AsF64") {
-                        return -1;
-                    }
-                    return 5;
-                }
-                if (ownFull == "System.Interop.Marshal" || ownFull == "System.Interop.InlineAsm" ||
-                    ownFull == "System.Marshal" || ownFull == "System.Interop" ||
-                    ownFull == "System.InlineAsm") {
-                    return 5;
-                }
-            }
+        if (!cs.IsValid() || cs.ParentSymId <= 0) { return -1; }
+        Symbol own = this.sema.Symbols.GetSymbol(cs.ParentSymId);
+        if (!own.IsValid() || own.FullNameId <= 0) { return -1; }
+        string ownFull = this.interner.Get(own.FullNameId);
+        if (ownFull.StartsWith("System.Net") || ownFull.StartsWith("Zan.Net")) { return 0; }
+        if (ownFull == "System.IO.File" || ownFull == "System.IO.Directory" ||
+            ownFull == "System.IO.FileStream" || ownFull == "System.IO.StreamReader" ||
+            ownFull == "System.IO.StreamWriter" || ownFull == "System.IO.FileInfo" ||
+            ownFull == "System.IO.DirectoryInfo" || ownFull == "System.IO.FileSystemWatcher") {
+            return 1;
+        }
+        if (ownFull == "System.Diagnostics.Process") { return 2; }
+        if (ownFull == "System.Interop.NativeMemory" || ownFull == "System.NativeMemory") {
+            string mName = cs.NameId > 0 ? this.interner.Get(cs.NameId) : "";
+            return (mName == "AsI32" || mName == "AsF32" || mName == "AsI64" || mName == "AsF64") ? -1 : 5;
+        }
+        if (ownFull == "System.Interop.Marshal" || ownFull == "System.Interop.InlineAsm" ||
+            ownFull == "System.Marshal" || ownFull == "System.Interop" || ownFull == "System.InlineAsm") {
+            return 5;
         }
         return -1;
     }
@@ -811,7 +645,7 @@ public class SurfaceSummaryEmitter {
     private int DetectCapability(int declNodeId, string ownerName, string ownerNs, bool isStdlib) {
         AstNode md = this.arena.GetNode(declNodeId);
         if (md.Kind == AstKind.MethodDecl && md.B < 0 && !isStdlib && ((md.Flags & AstFlags.Extern()) != 0)) {
-            return 5; // Native
+            return 5;
         }
         if (ownerNs.StartsWith("System.Net") || ownerNs.StartsWith("Zan.Net")) { return 0; }
         if (ownerName == "File" || ownerName == "Directory" || ownerName == "FileStream" ||
@@ -828,13 +662,11 @@ public class SurfaceSummaryEmitter {
     private bool IsBuiltinPreludeSpan(SourceSpan sp) {
         if (!sp.IsValid() || this.sourceMap == null) { return false; }
         SourceFile? sf = this.sourceMap.GetFile(sp.FileId);
-        if (sf == null || sf.Path == null) { return false; }
-        return sf.Path.StartsWith("<builtin");
+        return sf != null && sf.Path != null && sf.Path.StartsWith("<builtin");
     }
 
     private bool IsStdlibSpan(SourceSpan sp) {
-        if (!sp.IsValid() || this.sourceMap == null) { return false; }
-        if (sp.FileId < this.explicitFileCount) { return false; }
+        if (!sp.IsValid() || this.sourceMap == null || sp.FileId < this.explicitFileCount) { return false; }
         SourceFile? sf = this.sourceMap.GetFile(sp.FileId);
         if (sf == null || sf.Path == null) { return false; }
         string np = sf.Path.Replace("\\", "/");
@@ -865,44 +697,11 @@ public class SurfaceSummaryEmitter {
     }
 
     private int GetLine(SourceSpan sp) {
-        if (!sp.IsValid() || this.sourceMap == null) { return 0; }
-        SourceFile? sf = this.sourceMap.GetFile(sp.FileId);
-        return sf != null ? sf.ResolveLineCol(sp.Start).Line : 0;
+        return AnalysisSymbolHelper.GetSpanLine(sp, this.sourceMap);
     }
 
     private string FormatAstType(int nodeId) {
-        if (nodeId < 0 || nodeId >= this.arena.NodeCount()) { return "?"; }
-        AstNode n = this.arena.GetNode(nodeId);
-        if (n.Kind == AstKind.TypeNamed) {
-            if (n.NameId > 0) { return this.interner.Get(n.NameId); }
-            if (n.Op != TokenKind.Invalid) { return TokenTable.KindName(n.Op); }
-            return "?";
-        }
-        if (n.Kind == AstKind.TypeGeneric) {
-            StringBuilder sb = new StringBuilder();
-            sb.Append(n.NameId > 0 ? this.interner.Get(n.NameId) : this.FormatAstType(n.A));
-            sb.Append('<');
-            for (int i = 0; i < n.ListLen; i = i + 1) {
-                if (i > 0) { sb.Append(", "); }
-                sb.Append(this.FormatAstType(this.arena.GetChild(nodeId, i)));
-            }
-            sb.Append('>');
-            return sb.ToString();
-        }
-        if (n.Kind == AstKind.TypeArray) {
-            return this.FormatAstType(n.A) + "[]";
-        }
-        if (n.Kind == AstKind.TypeNullable) {
-            return this.FormatAstType(n.A) + "?";
-        }
-        if (n.Kind == AstKind.TypeRef) {
-            return "ref " + this.FormatAstType(n.A);
-        }
-        if (n.Kind == AstKind.TypePtr) {
-            return this.FormatAstType(n.A) + "*";
-        }
-        if (n.NameId > 0) { return this.interner.Get(n.NameId); }
-        return "?";
+        return AnalysisSymbolHelper.FormatAstType(this.arena, this.interner, nodeId);
     }
 
     private string FormatParamList(int declNodeId) {
@@ -911,8 +710,7 @@ public class SurfaceSummaryEmitter {
         sb.Append('(');
         for (int i = 0; i < md.ListLen; i = i + 1) {
             if (i > 0) { sb.Append(", "); }
-            int pId = this.arena.GetChild(declNodeId, i);
-            AstNode p = this.arena.GetNode(pId);
+            AstNode p = this.arena.GetNode(this.arena.GetChild(declNodeId, i));
             if ((p.Flags & AstFlags.Ref()) != 0) { sb.Append("ref "); }
             else if ((p.Flags & AstFlags.Out()) != 0) { sb.Append("out "); }
             else if ((p.Flags & AstFlags.Params()) != 0) { sb.Append("params "); }
@@ -929,8 +727,6 @@ public class SurfaceSummaryEmitter {
     private string FormatMethodLabel(string ownerName, string methodName, int declNodeId) {
         return ownerName + "." + methodName + this.FormatParamList(declNodeId);
     }
-
-    // ---- S4: --summary emitter ----
 
     private void PrintSummary(List<int> unitRoots) {
         StringBuilder sb = new StringBuilder();
@@ -988,11 +784,8 @@ public class SurfaceSummaryEmitter {
         if (!d.Span.IsValid() || d.Span.FileId < 0 || d.Span.FileId >= this.explicitFileCount) { return; }
         if ((d.Flags & (AstFlags.Private() | AstFlags.Internal())) != 0) { return; }
 
-        string kindName = "class";
-        if (d.Kind == AstKind.StructDecl) { kindName = "struct"; }
-        else if (d.Kind == AstKind.InterfaceDecl) { kindName = "interface"; }
-        else if (d.Kind == AstKind.EnumDecl) { kindName = "enum"; }
-
+        string kindName = d.Kind == AstKind.StructDecl ? "struct" :
+            (d.Kind == AstKind.InterfaceDecl ? "interface" : (d.Kind == AstKind.EnumDecl ? "enum" : "class"));
         string tName = d.NameId > 0 ? this.interner.Get(d.NameId) : "?";
         StringBuilder head = new StringBuilder();
         if ((d.Flags & AstFlags.Public()) != 0) { head.Append("public "); }
@@ -1022,8 +815,7 @@ public class SurfaceSummaryEmitter {
 
         HashSet<string> propNames = new HashSet<string>();
         for (int i = 0; i < d.ListLen; i = i + 1) {
-            int mid = this.arena.GetChild(nodeId, i);
-            AstNode m = this.arena.GetNode(mid);
+            AstNode m = this.arena.GetNode(this.arena.GetChild(nodeId, i));
             if (m.Kind == AstKind.PropertyDecl && m.NameId > 0) {
                 propNames.Add(this.interner.Get(m.NameId));
             }
@@ -1034,8 +826,10 @@ public class SurfaceSummaryEmitter {
             int mid = this.arena.GetChild(nodeId, i);
             if (mid < 0 || mid >= this.arena.NodeCount()) { continue; }
             AstNode m = this.arena.GetNode(mid);
+            if (m.Kind != AstKind.EnumMember && !allVisible && (m.Flags & (AstFlags.Public() | AstFlags.Protected())) == 0) {
+                continue;
+            }
             if (m.Kind == AstKind.MethodDecl) {
-                if (!allVisible && (m.Flags & (AstFlags.Public() | AstFlags.Protected())) == 0) { continue; }
                 string mn = m.NameId > 0 ? this.interner.Get(m.NameId) : "?";
                 if ((mn.StartsWith("get_") || mn.StartsWith("set_")) && mn.Length > 4 && propNames.Contains(mn.Substring(4, mn.Length - 4))) {
                     continue;
@@ -1047,15 +841,12 @@ public class SurfaceSummaryEmitter {
                 this.EmitSummaryLine(sb, "  ", sig, m.Span, mid, false);
                 membersCount = membersCount + 1;
             } else if (m.Kind == AstKind.CtorDecl) {
-                if (!allVisible && (m.Flags & (AstFlags.Public() | AstFlags.Protected())) == 0) { continue; }
                 string sig = SurfaceSummaryEmitter.FormatModifiers(m.Flags) + tName + this.FormatParamList(mid);
                 this.EmitSummaryLine(sb, "  ", sig, m.Span, mid, false);
                 membersCount = membersCount + 1;
             } else if (m.Kind == AstKind.PropertyDecl) {
-                if (!allVisible && (m.Flags & (AstFlags.Public() | AstFlags.Protected())) == 0) { continue; }
                 string pn = m.NameId > 0 ? this.interner.Get(m.NameId) : "?";
-                string acc = "";
-                if (m.B >= 0) { acc = acc + "get; "; }
+                string acc = m.B >= 0 ? "get; " : "";
                 if (m.C >= 0) {
                     AstNode sNode = this.arena.GetNode(m.C);
                     string sName = sNode.NameId > 0 ? this.interner.Get(sNode.NameId) : "set";
@@ -1065,7 +856,6 @@ public class SurfaceSummaryEmitter {
                 this.EmitSummaryLine(sb, "  ", sig, m.Span, -1, false);
                 membersCount = membersCount + 1;
             } else if (m.Kind == AstKind.FieldDecl) {
-                if (!allVisible && (m.Flags & (AstFlags.Public() | AstFlags.Protected())) == 0) { continue; }
                 string fn = m.NameId > 0 ? this.interner.Get(m.NameId) : "?";
                 string sig = SurfaceSummaryEmitter.FormatModifiers(m.Flags) + this.FormatAstType(m.A) + " " + fn;
                 this.EmitSummaryLine(sb, "  ", sig, m.Span, -1, false);
@@ -1099,8 +889,7 @@ public class SurfaceSummaryEmitter {
 
     private string FormatTypeContractTag(int typeDeclNodeId) {
         int typeSymId = 0;
-        if (!this.declToTypeSymId.TryGetValue(typeDeclNodeId, out typeSymId)) { return ""; }
-        return this.FormatContractFlags(typeSymId, true);
+        return this.declToTypeSymId.TryGetValue(typeDeclNodeId, out typeSymId) ? this.FormatContractFlags(typeSymId, true) : "";
     }
 
     private string FormatContractFlags(int symId, bool includeInheritedDet) {
@@ -1116,10 +905,7 @@ public class SurfaceSummaryEmitter {
                 guard = guard + 1;
                 Symbol p = this.sema.Symbols.GetSymbol(cur);
                 if (!p.IsValid()) { break; }
-                if ((p.ExtraFlags & SymExtraFlags.Deterministic()) != 0) {
-                    isDet = true;
-                    break;
-                }
+                if ((p.ExtraFlags & SymExtraFlags.Deterministic()) != 0) { isDet = true; break; }
                 cur = p.ParentSymId;
             }
         }
@@ -1142,19 +928,14 @@ public class SurfaceSummaryEmitter {
     private string FormatEffectsTag(int methodDeclNodeId) {
         int idx = -1;
         if (!this.declToMethodIdx.TryGetValue(methodDeclNodeId, out idx)) { return ""; }
-        string contracts = this.FormatContractFlags(this.mSymIds[idx], false);
-        List<string> throwsList = new List<string>();
-        for (int i = 0; i < this.mEscapeKeys[idx].Count; i = i + 1) { throwsList.Add(this.mEscapeKeys[idx][i]); }
-        SurfaceSummaryEmitter.SortStrings(throwsList);
-        List<int> capIds = new List<int>();
-        for (int i = 0; i < this.mCapKeys[idx].Count; i = i + 1) { capIds.Add(this.mCapKeys[idx][i]); }
-        SurfaceSummaryEmitter.SortInts(capIds);
+        SummaryMethodInfo mi = this.methods[idx];
+        string contracts = this.FormatContractFlags(mi.SymId, false);
+        List<string> throwsList = SurfaceSummaryEmitter.SortedCopyStrings(mi.EscapeKeys);
+        List<int> capIds = SurfaceSummaryEmitter.SortedCopyInts(mi.CapKeys);
         if (contracts.Length == 0 && throwsList.Count == 0 && capIds.Count == 0) { return ""; }
 
         StringBuilder sb = new StringBuilder();
-        if (contracts.Length > 0) {
-            sb.Append(contracts);
-        }
+        if (contracts.Length > 0) { sb.Append(contracts); }
         if (throwsList.Count > 0) {
             if (sb.Length > 0) { sb.Append("; "); }
             sb.Append("throws ");
@@ -1178,14 +959,11 @@ public class SurfaceSummaryEmitter {
         if (!sp.IsValid() || this.sourceMap == null) { return ""; }
         SourceFile? sf = this.sourceMap.GetFile(sp.FileId);
         if (sf == null) { return ""; }
-        int line = sf.ResolveLineCol(sp.Start).Line;
-        int cur = line - 1;
-        // Skip attributes [Foo] immediately above the declaration.
+        int cur = sf.ResolveLineCol(sp.Start).Line - 1;
         while (cur >= 1) {
             string t = sf.GetLineText(cur).Trim();
             if (t.StartsWith('[') && t.EndsWith(']')) { cur = cur - 1; } else { break; }
         }
-        if (cur < 1) { return ""; }
         List<string> commentLines = new List<string>();
         while (cur >= 1) {
             string t = sf.GetLineText(cur).Trim();
@@ -1200,7 +978,7 @@ public class SurfaceSummaryEmitter {
         string first = commentLines[commentLines.Count - 1];
         if (first.StartsWith("///")) { first = first.Substring(3, first.Length - 3).Trim(); }
         else if (first.StartsWith("//")) { first = first.Substring(2, first.Length - 2).Trim(); }
-        // Strip XML doc tags like <summary>...</summary>.
+
         string s = "";
         if (first.IndexOf('<') < 0) {
             s = first.Trim();
@@ -1213,27 +991,18 @@ public class SurfaceSummaryEmitter {
                 if (c == 60) {
                     if (!inTag && i > runStart) { clean.Append(first, runStart, i - runStart); }
                     inTag = true;
-                    continue;
-                }
-                if (inTag) {
-                    if (c == 62) {
-                        inTag = false;
-                        runStart = i + 1;
-                    }
-                    continue;
+                } else if (inTag && c == 62) {
+                    inTag = false;
+                    runStart = i + 1;
                 }
             }
             if (!inTag && first.Length > runStart) { clean.Append(first.Substring(runStart, first.Length - runStart)); }
             s = clean.ToString().Trim();
         }
         int zhDot = s.IndexOf("。");
-        if (zhDot >= 0) {
-            return s.Substring(0, zhDot + 3);
-        }
+        if (zhDot >= 0) { return s.Substring(0, zhDot + 3); }
         int enDot = s.IndexOf(". ");
-        if (enDot >= 0) {
-            return s.Substring(0, enDot + 1);
-        }
+        if (enDot >= 0) { return s.Substring(0, enDot + 1); }
         return s;
     }
 
@@ -1266,8 +1035,6 @@ public class SurfaceSummaryEmitter {
         return sb.ToString();
     }
 
-    // ---- S2: --query <symbol> emitter ----
-
     private bool PrintQuery(string queryName) {
         if (queryName == null) { queryName = ""; }
         List<int> hits = new List<int>();
@@ -1275,23 +1042,18 @@ public class SurfaceSummaryEmitter {
         if (dot >= 0) {
             string wantOwner = queryName.Substring(0, dot);
             string wantMethod = queryName.Substring(dot + 1, queryName.Length - dot - 1);
-            for (int i = 0; i < this.mSymIds.Count; i = i + 1) {
-                if (this.mOwnerNames[i] == wantOwner && this.mMethodNames[i] == wantMethod) {
+            for (int i = 0; i < this.methods.Count; i = i + 1) {
+                if (this.methods[i].OwnerName == wantOwner && this.methods[i].MethodName == wantMethod) {
                     hits.Add(i);
                 }
             }
         } else {
-            // Single name prefers matching a type name first (e.g. Store -> Store's methods).
-            for (int i = 0; i < this.mSymIds.Count; i = i + 1) {
-                if (this.mOwnerNames[i] == queryName) {
-                    hits.Add(i);
-                }
+            for (int i = 0; i < this.methods.Count; i = i + 1) {
+                if (this.methods[i].OwnerName == queryName) { hits.Add(i); }
             }
             if (hits.Count == 0) {
-                for (int i = 0; i < this.mSymIds.Count; i = i + 1) {
-                    if (this.mMethodNames[i] == queryName) {
-                        hits.Add(i);
-                    }
+                for (int i = 0; i < this.methods.Count; i = i + 1) {
+                    if (this.methods[i].MethodName == queryName) { hits.Add(i); }
                 }
             }
         }
@@ -1309,104 +1071,82 @@ public class SurfaceSummaryEmitter {
     }
 
     private void PrintSingleQueryRecord(int idx) {
-        AstNode md = this.arena.GetNode(this.mDeclIds[idx]);
+        SummaryMethodInfo mi = this.methods[idx];
+        AstNode md = this.arena.GetNode(mi.DeclId);
         SourceFile? sf = (this.sourceMap != null && md.Span.IsValid()) ? this.sourceMap.GetFile(md.Span.FileId) : null;
-        string filePath = sf != null ? sf.DisplayPath : "";
-        int line = this.GetLine(md.Span);
 
         CompilerJsonWriter jw = new CompilerJsonWriter();
         jw.BeginObject();
         jw.PropStr("kind", "query");
-        jw.PropStr("symbol", this.mLabels[idx]);
-        jw.PropStr("file", filePath);
-        jw.PropInt("line", line);
+        jw.PropStr("symbol", mi.Label);
+        jw.PropStr("file", sf != null ? sf.DisplayPath : "");
+        jw.PropInt("line", this.GetLine(md.Span));
 
-        // allocates
         jw.BeginPropArray("allocates");
         int allocCount = 0;
-        if (md.B >= 0) {
-            this.EmitAllocates(jw, md.B, ref allocCount);
-        }
+        if (md.B >= 0) { this.EmitAllocates(jw, md.B, ref allocCount); }
         jw.EndArray();
 
-        // captures
         jw.BeginPropArray("captures");
         int capCount = 0;
         if (md.B >= 0) {
             HashSet<int> outerLocals = new HashSet<int>();
-            this.CollectMethodParamAndLocalSyms(this.mDeclIds[idx], outerLocals);
+            this.CollectMethodParamAndLocalSyms(mi.DeclId, outerLocals);
             this.EmitCaptures(jw, md.B, outerLocals, ref capCount);
         }
         jw.EndArray();
 
-        // throws
         jw.BeginPropObject("throws");
         jw.BeginPropArray("direct");
-        List<string> dt = this.mDirectThrowNames[idx];
-        List<int> dl = this.mDirectThrowLines[idx];
-        for (int i = 0; i < dt.Count; i = i + 1) {
+        for (int i = 0; i < mi.DirectThrowNames.Count; i = i + 1) {
             jw.BeginObject();
-            jw.PropStr("type", dt[i]);
-            jw.PropInt("line", dl[i]);
+            jw.PropStr("type", mi.DirectThrowNames[i]);
+            jw.PropInt("line", mi.DirectThrowLines[i]);
             jw.EndObject();
         }
         jw.EndArray();
         jw.BeginPropArray("escapes");
-        List<string> escKeys = new List<string>();
-        for (int i = 0; i < this.mEscapeKeys[idx].Count; i = i + 1) { escKeys.Add(this.mEscapeKeys[idx][i]); }
-        SurfaceSummaryEmitter.SortStrings(escKeys);
+        List<string> escKeys = SurfaceSummaryEmitter.SortedCopyStrings(mi.EscapeKeys);
         for (int i = 0; i < escKeys.Count; i = i + 1) {
             jw.BeginObject();
             jw.PropStr("type", escKeys[i]);
-            jw.PropStr("via", this.mEscapes[idx][escKeys[i]]);
+            jw.PropStr("via", mi.Escapes[escKeys[i]]);
             jw.EndObject();
         }
         jw.EndArray();
         jw.PropBool("escapes_truncated", false);
         jw.EndObject();
 
-        // capabilities
         jw.BeginPropArray("capabilities");
-        List<int> capKeys = new List<int>();
-        for (int i = 0; i < this.mCapKeys[idx].Count; i = i + 1) { capKeys.Add(this.mCapKeys[idx][i]); }
-        SurfaceSummaryEmitter.SortInts(capKeys);
+        List<int> capKeys = SurfaceSummaryEmitter.SortedCopyInts(mi.CapKeys);
         for (int i = 0; i < capKeys.Count; i = i + 1) {
             jw.BeginObject();
             jw.PropStr("capability", SurfaceSummaryEmitter.CapName(capKeys[i]));
-            jw.PropStr("via", this.mCaps[idx][capKeys[i]]);
+            jw.PropStr("via", mi.Caps[capKeys[i]]);
             jw.EndObject();
         }
         jw.EndArray();
 
-        // calls (deduped, includes direct calls and method-group refs)
         jw.BeginPropArray("calls");
         HashSet<string> seenCalls = new HashSet<string>();
-        List<int> calls = this.mCalls[idx];
-        for (int i = 0; i < calls.Count; i = i + 1) {
-            string lab = this.mLabels[calls[i]];
-            if (seenCalls.Add(lab)) {
-                jw.ElemStr(lab);
-            }
+        for (int i = 0; i < mi.Calls.Count; i = i + 1) {
+            string lab = this.methods[mi.Calls[i]].Label;
+            if (seenCalls.Add(lab)) { jw.ElemStr(lab); }
         }
-        List<int> vrefs = this.mValRefs[idx];
-        for (int i = 0; i < vrefs.Count; i = i + 1) {
-            string lab = this.mLabels[vrefs[i]];
-            if (seenCalls.Add(lab)) {
-                jw.ElemStr(lab);
-            }
+        for (int i = 0; i < mi.ValRefs.Count; i = i + 1) {
+            string lab = this.methods[mi.ValRefs[i]].Label;
+            if (seenCalls.Add(lab)) { jw.ElemStr(lab); }
         }
         jw.EndArray();
 
-        // callers
         jw.BeginPropArray("callers");
-        for (int other = 0; other < this.mSymIds.Count; other = other + 1) {
-            List<int> oc = this.mCalls[other];
-            List<int> ol = this.mCallLines[other];
-            for (int c = 0; c < oc.Count; c = c + 1) {
-                if (oc[c] == idx) {
+        for (int other = 0; other < this.methods.Count; other = other + 1) {
+            SummaryMethodInfo om = this.methods[other];
+            for (int c = 0; c < om.Calls.Count; c = c + 1) {
+                if (om.Calls[c] == idx) {
                     jw.BeginObject();
-                    jw.PropStr("caller", this.mLabels[other]);
-                    jw.PropInt("line", ol[c]);
+                    jw.PropStr("caller", om.Label);
+                    jw.PropInt("line", om.CallLines[c]);
                     jw.EndObject();
                 }
             }
@@ -1420,23 +1160,13 @@ public class SurfaceSummaryEmitter {
     private void EmitAllocates(CompilerJsonWriter jw, int nodeId, ref int count) {
         if (nodeId < 0 || nodeId >= this.arena.NodeCount() || count >= 64) { return; }
         AstNode n = this.arena.GetNode(nodeId);
-        if (n.Kind == AstKind.NewObj) {
-            string what = this.FormatAstType(n.A);
+        string allocWhat = "";
+        if (n.Kind == AstKind.NewObj) { allocWhat = this.FormatAstType(n.A); }
+        else if (n.Kind == AstKind.NewArray) { allocWhat = this.FormatAstType(n.A) + "[]"; }
+        else if (n.Kind == AstKind.LambdaExpr) { allocWhat = "closure"; }
+        if (allocWhat.Length > 0) {
             jw.BeginObject();
-            jw.PropStr("what", what);
-            jw.PropInt("line", this.GetLine(n.Span));
-            jw.EndObject();
-            count = count + 1;
-        } else if (n.Kind == AstKind.NewArray) {
-            string what = this.FormatAstType(n.A) + "[]";
-            jw.BeginObject();
-            jw.PropStr("what", what);
-            jw.PropInt("line", this.GetLine(n.Span));
-            jw.EndObject();
-            count = count + 1;
-        } else if (n.Kind == AstKind.LambdaExpr) {
-            jw.BeginObject();
-            jw.PropStr("what", "closure");
+            jw.PropStr("what", allocWhat);
             jw.PropInt("line", this.GetLine(n.Span));
             jw.EndObject();
             count = count + 1;
@@ -1453,13 +1183,10 @@ public class SurfaceSummaryEmitter {
     private void CollectMethodParamAndLocalSyms(int declNodeId, HashSet<int> outerSyms) {
         AstNode md = this.arena.GetNode(declNodeId);
         for (int i = 0; i < md.ListLen; i = i + 1) {
-            int pId = this.arena.GetChild(declNodeId, i);
-            int pSym = this.sema.GetNodeSymbol(pId);
+            int pSym = this.sema.GetNodeSymbol(this.arena.GetChild(declNodeId, i));
             if (pSym > 0) { outerSyms.Add(pSym); }
         }
-        if (md.B >= 0) {
-            this.CollectVarDeclSyms(md.B, outerSyms);
-        }
+        if (md.B >= 0) { this.CollectVarDeclSyms(md.B, outerSyms); }
     }
 
     private void CollectVarDeclSyms(int nodeId, HashSet<int> syms) {
@@ -1493,11 +1220,7 @@ public class SurfaceSummaryEmitter {
                 jw.BeginObject();
                 jw.PropInt("line", this.GetLine(n.Span));
                 jw.PropBool("this", capThis);
-                jw.BeginPropArray("locals");
-                for (int i = 0; i < capLocals.Count; i = i + 1) {
-                    jw.ElemStr(capLocals[i]);
-                }
-                jw.EndArray();
+                AnalysisSymbolHelper.WriteStringArray(jw, "locals", capLocals);
                 jw.EndObject();
                 count = count + 1;
             }
@@ -1546,13 +1269,7 @@ public class SurfaceSummaryEmitter {
         }
     }
 
-    /// <summary>
-    /// S7 capability verification (--publish / --check-capabilities). The entry project
-    /// manifest must declare `capabilities`; it is the authority for the whole program.
-    /// A package manifest that declares `capabilities` further restricts the functions it
-    /// owns. A package without the field is not silently trusted: its inferred capabilities
-    /// are still required from the entry project manifest.
-    /// </summary>
+    /// <summary>S7 capability verification (--publish / --check-capabilities).</summary>
     public static bool CheckCapabilities(
         AstArena arena,
         StringInterner interner,
@@ -1587,8 +1304,7 @@ public class SurfaceSummaryEmitter {
             string mPath = PackageDiscovery.FindManifestForFile(sf.Path);
             fileToManifest[f] = mPath;
             if (mPath.Length == 0) { continue; }
-            if (f < explicitFileCount && !rootManifestSet.Contains(mPath)) {
-                rootManifestSet.Add(mPath);
+            if (f < explicitFileCount && rootManifestSet.Add(mPath)) {
                 rootManifests.Add(mPath);
                 rootManifestFile[mPath] = f;
             }
@@ -1598,76 +1314,62 @@ public class SurfaceSummaryEmitter {
                 PackageDiscovery.TryReadManifestCapabilities(mPath, out hasCaps, rawCaps);
                 manifestHasCaps[mPath] = hasCaps;
                 HashSet<string> capSet = new HashSet<string>();
-                for (int k = 0; k < rawCaps.Count; k = k + 1) {
-                    capSet.Add(rawCaps[k].ToLower());
-                }
+                for (int k = 0; k < rawCaps.Count; k = k + 1) { capSet.Add(rawCaps[k].ToLower()); }
                 manifestDeclared[mPath] = capSet;
             }
-            if (manifestHasCaps[mPath]) {
-                anyManifestWithCaps = true;
-            }
+            if (manifestHasCaps[mPath]) { anyManifestWithCaps = true; }
         }
         if (!anyManifestWithCaps && rootManifests.Count == 0) { return true; }
 
         SurfaceSummaryEmitter em = new SurfaceSummaryEmitter(arena, interner, sema, sourceMap, explicitFileCount);
         em.fileToManifest = fileToManifest;
-        em.AnalyzeProgram(unitRoots);
+        em.AnalyzeProgram();
 
         bool allOk = true;
         HashSet<string> reported = new HashSet<string>();
         Dictionary<string, HashSet<int>> rootOwnCaps = new Dictionary<string, HashSet<int>>();
-        for (int i = 0; i < em.mDeclIds.Count; i = i + 1) {
-            AstNode md = arena.GetNode(em.mDeclIds[i]);
-            SourceSpan sp = md.Span;
+        for (int i = 0; i < em.methods.Count; i = i + 1) {
+            SummaryMethodInfo mi = em.methods[i];
+            SourceSpan sp = arena.GetNode(mi.DeclId).Span;
             if (!sp.IsValid() || sp.FileId < 0 || sp.FileId >= fileCount) { continue; }
             string mPath = fileToManifest[sp.FileId];
             if (mPath == null || mPath.Length == 0) { continue; }
             bool isProj = mPath.EndsWith("zan.proj");
-            List<int> capKeys = isProj ? em.mCapKeys[i] : em.mOwnCapKeys[i];
+            List<int> capKeys = isProj ? mi.CapKeys : mi.OwnCapKeys;
             if (capKeys.Count == 0) { continue; }
 
             bool hasDeclared = false;
             manifestHasCaps.TryGetValue(mPath, out hasDeclared);
-            bool isRoot = rootManifestSet.Contains(mPath);
             if (!hasDeclared) {
-                if (isRoot) {
-                    if (!rootOwnCaps.ContainsKey(mPath)) {
-                        rootOwnCaps[mPath] = new HashSet<int>();
+                if (rootManifestSet.Contains(mPath)) {
+                    HashSet<int> ownSet;
+                    if (!rootOwnCaps.TryGetValue(mPath, out ownSet)) {
+                        ownSet = new HashSet<int>();
+                        rootOwnCaps[mPath] = ownSet;
                     }
-                    for (int k = 0; k < capKeys.Count; k = k + 1) {
-                        rootOwnCaps[mPath].Add(capKeys[k]);
-                    }
+                    for (int k = 0; k < capKeys.Count; k = k + 1) { ownSet.Add(capKeys[k]); }
                 }
-                // A package without a declaration is authorized through the entry project:
-                // reachable capabilities propagate into the root method's inferred set and
-                // are checked there.
                 continue;
             }
 
             HashSet<string> declared = manifestDeclared[mPath];
-            Dictionary<int, string> capChains = isProj ? em.mCaps[i] : em.mOwnCaps[i];
+            Dictionary<int, string> capChains = isProj ? mi.Caps : mi.OwnCaps;
             for (int k = 0; k < capKeys.Count; k = k + 1) {
                 int capId = capKeys[k];
                 string capName = SurfaceSummaryEmitter.CapName(capId);
-                if (capName.Length == 0) { continue; }
                 string capLow = capName.ToLower();
-                if (declared.Contains(capLow)) { continue; }
-
-                string dedupKey = mPath + "|" + capLow;
-                if (!reported.Add(dedupKey)) { continue; }
-
+                if (capName.Length == 0 || declared.Contains(capLow) || !reported.Add(mPath + "|" + capLow)) {
+                    continue;
+                }
                 string chain = "";
-                if (!capChains.TryGetValue(capId, out chain)) { chain = em.mLabels[i]; }
-                string msg = "undeclared capability '" + capName + "' used by '" + em.mLabels[i] +
-                             "' (via " + chain + "), not permitted by '" + mPath + "'";
-                string fix = "add \"" + capName + "\" to capabilities in " + mPath;
+                if (!capChains.TryGetValue(capId, out chain)) { chain = mi.Label; }
                 diag.ReportRich(
                     DiagSeverity.Error,
                     "S0133",
                     "capabilities",
-                    msg,
+                    "undeclared capability '" + capName + "' used by '" + mi.Label + "' (via " + chain + "), not permitted by '" + mPath + "'",
                     sp,
-                    fix,
+                    "add \"" + capName + "\" to capabilities in " + mPath,
                     null,
                     null
                 );
@@ -1675,76 +1377,45 @@ public class SurfaceSummaryEmitter {
             }
         }
 
-        HashSet<int> effective = new HashSet<int>();
         for (int r = 0; r < rootManifests.Count; r = r + 1) {
             string rootPath = rootManifests[r];
             bool hasDeclaredRoot = false;
             manifestHasCaps.TryGetValue(rootPath, out hasDeclaredRoot);
-            if (!hasDeclaredRoot) {
-                effective.Clear();
-                HashSet<int> ownSet;
-                if (rootOwnCaps.TryGetValue(rootPath, out ownSet)) {
-                    foreach (int c in ownSet) { effective.Add(c); }
-                }
-                List<string> names = new List<string>();
-                foreach (int c in effective) {
+            if (hasDeclaredRoot) { continue; }
+
+            List<string> names = new List<string>();
+            HashSet<int> ownSet;
+            if (rootOwnCaps.TryGetValue(rootPath, out ownSet)) {
+                foreach (int c in ownSet) {
                     string nm = SurfaceSummaryEmitter.CapName(c);
                     if (nm.Length > 0) { names.Add(nm); }
                 }
-                SurfaceSummaryEmitter.SortStrings(names);
-                StringBuilder declaredSb = new StringBuilder();
-                for (int n = 0; n < names.Count; n = n + 1) {
-                    if (n > 0) { declaredSb.Append(", "); }
-                    declaredSb.Append('"');
-                    declaredSb.Append(names[n]);
-                    declaredSb.Append('"');
-                }
-                string declaredList = declaredSb.ToString();
-                string fix = "add capabilities = [" + declaredList + "] to " + rootPath;
-                string msg = "manifest '" + rootPath + "' must declare capabilities in --publish/--check-capabilities mode";
-                if (names.Count > 0) {
-                    msg = msg + "; inferred: " + declaredList;
-                }
-                int fileId = 0;
-                rootManifestFile.TryGetValue(rootPath, out fileId);
-                diag.ReportRich(
-                    DiagSeverity.Error,
-                    "S0133",
-                    "capabilities",
-                    msg,
-                    new SourceSpan(fileId, 0, 1),
-                    fix,
-                    null,
-                    null
-                );
-                allOk = false;
-                continue;
             }
+            AnalysisSymbolHelper.SortStrings(names);
+            StringBuilder declaredSb = new StringBuilder();
+            for (int n = 0; n < names.Count; n = n + 1) {
+                if (n > 0) { declaredSb.Append(", "); }
+                declaredSb.Append('"');
+                declaredSb.Append(names[n]);
+                declaredSb.Append('"');
+            }
+            string declaredList = declaredSb.ToString();
+            string msg = "manifest '" + rootPath + "' must declare capabilities in --publish/--check-capabilities mode";
+            if (names.Count > 0) { msg = msg + "; inferred: " + declaredList; }
+            int fileId = 0;
+            rootManifestFile.TryGetValue(rootPath, out fileId);
+            diag.ReportRich(
+                DiagSeverity.Error,
+                "S0133",
+                "capabilities",
+                msg,
+                new SourceSpan(fileId, 0, 1),
+                "add capabilities = [" + declaredList + "] to " + rootPath,
+                null,
+                null
+            );
+            allOk = false;
         }
         return allOk;
-    }
-
-    private static void SortStrings(List<string> items) {
-        for (int i = 1; i < items.Count; i = i + 1) {
-            string key = items[i];
-            int j = i - 1;
-            while (j >= 0 && String.CompareOrdinal(items[j], key) > 0) {
-                items[j + 1] = items[j];
-                j = j - 1;
-            }
-            items[j + 1] = key;
-        }
-    }
-
-    private static void SortInts(List<int> items) {
-        for (int i = 1; i < items.Count; i = i + 1) {
-            int key = items[i];
-            int j = i - 1;
-            while (j >= 0 && items[j] > key) {
-                items[j + 1] = items[j];
-                j = j - 1;
-            }
-            items[j + 1] = key;
-        }
     }
 }
