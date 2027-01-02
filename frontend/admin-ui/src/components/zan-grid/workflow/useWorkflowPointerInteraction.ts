@@ -6,7 +6,7 @@ import type {
   WorkflowNode,
   WorkflowPort,
   ZanWorkflowGraph
-} from './workflow-types';
+} from './core/workflow-types';
 import {
   addEdgeSafe,
   canConnectPortTypes,
@@ -14,20 +14,20 @@ import {
   getPortAnchor,
   screenToWorld,
   snapCoord
-} from './workflow-engine';
+} from './core/workflow-engine';
 import {
   computeSmartSnap,
   findEdgesCrossedByLine,
   findSpliceableEdgeForNode,
   spliceNodeIntoEdge
-} from './workflow-interactions';
+} from './core/workflow-interactions';
 import {
   clampPopupPosition,
   collectGroupChildOrigins,
   findNodesInMarquee,
   formatMarqueeStyle,
   formatPortIncompatibilityReason
-} from './workflow-pointer-helpers';
+} from './core/workflow-pointer-helpers';
 
 export interface QuickAddPopupState {
   screenX: number;

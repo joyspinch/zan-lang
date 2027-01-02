@@ -1,6 +1,5 @@
 import axios from 'axios';
 import type { AxiosError, AxiosInstance, AxiosResponse, InternalAxiosRequestConfig } from 'axios';
-import { BACKEND_ERROR_CODE, createFlatRequest } from '@sa/axios';
 import { useAuthStore } from '@/store/modules/auth';
 import { getRefreshToken, setRefreshToken, setToken } from '@/store/modules/auth/shared';
 import { useShellStore } from '@/store/modules/shell';
@@ -9,13 +8,13 @@ import { getServiceBaseURL } from '@/utils/service';
 import { notifyContainerUnauthorized } from '@/utils/external-auth';
 import { $t } from '@/locales';
 import { joinAppBaseUrl, shellEndpoints } from '../protocol';
+import { BACKEND_ERROR_CODE, createFlatRequest } from './client';
 import { getAuthorization, showErrorMsg } from './shared';
 import type { RequestInstanceState } from './type';
 
 const isHttpProxy = import.meta.env.DEV && import.meta.env.VITE_HTTP_PROXY === 'Y';
 const { baseURL } = getServiceBaseURL(import.meta.env, isHttpProxy);
 
-// Match the Zan.Mvc double-submit defaults. Axios restricts XSRF headers to same-origin URLs.
 const xsrf = { xsrfCookieName: 'csrf_token', xsrfHeaderName: 'X-CSRF-Token' };
 
 type RetriableRequestConfig = InternalAxiosRequestConfig & { _authRetried?: boolean };
@@ -141,12 +140,11 @@ export const request = createFlatRequest(
       return config;
     },
     isBackendSuccess(response) {
-      // 兼容 Zan.Mvc 壳信封 resp_code === "0000" 以及标准 ApiController code === 0
       const data = response.data as any;
       const code = data?.resp_code ?? data?.code;
       return String(code) === import.meta.env.VITE_SERVICE_SUCCESS_CODE || code === 0;
     },
-    async onBackendFail(response, _instance) {
+    async onBackendFail(response) {
       const rawData = response.data as any;
       const responseCode = String(rawData?.resp_code ?? rawData?.code ?? '');
 

@@ -4,7 +4,7 @@ import {
   isToolNeedRow,
   partitionToolbarTools,
   pickDefaultRowDblClickAction
-} from './table-tools-helpers';
+} from './model/table-tools-helpers';
 
 export { isToolNeedRow };
 

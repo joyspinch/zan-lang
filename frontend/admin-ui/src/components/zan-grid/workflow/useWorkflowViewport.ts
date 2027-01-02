@@ -5,9 +5,9 @@ import {
   estimateNodeHeight,
   screenToWorld,
   zoomAtPoint
-} from './workflow-engine';
-import { isLodOverview } from './workflow-interactions';
-import type { WorkflowViewport, ZanWorkflowGraph } from './workflow-types';
+} from './core/workflow-engine';
+import { isLodOverview } from './core/workflow-interactions';
+import type { WorkflowViewport, ZanWorkflowGraph } from './core/workflow-types';
 
 export const MINIMAP_W = 168;
 export const MINIMAP_H = 104;

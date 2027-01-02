@@ -19,7 +19,7 @@ import {
   extractListResponseData,
   extractSharedFilterParams,
   resolveListErrorMessage
-} from './table-data-helpers';
+} from './model/table-data-helpers';
 
 export interface ZanTableConfState {
   showPages: boolean;

@@ -1,25 +1,17 @@
 import { useRouter } from 'vue-router';
 import type { RouteLocationRaw } from 'vue-router';
-import type { RouteKey } from '@elegant-router/types';
+import type { ZanRouteKey } from '@/router/routes/zan-routes';
 import { router as globalRouter } from '@/router';
 import { appendAccountKeyToPath, withAccountKeyQuery } from '@/utils/account';
 
-/**
- * Router push
- *
- * Jump to the specified route, it can replace function router.push
- *
- * @param inSetup Whether is in vue script setup
- */
 export function useRouterPush(inSetup = true) {
   const router = inSetup ? useRouter() : globalRouter;
   const route = globalRouter.currentRoute;
 
   const routerPush = router.push;
-
   const routerBack = router.back;
 
-  async function routerPushByKey(key: RouteKey, options?: App.Global.RouterPushOptions) {
+  async function routerPushByKey(key: ZanRouteKey, options?: App.Global.RouterPushOptions) {
     const { query, params } = options || {};
 
     const routeLocation: RouteLocationRaw = {
@@ -35,7 +27,7 @@ export function useRouterPush(inSetup = true) {
     return routerPush(routeLocation);
   }
 
-  function routerPushByKeyWithMetaQuery(key: RouteKey) {
+  function routerPushByKeyWithMetaQuery(key: ZanRouteKey) {
     const allRoutes = router.getRoutes();
     const meta = allRoutes.find(item => item.name === key)?.meta || null;
 
@@ -52,46 +44,26 @@ export function useRouterPush(inSetup = true) {
     return routerPushByKey('root');
   }
 
-  /**
-   * Navigate to login page
-   *
-   * @param loginModule The login module
-   * @param redirectUrl The redirect url, if not specified, it will be the current route fullPath
-   */
   async function toLogin(loginModule?: UnionKey.LoginModule, redirectUrl?: string) {
     const module = loginModule || 'pwd-login';
 
     const options: App.Global.RouterPushOptions = {
       params: {
         module
+      },
+      query: {
+        redirect: appendAccountKeyToPath(redirectUrl || route.value.fullPath)
       }
-    };
-
-    const redirect = redirectUrl || route.value.fullPath;
-
-    options.query = {
-      redirect: appendAccountKeyToPath(redirect)
     };
 
     return routerPushByKey('login', options);
   }
 
-  /**
-   * Toggle login module
-   *
-   * @param module
-   */
   async function toggleLoginModule(module: UnionKey.LoginModule) {
     const query = route.value.query as Record<string, string>;
-
     return routerPushByKey('login', { query, params: { module } });
   }
 
-  /**
-   * Redirect from login
-   *
-   * @param [needRedirect=true] Whether to redirect after login. Default is `true`
-   */
   async function redirectFromLogin(needRedirect = true) {
     const redirect = route.value.query?.redirect as string;
 

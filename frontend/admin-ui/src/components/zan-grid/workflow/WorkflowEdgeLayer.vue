@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { AlignmentGuide, WorkflowEdge } from './workflow-types';
+import type { AlignmentGuide, WorkflowEdge } from './core/workflow-types';
 
 defineOptions({ name: 'WorkflowEdgeLayer' });
 

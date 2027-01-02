@@ -12,6 +12,7 @@
 - `/api/shell/dict`：全局字典映射
 - `/api/shell/login` / `/api/shell/refresh` / `/api/shell/logout` / `/api/shell/me` / `/api/shell/prefs`：会话、401 单飞静默续期、MFA 与主题偏好同步
 - `PUT <route>/conf`：各业务控制器声明页面形态，由 [`src/components/zan-grid/page-type-registry.ts`](./src/components/zan-grid/page-type-registry.ts) 统一注册与分发（`crud` 表格、`dashboard` 看板、`bi` 驾驶舱、`form` 表单、`api-docs`、`wiki`、`media`、`coder`、`workflow`）
+- 纯正 Zan 原生底座：零外部脚手架子包与路由代码生成器依赖，内置原生 sRGB/HSV 11 阶色板引擎（[`src/theme/color.ts`](./src/theme/color.ts)）、静态/动态路由转换器（[`src/router/routes/zan-routes.ts`](./src/router/routes/zan-routes.ts)）、单实例请求客户端（[`src/service/request/client.ts`](./src/service/request/client.ts)）与工作台布局原语（`ZanWorkbenchLayout` / `ZanPageTab` / `ZanScrollbar`），全部源码目录严格满足 `≤ 15` 生产文件的容量治理门禁
 - 安全基线：富文本预览经由 [`src/utils/sanitize-html.ts`](./src/utils/sanitize-html.ts) 严格标签/属性白名单消毒；任务 SSE 流（[`src/store/modules/task/index.ts`](./src/store/modules/task/index.ts)）改用 `fetch` + `Authorization: Bearer` 流式解析与指数退避重连，不在 URL 查询串暴露令牌
 
 ## Zan 工作台

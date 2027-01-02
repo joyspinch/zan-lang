@@ -6,7 +6,7 @@ import {
   replaceApiController,
   resolveTabMode,
   splitApiObj
-} from './table-tab-helpers.ts';
+} from './model/table-tab-helpers.ts';
 
 test('splitApiObj and replaceApiController preserve query strings and hash fragments', () => {
   assert.deepEqual(splitApiObj(' /api/v1/users?active=1#top '), {

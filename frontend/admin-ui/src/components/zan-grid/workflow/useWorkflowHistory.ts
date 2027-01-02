@@ -1,7 +1,7 @@
 import { ref, type ComputedRef, type Ref } from 'vue';
-import type { ZanWorkflowGraph } from './workflow-types';
-import { cloneGraph } from './workflow-engine';
-import { extractClipboardFragment, pasteClipboardFragment } from './workflow-interactions';
+import type { ZanWorkflowGraph } from './core/workflow-types';
+import { cloneGraph } from './core/workflow-engine';
+import { extractClipboardFragment, pasteClipboardFragment } from './core/workflow-interactions';
 
 export interface UseWorkflowHistoryOptions {
   graph: Ref<ZanWorkflowGraph>;

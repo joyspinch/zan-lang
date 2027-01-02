@@ -1,5 +1,5 @@
 import type { RouteLocationNormalizedLoaded } from 'vue-router';
-import type { ElegantConstRoute, RouteKey, RouteMap } from '@elegant-router/types';
+import type { ZanRouteKey, ZanRouteNode, ZanRoutePath } from '@/router/routes/zan-routes';
 import { useSvgIcon } from '@/hooks/common/icon';
 import { $t } from '@/locales';
 import {
@@ -18,22 +18,15 @@ export {
   transformMenuToSearchMenus
 };
 
-/**
- * Get global menus by auth routes
- *
- * @param routes Auth routes
- */
-export function getGlobalMenusByAuthRoutes(routes: ElegantConstRoute[]) {
+export function getGlobalMenusByAuthRoutes(routes: ZanRouteNode[]) {
   const menus: App.Global.Menu[] = [];
 
   routes.forEach(route => {
     if (!route.meta?.hideInMenu) {
       const menu = getGlobalMenuByBaseRoute(route);
-
       if (route.children?.some(child => !child.meta?.hideInMenu)) {
         menu.children = getGlobalMenusByAuthRoutes(route.children);
       }
-
       menus.push(menu);
     }
   });
@@ -41,40 +34,21 @@ export function getGlobalMenusByAuthRoutes(routes: ElegantConstRoute[]) {
   return menus;
 }
 
-/**
- * Update locale of global menus
- *
- * @param menus
- */
 export function updateLocaleOfGlobalMenus(menus: App.Global.Menu[]) {
-  const result: App.Global.Menu[] = [];
-
-  menus.forEach(menu => {
+  return menus.map(menu => {
     const { i18nKey, label, children } = menu;
-
-    const newLabel = i18nKey ? $t(i18nKey) : label;
-
-    const newMenu: App.Global.Menu = {
+    const nextMenu: App.Global.Menu = {
       ...menu,
-      label: newLabel
+      label: i18nKey ? $t(i18nKey) : label
     };
-
     if (children?.length) {
-      newMenu.children = updateLocaleOfGlobalMenus(children);
+      nextMenu.children = updateLocaleOfGlobalMenus(children);
     }
-
-    result.push(newMenu);
+    return nextMenu;
   });
-
-  return result;
 }
 
-/**
- * Get global menu by route
- *
- * @param route
- */
-function getGlobalMenuByBaseRoute(route: RouteLocationNormalizedLoaded | ElegantConstRoute) {
+function getGlobalMenuByBaseRoute(route: RouteLocationNormalizedLoaded | ZanRouteNode) {
   const { SvgIconVNode } = useSvgIcon();
 
   const { name, path } = route;
@@ -86,19 +60,14 @@ function getGlobalMenuByBaseRoute(route: RouteLocationNormalizedLoaded | Elegant
     key: name as string,
     label,
     i18nKey,
-    routeKey: name as RouteKey,
-    routePath: path as RouteMap[RouteKey],
+    routeKey: name as ZanRouteKey,
+    routePath: path as ZanRoutePath,
     icon: SvgIconVNode({ icon, localIcon, fontSize: iconFontSize || 20 })
   };
 
   return menu;
 }
 
-/**
- * Transform menu to breadcrumb
- *
- * @param menu
- */
 function transformMenuToBreadcrumb(menu: App.Global.Menu) {
   const { children, ...rest } = menu;
 
@@ -113,12 +82,6 @@ function transformMenuToBreadcrumb(menu: App.Global.Menu) {
   return breadcrumb;
 }
 
-/**
- * Get breadcrumbs by route
- *
- * @param route
- * @param menus
- */
 export function getBreadcrumbsByRoute(
   route: RouteLocationNormalizedLoaded,
   menus: App.Global.Menu[]
@@ -133,14 +96,11 @@ export function getBreadcrumbsByRoute(
 
     if (menu.key === activeKey) {
       const ROUTE_DEGREE_SPLITTER = '_';
-
       const parentKey = key.split(ROUTE_DEGREE_SPLITTER).slice(0, -1).join(ROUTE_DEGREE_SPLITTER);
-
       const breadcrumbMenu = getGlobalMenuByBaseRoute(route);
       if (parentKey !== activeKey) {
         return [transformMenuToBreadcrumb(breadcrumbMenu)];
       }
-
       return [transformMenuToBreadcrumb(menu), transformMenuToBreadcrumb(breadcrumbMenu)];
     }
 

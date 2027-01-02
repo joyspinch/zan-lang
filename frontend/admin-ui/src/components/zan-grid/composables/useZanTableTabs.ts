@@ -1,6 +1,6 @@
 import { computed, ref, type Ref } from 'vue';
 import { resolveCrudActionUrl } from '@/service/protocol';
-import { getTabField, getTabIndex, replaceApiController, resolveTabMode, splitApiObj } from './table-tab-helpers';
+import { getTabField, getTabIndex, replaceApiController, resolveTabMode, splitApiObj } from './model/table-tab-helpers';
 
 export { getTabField, getTabIndex, replaceApiController, resolveTabMode, splitApiObj };
 

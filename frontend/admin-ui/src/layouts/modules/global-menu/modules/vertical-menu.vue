@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue';
-import { SimpleScrollbar } from '@sa/materials';
+import ZanScrollbar from '@/layouts/components/zan-scrollbar.vue';
 import { GLOBAL_SIDER_MENU_ID } from '@/constants/app';
 import { useAppStore } from '@/store/modules/app';
 import { useThemeStore } from '@/store/modules/theme';
@@ -35,26 +35,30 @@ function selectedRow() {
   return nav.value?.querySelector<HTMLElement>('.n-menu-item-content--selected');
 }
 
-watch([selectedKey, () => appStore.siderCollapse], async ([key, collapsed], [previous, wasCollapsed]) => {
-  const from = selectedRow()?.getBoundingClientRect().top;
-  updateExpandedKeys();
-  await nextTick();
-  const row = selectedRow();
-  if (!row || !key || key === previous || collapsed) return;
-  const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  if (from !== undefined && !wasCollapsed && !reduce) {
-    const delta = from - row.getBoundingClientRect().top;
-    row.style.setProperty('--zan-from', `${delta}px`);
-    row.classList.add('zan-arriving');
-    row.addEventListener('animationend', () => row.classList.remove('zan-arriving'), { once: true });
-  }
-  row.scrollIntoView({ block: 'nearest' });
-}, { immediate: true });
+watch(
+  [selectedKey, () => appStore.siderCollapse],
+  async ([key, collapsed], [previous, wasCollapsed]) => {
+    const from = selectedRow()?.getBoundingClientRect().top;
+    updateExpandedKeys();
+    await nextTick();
+    const row = selectedRow();
+    if (!row || !key || key === previous || collapsed) return;
+    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (from !== undefined && !wasCollapsed && !reduce) {
+      const delta = from - row.getBoundingClientRect().top;
+      row.style.setProperty('--zan-from', `${delta}px`);
+      row.classList.add('zan-arriving');
+      row.addEventListener('animationend', () => row.classList.remove('zan-arriving'), { once: true });
+    }
+    row.scrollIntoView({ block: 'nearest' });
+  },
+  { immediate: true }
+);
 </script>
 
 <template>
   <Teleport :to="`#${GLOBAL_SIDER_MENU_ID}`">
-    <SimpleScrollbar>
+    <ZanScrollbar>
       <nav ref="nav" aria-label="主导航" class="zan-nav">
         <NMenu
           v-model:expanded-keys="expandedKeys"
@@ -69,7 +73,7 @@ watch([selectedKey, () => appStore.siderCollapse], async ([key, collapsed], [pre
           @update:value="routerPushByKeyWithMetaQuery"
         />
       </nav>
-    </SimpleScrollbar>
+    </ZanScrollbar>
   </Teleport>
 </template>
 

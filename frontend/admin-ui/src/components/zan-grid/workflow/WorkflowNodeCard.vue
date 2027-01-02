@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { NTag } from 'naive-ui';
-import { DEFAULT_NODE_WIDTH, portTypeColor } from './workflow-engine';
-import { PORT_TYPE_META, type WorkflowNode, type WorkflowPort } from './workflow-types';
+import { DEFAULT_NODE_WIDTH, portTypeColor } from './core/workflow-engine';
+import { PORT_TYPE_META, type WorkflowNode, type WorkflowPort } from './core/workflow-types';
 
 defineOptions({ name: 'WorkflowNodeCard' });
 

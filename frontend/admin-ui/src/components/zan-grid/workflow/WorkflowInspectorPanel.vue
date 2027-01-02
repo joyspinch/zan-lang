@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { NButton, NInput, NInputNumber, NSelect, NSwitch } from 'naive-ui';
-import { PORT_TYPE_META, type WorkflowEdge, type WorkflowGroup, type WorkflowNode } from './workflow-types';
+import { PORT_TYPE_META, type WorkflowEdge, type WorkflowGroup, type WorkflowNode } from './core/workflow-types';
 
 defineOptions({ name: 'WorkflowInspectorPanel' });
 

@@ -1,19 +1,14 @@
 declare namespace Api {
-  /**
-   * namespace Route
-   *
-   * backend api module: "route"
-   */
   namespace Route {
-    type ElegantConstRoute = import('@elegant-router/types').ElegantConstRoute;
+    type ZanRouteNode = import('@/router/routes/zan-routes').ZanRouteNode;
 
-    interface MenuRoute extends ElegantConstRoute {
+    interface MenuRoute extends ZanRouteNode {
       id: string;
     }
 
     interface UserRoute {
       routes: MenuRoute[];
-      home: import('@elegant-router/types').LastLevelRouteKey;
+      home: import('@/router/routes/zan-routes').ZanRouteKey;
     }
   }
 }

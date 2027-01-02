@@ -1,7 +1,7 @@
 <script lang="ts" setup>
 import { computed, defineAsyncComponent, ref, watch } from 'vue';
 import { useEventListener } from '@vueuse/core';
-import { useBoolean } from '@sa/hooks';
+import { useBoolean } from '@/hooks/common/boolean';
 import { useShellStore } from '@/store/modules/shell';
 import { useAppStore } from '@/store/modules/app';
 import { $t } from '@/locales';

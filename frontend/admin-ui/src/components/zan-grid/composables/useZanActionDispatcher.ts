@@ -12,7 +12,7 @@ import {
   resolveActionLayerDefaults,
   resolveActionMode,
   type ShellActionMode
-} from './action-dispatcher-helpers';
+} from './model/action-dispatcher-helpers';
 import {
   buildNavigateParams,
   normalizeNavigateTarget,
@@ -22,11 +22,11 @@ import {
 export { resolveActionMode, type ShellActionMode };
 
 const GeneralForm = defineAsyncComponent(() => import('../forms/GeneralForm.vue'));
-const ConfirmActionModal = defineAsyncComponent(() => import('../forms/ConfirmActionModal.vue'));
-const DetailDrawer = defineAsyncComponent(() => import('../forms/DetailDrawer.vue'));
-const IframeModal = defineAsyncComponent(() => import('../forms/IframeModal.vue'));
-const SubTableModal = defineAsyncComponent(() => import('../forms/SubTableModal.vue'));
-const PickerModal = defineAsyncComponent(() => import('../forms/PickerModal.vue'));
+const ConfirmActionModal = defineAsyncComponent(() => import('../modals/ConfirmActionModal.vue'));
+const DetailDrawer = defineAsyncComponent(() => import('../modals/DetailDrawer.vue'));
+const IframeModal = defineAsyncComponent(() => import('../modals/IframeModal.vue'));
+const SubTableModal = defineAsyncComponent(() => import('../modals/SubTableModal.vue'));
+const PickerModal = defineAsyncComponent(() => import('../modals/PickerModal.vue'));
 
 export interface UseZanActionDispatcherOptions {
   openNaiveLayer: (options: any) => any;

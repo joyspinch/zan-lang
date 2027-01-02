@@ -53,8 +53,8 @@ import { usePageActivity } from './composables/useVisiblePage';
 import { useZanActionDispatcher } from './composables/useZanActionDispatcher';
 import type { ZanTableFilterStrategyProvider } from './filter-strategy-storage';
 
-const HeaderChartStrip = defineAsyncComponent(() => import('./HeaderChartStrip.vue'));
-const LeftMasterPanel = defineAsyncComponent(() => import('./LeftMasterPanel.vue'));
+const HeaderChartStrip = defineAsyncComponent(() => import('./panels/HeaderChartStrip.vue'));
+const LeftMasterPanel = defineAsyncComponent(() => import('./panels/LeftMasterPanel.vue'));
 
 interface Props {
   tableName?: string;

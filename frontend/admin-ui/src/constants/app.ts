@@ -1,8 +1,8 @@
 import { transformRecordToOption } from '@/utils/common';
 
-export const GLOBAL_HEADER_MENU_ID = '__GLOBAL_HEADER_MENU__';
-
-export const GLOBAL_SIDER_MENU_ID = '__GLOBAL_SIDER_MENU__';
+export const GLOBAL_HEADER_MENU_ID = '__ZAN_HEADER_MENU__';
+export const GLOBAL_SIDER_MENU_ID = '__ZAN_SIDER_MENU__';
+export const LAYOUT_SCROLL_EL_ID = '__ZAN_SCROLL_EL__';
 
 export const themeSchemaRecord: Record<UnionKey.ThemeScheme, App.I18n.I18nKey> = {
   light: 'theme.appearance.themeSchema.light',
@@ -18,11 +18,7 @@ export const loginModuleRecord: Record<UnionKey.LoginModule, App.I18n.I18nKey> =
 
 export const themeLayoutModeRecord: Record<UnionKey.ThemeLayoutMode, App.I18n.I18nKey> = {
   vertical: 'theme.layout.layoutMode.vertical',
-  'vertical-mix': 'theme.layout.layoutMode.vertical-mix',
-  'vertical-hybrid-header-first': 'theme.layout.layoutMode.vertical-hybrid-header-first',
-  horizontal: 'theme.layout.layoutMode.horizontal',
-  'top-hybrid-sidebar-first': 'theme.layout.layoutMode.top-hybrid-sidebar-first',
-  'top-hybrid-header-first': 'theme.layout.layoutMode.top-hybrid-header-first'
+  horizontal: 'theme.layout.layoutMode.horizontal'
 };
 
 export const themeLayoutModeOptions = transformRecordToOption(themeLayoutModeRecord);
@@ -35,9 +31,8 @@ export const themeScrollModeRecord: Record<UnionKey.ThemeScrollMode, App.I18n.I1
 export const themeScrollModeOptions = transformRecordToOption(themeScrollModeRecord);
 
 export const themeTabModeRecord: Record<UnionKey.ThemeTabMode, App.I18n.I18nKey> = {
-  chrome: 'theme.layout.tab.mode.chrome',
-  button: 'theme.layout.tab.mode.button',
-  slider: 'theme.layout.tab.mode.slider'
+  slider: 'theme.layout.tab.mode.slider',
+  button: 'theme.layout.tab.mode.button'
 };
 
 export const themeTabModeOptions = transformRecordToOption(themeTabModeRecord);

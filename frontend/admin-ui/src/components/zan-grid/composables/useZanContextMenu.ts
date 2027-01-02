@@ -19,7 +19,7 @@ import {
   resolveServerMenuRowRequirement,
   shouldShowServerMenuItemForTab,
   type ServerContextMenuNode
-} from './context-menu-helpers';
+} from './model/context-menu-helpers';
 
 export {
   NAVIGATE_ACTION_PREFIX,

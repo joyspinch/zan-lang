@@ -25,7 +25,7 @@ import {
   filterControlValue,
   getFilterPlaceholder,
   isInstantFilterType
-} from './filter-bar-helpers';
+} from './model/filter-bar-helpers';
 
 export { filterControlValue, getFilterPlaceholder, isInstantFilterType };
 

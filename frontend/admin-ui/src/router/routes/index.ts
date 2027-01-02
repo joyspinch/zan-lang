@@ -1,22 +1,16 @@
-import type { CustomRoute, ElegantConstRoute, ElegantRoute } from '@elegant-router/types';
-import { generatedRoutes } from '../elegant/routes';
-import { layouts, views } from '../elegant/imports';
-import { transformElegantRoutesToVueRoutes } from '../elegant/transform';
+import { zanLayouts, zanViews } from './components';
+import {
+  ZAN_BUILTIN_ROUTES,
+  type ZanRouteNode,
+  transformZanRoutesToVueRoutes
+} from './zan-routes';
 
-/**
- * custom routes
- *
- * @link https://github.com/soybeanjs/elegant-router?tab=readme-ov-file#custom-route
- */
-const customRoutes: CustomRoute[] = [];
-
-/** create routes when the auth route mode is static */
+/** 提取内置常量路由（免登录路由）与内置受保护路由（如 /home, /vlist） */
 export function createStaticRoutes() {
-  const constantRoutes: ElegantRoute[] = [];
+  const constantRoutes: ZanRouteNode[] = [];
+  const authRoutes: ZanRouteNode[] = [];
 
-  const authRoutes: ElegantRoute[] = [];
-
-  [...customRoutes, ...generatedRoutes].forEach(item => {
+  ZAN_BUILTIN_ROUTES.forEach(item => {
     if (item.meta?.constant) {
       constantRoutes.push(item);
     } else {
@@ -30,11 +24,6 @@ export function createStaticRoutes() {
   };
 }
 
-/**
- * Get auth vue routes
- *
- * @param routes Elegant routes
- */
-export function getAuthVueRoutes(routes: ElegantConstRoute[]) {
-  return transformElegantRoutesToVueRoutes(routes, layouts, views);
+export function getAuthVueRoutes(routes: ZanRouteNode[]) {
+  return transformZanRoutesToVueRoutes(routes, zanLayouts, zanViews);
 }

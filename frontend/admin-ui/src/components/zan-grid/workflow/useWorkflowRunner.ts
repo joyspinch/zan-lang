@@ -1,7 +1,7 @@
 import { ref, type ComputedRef, type Ref } from 'vue';
-import type { WorkflowNode, ZanWorkflowGraph } from './workflow-types';
-import { cloneGraph, topologicalLayers } from './workflow-engine';
-import { computeNodeCacheKey, parseSseChunk } from './workflow-interactions';
+import type { WorkflowNode, ZanWorkflowGraph } from './core/workflow-types';
+import { cloneGraph, topologicalLayers } from './core/workflow-engine';
+import { computeNodeCacheKey, parseSseChunk } from './core/workflow-interactions';
 
 export interface WorkflowRunCacheEntry {
   cacheKey: string;

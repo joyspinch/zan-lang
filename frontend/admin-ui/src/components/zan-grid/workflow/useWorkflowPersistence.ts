@@ -1,7 +1,7 @@
 import { nextTick, ref, type Ref } from 'vue';
 import { request } from '@/service/request';
-import { cloneGraph, normalizeWorkflowGraph } from './workflow-engine';
-import type { ZanWorkflowGraph } from './workflow-types';
+import { cloneGraph, normalizeWorkflowGraph } from './core/workflow-engine';
+import type { ZanWorkflowGraph } from './core/workflow-types';
 
 export interface UseWorkflowPersistenceOptions {
   graph: Ref<ZanWorkflowGraph>;

@@ -22,39 +22,9 @@ const themeStore = useThemeStore();
         <div class="layout-main"></div>
       </div>
     </template>
-    <template #vertical-mix>
-      <div class="layout-sider h-full w-8px !bg-primary"></div>
-      <div class="layout-sider h-full w-16px !bg-primary-300"></div>
-      <div class="vertical-wrapper">
-        <div class="layout-header bg-primary-200"></div>
-        <div class="layout-main"></div>
-      </div>
-    </template>
-    <template #vertical-hybrid-header-first>
-      <div class="layout-sider h-full w-8px !bg-primary"></div>
-      <div class="layout-sider h-full w-16px !bg-primary-300"></div>
-      <div class="vertical-wrapper">
-        <div class="layout-header bg-primary"></div>
-        <div class="layout-main"></div>
-      </div>
-    </template>
     <template #horizontal>
       <div class="layout-header !bg-primary"></div>
       <div class="horizontal-wrapper">
-        <div class="layout-main"></div>
-      </div>
-    </template>
-    <template #top-hybrid-sidebar-first>
-      <div class="layout-header !bg-primary-300"></div>
-      <div class="horizontal-wrapper">
-        <div class="layout-sider w-18px !bg-primary"></div>
-        <div class="layout-main"></div>
-      </div>
-    </template>
-    <template #top-hybrid-header-first>
-      <div class="layout-header bg-primary"></div>
-      <div class="horizontal-wrapper">
-        <div class="layout-sider w-18px"></div>
         <div class="layout-main"></div>
       </div>
     </template>

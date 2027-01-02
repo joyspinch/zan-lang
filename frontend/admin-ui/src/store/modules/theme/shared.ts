@@ -1,10 +1,10 @@
 import type { GlobalThemeOverrides } from 'naive-ui';
 import { defu } from 'defu';
-import { getColorPalette, getRgb } from '@sa/color';
+import { getColorPalette, getRgb } from '@/theme/color';
 import { DARK_CLASS } from '@/constants/app';
 import { toggleHtmlClass } from '@/utils/common';
 import { getScopedLocalStorageItem, setScopedLocalStorageItem } from '@/utils/account';
-import { mergeThemeSettings, overrideThemeSettings, themeSettings } from '@/theme/settings';
+import { cloneThemeData, mergeThemeSettings, overrideThemeSettings, themeSettings } from '@/theme/settings';
 import { themeVars } from '@/theme/vars';
 import { accentText, controlForeground } from '@/theme/contrast';
 import { workbenchTheme } from '@/theme/workbench';
@@ -22,7 +22,7 @@ export function initThemeSettings() {
   const isProd = import.meta.env.PROD;
 
   // if it is development mode, the theme settings will not be cached, by update `themeSettings` in `src/theme/settings.ts` to update theme settings
-  if (!isProd) return structuredClone(themeSettings);
+  if (!isProd) return cloneThemeData(themeSettings);
 
   // if it is production mode, the theme settings will be cached in localStorage
   // if want to update theme settings when publish new version, please update `overrideThemeSettings` in `src/theme/settings.ts`
@@ -48,12 +48,12 @@ export function initThemeSettings() {
  * @param colors Theme colors
  * @param [recommended=false] Use recommended color. Default is `false`
  */
-export function createThemePaletteColors(colors: App.Theme.ThemeColor, recommended = false) {
+export function createThemePaletteColors(colors: App.Theme.ThemeColor) {
   const colorKeys = Object.keys(colors) as App.Theme.ThemeColorKey[];
   const colorPaletteVar = {} as App.Theme.ThemePaletteColor;
 
   colorKeys.forEach(key => {
-    const colorMap = getColorPalette(colors[key], recommended);
+    const colorMap = getColorPalette(colors[key]);
 
     colorPaletteVar[key] = colorMap.get(500)!;
 

@@ -1,52 +1,29 @@
-import { defineConfig } from '@soybeanjs/eslint-config';
+import pluginVue from 'eslint-plugin-vue';
+import vueParser from 'vue-eslint-parser';
+import unocss from '@unocss/eslint-config/flat';
 
-export default defineConfig(
-  { vue: true, unocss: true },
+export default [
   {
-    rules: {
-      'vue/multi-word-component-names': [
-        'warn',
-        {
-          ignores: ['index', 'App', 'Register', '[id]', '[url]']
-        }
-      ],
-      'vue/component-name-in-template-casing': [
-        'warn',
-        'PascalCase',
-        {
-          registeredComponentsOnly: false,
-          ignores: ['/^icon-/']
-        }
-      ],
-      'unocss/order-attributify': 'off',
-
-      // 将所有错误降级为警告或禁用
-      'no-script-url': 'off',
-      'no-warning-comments': 'off',
-      'no-underscore-dangle': 'off',
-      'no-console': 'off',
-      'no-nested-ternary': 'off',
-      'default-case': 'off',
-      'guard-for-in': 'off',
-      complexity: 'off',
-
-      // Vue 相关规则
-      'vue/no-mutating-props': 'off',
-      'vue/no-unused-properties': 'off',
-      'vue/require-default-prop': 'off',
-      'vue/no-static-inline-styles': 'off',
-
-      // Import 相关规则
-      'import/order': 'off'
-    }
+    ignores: ['dist/**', 'node_modules/**']
   },
+  ...pluginVue.configs['flat/essential'],
+  unocss,
   {
-    // 针对特定文件禁用规则
-    files: ['**/CtrlForm.vue'],
+    files: ['**/*.vue', '**/*.ts', '**/*.tsx', '**/*.mts'],
+    languageOptions: {
+      parser: vueParser,
+      parserOptions: {
+        ecmaVersion: 'latest',
+        sourceType: 'module',
+        extraFileExtensions: ['.vue']
+      }
+    },
     rules: {
-      '@typescript-eslint/no-unused-vars': 'off',
-      '@typescript-eslint/no-use-before-define': 'off',
-      '@typescript-eslint/no-shadow': 'off'
+      'vue/multi-word-component-names': 'off',
+      'vue/no-mutating-props': 'off',
+      'vue/require-default-prop': 'off',
+      'unocss/order': 'off',
+      'unocss/order-attributify': 'off'
     }
   }
-);
+];

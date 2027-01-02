@@ -7,7 +7,7 @@ import {
   buildPickerDataColumns,
   filterPickerRows,
   resolvePickerRowKey
-} from './picker-table-helpers';
+} from './model/picker-table-helpers';
 
 export interface PickerTabItem {
   key: string;

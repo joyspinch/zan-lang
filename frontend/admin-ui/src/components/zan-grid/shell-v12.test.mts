@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { applySkin, makeSkin, matchesSkin } from '../../theme/skins.ts';
-import { getRgb } from '@sa/color';
+import { getRgb } from '../../theme/color.ts';
 import { accentText, contrastRatio, controlForeground } from '../../theme/contrast.ts';
 import { workbenchTheme } from '../../theme/workbench.ts';
 import { dictTone } from '../../utils/dictColor.ts';

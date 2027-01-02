@@ -1,6 +1,6 @@
 import { computed, defineAsyncComponent, type ComputedRef, type Ref, type ShallowRef } from 'vue';
 import type { ColumnDef, GridApi, GridContextMenuContext } from 'zan-grid';
-import { resolveContextChartCandidate as resolveGridContextChartCandidate } from '../chart-adapter';
+import { resolveContextChartCandidate as resolveGridContextChartCandidate } from '../panels/chart-adapter';
 import {
   cloneFilterStrategyState,
   defaultFilterStrategyProvider,
@@ -11,10 +11,10 @@ import {
   buildFilterStrategyTableKey,
   resolveRowByDomMeta,
   toggleRowInSelection
-} from './table-overlays-helpers';
+} from './model/table-overlays-helpers';
 
-const FilterStrategyContent = defineAsyncComponent(() => import('../forms/FilterStrategyContent.vue'));
-const GridChartContent = defineAsyncComponent(() => import('../forms/GridChartContent.vue'));
+const FilterStrategyContent = defineAsyncComponent(() => import('../modals/FilterStrategyContent.vue'));
+const GridChartContent = defineAsyncComponent(() => import('../modals/GridChartContent.vue'));
 
 export interface UseZanTableOverlaysOptions {
   gridRef: Ref<GridApi | null>;

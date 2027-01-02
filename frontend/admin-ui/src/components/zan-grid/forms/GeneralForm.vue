@@ -7,7 +7,7 @@ import type { FormConfig } from '@/typings/form';
 import SvgIcon from '@/components/custom/svg-icon.vue';
 import { useDictStore } from '@/store/modules/dict';
 import { useShellStore } from '@/store/modules/shell';
-import ShowDataAlert from './ShowDataAlert.vue';
+import ShowDataAlert from '../modals/ShowDataAlert.vue';
 import { getFormWidgetRegistry } from './widgets';
 import { cloneFormValue } from './schema-adapter';
 import {

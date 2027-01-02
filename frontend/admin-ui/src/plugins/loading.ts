@@ -1,5 +1,5 @@
 // @unocss-include
-import { getRgb } from '@sa/color';
+import { getRgb } from '@/theme/color';
 import { DARK_CLASS } from '@/constants/app';
 import { localStg } from '@/utils/storage';
 import { toggleHtmlClass } from '@/utils/common';

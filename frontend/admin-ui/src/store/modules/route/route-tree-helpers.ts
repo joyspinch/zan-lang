@@ -1,6 +1,6 @@
-import type { ElegantConstRoute, RouteKey } from '@elegant-router/types';
+import type { ZanRouteKey, ZanRouteNode } from '@/router/routes/zan-routes';
 
-function filterAuthRouteByRoles(route: ElegantConstRoute, roles: string[]): ElegantConstRoute[] {
+function filterAuthRouteByRoles(route: ZanRouteNode, roles: string[]): ZanRouteNode[] {
   const routeRoles = (route.meta && route.meta.roles) || [];
   const isEmptyRoles = !routeRoles.length;
   const hasPermission = routeRoles.some(role => roles.includes(role));
@@ -11,7 +11,6 @@ function filterAuthRouteByRoles(route: ElegantConstRoute, roles: string[]): Eleg
     filterRoute.children = filterRoute.children.flatMap(item => filterAuthRouteByRoles(item, roles));
   }
 
-  // Exclude the route if it has no children after filtering
   if (filterRoute.children?.length === 0) {
     return [];
   }
@@ -20,11 +19,11 @@ function filterAuthRouteByRoles(route: ElegantConstRoute, roles: string[]): Eleg
 }
 
 /** Filter auth routes by roles */
-export function filterAuthRoutesByRoles(routes: ElegantConstRoute[], roles: string[]) {
+export function filterAuthRoutesByRoles(routes: ZanRouteNode[], roles: string[]) {
   return routes.flatMap(route => filterAuthRouteByRoles(route, roles));
 }
 
-function sortRouteByOrder(route: ElegantConstRoute) {
+function sortRouteByOrder(route: ZanRouteNode) {
   if (route.children?.length) {
     route.children.sort((next, prev) => (Number(next.meta?.order) || 0) - (Number(prev.meta?.order) || 0));
     route.children.forEach(sortRouteByOrder);
@@ -33,13 +32,13 @@ function sortRouteByOrder(route: ElegantConstRoute) {
 }
 
 /** Sort routes recursively by meta.order */
-export function sortRoutesByOrder(routes: ElegantConstRoute[]) {
+export function sortRoutesByOrder(routes: ZanRouteNode[]) {
   routes.sort((next, prev) => (Number(next.meta?.order) || 0) - (Number(prev.meta?.order) || 0));
   routes.forEach(sortRouteByOrder);
   return routes;
 }
 
-function recursiveGetIsRouteExistByRouteName(route: ElegantConstRoute, routeName: RouteKey): boolean {
+function recursiveGetIsRouteExistByRouteName(route: ZanRouteNode, routeName: ZanRouteKey): boolean {
   if (route.name === routeName) return true;
   if (route.children && route.children.length) {
     return route.children.some(item => recursiveGetIsRouteExistByRouteName(item, routeName));
@@ -48,7 +47,7 @@ function recursiveGetIsRouteExistByRouteName(route: ElegantConstRoute, routeName
 }
 
 /** Check whether a route exists by route name */
-export function isRouteExistByRouteName(routeName: RouteKey, routes: ElegantConstRoute[]) {
+export function isRouteExistByRouteName(routeName: ZanRouteKey, routes: ZanRouteNode[]) {
   return routes.some(route => recursiveGetIsRouteExistByRouteName(route, routeName));
 }
 

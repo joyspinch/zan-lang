@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { NInput } from 'naive-ui';
-import type { WorkflowNodeTemplate } from './workflow-types';
+import type { WorkflowNodeTemplate } from './core/workflow-types';
 
 defineOptions({ name: 'WorkflowNodePalette' });
 

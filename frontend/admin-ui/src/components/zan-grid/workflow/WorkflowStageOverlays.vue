@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { NButton, NButtonGroup, NInput } from 'naive-ui';
-import { PORT_TYPE_META, type WorkflowNodeTemplate } from './workflow-types';
+import { PORT_TYPE_META, type WorkflowNodeTemplate } from './core/workflow-types';
 
 export interface QuickAddPopupState {
   screenX: number;

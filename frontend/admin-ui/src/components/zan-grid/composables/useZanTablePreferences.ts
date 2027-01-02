@@ -21,7 +21,7 @@ import {
   buildColumnChooserOptions,
   resolveActiveColumnPresetKey,
   type ColumnChooserOption
-} from './table-preferences-helpers';
+} from './model/table-preferences-helpers';
 
 export { type ColumnChooserOption };
 

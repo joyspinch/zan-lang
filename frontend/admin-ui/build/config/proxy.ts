@@ -1,6 +1,4 @@
 import type { ProxyOptions } from 'vite';
-import { bgRed, bgYellow, green, lightBlue } from 'kolorist';
-import { consola } from 'consola';
 import { createServiceConfig } from '../../src/utils/service';
 
 /**
@@ -34,18 +32,14 @@ function createProxyItem(item: App.Service.ServiceConfigItem, enableLog: boolean
     target: item.baseURL,
     changeOrigin: true,
     configure: (_proxy, options) => {
-      _proxy.on('proxyReq', (_proxyReq, req, _res) => {
+      _proxy.on('proxyReq', (_proxyReq, req) => {
         if (!enableLog) return;
-
-        const requestUrl = `${lightBlue('[proxy url]')}: ${bgYellow(` ${req.method} `)} ${green(`${item.proxyPattern}${req.url}`)}`;
-
-        const proxyUrl = `${lightBlue('[real request url]')}: ${green(`${options.target}${req.url}`)}`;
-
-        consola.log(`${requestUrl}\n${proxyUrl}`);
+        // eslint-disable-next-line no-console
+        console.info(`[zan-proxy] ${req.method} ${item.proxyPattern}${req.url} -> ${options.target}${req.url}`);
       });
-      _proxy.on('error', (_err, req, _res) => {
+      _proxy.on('error', (_err, req) => {
         if (!enableLog) return;
-        consola.log(bgRed(`Error: ${req.method} `), green(`${options.target}${req.url}`));
+        console.error(`[zan-proxy] Error: ${req.method} ${options.target}${req.url}`);
       });
     },
     rewrite: path => path.replace(new RegExp(`^${item.proxyPattern}`), '')

@@ -1,4 +1,4 @@
-import { addColorAlpha } from '@sa/color';
+import { addColorAlpha } from '@/theme/color';
 
 /**
  * Create theme token css vars value by theme settings

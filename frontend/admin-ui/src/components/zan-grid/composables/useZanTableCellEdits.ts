@@ -2,7 +2,7 @@ import { computed, shallowRef, type Ref, type ShallowRef } from 'vue';
 import type { ColumnDef, GridApi } from 'zan-grid';
 import { fieldAsync } from '@/service/api/common';
 import { changedFields, createCellSaves } from '../cell-edits';
-import { collectInferredColumnTypes, resolveRowKey } from './table-cell-edits-helpers';
+import { collectInferredColumnTypes, resolveRowKey } from './model/table-cell-edits-helpers';
 
 export { resolveRowKey };
 

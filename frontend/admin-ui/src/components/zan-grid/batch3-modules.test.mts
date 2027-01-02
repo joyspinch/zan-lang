@@ -151,14 +151,14 @@ test('monitor-formatters formats durations, uptimes, latency grades, series, and
 });
 
 test('cached views preserve scoped styles and keep route names independent', async () => {
-  const { transformElegantRoutesToVueRoutes } = await import('../../router/elegant/transform');
+  const { transformZanRoutesToVueRoutes } = await import('../../router/routes/zan-routes');
   const view = { name: 'Shared', __scopeId: 'data-v-test', render() {} };
-  const routes = transformElegantRoutesToVueRoutes(
+  const routes = transformZanRoutesToVueRoutes(
     ['orders', 'accounts'].map(name => ({ name, path: `/${name}`, component: 'layout.base$view.vlist' })),
-    { base: {} },
-    { vlist: async () => view }
+    { base: {} as any },
+    { vlist: async () => view as any }
   );
-  const views = await Promise.all(routes.map(route => route.children[0].component()));
+  const views = await Promise.all(routes.map(route => (route.children![0].component as any)()));
   assert.deepEqual(views.map(item => item.name), ['/orders', '/accounts']);
   assert.ok(views.every(item => item.__scopeId === view.__scopeId && item.render === view.render));
   assert.equal(view.name, 'Shared');

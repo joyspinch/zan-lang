@@ -54,10 +54,10 @@ const local: App.I18n.Schema = {
     logoutMsg: '用户状态失效，请重新登录',
     logoutWithModal: '请求失败后弹出模态框再登出用户',
     logoutWithModalMsg: '用户状态失效，请重新登录',
-    tokenExpired: 'token已过期'
+    tokenExpired: '登录凭证已过期'
   },
   theme: {
-    themeDrawerTitle: '主题配置',
+    themeDrawerTitle: '工作台外观配置',
     tabs: {
       appearance: '外观',
       layout: '布局',
@@ -83,7 +83,7 @@ const local: App.I18n.Schema = {
         followPrimary: '跟随主色'
       },
       themeRadius: {
-        title: '主题圆角'
+        title: '组件圆角'
       },
       gridDensity: {
         title: '表格行距',
@@ -93,8 +93,6 @@ const local: App.I18n.Schema = {
         comfortable: '宽松',
         hint: '手动选择后，换肤保留行距。页面指定的行高优先。'
       },
-      recommendColor: '应用推荐算法的颜色',
-      recommendColorDesc: '推荐颜色的算法参照',
       preset: {
         title: 'Zan 皮肤预设',
         hint: '点选即可预览，保存后同步到账号。',
@@ -127,20 +125,11 @@ const local: App.I18n.Schema = {
     },
     layout: {
       layoutMode: {
-        title: '布局模式',
-        vertical: '左侧菜单模式',
-        'vertical-mix': '左侧菜单混合模式',
-        'vertical-hybrid-header-first': '左侧混合-顶部优先',
-        horizontal: '顶部菜单模式',
-        'top-hybrid-sidebar-first': '顶部混合-侧边优先',
-        'top-hybrid-header-first': '顶部混合-顶部优先',
-        vertical_detail: '左侧菜单布局，菜单在左，内容在右。',
-        'vertical-mix_detail': '左侧双菜单布局，一级菜单在左侧深色区域，二级菜单在左侧浅色区域。',
-        'vertical-hybrid-header-first_detail':
-          '左侧混合布局，一级菜单在顶部，二级菜单在左侧深色区域，三级菜单在左侧浅色区域。',
-        horizontal_detail: '顶部菜单布局，菜单在顶部，内容在下方。',
-        'top-hybrid-sidebar-first_detail': '顶部混合布局，一级菜单在左侧，二级菜单在顶部。',
-        'top-hybrid-header-first_detail': '顶部混合布局，一级菜单在顶部，二级菜单在左侧。'
+        title: '导航布局',
+        vertical: '侧栏导航模式',
+        horizontal: '顶栏导航模式',
+        vertical_detail: '标准 Zan 工作台侧栏导航布局，左侧模块树，右侧主数据区。',
+        horizontal_detail: '顶部水平导航布局，最大化横向内容视野。'
       },
       tab: {
         title: '标签栏设置',
@@ -150,16 +139,15 @@ const local: App.I18n.Schema = {
         height: '标签栏高度',
         mode: {
           title: '标签栏风格',
-          slider: '滑块风格',
-          chrome: '谷歌风格',
-          button: '按钮风格'
+          slider: '下划线风格',
+          button: '卡片按钮风格'
         },
         closeByMiddleClick: '鼠标中键关闭标签页',
         closeByMiddleClickTip: '启用后可以使用鼠标中键点击标签页进行关闭'
       },
       header: {
-        title: '头部设置',
-        height: '头部高度',
+        title: '顶栏设置',
+        height: '顶栏高度',
         breadcrumb: {
           visible: '显示面包屑',
           showIcon: '显示面包屑图标'
@@ -169,25 +157,20 @@ const local: App.I18n.Schema = {
         title: '侧边栏设置',
         inverted: '深色侧边栏',
         width: '侧边栏宽度',
-        collapsedWidth: '侧边栏折叠宽度',
-        mixWidth: '混合布局侧边栏宽度',
-        mixCollapsedWidth: '混合布局侧边栏折叠宽度',
-        mixChildMenuWidth: '混合布局子菜单宽度',
-        autoSelectFirstMenu: '自动选择第一个子菜单',
-        autoSelectFirstMenuTip: '点击一级菜单时，自动选择并导航到第一个子菜单的最深层级'
+        collapsedWidth: '侧边栏折叠宽度'
       },
       footer: {
-        title: '底部设置',
-        visible: '显示底部',
-        fixed: '固定底部',
-        height: '底部高度',
-        right: '底部居右'
+        title: '底栏设置',
+        visible: '显示底栏',
+        fixed: '固定底栏',
+        height: '底栏高度',
+        right: '底栏居右'
       },
       content: {
         title: '内容区域设置',
         scrollMode: {
           title: '滚动模式',
-          tip: '主题滚动仅 main 部分滚动，外层滚动可携带头部底部一起滚动',
+          tip: '主体滚动仅内容区独立滚动，外层滚动可携带顶栏底栏一起滚动',
           wrapper: '外层滚动',
           content: '主体滚动'
         },
@@ -204,7 +187,7 @@ const local: App.I18n.Schema = {
             none: '无'
           }
         },
-        fixedHeaderAndTab: '固定头部和标签栏'
+        fixedHeaderAndTab: '固定顶栏和标签栏'
       }
     },
     general: {
@@ -240,14 +223,12 @@ const local: App.I18n.Schema = {
     403: '无权限',
     404: '页面不存在',
     500: '服务器错误',
-    'iframe-page': '外链页面',
     home: '首页',
     vlist: '列表页'
   },
   page: {
     login: {
       common: {
-        loginOrRegister: '登录 / 注册',
         userNameLabel: '账号',
         passwordLabel: '密码',
         userNamePlaceholder: '请输入用户名',
@@ -255,7 +236,6 @@ const local: App.I18n.Schema = {
         codePlaceholder: '请输入验证码',
         passwordPlaceholder: '请输入密码',
         confirmPasswordPlaceholder: '请再次输入密码',
-        codeLogin: '验证码登录',
         confirm: '确定',
         back: '返回',
         validateSuccess: '验证成功',
@@ -263,28 +243,13 @@ const local: App.I18n.Schema = {
         welcomeBack: '欢迎回来，{userName} ！'
       },
       pwdLogin: {
-        title: '密码登录',
+        title: '账号密码登录',
         rememberMe: '记住我',
-        forgetPassword: '忘记密码？',
-        register: '注册账号',
-        otherAccountLogin: '其他账号登录',
-        otherLoginMode: '其他登录方式',
-        superAdmin: '超级管理员',
-        admin: '管理员',
-        user: '普通用户'
+        forgetPassword: '忘记密码？'
       },
       codeLogin: {
-        title: '验证码登录',
         getCode: '获取验证码',
-        reGetCode: '{time}秒后重新获取',
-        sendCodeSuccess: '验证码发送成功',
-        imageCodePlaceholder: '请输入图片验证码'
-      },
-      register: {
-        title: '注册账号',
-        agreement: '我已经仔细阅读并接受',
-        protocol: '《用户协议》',
-        policy: '《隐私权政策》'
+        sendCodeSuccess: '验证码发送成功'
       },
       resetPwd: {
         title: '重置密码',
@@ -294,9 +259,6 @@ const local: App.I18n.Schema = {
         back: '返回登录',
         success: '密码已重置，请重新登录',
         invalid: '请填写有效邮箱、六位验证码和新密码'
-      },
-      bindWeChat: {
-        title: '绑定微信'
       }
     }
   },
@@ -337,7 +299,7 @@ const local: App.I18n.Schema = {
     unpin: '取消固定'
   },
   icon: {
-    themeConfig: '主题配置',
+    themeConfig: '外观配置',
     themeSchema: '主题模式',
     lang: '切换语言',
     fullscreen: '全屏',

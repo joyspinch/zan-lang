@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, reactive, ref, watch } from 'vue';
 import { useResizeObserver } from '@vueuse/core';
-import { PageTab } from '@sa/materials';
+import ZanPageTab from '@/layouts/components/zan-page-tab.vue';
 import { useAppStore } from '@/store/modules/app';
 import { useThemeStore } from '@/store/modules/theme';
 import { useTabStore } from '@/store/modules/tab';
@@ -51,12 +51,9 @@ useResizeObserver([viewport, tabStrip], () => revealActiveTab());
 
 function getContextMenuDisabledKeys(tabId: string) {
   const disabledKeys: App.Global.DropdownKey[] = [];
-
   if (tabStore.isTabRetain(tabId)) {
-    const homeDisable: App.Global.DropdownKey[] = ['closeCurrent', 'closeLeft'];
-    disabledKeys.push(...homeDisable);
+    disabledKeys.push('closeCurrent', 'closeLeft');
   }
-
   return disabledKeys;
 }
 
@@ -69,11 +66,9 @@ function handleMousedown(e: MouseEvent, tab: App.Global.Tab) {
   if (!isMiddleClick || !themeStore.tab.closeTabByMiddleClick) {
     return;
   }
-
   if (tabStore.isTabRetain(tab.id)) {
     return;
   }
-
   e.preventDefault();
   handleCloseTab(tab);
 }
@@ -106,13 +101,9 @@ function handleDropdownVisible(visible: boolean | undefined) {
 
 async function handleContextMenu(e: MouseEvent, tabId: string) {
   e.preventDefault();
-
   const { clientX, clientY } = e;
-
   isClickContextMenu = true;
-
   const DURATION = dropdown.visible ? 150 : 0;
-
   setDropdown({ visible: false });
 
   if (contextMenuTimer) clearTimeout(contextMenuTimer);
@@ -128,7 +119,11 @@ async function handleContextMenu(e: MouseEvent, tabId: string) {
   }, DURATION);
 }
 
-watch(() => tabStore.activeTabId, () => revealActiveTab(true), { flush: 'post' });
+watch(
+  () => tabStore.activeTabId,
+  () => revealActiveTab(true),
+  { flush: 'post' }
+);
 </script>
 
 <template>
@@ -137,24 +132,22 @@ watch(() => tabStore.activeTabId, () => revealActiveTab(true), { flush: 'post' }
       <div
         ref="tabStrip"
         class="h-full w-max flex pr-12px"
-        :class="[
-          themeStore.tab.mode === 'chrome' || themeStore.tab.mode === 'slider' ? 'items-end' : 'items-center gap-12px'
-        ]"
+        :class="[themeStore.tab.mode === 'slider' ? 'items-end' : 'items-center gap-10px']"
       >
-        <PageTab
+        <ZanPageTab
           v-for="tab in tabStore.tabs"
           :key="tab.id"
           :data-tab-id="tab.id"
           role="link"
           tabindex="0"
           :aria-current="tab.id === tabStore.activeTabId ? 'page' : undefined"
-          @keydown.enter.self="tabStore.switchRouteByTab(tab)"
-          @keydown.delete.self="!tabStore.isTabRetain(tab.id) && handleCloseTab(tab)"
           :mode="themeStore.tab.mode"
           :dark-mode="themeStore.darkMode"
           :active="tab.id === tabStore.activeTabId"
           :active-color="themeStore.themeColors.primary"
           :closable="!tabStore.isTabRetain(tab.id)"
+          @keydown.enter.self="tabStore.switchRouteByTab(tab)"
+          @keydown.delete.self="!tabStore.isTabRetain(tab.id) && handleCloseTab(tab)"
           @click="tabStore.switchRouteByTab(tab)"
           @mousedown="handleMousedown($event, tab)"
           @close="handleCloseTab(tab)"
@@ -164,7 +157,7 @@ watch(() => tabStore.activeTabId, () => revealActiveTab(true), { flush: 'post' }
             <SvgIcon :icon="tab.icon" :local-icon="tab.localIcon" class="inline-block align-text-bottom text-16px" />
           </template>
           <div class="max-w-240px ellipsis-text">{{ tab.label }}</div>
-        </PageTab>
+        </ZanPageTab>
       </div>
     </div>
     <ReloadButton :loading="Boolean(tabStore.reloadingId)" @click="tabStore.reloadTab" />

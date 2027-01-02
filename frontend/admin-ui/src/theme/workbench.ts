@@ -1,5 +1,5 @@
 import type { GlobalThemeOverrides } from 'naive-ui';
-import { getRgb, transformColorWithOpacity } from '@sa/color';
+import { getRgb, transformColorWithOpacity } from './color';
 import { controlForeground } from './contrast';
 
 /** Common colors must be parseable by Naive UI's color utilities. Component properties can use live CSS tokens. */

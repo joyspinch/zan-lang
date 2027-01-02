@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, defineComponent, type Component } from 'vue';
 import { useRoute } from 'vue-router';
-import { LAYOUT_SCROLL_EL_ID } from '@sa/materials';
+import { LAYOUT_SCROLL_EL_ID } from '@/constants/app';
 import { useAppStore } from '@/store/modules/app';
 import { useThemeStore } from '@/store/modules/theme';
 import { useTabStore } from '@/store/modules/tab';

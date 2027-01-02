@@ -15,8 +15,8 @@ import { normalizeHeaderCharts, normalizeSummaryCards, type HeaderChartSpec } fr
 import { resolveBiTables } from './bi-table-columns';
 
 const GeneralForm = defineAsyncComponent(() => import('../forms/GeneralForm.vue'));
-const ConfirmActionModal = defineAsyncComponent(() => import('../forms/ConfirmActionModal.vue'));
-const DetailDrawer = defineAsyncComponent(() => import('../forms/DetailDrawer.vue'));
+const ConfirmActionModal = defineAsyncComponent(() => import('../modals/ConfirmActionModal.vue'));
+const DetailDrawer = defineAsyncComponent(() => import('../modals/DetailDrawer.vue'));
 
 export interface BiDashboardProps {
   apiObj: string;

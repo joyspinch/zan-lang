@@ -1,11 +1,10 @@
 import { defu } from 'defu';
 
-/** Default theme settings */
+/** Zan AdminUI 默认主题与工作台几何配置 */
 export const themeSettings: App.Theme.ThemeSetting = {
   themeScheme: 'light',
   grayscale: false,
   colourWeakness: false,
-  recommendColor: false,
   themeColor: '#2b5cff',
   themeRadius: 8,
   compactLayout: false,
@@ -49,11 +48,7 @@ export const themeSettings: App.Theme.ThemeSetting = {
   sider: {
     inverted: false,
     width: 224,
-    collapsedWidth: 64,
-    mixWidth: 90,
-    mixCollapsedWidth: 64,
-    mixChildMenuWidth: 200,
-    autoSelectFirstMenu: false
+    collapsedWidth: 64
   },
   footer: {
     visible: true,
@@ -103,22 +98,48 @@ export function resolveGridRowHeight({ gridDensity, compactLayout }: App.Theme.T
   return gridDensity === 'auto' ? gridRowHeights[compactLayout ? 'compact' : 'standard'] : gridRowHeights[gridDensity];
 }
 
+export function cloneThemeData<T>(input: T): T {
+  if (input === null || typeof input !== 'object') {
+    return input;
+  }
+  if (Array.isArray(input)) {
+    return input.map(item => cloneThemeData(item)) as unknown as T;
+  }
+  const out: Record<string, any> = {};
+  for (const key of Object.keys(input as Record<string, any>)) {
+    out[key] = cloneThemeData((input as Record<string, any>)[key]);
+  }
+  return out as T;
+}
+
 /** Merge older partial account preferences without sharing writable defaults. */
-export function mergeThemeSettings(values: Partial<App.Theme.ThemeSetting>, defaults = themeSettings): App.Theme.ThemeSetting {
-  const merged = defu(values, structuredClone(defaults));
-  // Older accounts inferred compact mode from the header. Only migrate it on import.
-  if (values.compactLayout == null && values.header?.height != null) {
-    merged.compactLayout = values.header.height <= 44;
+export function mergeThemeSettings(
+  values: Partial<App.Theme.ThemeSetting> | Record<string, unknown>,
+  defaults = themeSettings
+): App.Theme.ThemeSetting {
+  const input = (values || {}) as Record<string, any>;
+  const merged = defu(input, cloneThemeData(defaults)) as App.Theme.ThemeSetting & Record<string, any>;
+  if (input.compactLayout == null && input.header?.height != null) {
+    merged.compactLayout = input.header.height <= 44;
   }
   if (merged.gridDensity !== 'auto' && !Object.prototype.hasOwnProperty.call(gridRowHeights, merged.gridDensity)) {
     merged.gridDensity = 'auto';
   }
+  if (merged.layout.mode !== 'vertical' && merged.layout.mode !== 'horizontal') {
+    merged.layout.mode = 'vertical';
+  }
+  if (merged.tab.mode !== 'slider' && merged.tab.mode !== 'button') {
+    merged.tab.mode = 'slider';
+  }
+  delete merged.recommendColor;
+  if (merged.sider) {
+    const siderRecord = merged.sider as Record<string, any>;
+    delete siderRecord.mixWidth;
+    delete siderRecord.mixCollapsedWidth;
+    delete siderRecord.mixChildMenuWidth;
+    delete siderRecord.autoSelectFirstMenu;
+  }
   return { ...merged, naiveui: merged.naiveui ?? undefined };
 }
 
-/**
- * Override theme settings
- *
- * If publish new version, use `overrideThemeSettings` to override certain theme settings
- */
 export const overrideThemeSettings: Partial<App.Theme.ThemeSetting> = {};

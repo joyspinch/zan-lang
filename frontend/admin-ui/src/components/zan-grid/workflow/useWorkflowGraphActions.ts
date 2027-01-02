@@ -5,7 +5,7 @@ import type {
   WorkflowNode,
   WorkflowNodeTemplate,
   ZanWorkflowGraph
-} from './workflow-types';
+} from './core/workflow-types';
 import {
   DEFAULT_NODE_WIDTH,
   addEdgeSafe,
@@ -13,20 +13,20 @@ import {
   createScenarioPreset,
   instantiateNode,
   screenToWorld
-} from './workflow-engine';
+} from './core/workflow-engine';
 import {
   computeCollapsedGroupView,
   deleteNodesWithStitch,
   filterCompatibleTemplates,
   groupSelectedNodes,
   isNodeInViewport
-} from './workflow-interactions';
+} from './core/workflow-interactions';
 import {
   buildRenderedEdges,
   cloneSelectedNodes,
   createDynamicOutputPort,
   groupCatalogTemplates
-} from './workflow-graph-actions-helpers';
+} from './core/workflow-graph-actions-helpers';
 
 export interface UseWorkflowGraphActionsOptions {
   stageRef: Ref<HTMLElement | null>;

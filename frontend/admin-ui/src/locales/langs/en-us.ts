@@ -54,10 +54,10 @@ const local: App.I18n.Schema = {
     logoutMsg: 'User status is invalid, please log in again',
     logoutWithModal: 'Pop up modal after request failed and then log out user',
     logoutWithModalMsg: 'User status is invalid, please log in again',
-    tokenExpired: 'The requested token has expired'
+    tokenExpired: 'Session token has expired'
   },
   theme: {
-    themeDrawerTitle: 'Theme Configuration',
+    themeDrawerTitle: 'Workbench Appearance',
     tabs: {
       appearance: 'Appearance',
       layout: 'Layout',
@@ -83,7 +83,7 @@ const local: App.I18n.Schema = {
         followPrimary: 'Follow Primary'
       },
       themeRadius: {
-        title: 'Theme Radius'
+        title: 'Border Radius'
       },
       gridDensity: {
         title: 'Table density',
@@ -93,8 +93,6 @@ const local: App.I18n.Schema = {
         comfortable: 'Roomy',
         hint: 'Your choice applies across skins. Page-specific row heights take priority.'
       },
-      recommendColor: 'Apply Recommended Color Algorithm',
-      recommendColorDesc: 'The recommended color algorithm refers to',
       preset: {
         title: 'Zan Skin Presets',
         hint: 'Select to preview. Save to sync with your account.',
@@ -127,23 +125,11 @@ const local: App.I18n.Schema = {
     },
     layout: {
       layoutMode: {
-        title: 'Layout Mode',
-        vertical: 'Vertical Mode',
-        horizontal: 'Horizontal Mode',
-        'vertical-mix': 'Vertical Mix Mode',
-        'vertical-hybrid-header-first': 'Left Hybrid Header-First',
-        'top-hybrid-sidebar-first': 'Top-Hybrid Sidebar-First',
-        'top-hybrid-header-first': 'Top-Hybrid Header-First',
-        vertical_detail: 'Vertical menu layout, with the menu on the left and content on the right.',
-        'vertical-mix_detail':
-          'Vertical mix-menu layout, with the primary menu on the dark left side and the secondary menu on the lighter left side.',
-        'vertical-hybrid-header-first_detail':
-          'Left hybrid layout, with the primary menu at the top, the secondary menu on the dark left side, and the tertiary menu on the lighter left side.',
-        horizontal_detail: 'Horizontal menu layout, with the menu at the top and content below.',
-        'top-hybrid-sidebar-first_detail':
-          'Top hybrid layout, with the primary menu on the left and the secondary menu at the top.',
-        'top-hybrid-header-first_detail':
-          'Top hybrid layout, with the primary menu at the top and the secondary menu on the left.'
+        title: 'Navigation Layout',
+        vertical: 'Sidebar Navigation',
+        horizontal: 'Topbar Navigation',
+        vertical_detail: 'Canonical Zan sidebar workbench layout with module tree on the left and workspace on the right.',
+        horizontal_detail: 'Top horizontal navigation maximizing full-width viewport space.'
       },
       tab: {
         title: 'Tab Settings',
@@ -152,10 +138,9 @@ const local: App.I18n.Schema = {
         cacheTip: 'Restore open tabs, pins and URL filters when the browser reloads. Unsaved drafts are lost.',
         height: 'Tab Height',
         mode: {
-          title: 'Tab Mode',
-          slider: 'Slider',
-          chrome: 'Chrome',
-          button: 'Button'
+          title: 'Tab Style',
+          slider: 'Underline',
+          button: 'Card Button'
         },
         closeByMiddleClick: 'Close Tab by Middle Click',
         closeByMiddleClickTip: 'Enable closing tabs by clicking with the middle mouse button'
@@ -169,16 +154,10 @@ const local: App.I18n.Schema = {
         }
       },
       sider: {
-        title: 'Sider Settings',
-        inverted: 'Dark Sider',
-        width: 'Sider Width',
-        collapsedWidth: 'Sider Collapsed Width',
-        mixWidth: 'Mix Sider Width',
-        mixCollapsedWidth: 'Mix Sider Collapse Width',
-        mixChildMenuWidth: 'Mix Child Menu Width',
-        autoSelectFirstMenu: 'Auto Select First Submenu',
-        autoSelectFirstMenuTip:
-          'When a first-level menu is clicked, the first submenu is automatically selected and navigated to the deepest level'
+        title: 'Sidebar Settings',
+        inverted: 'Dark Sidebar',
+        width: 'Sidebar Width',
+        collapsedWidth: 'Collapsed Width'
       },
       footer: {
         title: 'Footer Settings',
@@ -191,17 +170,17 @@ const local: App.I18n.Schema = {
         title: 'Content Area Settings',
         scrollMode: {
           title: 'Scroll Mode',
-          tip: 'The theme scroll only scrolls the main part, the outer scroll can carry the header and footer together',
+          tip: 'Content scroll isolates main viewport scrolling; wrapper scroll moves header and footer together',
           wrapper: 'Wrapper',
           content: 'Content'
         },
         page: {
-          animate: 'Page Animate',
+          animate: 'Page Transition',
           mode: {
-            title: 'Page Animate Mode',
+            title: 'Transition Style',
             fade: 'Fade',
             'fade-slide': 'Slide',
-            'fade-bottom': 'Fade Zoom',
+            'fade-bottom': 'Fade Bottom',
             'fade-scale': 'Fade Scale',
             'zoom-fade': 'Zoom Fade',
             'zoom-out': 'Zoom Out',
@@ -215,19 +194,19 @@ const local: App.I18n.Schema = {
       title: 'General Settings',
       watermark: {
         title: 'Watermark Settings',
-        visible: 'Watermark Full Screen Visible',
+        visible: 'Full-Screen Watermark',
         text: 'Custom Watermark Text',
-        enableUserName: 'Enable User Name Watermark',
+        enableUserName: 'Enable Username Watermark',
         enableTime: 'Show Current Time',
         timeFormat: 'Time Format'
       },
       multilingual: {
-        title: 'Multilingual Settings',
-        visible: 'Display multilingual button'
+        title: 'Language Switcher',
+        visible: 'Display language button'
       },
       globalSearch: {
-        title: 'Global Search Settings',
-        visible: 'Display GlobalSearch button'
+        title: 'Global Search',
+        visible: 'Display global search button'
       }
     },
     configOperation: {
@@ -240,55 +219,37 @@ const local: App.I18n.Schema = {
     }
   },
   route: {
-    login: 'Login',
-    403: 'No Permission',
+    login: 'Sign In',
+    403: 'Access Restricted',
     404: 'Page Not Found',
-    500: 'Server Error',
-    'iframe-page': 'Iframe',
+    500: 'Service Unavailable',
     home: 'Home',
     vlist: 'List'
   },
   page: {
     login: {
       common: {
-        loginOrRegister: 'Login / Register',
-        userNameLabel: 'Username',
+        userNameLabel: 'Account',
         passwordLabel: 'Password',
-        userNamePlaceholder: 'Please enter user name',
-        phonePlaceholder: 'Please enter phone number',
-        codePlaceholder: 'Please enter verification code',
-        passwordPlaceholder: 'Please enter password',
-        confirmPasswordPlaceholder: 'Please enter password again',
-        codeLogin: 'Verification code login',
+        userNamePlaceholder: 'Enter account name',
+        phonePlaceholder: 'Enter phone number',
+        codePlaceholder: 'Enter verification code',
+        passwordPlaceholder: 'Enter password',
+        confirmPasswordPlaceholder: 'Confirm password',
         confirm: 'Confirm',
         back: 'Back',
-        validateSuccess: 'Verification passed',
-        loginSuccess: 'Login successfully',
-        welcomeBack: 'Welcome back, {userName} !'
+        validateSuccess: 'Verified',
+        loginSuccess: 'Signed in',
+        welcomeBack: 'Welcome back, {userName}!'
       },
       pwdLogin: {
-        title: 'Password Login',
+        title: 'Account Sign In',
         rememberMe: 'Remember me',
-        forgetPassword: 'Forget password?',
-        register: 'Register',
-        otherAccountLogin: 'Other Account Login',
-        otherLoginMode: 'Other Login Mode',
-        superAdmin: 'Super Admin',
-        admin: 'Admin',
-        user: 'User'
+        forgetPassword: 'Forgot password?'
       },
       codeLogin: {
-        title: 'Verification Code Login',
-        getCode: 'Get verification code',
-        reGetCode: 'Reacquire after {time}s',
-        sendCodeSuccess: 'Verification code sent successfully',
-        imageCodePlaceholder: 'Please enter image verification code'
-      },
-      register: {
-        title: 'Register',
-        agreement: 'I have read and agree to',
-        protocol: '《User Agreement》',
-        policy: '《Privacy Policy》'
+        getCode: 'Send code',
+        sendCodeSuccess: 'Verification code sent'
       },
       resetPwd: {
         title: 'Reset Password',
@@ -298,37 +259,34 @@ const local: App.I18n.Schema = {
         back: 'Back to sign in',
         success: 'Password reset. Please sign in again.',
         invalid: 'Enter a valid email, six-digit code and new password.'
-      },
-      bindWeChat: {
-        title: 'Bind WeChat'
       }
     }
   },
   form: {
     required: 'Cannot be empty',
     userName: {
-      required: 'Please enter user name',
-      invalid: 'User name format is incorrect'
+      required: 'Please enter account name',
+      invalid: 'Account format is invalid'
     },
     phone: {
       required: 'Please enter phone number',
-      invalid: 'Phone number format is incorrect'
+      invalid: 'Phone number format is invalid'
     },
     pwd: {
       required: 'Please enter password',
-      invalid: '6-18 characters, including letters, numbers, and underscores'
+      invalid: '6-18 characters, letters, digits, or underscores'
     },
     confirmPwd: {
-      required: 'Please enter password again',
-      invalid: 'The two passwords are inconsistent'
+      required: 'Please confirm password',
+      invalid: 'Passwords do not match'
     },
     code: {
       required: 'Please enter verification code',
-      invalid: 'Verification code format is incorrect'
+      invalid: 'Verification code format is invalid'
     },
     email: {
       required: 'Please enter email',
-      invalid: 'Email format is incorrect'
+      invalid: 'Email format is invalid'
     }
   },
   dropdown: {
@@ -341,8 +299,8 @@ const local: App.I18n.Schema = {
     unpin: 'Unpin Tab'
   },
   icon: {
-    themeConfig: 'Theme Configuration',
-    themeSchema: 'Theme Schema',
+    themeConfig: 'Appearance',
+    themeSchema: 'Color Mode',
     lang: 'Switch Language',
     fullscreen: 'Fullscreen',
     fullscreenExit: 'Exit Fullscreen',

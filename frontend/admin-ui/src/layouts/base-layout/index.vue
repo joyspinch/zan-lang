@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
-import { AdminLayout, LAYOUT_SCROLL_EL_ID } from '@sa/materials';
-import type { LayoutMode } from '@sa/materials';
+import { LAYOUT_SCROLL_EL_ID } from '@/constants/app';
+import ZanWorkbenchLayout from '@/layouts/components/zan-workbench-layout.vue';
 import { useAppStore } from '@/store/modules/app';
 import { useTabStore } from '@/store/modules/tab';
 import { useThemeStore } from '@/store/modules/theme';
@@ -11,7 +11,6 @@ import GlobalSider from '../modules/global-sider/index.vue';
 import GlobalTab from '../modules/global-tab/index.vue';
 import GlobalContent from '../modules/global-content/index.vue';
 import GlobalFooter from '../modules/global-footer/index.vue';
-import { provideMixMenuContext } from '../modules/global-menu/context';
 
 defineOptions({
   name: 'BaseLayout'
@@ -22,11 +21,11 @@ const themeStore = useThemeStore();
 const tabStore = useTabStore();
 const route = useRoute();
 
-// The workspace owns its tabs even when the tab strip is hidden.
 tabStore.initTabStore(route);
-watch(() => route.fullPath, () => tabStore.addTab(route));
-
-const { secondLevelMenus, childLevelMenus, isActiveFirstLevelMenuHasChildren } = provideMixMenuContext();
+watch(
+  () => route.fullPath,
+  () => tabStore.addTab(route)
+);
 
 const GlobalMenu = defineAsyncComponent(() => import('../modules/global-menu/index.vue'));
 const ThemeDrawer = defineAsyncComponent(() => import('../modules/theme-drawer/index.vue'));
@@ -38,104 +37,19 @@ watch(
   }
 );
 
-const layoutMode = computed(() => {
-  const vertical: LayoutMode = 'vertical';
-  const horizontal: LayoutMode = 'horizontal';
-  return appStore.menuMode.includes(vertical) ? vertical : horizontal;
-});
+const isHorizontal = computed(() => appStore.menuMode === 'horizontal');
 
-const headerProps = computed(() => {
-  const mode = appStore.menuMode;
-
-  const headerPropsConfig: Record<UnionKey.ThemeLayoutMode, App.Global.HeaderProps> = {
-    vertical: {
-      showLogo: false,
-      showMenu: false,
-      showMenuToggler: true
-    },
-    'vertical-mix': {
-      showLogo: false,
-      showMenu: false,
-      showMenuToggler: false
-    },
-    'vertical-hybrid-header-first': {
-      showLogo: !isActiveFirstLevelMenuHasChildren.value,
-      showMenu: true,
-      showMenuToggler: false
-    },
-    horizontal: {
-      showLogo: true,
-      showMenu: true,
-      showMenuToggler: false
-    },
-    'top-hybrid-sidebar-first': {
-      showLogo: true,
-      showMenu: true,
-      showMenuToggler: false
-    },
-    'top-hybrid-header-first': {
-      showLogo: true,
-      showMenu: true,
-      showMenuToggler: isActiveFirstLevelMenuHasChildren.value
-    }
-  };
-
-  return headerPropsConfig[mode];
-});
-
-const siderVisible = computed(() => appStore.menuMode !== 'horizontal');
-
-const isVerticalMix = computed(() => appStore.menuMode === 'vertical-mix');
-
-const isVerticalHybridHeaderFirst = computed(() => appStore.menuMode === 'vertical-hybrid-header-first');
-
-const isTopHybridSidebarFirst = computed(() => appStore.menuMode === 'top-hybrid-sidebar-first');
-
-const isTopHybridHeaderFirst = computed(() => appStore.menuMode === 'top-hybrid-header-first');
-
-const siderWidth = computed(() => getSiderAndCollapsedWidth(false));
-
-const siderCollapsedWidth = computed(() => getSiderAndCollapsedWidth(true));
-
-function getSiderAndCollapsedWidth(isCollapsed: boolean) {
-  const {
-    mixChildMenuWidth,
-    collapsedWidth,
-    width: themeWidth,
-    mixCollapsedWidth,
-    mixWidth: themeMixWidth
-  } = themeStore.sider;
-
-  const width = isCollapsed ? collapsedWidth : themeWidth;
-  const mixWidth = isCollapsed ? mixCollapsedWidth : themeMixWidth;
-
-  if (isTopHybridHeaderFirst.value) {
-    return isActiveFirstLevelMenuHasChildren.value ? width : 0;
-  }
-
-  if (isVerticalHybridHeaderFirst.value && !isActiveFirstLevelMenuHasChildren.value) {
-    return 0;
-  }
-
-  const isMixMode = isVerticalMix.value || isTopHybridSidebarFirst.value || isVerticalHybridHeaderFirst.value;
-  let finalWidth = isMixMode ? mixWidth : width;
-
-  if (isVerticalMix.value && appStore.mixSiderFixed && secondLevelMenus.value.length) {
-    finalWidth += mixChildMenuWidth;
-  }
-
-  if (isVerticalHybridHeaderFirst.value && appStore.mixSiderFixed && childLevelMenus.value.length) {
-    finalWidth += mixChildMenuWidth;
-  }
-
-  return finalWidth;
-}
+const headerProps = computed<App.Global.HeaderProps>(() =>
+  isHorizontal.value
+    ? { showLogo: true, showMenu: true, showMenuToggler: false }
+    : { showLogo: false, showMenu: false, showMenuToggler: true }
+);
 </script>
 
 <template>
-  <AdminLayout
+  <ZanWorkbenchLayout
     v-model:sider-collapse="appStore.siderCollapse"
-    :mode="layoutMode"
+    :mode="appStore.menuMode"
     :scroll-el-id="LAYOUT_SCROLL_EL_ID"
     :scroll-mode="themeStore.layout.scrollMode"
     :is-mobile="appStore.isMobile"
@@ -145,9 +59,9 @@ function getSiderAndCollapsedWidth(isCollapsed: boolean) {
     :tab-visible="themeStore.tab.visible"
     :tab-height="themeStore.tab.height"
     :content-class="appStore.contentXScrollable ? 'overflow-x-hidden' : ''"
-    :sider-visible="siderVisible"
-    :sider-width="siderWidth"
-    :sider-collapsed-width="siderCollapsedWidth"
+    :sider-visible="!isHorizontal"
+    :sider-width="themeStore.sider.width"
+    :sider-collapsed-width="themeStore.sider.collapsedWidth"
     :footer-visible="themeStore.footer.visible"
     :footer-height="themeStore.footer.height"
     :fixed-footer="themeStore.footer.fixed"
@@ -168,11 +82,11 @@ function getSiderAndCollapsedWidth(isCollapsed: boolean) {
     <template #footer>
       <GlobalFooter />
     </template>
-  </AdminLayout>
+  </ZanWorkbenchLayout>
 </template>
 
 <style lang="scss">
-#__SCROLL_EL_ID__ {
+#__ZAN_SCROLL_EL__ {
   @include scrollbar();
 }
 </style>

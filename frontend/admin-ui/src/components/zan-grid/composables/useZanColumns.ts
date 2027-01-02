@@ -11,7 +11,7 @@ import {
   computeAutoActionColumnWidth,
   isColumnEditableByType,
   resolveColumnBaseWidth
-} from './columns-helpers';
+} from './model/columns-helpers';
 import {
   ActionButtonsCell,
   DictCell,

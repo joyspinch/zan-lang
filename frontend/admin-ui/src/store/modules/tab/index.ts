@@ -1,7 +1,7 @@
 import { computed, nextTick, ref } from 'vue';
 import { useEventListener } from '@vueuse/core';
 import { defineStore } from 'pinia';
-import type { RouteKey } from '@elegant-router/types';
+import type { ZanRouteKey } from '@/router/routes/zan-routes';
 import { router } from '@/router';
 import { useRouteStore } from '@/store/modules/route';
 import { useRouterPush } from '@/hooks/common/router';
@@ -121,7 +121,7 @@ export const useTabStore = defineStore(SetupStoreId.Tab, () => {
    *
    * @param routeName route name
    */
-  async function removeTabByRouteName(routeName: RouteKey) {
+  async function removeTabByRouteName(routeName: ZanRouteKey) {
     const tab = findTabByRouteName(routeName, tabs.value);
     if (!tab) return;
 
@@ -150,7 +150,7 @@ export const useTabStore = defineStore(SetupStoreId.Tab, () => {
    * @param key Route key
    * @param options Router push options
    */
-  async function replaceTab(key: RouteKey, options?: App.Global.RouterPushOptions) {
+  async function replaceTab(key: ZanRouteKey, options?: App.Global.RouterPushOptions) {
     const oldTabId = activeTabId.value;
 
     // push new route

@@ -1,18 +1,21 @@
-import type { CustomRoute } from '@elegant-router/types';
-import { layouts, views } from '../elegant/imports';
-import { getRoutePath, transformElegantRoutesToVueRoutes } from '../elegant/transform';
+import { zanLayouts, zanViews } from './components';
+import {
+  type ZanRouteNode,
+  getRoutePath,
+  transformZanRoutesToVueRoutes
+} from './zan-routes';
 
-export const ROOT_ROUTE: CustomRoute = {
+export const ROOT_ROUTE: ZanRouteNode = {
   name: 'root',
   path: '/',
-  redirect: getRoutePath(import.meta.env.VITE_ROUTE_HOME) || '/home',
+  redirect: getRoutePath(import.meta.env.VITE_ROUTE_HOME || 'home') || '/home',
   meta: {
     title: 'root',
     constant: true
   }
 };
 
-const NOT_FOUND_ROUTE: CustomRoute = {
+const NOT_FOUND_ROUTE: ZanRouteNode = {
   name: 'not-found',
   path: '/:pathMatch(.*)*',
   component: 'layout.blank$view.404',
@@ -22,10 +25,8 @@ const NOT_FOUND_ROUTE: CustomRoute = {
   }
 };
 
-/** builtin routes, it must be constant and setup in vue-router */
-const builtinRoutes: CustomRoute[] = [ROOT_ROUTE, NOT_FOUND_ROUTE];
+const builtinRoutes: ZanRouteNode[] = [ROOT_ROUTE, NOT_FOUND_ROUTE];
 
-/** create builtin vue routes */
 export function createBuiltinVueRoutes() {
-  return transformElegantRoutesToVueRoutes(builtinRoutes, layouts, views);
+  return transformZanRoutesToVueRoutes(builtinRoutes, zanLayouts, zanViews);
 }

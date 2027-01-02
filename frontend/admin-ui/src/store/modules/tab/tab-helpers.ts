@@ -1,4 +1,4 @@
-import type { RouteKey } from '@elegant-router/types';
+import type { ZanRouteKey } from '@/router/routes/zan-routes';
 
 function isFixedTab(tab: App.Global.Tab) {
   return tab.fixedIndex !== undefined && tab.fixedIndex !== null;
@@ -24,17 +24,14 @@ export function getAllTabs(tabs: App.Global.Tab[], homeTab?: App.Global.Tab) {
   return updateTabsLabel([homeTab, ...fixedTabs, ...remainTabs]);
 }
 
-/** Get fixed tabs */
 export function getFixedTabs(tabs: App.Global.Tab[]) {
   return tabs.filter(isFixedTab);
 }
 
-/** Get fixed tab ids */
 export function getFixedTabIds(tabs: App.Global.Tab[]) {
   return getFixedTabs(tabs).map(tab => tab.id);
 }
 
-/** Reorder fixed tabs fixedIndex sequentially */
 export function reorderFixedTabs(tabs: App.Global.Tab[]) {
   const fixedTabs = getFixedTabs(tabs);
   fixedTabs.forEach((t, i) => {
@@ -42,7 +39,6 @@ export function reorderFixedTabs(tabs: App.Global.Tab[]) {
   });
 }
 
-/** Find tab by route name */
-export function findTabByRouteName(name: RouteKey, tabs: App.Global.Tab[]) {
+export function findTabByRouteName(name: ZanRouteKey, tabs: App.Global.Tab[]) {
   return tabs.find(tab => tab.routeKey === name);
 }

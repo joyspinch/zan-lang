@@ -1,7 +1,7 @@
 import { computed, effectScope, onScopeDispose, ref, watch } from 'vue';
-import { breakpointsTailwind, useBreakpoints, useEventListener, useTitle } from '@vueuse/core';
+import { breakpointsTailwind, useBreakpoints, useTitle } from '@vueuse/core';
 import { defineStore } from 'pinia';
-import { useBoolean } from '@sa/hooks';
+import { useBoolean } from '@/hooks/common/boolean';
 import { router } from '@/router';
 import { localStg } from '@/utils/storage';
 import { SetupStoreId } from '@/enum';
@@ -21,15 +21,12 @@ export const useAppStore = defineStore(SetupStoreId.App, () => {
   const { bool: fullContent, toggle: toggleFullContent } = useBoolean();
   const { bool: contentXScrollable, setBool: setContentXScrollable } = useBoolean();
   const { bool: siderCollapse, setBool: setSiderCollapse, toggle: toggleSiderCollapse } = useBoolean();
-  const {
-    bool: mixSiderFixed,
-    setBool: setMixSiderFixed,
-    toggle: toggleMixSiderFixed
-  } = useBoolean(localStg.get('mixSiderFixed') === 'Y');
 
   /** Is mobile layout */
   const isMobile = breakpoints.smaller('sm');
-  const menuMode = computed(() => isMobile.value ? 'vertical' : themeStore.layout.mode);
+  const menuMode = computed<UnionKey.ThemeLayoutMode>(() =>
+    isMobile.value || themeStore.layout.mode !== 'horizontal' ? 'vertical' : 'horizontal'
+  );
 
   const locale = ref<App.I18n.LangType>(localStg.get('lang') || 'zh-CN');
 
@@ -50,12 +47,9 @@ export const useAppStore = defineStore(SetupStoreId.App, () => {
     localStg.set('lang', lang);
   }
 
-  /** Update document title by locale */
   function updateDocumentTitleByLocale() {
     const { i18nKey, title } = router.currentRoute.value.meta;
-
     const documentTitle = i18nKey ? $t(i18nKey) : title;
-
     useTitle(documentTitle);
   }
 
@@ -63,42 +57,29 @@ export const useAppStore = defineStore(SetupStoreId.App, () => {
     setDayjsLocale(locale.value);
   }
 
-  // watch store
   scope.run(() => {
-    // Small screens use a temporary side menu. Keep the saved desktop layout intact.
     let desktopCollapsed = false;
-    watch(isMobile, mobile => {
-      if (mobile) desktopCollapsed = siderCollapse.value;
-      setSiderCollapse(mobile || desktopCollapsed);
-    }, { immediate: true });
+    watch(
+      isMobile,
+      mobile => {
+        if (mobile) desktopCollapsed = siderCollapse.value;
+        setSiderCollapse(mobile || desktopCollapsed);
+      },
+      { immediate: true }
+    );
 
-    // watch locale
     watch(locale, () => {
-      // update document title by locale
       updateDocumentTitleByLocale();
-
-      // update global menus by locale
       routeStore.updateGlobalMenusByLocale();
-
-      // update tabs by locale
       tabStore.updateTabsByLocale();
-
-      // set dayjs locale
       setDayjsLocale(locale.value);
     });
   });
 
-  // cache mixSiderFixed
-  useEventListener(window, 'beforeunload', () => {
-    localStg.set('mixSiderFixed', mixSiderFixed.value ? 'Y' : 'N');
-  });
-
-  /** On scope dispose */
   onScopeDispose(() => {
     scope.stop();
   });
 
-  // init
   init();
 
   return {
@@ -116,9 +97,6 @@ export const useAppStore = defineStore(SetupStoreId.App, () => {
     setContentXScrollable,
     siderCollapse,
     setSiderCollapse,
-    toggleSiderCollapse,
-    mixSiderFixed,
-    setMixSiderFixed,
-    toggleMixSiderFixed
+    toggleSiderCollapse
   };
 });
