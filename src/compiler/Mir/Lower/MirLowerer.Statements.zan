@@ -34,16 +34,6 @@ public partial class MirLowerer {
                 i = i + 1;
                 continue;
             }
-            if (preStmt.Kind == AstKind.VarDecl && preStmt.B >= 0 && (preStmt.Flags & AstFlags.Const()) == 0 &&
-                i + 1 < blk.ListLen && !this.StmtHasLabel(stmtId) &&
-                this.TryLowerScopedSplitParts(blockNodeId, i, stmtId)) {
-                return;
-            }
-            int consumedStmts = 0;
-            if (this.TryLowerSeqDictTryGetUpdate(blockNodeId, i, out consumedStmts)) {
-                i = i + consumedStmts - 1;
-                continue;
-            }
             this.LowerStmt(stmtId);
             AstNode stmt = this.Arena.GetNode(stmtId);
             if (stmt.Kind == AstKind.UsingStmt && stmt.B < 0 && i + 1 < blk.ListLen) {
@@ -146,8 +136,7 @@ public partial class MirLowerer {
         this.PushScope();
         bool fused = initKind == AstKind.QueryExpr
             ? this.TryLowerForeachStreamingQuery(nextStmtId, vd.B)
-            : (this.TryLowerForeachMethodLinqChain(nextStmtId, vd.B) ||
-               this.TryLowerForeachYieldDirect(nextStmtId, vd.B));
+            : this.TryLowerForeachMethodLinqChain(nextStmtId, vd.B);
         this.PopScopeWithCleanup(fe.Span);
         return fused;
     }
@@ -373,15 +362,9 @@ public partial class MirLowerer {
 
     private void LowerIfStmt(int nodeId) {
         AstNode n = this.Arena.GetNode(nodeId);
-        if (this.TryLowerDictTryGetUpdateIf(n)) { return; }
         bool condScope = this.CondHasPatternBinding(n.A);
         if (condScope) { this.PushCondScope(); }
-        int borrowSliceSym = this.TryFindBorrowableIfListSlice(n.A, n.B, n.C);
-        int prevBorrowSym = this.curBorrowListSliceSymId;
-        int prevViewDepth = this.listSliceViewStack != null ? this.listSliceViewStack.Count : 0;
-        this.curBorrowListSliceSymId = borrowSliceSym;
         int condLocal = this.LowerExpr(n.A);
-        this.curBorrowListSliceSymId = prevBorrowSym;
         this.FlushStmtTemps(n.Span);
 
         int thenBB = this.curFunc.AddBlock();
@@ -394,9 +377,6 @@ public partial class MirLowerer {
         this.SwitchToBlock(thenBB);
         this.PushScope();
         this.LowerStmt(n.B);
-        while (this.listSliceViewStack != null && this.listSliceViewStack.Count > prevViewDepth) {
-            this.listSliceViewStack.RemoveAt(this.listSliceViewStack.Count - 1);
-        }
         this.PopScopeWithCleanup(n.Span);
         if (!this.IsCurTerminated()) {
             this.Terminate(MirTerm.MakeGoto(mergeBB, n.Span));
@@ -571,21 +551,13 @@ public partial class MirLowerer {
     private void LowerForeachStmt(int nodeId) {
         AstNode n = this.Arena.GetNode(nodeId);
         this.PushScope();
-        if (n.B >= 0 && this.Arena.GetNode(n.B).Kind == AstKind.Ident &&
-            this.TryLowerForeachListSliceView(nodeId)) {
-            this.PopScopeWithCleanup(n.Span);
-            return;
-        }
         if (n.B >= 0 && this.Arena.GetNode(n.B).Kind == AstKind.QueryExpr &&
             this.TryLowerForeachStreamingQuery(nodeId, n.B)) {
             this.PopScopeWithCleanup(n.Span);
             return;
         }
         if (n.B >= 0 && this.Arena.GetNode(n.B).Kind == AstKind.Call &&
-            (this.TryLowerForeachMethodLinqChain(nodeId, n.B) ||
-             this.TryLowerForeachStringSplit(nodeId, n.B) ||
-             this.TryLowerForeachFileReadAllLines(nodeId, n.B) ||
-             this.TryLowerForeachYieldDirect(nodeId, n.B))) {
+            this.TryLowerForeachMethodLinqChain(nodeId, n.B)) {
             this.PopScopeWithCleanup(n.Span);
             return;
         }
@@ -599,7 +571,7 @@ public partial class MirLowerer {
             return;
         }
 
-        bool roForeachBody = this.CanBorrowReadOnlyForeach(nodeId);
+        bool roForeachBody = false;
         int iterExprLocal = this.LowerExpr(n.B);
         int iterType = this.GetNodeTypeSubst(n.B);
         if (iterType <= 0 && iterExprLocal >= 0) {
@@ -622,8 +594,6 @@ public partial class MirLowerer {
         }
         this.FlushStmtTemps(n.Span);
 
-        bool prevRoBody = this.curForeachReadOnlyBody;
-        this.curForeachReadOnlyBody = roForeachBody;
         if (this.TryLowerForeachPreludeList(nodeId, iterLocal, iterType) ||
             this.TryLowerForeachReadOnlyCollection(nodeId, iterLocal, iterType) ||
             this.TryLowerForeachPreludeDictionary(nodeId, iterLocal, iterType) ||
@@ -635,10 +605,8 @@ public partial class MirLowerer {
             this.TryLowerForeachLinkedList(nodeId, iterLocal, iterType) ||
             this.TryLowerForeachEnumerator(nodeId, iterLocal, iterType) ||
             this.TryLowerForeachIndexable(nodeId, iterLocal, iterType)) {
-            this.curForeachReadOnlyBody = prevRoBody;
             return;
         }
-        this.curForeachReadOnlyBody = prevRoBody;
 
         int iterUnwrapped = this.Sema.Types.UnwrapNullable(this.Sema.Types.UnwrapRef(iterType));
         SemaType iterArrTi = this.Sema.Types.GetType(iterUnwrapped);
@@ -1320,7 +1288,6 @@ public partial class MirLowerer {
     }
 
     private void LowerReturnStmt(int nodeId) {
-        if (this.TryLowerYieldFuseBreakReturn(nodeId)) { return; }
         AstNode n = this.Arena.GetNode(nodeId);
         int retLocal = -1;
         if (n.A >= 0) {

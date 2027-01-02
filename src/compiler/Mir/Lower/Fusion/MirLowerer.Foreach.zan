@@ -187,8 +187,7 @@ public partial class MirLowerer {
         }
         AstNode n = this.Arena.GetNode(nodeId);
         SourceSpan sp = n.Span;
-        bool roBody = this.curForeachReadOnlyBody;
-        this.curForeachReadOnlyBody = false;
+        bool roBody = false;
         int countBB = this.curFunc.AddBlock();
         int condBB = roBody ? countBB : this.curFunc.AddBlock();
         int bodyBB = this.curFunc.AddBlock();
@@ -307,13 +306,8 @@ public partial class MirLowerer {
             }
         }
 
-        bool roBody = this.curForeachReadOnlyBody;
-        this.curForeachReadOnlyBody = false;
-        int dictRootSym = (n.B >= 0 && this.Arena.GetNode(n.B).Kind == AstKind.Ident)
-            ? this.Sema.GetNodeSymbol(n.B)
-            : 0;
-        bool bodyCannotMutateDict = roBody || (dictRootSym > 0 && !this.IsCellCapturedSym(dictRootSym) &&
-            !this.AstMayMutateDictOrKey(n.C, dictRootSym, varSymId, n.NameId));
+        bool roBody = false;
+        bool bodyCannotMutateDict = roBody;
 
         int startBB = this.curFunc.AddBlock();
         int boundBB = this.curFunc.AddBlock();
@@ -346,26 +340,9 @@ public partial class MirLowerer {
         this.EnterForeachBody(bodyBB, exitBB, stepBB);
 
         int rawKey = this.EmitListField(slotRef, slotType, keySym, keyType, sp);
-        bool pushedKvpFrame = false;
         if (n.D >= 0 && hasValField && this.Arena.GetNode(n.D).ListLen == 2) {
             int rawValDec = this.EmitListField(slotRef, slotType, valSym, valType, sp);
-            if (!bodyCannotMutateDict ||
-                !this.TryEmitBorrowedDirectPairDecon(n.D, n.C, dictRootSym, rawKey, keyType, rawValDec, valType, sp)) {
-                this.EmitForeachDeconFromPair(n.D, rawKey, keyType, rawValDec, valType, sp);
-            }
-        } else if (isKvpElem && n.D < 0 && this.InspectNonEscapingKvpUses(n.C, varSymId, n.NameId)) {
-            int rawValFast = this.EmitListField(slotRef, slotType, valSym, valType, sp);
-            if (this.kvpForeachStack == null) { this.kvpForeachStack = new List<KvpForeachFrame>(); }
-            KvpForeachFrame kf = new KvpForeachFrame();
-            kf.KvpSymId = varSymId;
-            kf.KvpNameId = n.NameId;
-            kf.KeyLocal = rawKey;
-            kf.KeyType = keyType;
-            kf.ValLocal = rawValFast;
-            kf.ValType = valType;
-            kf.BorrowReadOnly = bodyCannotMutateDict;
-            this.kvpForeachStack.Add(kf);
-            pushedKvpFrame = true;
+            this.EmitForeachDeconFromPair(n.D, rawKey, keyType, rawValDec, valType, sp);
         } else if (isKvpElem) {
             bool varArc = this.NeedsArcType(varType);
             int elemLocal = this.curFunc.AddLocal(n.NameId, varType, false, false, false, false, varArc, sp);
@@ -399,23 +376,7 @@ public partial class MirLowerer {
         }
         this.FlushStmtTemps(sp);
 
-        bool pushedDictSlot = false;
-        if (!isKvpElem && n.D < 0 && hasValField && bodyCannotMutateDict) {
-            if (this.dictSlotStack == null) { this.dictSlotStack = new List<DictForeachSlotFrame>(); }
-            DictForeachSlotFrame df = new DictForeachSlotFrame();
-            df.DictSymId = dictRootSym;
-            df.KeySymId = varSymId;
-            df.KeyNameId = n.NameId;
-            df.SlotRefLocal = slotRef;
-            df.SlotTypeId = slotType;
-            df.ValFieldSymId = valSym;
-            df.ValTypeId = valType;
-            this.dictSlotStack.Add(df);
-            pushedDictSlot = true;
-        }
         this.LowerStmt(n.C);
-        if (pushedDictSlot) { this.dictSlotStack.RemoveAt(this.dictSlotStack.Count - 1); }
-        if (pushedKvpFrame) { this.kvpForeachStack.RemoveAt(this.kvpForeachStack.Count - 1); }
         this.PopScopeWithCleanup(sp);
         this.jumpStack.RemoveAt(this.jumpStack.Count - 1);
         if (!this.IsCurTerminated()) {
@@ -424,44 +385,6 @@ public partial class MirLowerer {
 
         this.EmitForeachStepIndex(stepBB, idxLocal, condBB, false, sp);
         this.EmitForeachModAndExit(modBB, exitBB, iterLocal, unwrapped, modSym, 0, sp);
-        return true;
-    }
-
-    private bool TryEmitBorrowedDirectPairDecon(
-        int deconListId, int bodyNodeId, int dictSymId,
-        int kLoc, int kType, int vLoc, int vType, SourceSpan sp
-    ) {
-        AstNode dl = this.Arena.GetNode(deconListId);
-        if (dl.ListLen != 2) { return false; }
-        int c0 = this.Arena.GetChild(deconListId, 0);
-        int c1 = this.Arena.GetChild(deconListId, 1);
-        AstNode d0 = this.Arena.GetNode(c0);
-        AstNode d1 = this.Arena.GetNode(c1);
-        if (d0.Kind != AstKind.VarDecl || d1.Kind != AstKind.VarDecl) { return false; }
-        if ((d0.Flags & (AstFlags.Ref() | AstFlags.Weak())) != 0 ||
-            (d1.Flags & (AstFlags.Ref() | AstFlags.Weak())) != 0) {
-            return false;
-        }
-        int s0 = this.Sema.GetNodeSymbol(c0);
-        int s1 = this.Sema.GetNodeSymbol(c1);
-        if (s0 <= 0 || s1 <= 0 || this.IsCellCapturedSym(s0) || this.IsCellCapturedSym(s1)) {
-            return false;
-        }
-        int t0 = this.GetNodeTypeSubst(c0);
-        if (t0 <= 0) { t0 = this.SubstType(this.Sema.Symbols.GetSymbol(s0).TypeId); }
-        int t1 = this.GetNodeTypeSubst(c1);
-        if (t1 <= 0) { t1 = this.SubstType(this.Sema.Symbols.GetSymbol(s1).TypeId); }
-        if (t0 != kType || t1 != vType) { return false; }
-        if (this.AstMayMutateDictOrKey(bodyNodeId, dictSymId, s0, d0.NameId) ||
-            this.AstMayMutateDictOrKey(bodyNodeId, dictSymId, s1, d1.NameId)) {
-            return false;
-        }
-        int loc0 = this.curFunc.AddLocal(d0.NameId, kType, false, false, false, false, this.NeedsArcType(kType), d0.Span);
-        this.symToLocal[s0] = loc0;
-        this.Emit(MirInst.MakeCopy(loc0, kType, kLoc, sp));
-        int loc1 = this.curFunc.AddLocal(d1.NameId, vType, false, false, false, false, this.NeedsArcType(vType), d1.Span);
-        this.symToLocal[s1] = loc1;
-        this.Emit(MirInst.MakeCopy(loc1, vType, vLoc, sp));
         return true;
     }
 
@@ -613,15 +536,7 @@ public partial class MirLowerer {
 
         SourceSpan sp = n.Span;
         int varSymId = this.Sema.GetNodeSymbol(nodeId);
-        int dictSym = (this.Arena.GetNode(ma.A).Kind == AstKind.Ident) ? this.Sema.GetNodeSymbol(ma.A) : 0;
         bool roBody = false;
-        if (dictSym > 0 && n.D < 0 && !this.IsCellCapturedSym(dictSym)) {
-            Symbol ds = this.Sema.Symbols.GetSymbol(dictSym);
-            if (ds.IsValid() && (ds.Kind == SymbolKind.Local || ds.Kind == SymbolKind.Param) &&
-                !this.AstMayMutateDictOrKey(n.C, dictSym, varSymId, n.NameId)) {
-                roBody = true;
-            }
-        }
         int recvExprLocal = this.LowerExpr(ma.A);
         int iterLocal = recvExprLocal;
         if (!roBody || iterLocal < 0) {
@@ -690,8 +605,7 @@ public partial class MirLowerer {
         AstNode n = this.Arena.GetNode(nodeId);
         SourceSpan sp = n.Span;
         int i32 = this.Sema.Types.TypeI32;
-        bool roBody = this.curForeachReadOnlyBody;
-        this.curForeachReadOnlyBody = false;
+        bool roBody = false;
         int startBB = this.curFunc.AddBlock();
         int boundBB = this.curFunc.AddBlock();
         int condBB = roBody ? boundBB : this.curFunc.AddBlock();
@@ -780,8 +694,7 @@ public partial class MirLowerer {
         int i32 = this.Sema.Types.TypeI32;
         int slotRefType = this.Sema.Types.MakeRef(slotType);
 
-        bool roBody = this.curForeachReadOnlyBody;
-        this.curForeachReadOnlyBody = false;
+        bool roBody = false;
         int startBB = this.curFunc.AddBlock();
         int initMapBB = this.curFunc.AddBlock();
         int boundBB = this.curFunc.AddBlock();
@@ -843,8 +756,7 @@ public partial class MirLowerer {
         AstNode n = this.Arena.GetNode(nodeId);
         SourceSpan sp = n.Span;
         int i32 = this.Sema.Types.TypeI32;
-        bool roBody = this.curForeachReadOnlyBody;
-        this.curForeachReadOnlyBody = false;
+        bool roBody = false;
         bool checkVer = versionSym > 0 && !roBody;
         bool canHoistFields = versionSym > 0 || roBody;
         int startBB = this.curFunc.AddBlock();
@@ -985,8 +897,7 @@ public partial class MirLowerer {
         AstNode n = this.Arena.GetNode(nodeId);
         SourceSpan sp = n.Span;
         int i32 = this.Sema.Types.TypeI32;
-        bool roBody = this.curForeachReadOnlyBody;
-        this.curForeachReadOnlyBody = false;
+        bool roBody = false;
         bool checkVer = versionSym > 0 && !roBody;
         bool canHoistArr = versionSym > 0 || roBody;
         int startBB = this.curFunc.AddBlock();

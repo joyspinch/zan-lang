@@ -1219,68 +1219,10 @@ public partial class MirLowerer {
         }
     }
 
-    private int TryFindBorrowableIfListSlice(int condId, int thenId, int elseId) {
-        if (condId < 0 || thenId < 0) { return 0; }
-        AstNode cn = this.Arena.GetNode(condId);
-        if (cn.Kind != AstKind.IsExpr || cn.IntVal != 0L || cn.A < 0 || cn.B < 0) { return 0; }
-        int scrutType = this.GetNodeTypeSubst(cn.A);
-        return this.TryFindBorrowableListSliceCore(cn.A, scrutType, cn.B, -1, thenId, elseId);
-    }
-
-    private int TryFindBorrowableSwitchArmListSlice(int scrutNodeId, int scrutType, int patNodeId, int guardNodeId, int bodyNodeId) {
-        if (scrutNodeId < 0 || patNodeId < 0 || bodyNodeId < 0) { return 0; }
-        return this.TryFindBorrowableListSliceCore(scrutNodeId, scrutType, patNodeId, guardNodeId, bodyNodeId, -1);
-    }
-
-    private int TryFindBorrowableListSliceCore(
-        int scrutNodeId, int scrutType, int patNodeId, int guardNodeId, int bodyNodeId, int forbiddenElseId
-    ) {
-        if (this.Arena.GetNode(scrutNodeId).Kind != AstKind.Ident) { return 0; }
-        int seqSym = this.Sema.GetNodeSymbol(scrutNodeId);
-        if (seqSym <= 0 || this.IsCellCapturedSym(seqSym)) { return 0; }
-        Symbol seqS = this.Sema.Symbols.GetSymbol(seqSym);
-        if (!seqS.IsValid() || (seqS.Kind != SymbolKind.Local && seqS.Kind != SymbolKind.Param)) { return 0; }
-        int rawScrut = this.Sema.Types.UnwrapNullable(this.Sema.Types.UnwrapRef(scrutType));
-        if (rawScrut <= 0 || MirGenericBuilder.HasOpenTypeParam(this.Sema.Types, rawScrut)) { return 0; }
-        SemaType sti = this.Sema.Types.GetType(rawScrut);
-        bool isArr = sti.Kind == TypeKind.Array && sti.Rank == 1 && sti.ElemTypeId > 0;
-        bool isList = !isArr && sti.Kind == TypeKind.GenericInst && sti.SymId > 0 &&
-            (sti.SymId == this.FindGenericListSymId() ||
-             this.Sema.Symbols.GetSymbol(sti.SymId).FullNameId == this.fnSystemGenericList);
-        if (!isArr && !isList) { return 0; }
-
-        AstNode pat = this.Arena.GetNode(patNodeId);
-        if (pat.Kind != AstKind.PatternNode || pat.Op != TokenKind.LBracket || pat.IntVal < 0L || pat.A < 0) {
-            return 0;
-        }
-        int slicePatId = pat.A;
-        if (!this.IsSimpleIrrefutableSubPattern(slicePatId)) { return 0; }
-        AstNode spN = this.Arena.GetNode(slicePatId);
-        string spNm = (spN.NameId > 0 && this.Interner != null) ? this.Interner.Get(spN.NameId) : "";
-        int sliceSym = this.Sema.GetNodeSymbol(slicePatId);
-        if (spN.NameId <= 0 || spNm == "_" || sliceSym <= 0 || this.IsCellCapturedSym(sliceSym)) {
-            return 0;
-        }
-        if (forbiddenElseId >= 0 && this.AstMentionsGroupVar(forbiddenElseId, sliceSym, spN.NameId)) {
-            return 0;
-        }
-        if (guardNodeId >= 0) {
-            if (this.AstMayMutateDictOrKey(guardNodeId, seqSym, sliceSym, spN.NameId) ||
-                !this.InspectListSliceViewOnlyUses(guardNodeId, sliceSym, spN.NameId, isArr)) {
-                return 0;
-            }
-        }
-        if (this.AstMayMutateDictOrKey(bodyNodeId, seqSym, sliceSym, spN.NameId) ||
-            !this.InspectListSliceViewOnlyUses(bodyNodeId, sliceSym, spN.NameId, isArr)) {
-            return 0;
-        }
-        return sliceSym;
-    }
-
     private void EmitListSliceSubPattern(
         in AstNode list, int receiver, int length, int ty, int elem, bool array,
         int matched, bool skipLenCheck, int end, ref bool needGate,
-        int borrowBackingArrLoc, int borrowSliceLenLoc, SourceSpan sp
+        SourceSpan sp
     ) {
         int slicePatId = list.A;
         if (list.IntVal < 0L || slicePatId < 0) { return; }
@@ -1298,34 +1240,6 @@ public partial class MirLowerer {
         }
         int symbol = this.Sema.GetNodeSymbol(slicePatId);
         int i32 = this.Sema.Types.TypeI32;
-        if (borrowSliceLenLoc >= 0 && borrowBackingArrLoc >= 0 && symbol > 0 && symbol == this.curBorrowListSliceSymId) {
-            int fixedCnt = this.AllocTemp(i32, sp);
-            this.Emit(MirInst.MakeConstInt(fixedCnt, i32, (long)list.ListLen, sp));
-            int sLen = this.AllocTemp(i32, sp);
-            this.Emit(MirInst.MakeBinary(sLen, i32, TokenKind.Minus, length, fixedCnt, MirInstFlags.None(), sp));
-            if (!array) {
-                SemaType seqTi = this.Sema.Types.GetType(ty);
-                int rawItemsSym = this.Interner != null ? this.Sema.Symbols.LookupMember(seqTi.SymId, this.Interner.Intern("items")) : 0;
-                int itemsArrTy = this.Sema.Types.MakeArray(elem, 1);
-                if (rawItemsSym > 0) {
-                    int itemsArr = this.EmitListField(receiver, ty, rawItemsSym, itemsArrTy, sp);
-                    this.Emit(MirInst.MakeCopy(borrowBackingArrLoc, itemsArrTy, itemsArr, sp));
-                }
-            }
-            this.Emit(MirInst.MakeCopy(borrowSliceLenLoc, i32, sLen, sp));
-            if (this.listSliceViewStack == null) { this.listSliceViewStack = new List<ListSliceViewFrame>(); }
-            ListSliceViewFrame vf = new ListSliceViewFrame();
-            vf.SliceSymId = symbol;
-            vf.SliceNameId = spN.NameId;
-            vf.BackingArrLocal = borrowBackingArrLoc;
-            vf.StartOffset = (int)list.IntVal;
-            vf.SliceLenLocal = borrowSliceLenLoc;
-            vf.ElemTypeId = elem;
-            vf.IsArray = array;
-            this.listSliceViewStack.Add(vf);
-            return;
-        }
-
         int boolT = this.Sema.Types.TypeBool;
         int seqRangeSym = this.GetSequenceRangeSym();
         int sliceSym = 0;
