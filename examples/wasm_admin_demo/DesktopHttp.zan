@@ -2,81 +2,115 @@ using System;
 using System.Collections.Generic;
 using Zan.Gui.Native;
 #if !WASM32
-using System.Diagnostics;
+using Zan.Net.Http;
+using Zan.Net.Http.Client;
+using Zan.Net.Sockets;
 #endif
 
 namespace AdminDemoApp;
 
-// 桌面端 HTTP 传输层适配器（Wasm 下自动为空实现，不引入任何网络包依赖）。
-// 业务页面 AdminDemo.zan 保持零 #if WASM32。
+// 桌面端 HTTP 传输层适配器：直接使用 Zan.Net.Http.Client.HttpClient（长连接 keep-alive 复用）。
+// Wasm 下自动为空实现，业务页面 AdminDemo.zan 保持零 #if WASM32。
 public static class DesktopHttp {
     private const string DefaultHost = "localhost";
     private const int DefaultPort = 8088;
 
+#if !WASM32
+    private static HttpClient? sharedClient;
+    private static bool socketReady;
+#endif
+
     public static void Install() {
 #if !WASM32
         HostHttp.CustomSender = (int reqId, string method, string url, string headers, string body, int timeoutMs, Action<int, string> onDone) => {
-            DesktopHttp.SendSync(method, url, headers, body, timeoutMs, onDone);
+            DesktopHttp.SendInProcess(method, url, headers, body, timeoutMs, onDone);
         };
 #endif
     }
 
 #if !WASM32
-    private static void SendSync(string method, string url, string headers, string body, int timeoutMs, Action<int, string> onDone) {
-        string fullUrl = url != null ? url : "/";
-        if (!fullUrl.StartsWith("http://") && !fullUrl.StartsWith("https://")) {
-            if (!fullUrl.StartsWith("/")) { fullUrl = "/" + fullUrl; }
-            fullUrl = "http://" + DesktopHttp.DefaultHost + ":" + DesktopHttp.DefaultPort.ToString() + fullUrl;
+    private static HttpClient GetClient(string host, int port, bool isHttps, int timeoutMs) {
+        if (!DesktopHttp.socketReady) {
+            Socket.Initialize();
+            DesktopHttp.socketReady = true;
         }
+        if (!isHttps && host == DesktopHttp.DefaultHost && port == DesktopHttp.DefaultPort) {
+            HttpClient? c = DesktopHttp.sharedClient;
+            if (c == null) {
+                c = new HttpClient(host, port);
+                DesktopHttp.sharedClient = c;
+            }
+            c.ClearHeaders();
+            c.SetTimeout(timeoutMs > 0 ? timeoutMs : 5000);
+            return c;
+        }
+        HttpClient temp = isHttps ? HttpClient.CreateHttps(host, port) : new HttpClient(host, port);
+        temp.SetTimeout(timeoutMs > 0 ? timeoutMs : 5000);
+        return temp;
+    }
 
-        List<string> args = new List<string>();
-        args.Add("-sS");
-        args.Add("-X");
-        args.Add(method != null && method.Length > 0 ? method : "GET");
-        int sec = (timeoutMs > 0 ? timeoutMs : 5000) / 1000;
-        if (sec < 1) { sec = 1; }
-        args.Add("--max-time");
-        args.Add(sec.ToString());
+    private static void SendInProcess(string method, string url, string headers, string body, int timeoutMs, Action<int, string> onDone) {
+        string host = DesktopHttp.DefaultHost;
+        int port = DesktopHttp.DefaultPort;
+        string path = url != null && url.Length > 0 ? url : "/";
+        bool isHttps = false;
 
-        if (headers != null && headers.Length > 0) {
-            List<string> lines = headers.Split('\n');
-            for (int i = 0; i < lines.Count; i = i + 1) {
-                string line = lines[i].Trim();
-                if (line.Length > 0 && line.IndexOf(":") > 0) {
-                    args.Add("-H");
-                    args.Add(line);
+        if (path.StartsWith("http://") || path.StartsWith("https://")) {
+            isHttps = path.StartsWith("https://");
+            int schemeEnd = isHttps ? 8 : 7;
+            string rest = path.Substring(schemeEnd, path.Length - schemeEnd);
+            int slashIdx = rest.IndexOf('/');
+            string authority = slashIdx >= 0 ? rest.Substring(0, slashIdx) : rest;
+            path = slashIdx >= 0 ? rest.Substring(slashIdx, rest.Length - slashIdx) : "/";
+            int colonIdx = authority.IndexOf(':');
+            if (colonIdx >= 0) {
+                host = authority.Substring(0, colonIdx);
+                string portStr = authority.Substring(colonIdx + 1, authority.Length - colonIdx - 1);
+                int parsedPort = 0;
+                if (int.TryParse(portStr, out parsedPort) && parsedPort > 0) {
+                    port = parsedPort;
                 }
+            } else {
+                host = authority;
+                port = isHttps ? 443 : 80;
             }
         }
 
-        if (body != null && body.Length > 0) {
-            args.Add("--data-raw");
-            args.Add(body);
-        }
-
-        args.Add("-w");
-        args.Add("\n%{http_code}");
-        args.Add(fullUrl);
-
-        ProcessResult res = Process.CaptureSafe("/usr/bin/curl", args, (timeoutMs > 0 ? timeoutMs : 5000) + 1000);
-        if (res.lines == null || res.lines.Count == 0) {
+        bool reusable = !isHttps && host == DesktopHttp.DefaultHost && port == DesktopHttp.DefaultPort;
+        HttpClient client = DesktopHttp.GetClient(host, port, isHttps, timeoutMs);
+        try {
+            bool isJson = false;
+            if (headers != null && headers.Length > 0) {
+                List<string> lines = headers.Split('\n');
+                for (int i = 0; i < lines.Count; i = i + 1) {
+                    string line = lines[i].Trim();
+                    if (line.Length == 0) { continue; }
+                    int sep = line.IndexOf(':');
+                    if (sep > 0) {
+                        string name = line.Substring(0, sep).Trim();
+                        string val = line.Substring(sep + 1, line.Length - sep - 1).Trim();
+                        if (name.Length > 0 && val.Length > 0) {
+                            if (name.ToLower() == "content-type" && val.ToLower().Contains("application/json")) {
+                                isJson = true;
+                            }
+                            client.SetHeader(name, val);
+                        }
+                    }
+                }
+            }
+            string verb = method != null && method.Length > 0 ? method : "GET";
+            string payload = body != null ? body : "";
+            HttpResponse resp = await client.SendAsync(verb, path, payload, isJson);
+            int code = resp.statusCode;
+            string respBody = resp.body != null ? resp.body : "";
+            resp.Dispose();
+            if (!reusable) { client.Dispose(); }
+            onDone(code, respBody);
+        } catch (Exception ex) {
+            Console.WriteLine("DesktopHttp error: " + ex.Message);
+            if (!reusable) { client.Dispose(); }
             onDone(0, "");
-            return;
         }
-
-        string statusLine = res.lines[res.lines.Count - 1].Trim();
-        int status = 0;
-        if (!int.TryParse(statusLine, out status)) {
-            onDone(0, "");
-            return;
-        }
-
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < res.lines.Count - 1; i = i + 1) {
-            if (i > 0) { sb.Append("\n"); }
-            sb.Append(res.lines[i]);
-        }
-        onDone(status, sb.ToString());
     }
 #endif
 }
