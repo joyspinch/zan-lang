@@ -9,29 +9,67 @@
   #stage { position: fixed; inset: 0; }
   canvas { display: block; width: 100%; height: 100%; outline: none; }
   #status { position: fixed; left: 8px; bottom: 8px; color: #bbb; font: 12px system-ui, sans-serif; white-space: pre; }
+  #crash-banner {
+    display: none; position: fixed; left: 16px; right: 16px; top: 16px; z-index: 9999;
+    padding: 12px 16px; border-radius: 8px; background: #2b1d1e; border: 1px solid #f28b82;
+    color: #f8d7da; font: 13px/1.4 system-ui, sans-serif; box-shadow: 0 8px 24px rgba(0,0,0,.45);
+    align-items: center; justify-content: space-between; gap: 12px;
+  }
+  #crash-banner.show { display: flex; }
+  #crash-msg { overflow: hidden; text-overflow: ellipsis; white-space: pre-wrap; max-height: 96px; }
+  #crash-actions { display: flex; gap: 8px; flex-shrink: 0; }
+  #crash-banner button {
+    border: 0; border-radius: 6px; padding: 6px 12px; cursor: pointer; font: 13px system-ui, sans-serif;
+  }
+  #crash-restart { background: #8ab4f8; color: #16181d; font-weight: 600; }
+  #crash-dismiss { background: rgba(255,255,255,.12); color: #e8eaed; }
 </style>
 </head>
 <body>
 <div id="stage"><canvas id="screen"></canvas></div>
 <div id="status"></div>
+<div id="crash-banner" role="alert">
+  <div id="crash-msg"></div>
+  <div id="crash-actions">
+    <button id="crash-restart" type="button">Restart</button>
+    <button id="crash-dismiss" type="button">Dismiss</button>
+  </div>
+</div>
 <script type="module">
   // Zan wasm32 GUI shell.
-  //   build:  build/zanc2 app.zan --auto-stdlib --target wasm32 -o <dir>/app.wasm
+  //   build:  build/zanc app.zan --auto-stdlib --target wasm32 --wasm-platform web --publish -o <dir>
   //   serve:  node toolchain/wasm32/web/serve.mjs <dir> 8080
   //   open:   http://localhost:8080/index.html?wasm=app.wasm[&mode=html|canvas2d][&worker=1][&webgl=0]
-  // Default runs in single-thread Host-Driven mode (zero Web Worker, zero SharedArrayBuffer)
-  // while reusing ZanGuiHost's full DOM/IME/Keyboard/Clipboard/Focus/FileDialog plumbing.
-  // Pass ?worker=1 (or ?webgl=0) to use the legacy Worker + SharedArrayBuffer path.
   import { startZanGui, ZanGuiHost } from './zan-gui-page.js';
   import { startZanMiniProgram } from './zan-gui-miniprogram.js';
   const status = document.getElementById('status');
+  const crashBanner = document.getElementById('crash-banner');
+  const crashMsg = document.getElementById('crash-msg');
+  const crashRestart = document.getElementById('crash-restart');
+  const crashDismiss = document.getElementById('crash-dismiss');
   const params = new URLSearchParams(location.search);
   const wasm = params.get('wasm') || 'app.wasm';
   const mode = params.get('mode') || 'html';
   const useWorker = params.get('worker') === '1' || params.get('webgl') === '0';
   const canvas = document.getElementById('screen');
+  let appRef = null;
+
+  function showCrash(err) {
+    crashMsg.textContent = 'Wasm runtime halted: ' + (err && err.message ? err.message : String(err));
+    crashBanner.classList.add('show');
+  }
+  crashDismiss.addEventListener('click', () => crashBanner.classList.remove('show'));
+  crashRestart.addEventListener('click', () => {
+    crashBanner.classList.remove('show');
+    status.textContent = '';
+    if (appRef && typeof appRef.restart === 'function') {
+      appRef.restart().catch(showCrash);
+    } else {
+      location.reload();
+    }
+  });
+
   if (useWorker) {
-    // Legacy Worker + SharedArrayBuffer mode (opt-in via ?worker=1 or ?webgl=0).
     const fonts = (params.get('fonts') || '').split(',').filter((f) => f.length > 0);
     startZanGui({
       canvas,
@@ -39,13 +77,13 @@
       args: [wasm],
       fonts,
       webgl: params.get('webgl') !== '0',
-      onExit: (code, error) => { status.textContent = error ? 'crashed: ' + error : 'exited with code ' + code; },
-    }).catch((e) => { status.textContent = String(e); });
+      onExit: (code, error) => {
+        if (error) showCrash(error);
+        else status.textContent = 'exited with code ' + code;
+      },
+    }).catch(showCrash);
   } else {
-    // Default single-thread Host-Driven mode (zero Web Worker V8 Isolate, zero SharedArrayBuffer).
-    // Supports both ?mode=html (native OS fonts + HTML/SVG DOM) and ?mode=canvas2d (zero DOM churn).
     const dpr = window.devicePixelRatio || 1;
-    let appRef = null;
     const earlyRecords = [];
     const host = new ZanGuiHost({
       canvas,
@@ -55,7 +93,10 @@
         if (appRef) appRef.pushRecord(kind, x, y, button, code, mods, flag, text);
         else earlyRecords.push([kind, x, y, button, code, mods, flag, text]);
       },
-      onExit: (code, error) => { status.textContent = error ? 'crashed: ' + error : 'exited with code ' + code; },
+      onExit: (code, error) => {
+        if (error) showCrash(error);
+        else status.textContent = 'exited with code ' + code;
+      },
     });
     host.attachDom();
     startZanMiniProgram({
@@ -68,7 +109,11 @@
       onOp: (msg) => host.handleOp(msg),
       onDownload: (msg) => host.download(msg),
       onTitle: (t) => { document.title = t; },
-      onExit: (code) => { status.textContent = 'exited with code ' + code; },
+      onCrash: (err) => showCrash(err),
+      onExit: (code, err) => {
+        if (err) showCrash(err);
+        else status.textContent = 'exited with code ' + code;
+      },
     }).then((app) => {
       appRef = app;
       while (earlyRecords.length > 0) {
@@ -76,7 +121,7 @@
         app.pushRecord(rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6], rec[7]);
       }
       host.measureCanvas();
-    }).catch((e) => { status.textContent = String(e); });
+    }).catch(showCrash);
   }
 </script>
 </body>

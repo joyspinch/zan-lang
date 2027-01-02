@@ -678,8 +678,80 @@ export class ZanGuiHost {
       case 'ime_caret':
         if (this.ime) { this.ime.style.left = (m.a / this.dpr) + 'px'; this.ime.style.top = (m.b / this.dpr) + 'px'; }
         break;
+      case 'http_req': this.startHttp(m); break;
+      case 'http_cancel': this.cancelHttp(m.reqId); break;
+      case 'storage_op': this.handleStorage(m); break;
+      case 'set_hash': {
+        const h = m.text ? (m.text.startsWith('#') ? m.text : '#' + m.text) : '';
+        if (typeof location !== 'undefined' && location.hash !== h) location.hash = h;
+        break;
+      }
       default: break; // hello / window_size / close: nothing to do for a fill-the-container canvas
     }
+  }
+
+  startHttp(m) {
+    if (!this._pendingHttp) this._pendingHttp = new Map();
+    const reqId = m.reqId | 0;
+    const timeoutMs = m.timeoutMs | 0;
+    const method = (m.method || 'GET').toUpperCase();
+    const headers = {};
+    if (m.headers) {
+      for (const line of m.headers.split(/\r?\n/)) {
+        const idx = line.indexOf(':');
+        if (idx > 0) headers[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+      }
+    }
+    this.cancelHttp(reqId, false);
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    let settled = false, timedOut = false, cancelled = false;
+    const finish = (status, body) => {
+      if (settled) return;
+      settled = true;
+      const e = this._pendingHttp.get(reqId);
+      if (e && e.timerId !== null) clearTimeout(e.timerId);
+      this._pendingHttp.delete(reqId);
+      this.push(1020, reqId, 0, 0, status, 0, 0, body || '');
+    };
+    const entry = { timerId: null, abort: () => { cancelled = true; if (ctrl) ctrl.abort(); } };
+    if (timeoutMs > 0) {
+      entry.timerId = setTimeout(() => { timedOut = true; if (ctrl) ctrl.abort(); finish(-2, ''); }, timeoutMs);
+    }
+    this._pendingHttp.set(reqId, entry);
+    if (typeof fetch !== 'function') { Promise.resolve().then(() => finish(0, '')); return; }
+    const init = { method, headers };
+    if (ctrl) init.signal = ctrl.signal;
+    if (method !== 'GET' && method !== 'HEAD' && m.body) init.body = m.body;
+    fetch(m.url || '', init).then((r) => r.text().then((t) => finish(r.status | 0, t))).catch(() => {
+      finish(timedOut ? -2 : (cancelled ? -1 : 0), '');
+    });
+  }
+
+  cancelHttp(reqId, notify = true) {
+    if (!this._pendingHttp) return;
+    const entry = this._pendingHttp.get(reqId | 0);
+    if (!entry) return;
+    if (entry.timerId !== null) clearTimeout(entry.timerId);
+    this._pendingHttp.delete(reqId | 0);
+    try { entry.abort(); } catch (_) {}
+    if (notify) this.push(1020, reqId | 0, 0, 0, -1, 0, 0, '');
+  }
+
+  handleStorage(m) {
+    const reqId = m.reqId | 0;
+    const prefix = 'zan-gui:' + (typeof location !== 'undefined' && location.pathname ? location.pathname : '/') + ':';
+    const fullKey = prefix + (m.key || '');
+    let status = 200, value = '';
+    try {
+      const store = m.store === 1 ? globalThis.sessionStorage : globalThis.localStorage;
+      if (!store) { status = 503; }
+      else if (m.action === 1) { const v = store.getItem(fullKey); if (v === null) status = 404; else value = v; }
+      else if (m.action === 2) { store.setItem(fullKey, m.value || ''); }
+      else if (m.action === 3) { store.removeItem(fullKey); }
+    } catch (e) {
+      status = (e && (e.name === 'QuotaExceededError' || e.name === 'NS_ERROR_DOM_QUOTA_REACHED')) ? 507 : 503;
+    }
+    this.push(1021, reqId, 0, 0, status, 0, 0, value);
   }
 
   applyCursor() {

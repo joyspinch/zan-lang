@@ -1,0 +1,213 @@
+using System;
+using System.Runtime.InteropServices;
+
+internal class Program {
+    private const int HeaderBytes = 32;
+    private const int OpSetTitle = 5;
+    private const int OpHostYield = 31;
+    private const int OpHttpReq = 40;
+    private const int OpHttpCancel = 41;
+    private const int OpStorageOp = 42;
+    private const int OpSetHash = 43;
+
+    private const int EvKeyDown = 4;
+    private const int RecHttpResp = 1020;
+    private const int RecStorageResp = 1021;
+    private const int RecHashChange = 1022;
+
+    [DllImport("crt", EntryPoint = "__wasi_fd_prestat_get")]
+    private static extern ushort WasiFdPrestatGet(uint fd, nint outPrestat);
+
+    [DllImport("crt", EntryPoint = "__wasi_fd_prestat_dir_name")]
+    private static extern ushort WasiFdPrestatDirName(uint fd, nint pathBuf, uint pathLen);
+
+    [DllImport("crt", EntryPoint = "__wasi_fd_write")]
+    private static extern ushort WasiFdWrite(uint fd, nint iovs, uint iovsLen, nint outWritten);
+
+    [DllImport("crt", EntryPoint = "__wasi_fd_read")]
+    private static extern ushort WasiFdRead(uint fd, nint iovs, uint iovsLen, nint outRead);
+
+    private static int guiFd = -1;
+    private static nint scratch = (nint)0;
+    private static nint readBuf = (nint)0;
+    private static bool started = false;
+    private static int zeroDiv = 0;
+
+    private static bool OpenGui() {
+        if (Program.guiFd >= 0) { return true; }
+        Program.scratch = NativeMemory.Alloc(128);
+        Program.readBuf = NativeMemory.Alloc(65536);
+        nint prestat = NativeMemory.Alloc(8);
+        nint nameBuf = NativeMemory.Alloc(64);
+        try {
+            for (uint fd = 3U; fd < 32U; fd = fd + 1U) {
+                NativeMemory.Fill(prestat, 0, 8);
+                if (Program.WasiFdPrestatGet(fd, prestat) != (ushort)0) { continue; }
+                int nlen = Marshal.ReadInt32(prestat, 4);
+                if (nlen <= 0 || nlen >= 64) { continue; }
+                NativeMemory.Fill(nameBuf, 0, 64);
+                if (Program.WasiFdPrestatDirName(fd, nameBuf, (uint)nlen) != (ushort)0) { continue; }
+                string? p = Marshal.PtrToStringUtf8(nameBuf, nlen);
+                if (p == "/dev/zan-gui") {
+                    Program.guiFd = (int)fd;
+                    return true;
+                }
+            }
+            return false;
+        } finally {
+            NativeMemory.Free(prestat);
+            NativeMemory.Free(nameBuf);
+        }
+    }
+
+    private static void Send(int op, int a, int b, int c, int d, int e, int f, nint ptr, int len) {
+        if (Program.guiFd < 0) { return; }
+        int plen = (ptr != (nint)0 && len > 0) ? len : 0;
+        Marshal.WriteInt32(Program.scratch, 0, op);
+        Marshal.WriteInt32(Program.scratch, 4, a);
+        Marshal.WriteInt32(Program.scratch, 8, b);
+        Marshal.WriteInt32(Program.scratch, 12, c);
+        Marshal.WriteInt32(Program.scratch, 16, d);
+        Marshal.WriteInt32(Program.scratch, 20, e);
+        Marshal.WriteInt32(Program.scratch, 24, f);
+        Marshal.WriteInt32(Program.scratch, 28, plen);
+
+        nint iovs = Program.scratch + (nint)32;
+        Marshal.WriteInt32(iovs, 0, (int)Program.scratch);
+        Marshal.WriteInt32(iovs, 4, Program.HeaderBytes);
+        uint count = 1U;
+        if (plen > 0) {
+            Marshal.WriteInt32(iovs, 8, (int)ptr);
+            Marshal.WriteInt32(iovs, 12, plen);
+            count = 2U;
+        }
+        Program.WasiFdWrite((uint)Program.guiFd, iovs, count, Program.scratch + (nint)48);
+    }
+
+    private static void Report(string msg) {
+        byte[] b = msg.ToBytes();
+        nint p = b.Length > 0 ? NativeMemory.Alloc((nuint)b.Length) : (nint)0;
+        try {
+            for (int i = 0; i < b.Length; i = i + 1) { Marshal.WriteByte(p, i, b[i]); }
+            Program.Send(Program.OpSetTitle, 0, 0, 0, 0, 0, 0, p, b.Length);
+        } finally {
+            if (p != (nint)0) { NativeMemory.Free(p); }
+        }
+    }
+
+    private static void SendHttp(int reqId, string method, string url, string headers, string body, int timeoutMs) {
+        byte[] mb = method.ToBytes();
+        byte[] ub = url.ToBytes();
+        byte[] hb = headers.ToBytes();
+        byte[] bb = body.ToBytes();
+        int total = mb.Length + ub.Length + hb.Length + bb.Length;
+        nint p = total > 0 ? NativeMemory.Alloc((nuint)total) : (nint)0;
+        try {
+            int off = 0;
+            for (int i = 0; i < mb.Length; i = i + 1) { Marshal.WriteByte(p, off + i, mb[i]); }
+            off = off + mb.Length;
+            for (int i = 0; i < ub.Length; i = i + 1) { Marshal.WriteByte(p, off + i, ub[i]); }
+            off = off + ub.Length;
+            for (int i = 0; i < hb.Length; i = i + 1) { Marshal.WriteByte(p, off + i, hb[i]); }
+            off = off + hb.Length;
+            for (int i = 0; i < bb.Length; i = i + 1) { Marshal.WriteByte(p, off + i, bb[i]); }
+            Program.Send(Program.OpHttpReq, reqId, timeoutMs, 0, mb.Length, ub.Length, hb.Length, p, total);
+        } finally {
+            if (p != (nint)0) { NativeMemory.Free(p); }
+        }
+    }
+
+    private static void SendStorage(int reqId, int store, int action, string key, string val) {
+        byte[] kb = key.ToBytes();
+        byte[] vb = val.ToBytes();
+        int total = kb.Length + vb.Length;
+        nint p = total > 0 ? NativeMemory.Alloc((nuint)total) : (nint)0;
+        try {
+            for (int i = 0; i < kb.Length; i = i + 1) { Marshal.WriteByte(p, i, kb[i]); }
+            for (int i = 0; i < vb.Length; i = i + 1) { Marshal.WriteByte(p, kb.Length + i, vb[i]); }
+            Program.Send(Program.OpStorageOp, reqId, store, action, kb.Length, 0, 0, p, total);
+        } finally {
+            if (p != (nint)0) { NativeMemory.Free(p); }
+        }
+    }
+
+    private static void SendSetHash(string h) {
+        byte[] hb = h.ToBytes();
+        nint p = hb.Length > 0 ? NativeMemory.Alloc((nuint)hb.Length) : (nint)0;
+        try {
+            for (int i = 0; i < hb.Length; i = i + 1) { Marshal.WriteByte(p, i, hb[i]); }
+            Program.Send(Program.OpSetHash, 0, 0, 0, 0, 0, 0, p, hb.Length);
+        } finally {
+            if (p != (nint)0) { NativeMemory.Free(p); }
+        }
+    }
+
+    private static int ReadPending() {
+        nint iovs = Program.scratch + (nint)32;
+        Marshal.WriteInt32(iovs, 0, (int)Program.readBuf);
+        Marshal.WriteInt32(iovs, 4, 65536);
+        nint outRead = Program.scratch + (nint)48;
+        Marshal.WriteInt32(outRead, 0, 0);
+        if (Program.WasiFdRead((uint)Program.guiFd, iovs, 1U, outRead) != (ushort)0) { return 0; }
+        return Marshal.ReadInt32(outRead, 0);
+    }
+
+    [Export("zan_gui_step")]
+    public static int Step() {
+        if (!Program.started) {
+            Program.started = true;
+            Program.Report("booted");
+            Program.SendSetHash("#/orders?id=42");
+            Program.SendHttp(1, "GET", "https://example.test/slow", "", "", 5000);
+            Program.SendHttp(2, "POST", "https://example.test/fast", "X-Test: yes", "hello", 5000);
+            Program.SendHttp(3, "GET", "https://example.test/hang", "", "", 5000);
+            Program.Send(Program.OpHttpCancel, 3, 0, 0, 0, 0, 0, (nint)0, 0);
+            Program.SendHttp(4, "GET", "https://example.test/timeout", "", "", 30);
+
+            Program.SendStorage(101, 0, 2, "theme", "深色模式");
+            Program.SendStorage(102, 0, 1, "theme", "");
+            Program.SendStorage(103, 1, 2, "tab", "orders");
+            Program.SendStorage(104, 1, 1, "tab", "");
+            Program.SendStorage(105, 1, 3, "tab", "");
+            Program.SendStorage(106, 1, 1, "tab", "");
+        }
+
+        int n = Program.ReadPending();
+        int at = 0;
+        while (at + Program.HeaderBytes <= n) {
+            int kind = Marshal.ReadInt32(Program.readBuf, at);
+            int x = Marshal.ReadInt32(Program.readBuf, at + 4);
+            int code = Marshal.ReadInt32(Program.readBuf, at + 16);
+            int plen = Marshal.ReadInt32(Program.readBuf, at + 28);
+            if (plen < 0) { plen = 0; }
+            int recSize = Program.HeaderBytes + ((plen + 3) & ~3);
+            if (at + recSize > n) { break; }
+            string? raw = plen > 0 ? Marshal.PtrToStringUtf8(Program.readBuf + (nint)(at + Program.HeaderBytes), plen) : "";
+            string payload = raw != null ? raw : "";
+            at = at + recSize;
+
+            if (kind == Program.RecHttpResp) {
+                Program.Report("http:" + x.ToString() + ":" + code.ToString() + ":" + payload);
+            } else if (kind == Program.RecStorageResp) {
+                Program.Report("kv:" + x.ToString() + ":" + code.ToString() + ":" + payload);
+            } else if (kind == Program.RecHashChange) {
+                Program.Report("hash:" + payload);
+            } else if (kind == Program.EvKeyDown) {
+                if (code == 88) {
+                    // Intentional Wasm division-by-zero trap to test host crash isolation
+                    int boom = 1 / Program.zeroDiv;
+                    Program.Report("unreachable:" + boom.ToString());
+                } else if (code == 82) {
+                    // After hot restart, read back persisted local key
+                    Program.SendStorage(201, 0, 1, "theme", "");
+                }
+            }
+        }
+        return 16;
+    }
+
+    public static void Main() {
+        if (!Program.OpenGui()) { return; }
+        Program.Send(Program.OpHostYield, 0, 0, 0, 0, 0, 0, (nint)0, 0);
+    }
+}

@@ -21,6 +21,9 @@ const OP = { HELLO: 1, PRESENT_RECT: 2, PRESENT_COMMIT: 3, REQUEST_FRAME: 4, SET
 OP.FILE_DIALOG = 20; OP.FILE_IMPORT = 21; // Gui.Dialogs (WasmFileDialog)
 OP.DRAW_BATCH = 30; // HostVectorBackend (HTML/SVG DOM)
 OP.HOST_YIELD = 31; // Host-driven mode: unwind _start() keeping static state alive
+OP.HTTP_REQ = 40; OP.HTTP_CANCEL = 41; // Concurrent async HTTP bridge
+OP.STORAGE_OP = 42; // Persistent KV storage bridge (local/session)
+OP.SET_HASH = 43; // Browser URL hash routing bridge
 const OP_NAMES = Object.fromEntries(Object.entries(OP).map(([k, v]) => [v, k.toLowerCase()]));
 // Shared ring layout (Int32 slots): [0] wake sequence, [1] tail (write), [2] head (read), [3] capacity.
 const RING_DATA = 64;
@@ -505,6 +508,34 @@ export class ZanGuiWorkerRuntime {
       throw err;
     }
     if (op === OP.FILE_IMPORT) { this.importPicked(payload, a >>> 0); return; }
+    if (op === OP.HTTP_REQ) {
+      const raw = payload ? payload.slice() : new Uint8Array(0);
+      const mEnd = Math.min(Math.max(0, d), raw.length);
+      const uEnd = Math.min(mEnd + Math.max(0, e), raw.length);
+      const hEnd = Math.min(uEnd + Math.max(0, f), raw.length);
+      this.post({
+        t: 'op', op: 'http_req', reqId: a, timeoutMs: b,
+        method: this.decoder.decode(raw.subarray(0, mEnd)) || 'GET',
+        url: this.decoder.decode(raw.subarray(mEnd, uEnd)),
+        headers: this.decoder.decode(raw.subarray(uEnd, hEnd)),
+        body: this.decoder.decode(raw.subarray(hEnd)),
+      });
+      return;
+    }
+    if (op === OP.HTTP_CANCEL) {
+      this.post({ t: 'op', op: 'http_cancel', reqId: a });
+      return;
+    }
+    if (op === OP.STORAGE_OP) {
+      const raw = payload ? payload.slice() : new Uint8Array(0);
+      const kEnd = c === 2 ? Math.min(Math.max(0, d), raw.length) : raw.length;
+      this.post({
+        t: 'op', op: 'storage_op', reqId: a, store: b, action: c,
+        key: this.decoder.decode(raw.subarray(0, kEnd)),
+        value: c === 2 ? this.decoder.decode(raw.subarray(kEnd)) : '',
+      });
+      return;
+    }
     const text = payload && payload.length ? this.decoder.decode(payload.slice()) : '';
     this.post({ t: 'op', op: OP_NAMES[op] || String(op), a, b, c, d, e, f, text });
   }

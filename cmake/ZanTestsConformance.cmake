@@ -1654,6 +1654,15 @@ if(ZAN_BUILD_SDK)
       -DOUT_WASM=${CMAKE_BINARY_DIR}/cases/case_zanc2_wasm32_gui_present_smoke.wasm
       -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_wasm_case.cmake)
   set_tests_properties(case_zanc2_wasm32_gui_present_smoke PROPERTIES TIMEOUT 600)
+  add_test(NAME case_zanc2_wasm32_gui_host_async_smoke
+    COMMAND ${CMAKE_COMMAND}
+      -DZANC2=${CMAKE_BINARY_DIR}/zanc2${_exe_ext}
+      -DNODE=${ZAN_NODE_EXECUTABLE}
+      -DSRC=${CMAKE_SOURCE_DIR}/tests/wasm32/gui_host_async_smoke.zan
+      -DRUNNER=${CMAKE_SOURCE_DIR}/tests/wasm32/gui_host_async_smoke.mjs
+      -DOUT_WASM=${CMAKE_BINARY_DIR}/cases/case_zanc2_wasm32_gui_host_async_smoke.wasm
+      -P ${CMAKE_SOURCE_DIR}/tests/run_zanc2_wasm_case.cmake)
+  set_tests_properties(case_zanc2_wasm32_gui_host_async_smoke PROPERTIES TIMEOUT 300)
 endif()
   # wasm32 delegate ABI: function pointers are table indices (odd or even), closures are tagged
   # with bit31 -- static method groups, NativeMemory.FunctionPointer casts, closures, equality.
