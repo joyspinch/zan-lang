@@ -345,6 +345,12 @@ endif()
 
 include("${CMAKE_SOURCE_DIR}/cmake/CrossToolchains.cmake")
 
+# --runtime-obj supplies only Core. Both bootstrap links and companion tools
+# can compile the remaining runtime and acceleration units on demand.
+file(GLOB_RECURSE _zanc2_link_rt_srcs CONFIGURE_DEPENDS
+  "${CMAKE_SOURCE_DIR}/src/runtime/*.zan"
+  "${CMAKE_SOURCE_DIR}/src/accel/*.zan")
+
 # ---- Pure-Zan companion tool compiler selection ----
 # Native host builds compile companion Zan CLIs with zanc2_stage2 directly against
 # pure-Zan kernel sources (--runtime-from-source, no prebuilt zanc2_runtime bundle).
@@ -352,8 +358,7 @@ set(_zanc2_stage2_exe "${CMAKE_BINARY_DIR}/zanc2_stage2${CMAKE_EXECUTABLE_SUFFIX
 if(ZAN_PURE_ZAN_RUNTIME AND NOT CMAKE_CROSSCOMPILING AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE))
   set(_zanc2_tool_compiler "${_zanc2_stage2_exe}")
   set(_zanc2_tool_rt_flags --runtime-from-source)
-  file(GLOB_RECURSE _zanc2_tool_rt_srcs CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/runtime/*.zan")
-  set(_zanc2_tool_rt_deps "${_zanc2_stage2_exe}" ${_zanc2_tool_rt_srcs})
+  set(_zanc2_tool_rt_deps "${_zanc2_stage2_exe}" ${_zanc2_link_rt_srcs})
   set(_zanc2_tool_target_deps)
 else()
   set(_zanc2_tool_compiler "${ZAN_BOOTSTRAP_SEED}")

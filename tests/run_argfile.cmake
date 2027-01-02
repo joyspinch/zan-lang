@@ -19,7 +19,7 @@ file(REMOVE ${OUT_EXE})
 # Copy inputs below a non-ASCII directory: IDE response files are UTF-8, and on
 # Windows these paths must behave exactly like paths passed directly in argv.
 get_filename_component(_rsp_dir "${RSP}" DIRECTORY)
-set(_unicode_dir "${_rsp_dir}/响应文件中文路径")
+set(_unicode_dir "${_rsp_dir}/响应文件 中文路径")
 file(REMOVE_RECURSE "${_unicode_dir}")
 file(MAKE_DIRECTORY "${_unicode_dir}")
 get_filename_component(_src_name "${SRC}" NAME)
@@ -31,7 +31,7 @@ foreach(_extra ${EXTRA})
   file(COPY "${_extra}" DESTINATION "${_unicode_dir}")
   set(_body "${_body}\"${_unicode_dir}/${_extra_name}\"\n")
 endforeach()
-file(WRITE ${RSP} "${_body}-o \"${OUT_EXE}\"\n")
+file(WRITE ${RSP} "${_body}--codegen-units=2\n-o \"${OUT_EXE}\"\n")
 
 execute_process(
   COMMAND ${ZANC} @${RSP}

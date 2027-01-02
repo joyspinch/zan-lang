@@ -54,9 +54,6 @@ if(ZAN_BOOTSTRAP_SEED)
   if(_legacy_seed_rt)
     set(_seed_rt_dir "${CMAKE_BINARY_DIR}/zanc2_seed_rt")
     set(_seed_rt_manifest "${_seed_rt_dir}/zan-runtime.sha256")
-    file(GLOB_RECURSE _seed_all_rt_srcs CONFIGURE_DEPENDS
-      "${CMAKE_SOURCE_DIR}/src/runtime/*.zan"
-      "${CMAKE_SOURCE_DIR}/src/accel/*.zan")
     find_program(_seed_llvm_ar NAMES llvm-ar HINTS "${LLVM_TOOLS_BINARY_DIR}")
     if(NOT _seed_llvm_ar)
       set(_seed_llvm_ar "${CMAKE_AR}")
@@ -68,7 +65,7 @@ if(ZAN_BOOTSTRAP_SEED)
               "-DOUT_DIR=${_seed_rt_dir}"
               "-DAR_TOOL=${_seed_llvm_ar}"
               -P "${CMAKE_SOURCE_DIR}/cmake/BuildSeedRuntime.cmake"
-      DEPENDS "${_zanc2_seed}" "${CMAKE_SOURCE_DIR}/cmake/BuildSeedRuntime.cmake" ${_seed_all_rt_srcs}
+      DEPENDS "${_zanc2_seed}" "${CMAKE_SOURCE_DIR}/cmake/BuildSeedRuntime.cmake" ${_zanc2_link_rt_srcs}
       COMMENT "Building verified Stage-0 seed runtime bundle (zanc2_seed_rt)"
       VERBATIM)
     set(_bootstrap_compiler "${_zanc2_seed}")
@@ -102,7 +99,7 @@ set(_promote_compiler ${_promote_file} "${_zanc2_stage2_exe}" "${_zanc_promoted_
 add_custom_command(OUTPUT "${_zanc2_exe}"
   COMMAND "${_bootstrap_compiler}" ${_zanc2_srcs} ${_zanc2_stage1_stdlib} ${_bootstrap_flags} -O2 --codegen-units=0 -o "${_stage1_link}"
   COMMAND ${_install_compiler} "${_stage1_link}" "${_zanc2_exe}"
-  DEPENDS zanc_host_toolchain ${_publisher_dep} ${_bootstrap_deps} ${_zanc2_srcs} ${_stdlib_srcs}
+  DEPENDS zanc_host_toolchain ${_publisher_dep} ${_bootstrap_deps} ${_zanc2_link_rt_srcs} ${_zanc2_srcs} ${_stdlib_srcs}
   COMMENT "Building pure-Zan compiler (zanc2)"
   VERBATIM)
 add_custom_target(${_zanc2_tgt} ALL DEPENDS "${_zanc2_exe}")
@@ -128,7 +125,8 @@ add_custom_command(OUTPUT "${_zanc2_stage2_exe}"
           ${_zanc2_stdlib} --runtime-obj "${_zanc2_rt_core_obj}" ${_selfhost_icon_args}
           -O2 --codegen-units=0 -o "${_stage2_link}"
   COMMAND ${_install_compiler} "${_stage2_link}" "${_zanc2_stage2_exe}"
-  DEPENDS zanc_host_toolchain ${_publisher_dep} ${_zanc2_tgt} "${_zanc2_exe}" "${_zanc2_rt_core_obj}" ${_zanc2_srcs} ${_stdlib_srcs} ${_selfhost_icon}
+  DEPENDS zanc_host_toolchain ${_publisher_dep} ${_zanc2_tgt} "${_zanc2_exe}" "${_zanc2_rt_core_obj}"
+          ${_zanc2_link_rt_srcs} ${_zanc2_srcs} ${_stdlib_srcs} ${_selfhost_icon}
   COMMENT "Self-hosting zanc2 -> zanc2_stage2"
   VERBATIM)
 

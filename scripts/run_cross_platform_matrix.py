@@ -120,14 +120,37 @@ def normalize_lf(data):
     return data.replace(b"\r\n", b"\n")
 
 
+# These runtime fixtures intentionally exercise operations rejected by production
+# diagnostics. Limit each exception to the feature under test, leaving new cases strict.
+RUNTIME_FIXTURE_GATES = {
+    "arc_deep_tree_drop": ("null",),
+    "arc_local_alias_borrow": ("null",),
+    "async_await_exception_finally": ("throws",),
+    "async_cancel": ("tasks",),
+    "async_frame_storage": ("throws", "null", "float-eq"),
+    "async_spawn_result_release": ("tasks", "null"),
+    "async_throw_across_frames": ("throws", "null"),
+    "borrow_in_param": ("throws",),
+    "closure_cycle_warning": ("cycles", "null"),
+    "cs_b02_using": ("null",),
+    "double_format": ("parse", "float-eq"),
+    "event_weak_this": ("null",),
+    "float_nan_compare": ("float-eq",),
+    "gc_cycle_detector": ("throws", "null"),
+    "generic_canon_gctx": ("null",),
+    "weak_field_lifecycle": ("null",),
+}
+
+
 def run_one_case(zanc, root, workdir, name, timeout_s):
     src = os.path.join(root, "tests", "conformance", name + ".zan")
     golden_path = os.path.join(root, "tests", "conformance", name + ".out")
     ext = ".exe" if os.name == "nt" else ""
     exe = os.path.join(workdir, name + ext)
 
+    flags = ["--no-strict-" + gate for gate in RUNTIME_FIXTURE_GATES.get(name, ())]
     comp = subprocess.run(
-        [zanc, src, "--auto-stdlib", "-o", exe],
+        [zanc, src, "--auto-stdlib", *flags, "-o", exe],
         capture_output=True,
         timeout=timeout_s,
     )
@@ -222,7 +245,9 @@ def run_matrix(root, matrix_path, zanc, out_path, jobs, timeout_s, skip_link_pro
         print(f"XPLAT MATRIX: zanc binary not found: {zanc_abs}", file=sys.stderr)
         return 1
 
-    workdir = tempfile.mkdtemp(prefix="zan_xplat_matrix_")
+    probe_dir = os.path.join(root, "build", "_probe")
+    os.makedirs(probe_dir, exist_ok=True)
+    workdir = tempfile.mkdtemp(prefix="zan_xplat_matrix_", dir=probe_dir)
     results = {}
     failures = []
     try:

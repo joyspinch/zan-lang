@@ -16,10 +16,12 @@ Covers:
 
 import argparse
 import base64
+from contextlib import contextmanager
 import hashlib
 import http.client
 import json
 import os
+from pathlib import Path
 import shutil
 import signal
 import socket
@@ -34,8 +36,17 @@ sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import test_all_templates as tpl  # noqa: E402
 
 
-def find_free_port() -> int:
+def find_free_port(*, high: bool = False) -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        if high:
+            # Exercise the Worker boundary where port + 10000 cannot fit in uint16.
+            for port in range(65535, 55535, -1):
+                try:
+                    s.bind(("127.0.0.1", port))
+                    return port
+                except OSError:
+                    continue
+            raise RuntimeError("no free high TCP port for the multi-worker test")
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
 
@@ -52,7 +63,7 @@ def build_env() -> dict:
     return env
 
 
-def wait_port_open(port: int, proc: subprocess.Popen, timeout_s: float = 10.0) -> None:
+def connect_when_ready(port: int, proc: subprocess.Popen, timeout_s: float = 10.0) -> socket.socket:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if proc.poll() is not None:
@@ -61,11 +72,14 @@ def wait_port_open(port: int, proc: subprocess.Popen, timeout_s: float = 10.0) -
                 f"server exited early (rc={proc.returncode})\nstdout:\n{out}\nstderr:\n{err}"
             )
         try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-                return
+            return socket.create_connection(("127.0.0.1", port), timeout=0.2)
         except OSError:
             time.sleep(0.05)
     raise TimeoutError(f"port {port} did not open within {timeout_s}s")
+
+
+def wait_port_open(port: int, proc: subprocess.Popen, timeout_s: float = 10.0) -> None:
+    connect_when_ready(port, proc, timeout_s).close()
 
 
 def stop_process_group(proc: subprocess.Popen) -> None:
@@ -144,8 +158,9 @@ public class Program {
     compile_zan(zanc, pkg_dir, src, exe, ["-O0"], env)
 
     for workers in (1, 2):
-        port = find_free_port()
+        port = find_free_port(high=workers == 2)
         run_env = env.copy()
+        run_env.pop("ZAN_CTL_PORT", None)
         run_env["PORT"] = str(port)
         run_env["WORKERS"] = str(workers)
         proc = subprocess.Popen(
@@ -163,6 +178,11 @@ public class Program {
                 assert status == 200 and body == "pong-http", (
                     f"HttpServer Workers({workers}) expected 200/pong-http, got {status}/{body!r}"
                 )
+            if workers > 1:
+                records = list(Path(tmp).glob("zan-worker-*.ctl"))
+                assert len(records) == 1, "expected one master control port record"
+                control = int(records[0].read_text(encoding="utf-8").split()[0])
+                assert 1024 <= control <= 65535 and control != port, f"invalid control port {control}"
         finally:
             stop_process_group(proc)
     print("[PASS] HttpServer Workers(1) and Workers(2) E2E")
@@ -311,9 +331,10 @@ def test_server_tcp_template(zanc: str, pkg_dir: str, tmp: str, env: dict):
         start_new_session=True,
     )
     try:
-        wait_port_open(port, proc, timeout_s=10.0)
-        with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
-            f = s.makefile("rwb", buffering=0)
+        # The first connection joins the chat. Closing a readiness probe would
+        # broadcast its join/leave messages into the command stream under test.
+        with connect_when_ready(port, proc) as s, s.makefile("rb") as f:
+            s.settimeout(5)
             welcome = f.readline().decode("utf-8", errors="replace").strip()
             assert "HELP" in welcome, f"unexpected TCP welcome: {welcome!r}"
             s.sendall(b"PING\nECHO hello\n")
@@ -321,7 +342,8 @@ def test_server_tcp_template(zanc: str, pkg_dir: str, tmp: str, env: dict):
             r2 = f.readline().decode("utf-8", errors="replace").strip()
             assert r1 == "PONG" and r2 == "hello", f"unexpected TCP replies: {r1!r}, {r2!r}"
             s.sendall(b"QUIT\n")
-            _bye = f.readline()
+            bye = f.readline().rstrip(b"\r\n")
+            assert bye == b"BYE", f"unexpected TCP quit reply: {bye!r}"
     finally:
         stop_process_group(proc)
     print("[PASS] server-tcp template E2E (welcome + coalesced PING/ECHO + QUIT)")
@@ -474,10 +496,14 @@ class MvcAdminClient:
         )
 
 
-def start_mvc_template(exe: str, cwd: str, db_path: str, base_env: dict, extra_env: dict | None = None):
+@contextmanager
+def mvc_template(exe: str, cwd: str, db_path: str, base_env: dict, extra_env: dict | None = None):
     port = find_free_port()
     run_env = base_env.copy()
     run_env.update({
+        # Keep the temporary SQLite database and listener in the test process
+        # group. Multi-process startup is covered separately by Workers(2).
+        "ZAN_WORKERS": "1",
         "ZAN_NO_BG": "1",
         "ZAN_HOST": "127.0.0.1",
         "ZAN_PORT": str(port),
@@ -496,14 +522,16 @@ def start_mvc_template(exe: str, cwd: str, db_path: str, base_env: dict, extra_e
         text=True,
         start_new_session=True,
     )
-    wait_port_open(port, proc, timeout_s=15.0)
-    return port, proc
+    try:
+        wait_port_open(port, proc, timeout_s=15.0)
+        yield port
+    finally:
+        stop_process_group(proc)
 
 
 def test_server_licensing_template(zanc: str, pkg_dir: str, tmp: str, env: dict):
     out_dir, exe = build_template("server/server-licensing", zanc, pkg_dir, tmp, env)
-    port, proc = start_mvc_template(exe, out_dir, os.path.join(tmp, "licensing.db"), env)
-    try:
+    with mvc_template(exe, out_dir, os.path.join(tmp, "licensing.db"), env) as port:
         cli = MvcAdminClient(port)
         cli.login()
 
@@ -534,34 +562,28 @@ def test_server_licensing_template(zanc: str, pkg_dir: str, tmp: str, env: dict)
         assert st == 200, f"licensing devices list failed: {st} {j}"
         st, j = cli.req("GET", "/admin/lic/devices/seats")
         assert st == 200, f"licensing devices seats failed: {st} {j}"
-    finally:
-        stop_process_group(proc)
     print("[PASS] server-licensing template E2E (login + Products CRUD/Unique/Toggle + Devices)")
 
 
 def test_server_iot_template(zanc: str, pkg_dir: str, tmp: str, env: dict):
     out_dir, exe = build_template("server/server-iot", zanc, pkg_dir, tmp, env)
     mqtt_port = find_free_port()
-    port, proc = start_mvc_template(
+    with mvc_template(
         exe, out_dir, os.path.join(tmp, "iot.db"), env,
         extra_env={"MQTT_HOST": "127.0.0.1", "MQTT_PORT": str(mqtt_port)},
-    )
-    try:
+    ) as port:
         st, _, body = http_req(port, "GET", "/iot/metrics")
         assert st == 200, f"iot /iot/metrics failed: {st} {body!r}"
         cli = MvcAdminClient(port)
         cli.login()
         st, j = cli.req("GET", "/admin/iot/summary")
         assert st == 200 and isinstance(j, dict) and "data" in j, f"iot summary failed: {st} {j}"
-    finally:
-        stop_process_group(proc)
     print("[PASS] server-iot template E2E (/iot/metrics + login + /admin/iot/summary)")
 
 
 def test_server_collab_template(zanc: str, pkg_dir: str, tmp: str, env: dict):
     out_dir, exe = build_template("server/server-collab", zanc, pkg_dir, tmp, env)
-    port, proc = start_mvc_template(exe, out_dir, os.path.join(tmp, "collab.db"), env)
-    try:
+    with mvc_template(exe, out_dir, os.path.join(tmp, "collab.db"), env) as port:
         cli = MvcAdminClient(port)
         cli.login()
 
@@ -596,8 +618,6 @@ def test_server_collab_template(zanc: str, pkg_dir: str, tmp: str, env: dict):
         assert sp_row["docCount"] == "0", f"collab space docCount failed: {sp_row}"
         st, j = cli.req("POST", "/admin/oa/spaces/delete", {"id": int(sp_row["id"])})
         assert st == 200, f"collab space delete failed: {st} {j}"
-    finally:
-        stop_process_group(proc)
     print("[PASS] server-collab template E2E (login + WMS/ECBI/OA CrudScreen + RelTo/Toggle)")
 
 
@@ -611,7 +631,10 @@ def main() -> int:
     opts = ap.parse_args()
 
     env = build_env()
-    tmp = tempfile.mkdtemp(prefix="zan_server_e2e_")
+    probe_dir = os.path.join(ROOT, "build", "_probe")
+    os.makedirs(probe_dir, exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix="zan_server_e2e_", dir=probe_dir)
+    env["TMPDIR"] = tmp
     try:
         test_http_server_workers(opts.zanc, opts.pkg_dir, tmp, env)
         test_pure_tcp_trimming(opts.zanc, opts.pkg_dir, tmp, env)

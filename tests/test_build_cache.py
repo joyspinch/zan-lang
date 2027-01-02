@@ -240,6 +240,36 @@ def main():
     check(fst_rec is not None and fst_rec[0] == 0 and fst_rec[2] == 0 and fst_rec[3] == total_ast,
           f"corrupt frontend cache must recover cleanly, got {fst_rec}\n{ferr_rec}")
 
+    # Windows workers independently plan the same MIR. Overloads (notably get_Zero)
+    # used to change owners after the first worker populated the shared layout.
+    # Exercise that protocol even on fork hosts by invoking the worker directly.
+    fixture = Path(__file__).resolve().parent / "conformance" / "perf_wave19_simd_dbl_str_dict_uni_sync_aes.zan"
+    worker_output = work / "unit.exe"
+    unit = Path(str(worker_output) + ".obj")
+    key = Path(str(unit) + ".ukey")
+    worker_flags = ("--target", "win-x64", "-O0", "--no-packages", "--check-leaks",
+                    "--arc-guard", "--internal-codegen-unit=0/4")
+    keys = []
+    for _ in range(2):
+        unit.unlink(missing_ok=True)
+        key.unlink(missing_ok=True)
+        run_build(zanc, fixture, worker_output, work / "worker-cache", worker_flags, env_base)
+        check(unit.is_file() and unit.stat().st_size > 0, "missing worker object")
+        keys.append(key.read_bytes())
+    check(keys[0] and keys[0] == keys[1], "cold and warm workers disagree on unit ownership")
+
+    bounds = fixture.parent.parent / "diag" / "static_bounds_oob.zan"
+    _, _, diagnostics = run_build(zanc, bounds, worker_output, work / "worker-cache",
+                                  (*worker_flags, "--no-strict-bounds"), env_base)
+    check("S0204" not in diagnostics, "successful unit replayed parent bounds warnings")
+
+    # A lock-only program pulls in sync tables but no scheduler. All Windows
+    # shards must link even when the clock is only referenced by another unit.
+    monitor = fixture.parent / "oom_monitor_fatal.zan"
+    monitor_flags = ("--target", "win-x64", "--runtime-from-source", "--codegen-units=4")
+    run_build(zanc, monitor, worker_output, work / "worker-cache", monitor_flags, env_base)
+    check(worker_output.is_file(), "sharded Windows monitor failed to link")
+
     if failures:
         for msg in failures:
             print(f"FAIL: {msg}", file=sys.stderr)

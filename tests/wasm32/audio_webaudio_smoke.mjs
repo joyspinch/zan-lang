@@ -48,11 +48,21 @@ worker.on('message', (m) => {
 worker.on('error', (e) => { exitInfo = { code: -1, error: String(e && e.stack || e) }; });
 worker.postMessage({ t: 'start', wasm: readFileSync(wasmPath), args: ['smoke.wasm'] });
 
-// Stand-in AudioWorklet: 128-frame quanta, ~480 frames every 10 ms.
+// Stand-in AudioWorklet: drain 128-frame quanta at 48 kHz. A 10 ms timer can
+// tick at 16 ms or later on Windows. Keep fractional frames between callbacks
+// and discard missed deadlines instead of draining more than one queue lead.
 const outs = [new Float32Array(128), new Float32Array(128)];
+let lastPull = performance.now();
+let pendingFrames = 0;
 const pull = setInterval(() => {
+  const now = performance.now();
+  const elapsed = now - lastPull;
+  lastPull = now;
   if (!ring) return;
-  for (let q = 0; q < 4; q++) {
+  pendingFrames += elapsed * 48;
+  const quanta = Math.min(16, Math.floor(pendingFrames / 128));
+  pendingFrames %= 128;
+  for (let q = 0; q < quanta; q++) {
     const n = zanAudioPull(ring, data, outs, 128);
     if (Atomics.load(ring, 4) === 0) playedWhileStopped += n;
     // Stopped and flush applied => the queue must be empty (STOP drops it). Indices are read

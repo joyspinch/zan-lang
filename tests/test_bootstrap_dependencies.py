@@ -41,9 +41,12 @@ def main(ninja, stage1, stage2, *tools):
             if root.as_posix() + "/packages/" in graph or "restore_sdk_packages.py" in graph:
                 raise SystemExit(f"{name} requires SDK packages in a core build")
 
+    runtime = {root / "src/runtime/timer/RtTimerMisc.zan", root / "src/accel/HwCpu.zan"}
     for target in (stage1, stage2, "zanc2_stage2.checked"):
         deps = inputs(ninja, target)
         missing = (sources | stdlib) - deps
+        if target in (stage1, stage2):
+            missing.update(runtime - deps)
         if missing:
             raise SystemExit(f"{target} missing {len(missing)} inputs including {min(missing)}")
         extra = {path for path in deps if root / "packages" in path.parents}

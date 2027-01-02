@@ -1726,6 +1726,8 @@ if(ZAN_LLVM_OBJDUMP)
     if(ZAN_CTEST_STAGE2_RUNTIME)
       set(_nds_rt "${_stage2_rt_test_dir}/zanrt_io${CMAKE_C_OUTPUT_EXTENSION}")
       set(_nds_mem "${_stage2_rt_test_dir}/zanrt_mem${CMAKE_C_OUTPUT_EXTENSION}")
+      # CTest inspects these objects directly. The SDK bundle lives elsewhere.
+      add_custom_target(native_driver_section_inputs ALL DEPENDS "${_nds_rt}" "${_nds_mem}")
     else()
       set(_nds_rt "${ZAN_RT_IO_OBJ}")
       set(_nds_mem "${ZAN_RT_MEM_OBJ}")

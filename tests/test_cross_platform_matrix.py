@@ -46,6 +46,7 @@ class CrossPlatformMatrixTests(unittest.TestCase):
         self.assertEqual(findings, [], msg="\n".join(findings))
         self.assertGreaterEqual(len(cases), 30)
         self.assertIn("generic_dual_path_matrix", cases)
+        self.assertTrue(self.mod.RUNTIME_FIXTURE_GATES.keys() <= set(cases))
 
     def test_compare_identical_three_os_passes(self):
         cases = {
