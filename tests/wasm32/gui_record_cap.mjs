@@ -387,5 +387,151 @@ function buildDrawBatch(buildFn) {
     'Canvas2D DrawImage with offscreenCanvas=null and ih!==h falls back cleanly without TypeError');
 }
 
+// 11. presentHtml: in-place DOM reconciliation reuses existing DOM nodes (0 createElement in steady state) and trims removed nodes.
+{
+  const prevDoc = globalThis.document;
+  let creates = 0;
+  let cssSets = 0;
+  const makeNode = (tag) => {
+    creates++;
+    let _css = '';
+    return {
+      tag,
+      childNodes: [],
+      attrs: {},
+      textContent: '',
+      style: {
+        get cssText() { return _css; },
+        set cssText(v) { cssSets++; _css = v; },
+      },
+      setAttribute(k, v) { this.attrs[k] = v; },
+      appendChild(c) { this.childNodes.push(c); return c; },
+      insertBefore(n, ref) {
+        const idx = this.childNodes.indexOf(ref);
+        if (idx >= 0) this.childNodes.splice(idx, 0, n);
+        else this.childNodes.push(n);
+        return n;
+      },
+      removeChild(c) {
+        const idx = this.childNodes.indexOf(c);
+        if (idx >= 0) this.childNodes.splice(idx, 1);
+        return c;
+      },
+    };
+  };
+  const root = makeNode('div');
+  globalThis.document = {
+    body: makeNode('body'),
+    createElement: (t) => makeNode(t),
+    createElementNS: (_ns, t) => makeNode(t),
+  };
+  const hh = Object.create(ZanGuiHost.prototype);
+  hh.domRoot = root;
+  hh.dpr = 2;
+  hh.lastHtmlBuf = null;
+  hh.textDecoder = new TextDecoder();
+  hh.ensureHtmlRoot = () => root;
+
+  const frame1 = buildDrawBatch(({ u8, i32, str }) => {
+    u8(1); i32(0xff101820);
+    u8(2); i32(0); i32(0); i32(200); i32(100);
+    u8(5); i32(10); i32(12); i32(80); i32(24); i32(6); i32(0xff223344);
+    u8(15); i32(16); i32(14); i32(60); i32(20); i32(0xffffffff); i32(13); i32(0); str('Row A');
+    u8(18); i32(80); i32(16); i32(16); i32(16); i32(0xff38bdf8); i32(1); i32(2); str('M0 0L24 24Z');
+    u8(3);
+  });
+  const frame2 = buildDrawBatch(({ u8, i32, str }) => {
+    u8(1); i32(0xff101820);
+    u8(2); i32(0); i32(0); i32(200); i32(100);
+    u8(5); i32(10); i32(12); i32(80); i32(24); i32(6); i32(0xff334455); // only hover color changed!
+    u8(15); i32(16); i32(14); i32(60); i32(20); i32(0xffffffff); i32(13); i32(0); str('Row A');
+    u8(18); i32(80); i32(16); i32(16); i32(16); i32(0xff38bdf8); i32(1); i32(2); str('M0 0L24 24Z');
+    u8(3);
+  });
+  const frame3 = buildDrawBatch(({ u8, i32 }) => {
+    u8(1); i32(0xff101820);
+    u8(4); i32(4); i32(4); i32(20); i32(20); i32(0xffabcdef); // replaces clip div with 1 unclipped box
+  });
+
+  hh.presentHtml({ width: 200, height: 100, scale: 200, buf: frame1 });
+  const clipNode1 = root.childNodes[0];
+  const boxNode1 = clipNode1.childNodes[0];
+  const txtNode1 = clipNode1.childNodes[1];
+  const svgNode1 = clipNode1.childNodes[2];
+  creates = 0; cssSets = 0;
+
+  hh.presentHtml({ width: 200, height: 100, scale: 200, buf: frame2 });
+  check(creates === 0 && root.childNodes[0] === clipNode1
+    && clipNode1.childNodes[0] === boxNode1 && clipNode1.childNodes[1] === txtNode1 && clipNode1.childNodes[2] === svgNode1,
+    'presentHtml reuses existing DOM & SVG nodes in-place (creates=' + creates + ')');
+  check(cssSets === 1, 'presentHtml mutates only the 1 dirty element style.cssText (cssSets=' + cssSets + ')');
+
+  hh.presentHtml({ width: 200, height: 100, scale: 200, buf: frame3 });
+  check(root.childNodes.length === 1 && root.childNodes[0].__zk === 'box',
+    'presentHtml replaces mismatched node kind and trims surplus children');
+
+  globalThis.document = prevDoc;
+}
+
+// 12. Canvas2D: SVG path bytecode cache, ellipsis cache, state stack across SetClip/ResetClip, and clipped DrawImage blit.
+{
+  let measureCalls = 0;
+  let fontWrites = 0;
+  let drawImgCalls = 0;
+  let _font = '';
+  const offCtx = { putImageData() {} };
+  const offCanvas = { width: 0, height: 0, getContext: () => offCtx };
+  const ctx2 = {
+    set font(v) { fontWrites++; _font = v; },
+    get font() { return _font; },
+    fillStyle: '', strokeStyle: '', lineWidth: 1, textAlign: '', textBaseline: '',
+    save() {}, restore() {}, setTransform() {}, beginPath() {}, rect() {}, clip() {},
+    moveTo() {}, lineTo() {}, bezierCurveTo() {}, quadraticCurveTo() {}, closePath() {},
+    fill() {}, stroke() {}, fillRect() {}, fillText() {},
+    measureText: (t) => { measureCalls++; return { width: t.length * 10 }; },
+    createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+    putImageData() {},
+    drawImage() { drawImgCalls++; },
+  };
+  const batch = buildDrawBatch(({ u8, i32, str, raw }) => {
+    u8(1); i32(0xff000000);
+    u8(15); i32(10); i32(10); i32(50); i32(20); i32(0xffffffff); i32(13); i32(0); str(' VeryLongTruncatedHeader ');
+    u8(2); i32(0); i32(0); i32(100); i32(100);
+    u8(15); i32(10); i32(30); i32(50); i32(20); i32(0xffffffff); i32(13); i32(0); str(' VeryLongTruncatedHeader ');
+    u8(18); i32(10); i32(50); i32(16); i32(16); i32(0xff00ff00); i32(1); i32(1); str('M2 12A10 10 0 1 1 22 12Q12 22 2 12Z');
+    u8(16); i32(12); i32(12); i32(1); i32(1); i32(1); i32(1); raw([0, 255, 0, 255]); // clipped 1x1 == 1x1 -> must blit via drawImage!
+    u8(3);
+    u8(15); i32(10); i32(70); i32(50); i32(20); i32(0xffffffff); i32(13); i32(0); str(' VeryLongTruncatedHeader ');
+  });
+  renderDrawBatchToCanvas2D(ctx2, batch, 200, 150, { offscreenCanvas: offCanvas });
+  check(fontWrites === 1, 'Canvas2D state stack preserves ctx.font across SetClip/ResetClip (fontWrites=' + fontWrites + ')');
+  check(drawImgCalls === 1, 'Canvas2D DrawImage inside SetClip uses drawImage via offscreenCanvas so clip applies');
+  measureCalls = 0;
+  renderDrawBatchToCanvas2D(ctx2, batch, 200, 150, { offscreenCanvas: offCanvas });
+  check(measureCalls === 0, 'Canvas2D ellipsis cache hits with 0 measureText calls on steady frame');
+}
+
+// 13. Shared ring two-chunk wrap-around integrity (ZanGuiHost.push -> ZanGuiWorkerRuntime.deviceRead).
+{
+  const rh = new ZanGuiHost({ canvas: { width: 100, height: 100, style: {} }, ringBytes: 256, devicePixelRatio: 1 });
+  const rrt = new ZanGuiWorkerRuntime({ post() {}, ring: rh.ringBuf });
+  rrt.memory = new WebAssembly.Memory({ initial: 2 });
+  let wrapOk = true;
+  const dec = new TextDecoder();
+  for (let i = 0; i < 40; i++) {
+    const msg = `跨界消息-${i}-🌟`;
+    const okPush = rh.push(1011, i, -i, 1, 200 + i, 3, 1, msg);
+    const readBytes = rrt.deviceRead([{ ptr: 512, len: 4096 }]);
+    const dv = new DataView(rrt.memory.buffer, 512, readBytes);
+    const plen = dv.getInt32(28, true);
+    const got = dec.decode(new Uint8Array(rrt.memory.buffer, 512 + HEADER, plen));
+    if (!okPush || dv.getInt32(0, true) !== 1011 || dv.getInt32(4, true) !== i || dv.getInt32(8, true) !== -i || got !== msg) {
+      wrapOk = false;
+      break;
+    }
+  }
+  check(wrapOk, 'two-chunk SharedArrayBuffer ring wrap-around preserves header and UTF-8 payloads across 40 wraps');
+}
+
 if (failed) { console.log(failed + ' failure(s)'); process.exit(1); }
 console.log('all passed');

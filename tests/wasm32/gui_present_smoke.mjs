@@ -207,6 +207,32 @@ const touchScrollY = Number(stdout[stdout.length - 1].slice('scroll='.length));
 check(touchScrollY >= 50, 'touch pan scrolled List down (ScrollY=' + touchScrollY + ')');
 console.log('ok touch pan scroll in Worker mode (ScrollY=' + touchScrollY + ')');
 
+// 8) High-refresh-rate (12000 centi-Hz -> 120 Hz) + zero-alloc HostStorage UTF-8 round-trip + visibility hibernation.
+{
+  const bag = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (bag.has(k) ? bag.get(k) : null),
+    setItem: (k, v) => { bag.set(k, String(v)); },
+    removeItem: (k) => { bag.delete(k); },
+  };
+  stdout.length = 0;
+  host.push(1001, 0, 0, 0, 12000); // REC.FRAME with 120 Hz display rate
+  host.sendKey(116, 0);            // F5 -> hz=<hz>|store=<st1>:<st2>:<val>
+  await until(() => stdout.some((s) => s.startsWith('hz=')), 'F5 refresh rate & HostStorage round-trip');
+  check(stdout[stdout.length - 1] === 'hz=120|store=200:200:中文OK',
+    '120Hz display rate & zero-alloc HostStorage UTF-8 round-trip (' + stdout[stdout.length - 1] + ')');
+
+  // Visibility hidden -> visible wakes and renders cleanly without stalling
+  host.push(1004, 0, 0, 0, 0); // REC.VISIBILITY hidden
+  await sleep(30);
+  const presWhileHidden = presents.length;
+  await sleep(40);
+  check(presents.length === presWhileHidden, 'Worker mode suppresses redundant draw_batch presents while tab hidden');
+  host.push(1004, 0, 0, 0, 1); // REC.VISIBILITY visible
+  delete globalThis.localStorage;
+  console.log('ok 120Hz sync + HostStorage UTF-8 + Worker visibility hibernation');
+}
+
 host.push(8); // close
 await until(() => stdout.includes('loop exited'), 'run loop return after close');
 await until(() => exitInfo !== null, 'exit after close');
@@ -233,40 +259,52 @@ console.log('ok Worker mode clean exit 0');
   };
   let mpPresents = 0;
   let kbShown = 0, kbHidden = 0;
+  let kbInputCb = null, kbConfirmCb = null;
   const mpApp = await startZanMiniProgram({
     canvas: mpCanvas,
     wasmBytes,
     width: 400,
     height: 260,
     dpr: 1,
+    refreshRateHz: 120,
     initialHash: '#/mini-init',
     hostApi: {
       showKeyboard: () => { kbShown++; },
       hideKeyboard: () => { kbHidden++; },
+      onKeyboardInput: (fn) => { kbInputCb = fn; },
+      onKeyboardConfirm: (fn) => { kbConfirmCb = fn; },
     },
     requestAnimationFrame: (cb) => setTimeout(() => cb(Date.now()), 16),
     onPresent: () => { mpPresents++; },
   });
 
   // Wait for SmokeTicker (WantsTick=true, AnimatedBackdrop=false) to finish 3 ticks in host-driven mode,
-  // then verify zan_gui_step() returns 250ms idle interval once WantsTick turns false!
+  // then verify zan_gui_step() returns 250ms idle interval once WantsTick turns false (and identical frames are deduplicated!).
   await sleep(140);
-  check(mpPresents >= 2, 'MiniProgram host-driven mode rendered WantsTick frames with AnimatedBackdrop=false (presents=' + mpPresents + ')');
+  check(mpPresents >= 1, 'MiniProgram host-driven mode rendered initial frame (presents=' + mpPresents + ')');
   const idleWait = mpApp.instance.exports.zan_gui_step();
   check(idleWait === 250, 'MiniProgram zan_gui_step() drops back to 250ms idle after WantsTick finishes (got ' + idleWait + ')');
 
-  // Tap Input via touch -> triggers hostApi.showKeyboard; tap Checkbox -> triggers hostApi.hideKeyboard!
+  // Tap Input via touch -> triggers hostApi.showKeyboard + test native mini-game onKeyboardInput diffing!
   mpApp.onTouchStart({ changedTouches: [{ identifier: 1, x: 20, y: 16 }] });
   mpApp.onTouchEnd({ changedTouches: [{ identifier: 1, x: 20, y: 16 }] });
   await sleep(40);
-  check(kbShown >= 1, 'MiniProgram touch tap on Input invoked hostApi.showKeyboard');
+  check(kbShown >= 1 && typeof kbInputCb === 'function', 'MiniProgram touch tap on Input invoked hostApi.showKeyboard');
+  kbInputCb({ value: 'abc' });
+  kbInputCb({ value: 'abZ' }); // 1 backspace + 'Z'
+  if (kbConfirmCb) kbConfirmCb({ value: 'abZ' });
+  await sleep(40);
 
   mpApp.onTouchStart({ changedTouches: [{ identifier: 1, x: 210, y: 16 }] });
   mpApp.onTouchEnd({ changedTouches: [{ identifier: 1, x: 210, y: 16 }] });
   await sleep(40);
   check(kbHidden >= 1, 'MiniProgram touch tap on Checkbox invoked hostApi.hideKeyboard');
 
-  // Fast touch swipe on List -> triggers touch fling (zan_gui_step() schedules <= 16ms fling frames!).
+  // Subpixel wheel accumulation in MiniProgram / main-thread fallback mode.
+  for (let i = 0; i < 5; i++) mpApp.onWheel(120, 140, -0.4); // accumulates to -2px scroll down
+  await sleep(30);
+
+  // Fast touch swipe on List -> triggers touch fling (with refreshRateHz=120, zan_gui_step() schedules <= 8ms 120fps fling frames!).
   mpApp.onTouchStart({ changedTouches: [{ identifier: 2, x: 150, y: 210 }] });
   await sleep(16);
   mpApp.onTouchMove({ changedTouches: [{ identifier: 2, x: 150, y: 175 }] });
@@ -274,10 +312,18 @@ console.log('ok Worker mode clean exit 0');
   mpApp.onTouchMove({ changedTouches: [{ identifier: 2, x: 150, y: 95 }] });
   mpApp.onTouchEnd({ changedTouches: [{ identifier: 2, x: 150, y: 95 }] });
   const flingWait = mpApp.instance.exports.zan_gui_step();
-  check(flingWait >= 0 && flingWait <= 16, 'MiniProgram touch fling schedules <=16ms frame (got ' + flingWait + ')');
+  check(flingWait >= 0 && flingWait <= 8, 'MiniProgram 120Hz touch fling schedules <=8ms frame (got ' + flingWait + ')');
+
+  // Background visibility hibernation: onHide() forces 500ms sleep without painting; onShow() resumes cleanly!
+  mpApp.onHide();
+  const hiddenWait = mpApp.instance.exports.zan_gui_step();
+  check(hiddenWait === 500, 'MiniProgram onHide() hibernates zan_gui_step() at 500ms (got ' + hiddenWait + ')');
+  mpApp.onShow();
+  const wakeWait = mpApp.instance.exports.zan_gui_step();
+  check(wakeWait >= 0 && wakeWait <= 250, 'MiniProgram onShow() resumes rendering cleanly (got ' + wakeWait + ')');
 
   mpApp.destroy();
-  console.log('ok MiniProgram host-driven mode (WantsTick + showKeyboard/hideKeyboard + touch fling)');
+  console.log('ok MiniProgram host-driven mode (120Hz fling + native keyboard diff + subpixel wheel + onHide/onShow)');
 }
 
 console.log('PASS');

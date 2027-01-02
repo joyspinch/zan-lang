@@ -6,9 +6,26 @@
 //   - Web Browsers (<canvas>)
 //
 // Uses OS native system fonts via ctx.fillText (0 font downloads) and includes a self-contained
-// SVG path -> Canvas2D emitter (M/L/H/V/C/S/Q/T/A/Z) so Path2D is never required.
+// SVG path -> Canvas2D bytecode cache (M/L/H/V/C/S/Q/T/A/Z) so Path2D is never required.
 
 const SYS_FONT = 'system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+const RGBA_CACHE_MAX = 512;
+const PATH_CACHE_MAX = 512;
+const ELLIPSIS_CACHE_MAX = 2048;
+
+const rgbaCache = new Map();
+const pathCache = new Map();
+const ellipsisCache = new Map();
+let sharedOffscreen = null;
+
+function getSharedOffscreen() {
+  if (sharedOffscreen) return sharedOffscreen;
+  if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+    const cv = document.createElement('canvas');
+    if (cv && typeof cv.getContext === 'function') sharedOffscreen = cv;
+  }
+  return sharedOffscreen;
+}
 
 function decodeUtf8(bytes, start, len) {
   if (len <= 0) return '';
@@ -34,11 +51,16 @@ function decodeUtf8(bytes, start, len) {
 }
 
 function rgba(c) {
+  let hit = rgbaCache.get(c);
+  if (hit !== undefined) return hit;
+  if (rgbaCache.size >= RGBA_CACHE_MAX) rgbaCache.clear();
   const a = (c >>> 24) & 255;
   const r = (c >>> 16) & 255;
   const g = (c >>> 8) & 255;
   const b = c & 255;
-  return a === 255 ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},${(a / 255).toFixed(3)})`;
+  hit = a === 255 ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},${(a / 255).toFixed(3)})`;
+  rgbaCache.set(c, hit);
+  return hit;
 }
 
 function traceRoundRect(ctx, x, y, w, h, r) {
@@ -56,12 +78,12 @@ function traceRoundRect(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
-// Convert SVG endpoint arc (x1,y1 -> x2,y2) into Canvas2D ellipse/bezier steps.
-function traceSvgArc(ctx, x1, y1, rx, ry, phiDeg, largeArc, sweep, x2, y2, ox, oy, sx, sy) {
+// Convert SVG endpoint arc (x1,y1 -> x2,y2) into normalized 24x24 cubic bezier segments [x1,y1,x2,y2,x,y...].
+function compileSvgArcOps(ops, x1, y1, rx, ry, phiDeg, largeArc, sweep, x2, y2) {
   rx = Math.abs(rx);
   ry = Math.abs(ry);
   if (rx < 1e-6 || ry < 1e-6 || (Math.abs(x1 - x2) < 1e-6 && Math.abs(y1 - y2) < 1e-6)) {
-    ctx.lineTo(ox + x2 * sx, oy + y2 * sy);
+    ops.push(2, x2, y2);
     return;
   }
   const phi = phiDeg * Math.PI / 180;
@@ -105,32 +127,40 @@ function traceSvgArc(ctx, x1, y1, rx, ry, phiDeg, largeArc, sweep, x2, y2, ox, o
     const c2 = Math.cos(t2), s2 = Math.sin(t2);
     const p1x = c1 - alpha * s1, p1y = s1 + alpha * c1;
     const p2x = c2 + alpha * s2, p2y = s2 - alpha * c2;
-    const mapX = (px, py) => ox + (cx + cosP * rx * px - sinP * ry * py) * sx;
-    const mapY = (px, py) => oy + (cy + sinP * rx * px + cosP * ry * py) * sy;
-    ctx.bezierCurveTo(
-      mapX(p1x, p1y), mapY(p1x, p1y),
-      mapX(p2x, p2y), mapY(p2x, p2y),
-      mapX(c2, s2), mapY(c2, s2)
-    );
+    const mapX = (px, py) => cx + cosP * rx * px - sinP * ry * py;
+    const mapY = (px, py) => cy + sinP * rx * px + cosP * ry * py;
+    ops.push(3, mapX(p1x, p1y), mapY(p1x, p1y), mapX(p2x, p2y), mapY(p2x, p2y), mapX(c2, s2), mapY(c2, s2));
     t1 = t2;
   }
 }
 
-// Pure-JS SVG path (24x24 space) -> Canvas2D path commands (zero Path2D requirement).
-function traceSvgPath24(ctx, d, ox, oy, w, h) {
-  const sx = w / 24, sy = h / 24;
+// Compile SVG 24x24 path string once into a flat Float64Array bytecode:
+//   1 x y             -> moveTo
+//   2 x y             -> lineTo
+//   3 x1 y1 x2 y2 x y -> bezierCurveTo
+//   4 x1 y1 x y       -> quadraticCurveTo
+//   5                 -> closePath
+function compileSvgPath24(d) {
+  let cached = pathCache.get(d);
+  if (cached !== undefined) return cached;
+  if (pathCache.size >= PATH_CACHE_MAX) pathCache.clear();
   const tokens = d.match(/[a-zA-Z]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g);
-  if (!tokens) return;
+  if (!tokens) {
+    cached = new Float64Array(0);
+    pathCache.set(d, cached);
+    return cached;
+  }
+  const ops = [];
   let i = 0, cmd = '', prevCmd = '';
   let cx = 0, cy = 0, sx0 = 0, sy0 = 0, lcx = 0, lcy = 0;
+  const isLetter = (s) => { const c = s.charCodeAt(0); return (c >= 65 && c <= 90) || (c >= 97 && c <= 122); };
   const num = () => Number(tokens[i++]);
-  const hasNum = () => i < tokens.length && !/^[a-zA-Z]$/.test(tokens[i]);
-  ctx.beginPath();
+  const hasNum = () => i < tokens.length && !isLetter(tokens[i]);
   while (i < tokens.length) {
-    if (/^[a-zA-Z]$/.test(tokens[i])) {
+    if (isLetter(tokens[i])) {
       cmd = tokens[i++];
       if (cmd === 'Z' || cmd === 'z') {
-        ctx.closePath();
+        ops.push(5);
         cx = sx0; cy = sy0; prevCmd = cmd;
         continue;
       }
@@ -139,29 +169,29 @@ function traceSvgPath24(ctx, d, ox, oy, w, h) {
     if (cmd === 'M' || cmd === 'm') {
       const x = num() + (cmd === 'm' ? cx : 0);
       const y = num() + (cmd === 'm' ? cy : 0);
-      ctx.moveTo(ox + x * sx, oy + y * sy);
+      ops.push(1, x, y);
       cx = sx0 = x; cy = sy0 = y;
       cmd = cmd === 'm' ? 'l' : 'L';
       prevCmd = 'M';
     } else if (cmd === 'L' || cmd === 'l') {
       const x = num() + (cmd === 'l' ? cx : 0);
       const y = num() + (cmd === 'l' ? cy : 0);
-      ctx.lineTo(ox + x * sx, oy + y * sy);
+      ops.push(2, x, y);
       cx = x; cy = y; prevCmd = cmd;
     } else if (cmd === 'H' || cmd === 'h') {
       const x = num() + (cmd === 'h' ? cx : 0);
-      ctx.lineTo(ox + x * sx, oy + cy * sy);
+      ops.push(2, x, cy);
       cx = x; prevCmd = cmd;
     } else if (cmd === 'V' || cmd === 'v') {
       const y = num() + (cmd === 'v' ? cy : 0);
-      ctx.lineTo(ox + cx * sx, oy + y * sy);
+      ops.push(2, cx, y);
       cy = y; prevCmd = cmd;
     } else if (cmd === 'C' || cmd === 'c') {
       const rel = cmd === 'c';
       const x1 = num() + (rel ? cx : 0), y1 = num() + (rel ? cy : 0);
       const x2 = num() + (rel ? cx : 0), y2 = num() + (rel ? cy : 0);
       const x = num() + (rel ? cx : 0), y = num() + (rel ? cy : 0);
-      ctx.bezierCurveTo(ox + x1 * sx, oy + y1 * sy, ox + x2 * sx, oy + y2 * sy, ox + x * sx, oy + y * sy);
+      ops.push(3, x1, y1, x2, y2, x, y);
       lcx = x2; lcy = y2; cx = x; cy = y; prevCmd = cmd;
     } else if (cmd === 'S' || cmd === 's') {
       const rel = cmd === 's';
@@ -169,36 +199,75 @@ function traceSvgPath24(ctx, d, ox, oy, w, h) {
       const x1 = hasPrev ? 2 * cx - lcx : cx, y1 = hasPrev ? 2 * cy - lcy : cy;
       const x2 = num() + (rel ? cx : 0), y2 = num() + (rel ? cy : 0);
       const x = num() + (rel ? cx : 0), y = num() + (rel ? cy : 0);
-      ctx.bezierCurveTo(ox + x1 * sx, oy + y1 * sy, ox + x2 * sx, oy + y2 * sy, ox + x * sx, oy + y * sy);
+      ops.push(3, x1, y1, x2, y2, x, y);
       lcx = x2; lcy = y2; cx = x; cy = y; prevCmd = cmd;
     } else if (cmd === 'Q' || cmd === 'q') {
       const rel = cmd === 'q';
       const x1 = num() + (rel ? cx : 0), y1 = num() + (rel ? cy : 0);
       const x = num() + (rel ? cx : 0), y = num() + (rel ? cy : 0);
-      ctx.quadraticCurveTo(ox + x1 * sx, oy + y1 * sy, ox + x * sx, oy + y * sy);
+      ops.push(4, x1, y1, x, y);
       lcx = x1; lcy = y1; cx = x; cy = y; prevCmd = cmd;
     } else if (cmd === 'T' || cmd === 't') {
       const rel = cmd === 't';
       const hasPrev = prevCmd === 'Q' || prevCmd === 'q' || prevCmd === 'T' || prevCmd === 't';
       const x1 = hasPrev ? 2 * cx - lcx : cx, y1 = hasPrev ? 2 * cy - lcy : cy;
       const x = num() + (rel ? cx : 0), y = num() + (rel ? cy : 0);
-      ctx.quadraticCurveTo(ox + x1 * sx, oy + y1 * sy, ox + x * sx, oy + y * sy);
+      ops.push(4, x1, y1, x, y);
       lcx = x1; lcy = y1; cx = x; cy = y; prevCmd = cmd;
     } else if (cmd === 'A' || cmd === 'a') {
       const rel = cmd === 'a';
       const rx = num(), ry = num(), rot = num(), la = num(), sw = num();
       const x = num() + (rel ? cx : 0), y = num() + (rel ? cy : 0);
-      traceSvgArc(ctx, cx, cy, rx, ry, rot, la ? 1 : 0, sw ? 1 : 0, x, y, ox, oy, sx, sy);
+      compileSvgArcOps(ops, cx, cy, rx, ry, rot, la ? 1 : 0, sw ? 1 : 0, x, y);
       cx = x; cy = y; prevCmd = cmd;
     } else {
       i++;
     }
   }
+  cached = new Float64Array(ops);
+  pathCache.set(d, cached);
+  return cached;
 }
 
-function drawEllipsizedText(ctx, text, x, y, maxW, maxH, centered) {
-  let shown = text;
-  if (maxW > 0 && ctx.measureText(shown).width > maxW) {
+function traceSvgPath24(ctx, d, ox, oy, w, h) {
+  const ops = compileSvgPath24(d);
+  const len = ops.length;
+  if (len === 0) return;
+  const sx = w / 24, sy = h / 24;
+  ctx.beginPath();
+  for (let i = 0; i < len;) {
+    const op = ops[i++];
+    if (op === 1) {
+      ctx.moveTo(ox + ops[i++] * sx, oy + ops[i++] * sy);
+    } else if (op === 2) {
+      ctx.lineTo(ox + ops[i++] * sx, oy + ops[i++] * sy);
+    } else if (op === 3) {
+      ctx.bezierCurveTo(
+        ox + ops[i++] * sx, oy + ops[i++] * sy,
+        ox + ops[i++] * sx, oy + ops[i++] * sy,
+        ox + ops[i++] * sx, oy + ops[i++] * sy
+      );
+    } else if (op === 4) {
+      ctx.quadraticCurveTo(
+        ox + ops[i++] * sx, oy + ops[i++] * sy,
+        ox + ops[i++] * sx, oy + ops[i++] * sy
+      );
+    } else if (op === 5) {
+      ctx.closePath();
+    } else {
+      break;
+    }
+  }
+}
+
+function resolveEllipsizedText(ctx, fontKey, text, maxW) {
+  if (maxW <= 0) return text;
+  const key = fontKey + '\0' + maxW + '\0' + text;
+  let shown = ellipsisCache.get(key);
+  if (shown !== undefined) return shown;
+  if (ellipsisCache.size >= ELLIPSIS_CACHE_MAX) ellipsisCache.clear();
+  shown = text;
+  if (ctx.measureText(shown).width > maxW) {
     let lo = 0, hi = shown.length;
     while (lo < hi) {
       const mid = (lo + hi + 1) >> 1;
@@ -207,15 +276,8 @@ function drawEllipsizedText(ctx, text, x, y, maxW, maxH, centered) {
     }
     shown = lo > 0 ? shown.slice(0, lo) + '…' : '';
   }
-  if (!shown) return;
-  const ty = maxH > 0 ? (y + maxH * 0.5) : y;
-  if (centered && maxW > 0) {
-    ctx.textAlign = 'center';
-    ctx.fillText(shown, x + maxW * 0.5, ty);
-  } else {
-    ctx.textAlign = 'left';
-    ctx.fillText(shown, x, ty);
-  }
+  ellipsisCache.set(key, shown);
+  return shown;
 }
 
 export function renderDrawBatchToCanvas2D(ctx, buf, widthPx, heightPx, opts = {}) {
@@ -234,6 +296,39 @@ export function renderDrawBatchToCanvas2D(ctx, buf, widthPx, heightPx, opts = {}
   };
 
   let clipDepth = 0;
+  let curFont = '';
+  let curFill = null;
+  let curStroke = null;
+  let curLineW = -1;
+  let curAlign = '';
+  const stateStack = [];
+  const invalidateState = () => {
+    curFont = '';
+    curFill = null;
+    curStroke = null;
+    curLineW = -1;
+    curAlign = '';
+  };
+  const pushState = () => {
+    stateStack.push(curFont, curFill, curStroke, curLineW, curAlign);
+  };
+  const popState = () => {
+    if (stateStack.length >= 5) {
+      curAlign = stateStack.pop();
+      curLineW = stateStack.pop();
+      curStroke = stateStack.pop();
+      curFill = stateStack.pop();
+      curFont = stateStack.pop();
+    } else {
+      invalidateState();
+    }
+  };
+  const setFill = (s) => { if (curFill !== s) { ctx.fillStyle = s; curFill = s; } };
+  const setStroke = (s, lw) => {
+    if (curStroke !== s) { ctx.strokeStyle = s; curStroke = s; }
+    if (curLineW !== lw) { ctx.lineWidth = lw; curLineW = lw; }
+  };
+
   let lineBatch = null;
   const flushLines = () => {
     if (!lineBatch) return;
@@ -248,8 +343,7 @@ export function renderDrawBatchToCanvas2D(ctx, buf, widthPx, heightPx, opts = {}
       else { ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); }
       prevX = x1; prevY = y1;
     }
-    ctx.strokeStyle = rgba(b.argb);
-    ctx.lineWidth = Math.max(1, b.thick);
+    setStroke(rgba(b.argb), Math.max(1, b.thick));
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     ctx.stroke();
@@ -265,28 +359,35 @@ export function renderDrawBatchToCanvas2D(ctx, buf, widthPx, heightPx, opts = {}
 
     if (cmd === 1) { // Clear
       const col = i32();
-      while (clipDepth > 0) { ctx.restore(); clipDepth--; }
-      ctx.fillStyle = rgba(col);
+      if (clipDepth > 0) {
+        while (clipDepth > 0) { ctx.restore(); popState(); clipDepth--; }
+      }
+      setFill(rgba(col));
       ctx.fillRect(0, 0, widthPx, heightPx);
     } else if (cmd === 2) { // SetClip
       const x = i32(), y = i32(), w = i32(), h = i32();
       ctx.save();
+      pushState();
       ctx.beginPath();
       ctx.rect(x, y, Math.max(0, w), Math.max(0, h));
       ctx.clip();
       clipDepth++;
     } else if (cmd === 3) { // ResetClip
-      if (clipDepth > 0) { ctx.restore(); clipDepth--; }
+      if (clipDepth > 0) {
+        ctx.restore();
+        popState();
+        clipDepth--;
+      }
     } else if (cmd === 4) { // FillRect
       const x = i32(), y = i32(), w = i32(), h = i32(), argb = i32();
       if (w <= 0 || h <= 0) continue;
-      ctx.fillStyle = rgba(argb);
+      setFill(rgba(argb));
       ctx.fillRect(x, y, w, h);
     } else if (cmd === 5) { // FillRoundRect
       const x = i32(), y = i32(), w = i32(), h = i32(), r = i32(), argb = i32();
       if (w <= 0 || h <= 0) continue;
       traceRoundRect(ctx, x, y, w, h, r);
-      ctx.fillStyle = rgba(argb);
+      setFill(rgba(argb));
       ctx.fill();
     } else if (cmd === 6) { // FillLinearGradient
       const x = i32(), y = i32(), w = i32(), h = i32(), r = i32(), ca = i32(), cb = i32(), horiz = i32();
@@ -295,26 +396,27 @@ export function renderDrawBatchToCanvas2D(ctx, buf, widthPx, heightPx, opts = {}
       g.addColorStop(0, rgba(ca));
       g.addColorStop(1, rgba(cb));
       traceRoundRect(ctx, x, y, w, h, r);
-      ctx.fillStyle = g;
+      setFill(g);
       ctx.fill();
     } else if (cmd === 7) { // DrawDropShadow
       const x = i32(), y = i32(), w = i32(), h = i32(), r = i32(), blur = i32(), oy = i32(), argb = i32();
       if (w <= 0 || h <= 0) continue;
+      const col = rgba(argb);
       ctx.save();
-      ctx.shadowColor = rgba(argb);
+      ctx.shadowColor = col;
       ctx.shadowBlur = Math.max(0, blur);
       ctx.shadowOffsetX = 0;
       ctx.shadowOffsetY = oy;
       traceRoundRect(ctx, x, y, w, h, r);
-      ctx.fillStyle = rgba(argb);
+      ctx.fillStyle = col;
       ctx.fill();
       ctx.restore();
+      invalidateState();
     } else if (cmd === 8) { // DrawRoundRectBorder
       const x = i32(), y = i32(), w = i32(), h = i32(), r = i32(), argb = i32();
       if (w <= 0 || h <= 0) continue;
       traceRoundRect(ctx, x + 0.5, y + 0.5, Math.max(0, w - 1), Math.max(0, h - 1), Math.max(0, r - 0.5));
-      ctx.strokeStyle = rgba(argb);
-      ctx.lineWidth = 1;
+      setStroke(rgba(argb), 1);
       ctx.stroke();
     } else if (cmd === 9) { // DrawFlowBorder
       const x = i32(), y = i32(), w = i32(), h = i32(), r = i32(), ca = i32(), cb = i32(), phaseMilli = i32();
@@ -326,8 +428,7 @@ export function renderDrawBatchToCanvas2D(ctx, buf, widthPx, heightPx, opts = {}
       g.addColorStop(0, rgba(ca));
       g.addColorStop(1, rgba(cb));
       traceRoundRect(ctx, x + 1, y + 1, Math.max(0, w - 2), Math.max(0, h - 2), Math.max(0, r - 1));
-      ctx.strokeStyle = g;
-      ctx.lineWidth = 2;
+      setStroke(g, 2);
       ctx.stroke();
     } else if (cmd === 10) { // BlurRoundRect (no-op fallback on Canvas 2D)
       i32(); i32(); i32(); i32(); i32(); i32();
@@ -338,7 +439,7 @@ export function renderDrawBatchToCanvas2D(ctx, buf, widthPx, heightPx, opts = {}
       g.addColorStop(0, rgba(argb));
       g.addColorStop(1, 'rgba(0,0,0,0)');
       traceRoundRect(ctx, x, y, w, h, r);
-      ctx.fillStyle = g;
+      setFill(g);
       ctx.fill();
     } else if (cmd === 12) { // DrawRadialOrb
       const cx = i32(), cy = i32(), r = i32(), argb = i32(), maxA = i32();
@@ -350,14 +451,14 @@ export function renderDrawBatchToCanvas2D(ctx, buf, widthPx, heightPx, opts = {}
       g.addColorStop(0.7, `rgba(${cr},${cg},${cb},0)`);
       ctx.beginPath();
       ctx.arc(cx, cy, r, 0, Math.PI * 2);
-      ctx.fillStyle = g;
+      setFill(g);
       ctx.fill();
     } else if (cmd === 13) { // FillCircle
       const cx = i32(), cy = i32(), r = i32(), argb = i32();
       if (r <= 0) continue;
       ctx.beginPath();
       ctx.arc(cx, cy, r, 0, Math.PI * 2);
-      ctx.fillStyle = rgba(argb);
+      setFill(rgba(argb));
       ctx.fill();
     } else if (cmd === 14) { // DrawSpinner
       const cx = i32(), cy = i32(), r = i32(), thick = i32(), argb = i32(), phaseMilli = i32();
@@ -366,8 +467,7 @@ export function renderDrawBatchToCanvas2D(ctx, buf, widthPx, heightPx, opts = {}
       const sw = Math.max(1.5, thick);
       ctx.beginPath();
       ctx.arc(cx, cy, Math.max(1, r - sw * 0.5), a0, a0 + Math.PI * 1.36);
-      ctx.strokeStyle = rgba(argb);
-      ctx.lineWidth = sw;
+      setStroke(rgba(argb), sw);
       ctx.lineCap = 'round';
       ctx.stroke();
     } else if (cmd === 15) { // DrawText
@@ -376,21 +476,36 @@ export function renderDrawBatchToCanvas2D(ctx, buf, widthPx, heightPx, opts = {}
       if (!text || fontSize <= 0) continue;
       const bold = (flags & 1) !== 0;
       const centered = (flags & 2) !== 0;
-      ctx.font = `${bold ? 600 : 400} ${fontSize}px ${fontFamily}`;
-      ctx.fillStyle = rgba(argb);
-      ctx.textBaseline = 'middle';
-      drawEllipsizedText(ctx, text, x, y, maxW, maxH, centered);
+      const fontSpec = `${bold ? 600 : 400} ${fontSize}px ${fontFamily}`;
+      if (curFont !== fontSpec) {
+        ctx.font = fontSpec;
+        curFont = fontSpec;
+      }
+      const shown = resolveEllipsizedText(ctx, fontSpec, text, maxW);
+      if (!shown) continue;
+      setFill(rgba(argb));
+      const ty = maxH > 0 ? (y + maxH * 0.5) : y;
+      const wantAlign = (centered && maxW > 0) ? 'center' : 'left';
+      if (curAlign !== wantAlign) {
+        ctx.textAlign = wantAlign;
+        curAlign = wantAlign;
+      }
+      ctx.fillText(shown, wantAlign === 'center' ? (x + maxW * 0.5) : x, ty);
     } else if (cmd === 16) { // DrawImage
       const x = i32(), y = i32(), w = i32(), h = i32(), iw = i32(), ih = i32();
       const byteLen = iw * ih * 4;
       if (iw > 0 && ih > 0 && pos + byteLen <= end && typeof ctx.createImageData === 'function') {
         const img = ctx.createImageData(iw, ih);
         img.data.set(bytes.subarray(pos, pos + byteLen));
-        if (opts.offscreenCanvas && (iw !== w || ih !== h)) {
-          const oc = opts.offscreenCanvas;
-          oc.width = iw; oc.height = ih;
+        const needBlit = clipDepth > 0 || iw !== w || ih !== h;
+        const hasOptOc = Object.prototype.hasOwnProperty.call(opts, 'offscreenCanvas');
+        const oc = needBlit ? (hasOptOc ? opts.offscreenCanvas : getSharedOffscreen()) : null;
+        if (oc && typeof oc.getContext === 'function' && typeof ctx.drawImage === 'function') {
+          if (oc.width !== iw) oc.width = iw;
+          if (oc.height !== ih) oc.height = ih;
           const octx = oc.getContext('2d');
           if (octx) { octx.putImageData(img, 0, 0); ctx.drawImage(oc, x, y, w, h); }
+          else { ctx.putImageData(img, x, y); }
         } else {
           ctx.putImageData(img, x, y);
         }
@@ -407,11 +522,10 @@ export function renderDrawBatchToCanvas2D(ctx, buf, widthPx, heightPx, opts = {}
       if (!d || w <= 0 || h <= 0) continue;
       traceSvgPath24(ctx, d, x, y, w, h);
       if (fill) {
-        ctx.fillStyle = rgba(argb);
+        setFill(rgba(argb));
         ctx.fill();
       } else {
-        ctx.strokeStyle = rgba(argb);
-        ctx.lineWidth = Math.max(1, sw);
+        setStroke(rgba(argb), Math.max(1, sw));
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
         ctx.stroke();

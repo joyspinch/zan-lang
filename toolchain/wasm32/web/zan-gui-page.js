@@ -15,6 +15,135 @@ import { ZanAudioOutput } from './zan-audio-page.js'; // zan-audio
 
 const HEADER = 32;
 const RING_DATA = 64;
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const RGBA_CACHE_MAX = 512;
+const rgbaCache = new Map();
+
+function rgbaCss(c) {
+  let hit = rgbaCache.get(c);
+  if (hit !== undefined) return hit;
+  if (rgbaCache.size >= RGBA_CACHE_MAX) rgbaCache.clear();
+  const a = (c >>> 24) & 255;
+  const r = (c >>> 16) & 255;
+  const g = (c >>> 8) & 255;
+  const b = c & 255;
+  hit = a === 255 ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},${(a / 255).toFixed(3)})`;
+  rgbaCache.set(c, hit);
+  return hit;
+}
+
+function fnv1a32(bytes, start, len) {
+  let h = 0x811c9dc5;
+  const end = start + len;
+  for (let i = start; i < end; i++) {
+    h ^= bytes[i];
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+function bytesEqualFast(a, b) {
+  const len = a.byteLength;
+  if (len !== b.byteLength) return false;
+  if ((a.byteOffset & 3) === 0 && (b.byteOffset & 3) === 0) {
+    const n32 = len >>> 2;
+    const uA = new Uint32Array(a.buffer, a.byteOffset, n32);
+    const uB = new Uint32Array(b.buffer, b.byteOffset, n32);
+    for (let i = 0; i < n32; i++) {
+      if (uA[i] !== uB[i]) return false;
+    }
+    for (let i = n32 << 2; i < len; i++) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+  for (let i = 0; i < len; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+const PX_BIAS = 512;
+const PX_SLOTS = 4608;
+let pxCachedScale = 0;
+let pxTable = new Array(PX_SLOTS);
+
+function makePxFormatter(scaleVal, inv) {
+  if (pxCachedScale !== scaleVal) {
+    pxCachedScale = scaleVal;
+    pxTable = new Array(PX_SLOTS);
+  }
+  const tbl = pxTable;
+  return (v) => {
+    const vi = v | 0;
+    if (vi === v) {
+      const idx = vi + PX_BIAS;
+      if (idx >= 0 && idx < PX_SLOTS) {
+        let s = tbl[idx];
+        if (s === undefined) {
+          s = (vi * inv).toFixed(3) + 'px';
+          tbl[idx] = s;
+        }
+        return s;
+      }
+    }
+    return (v * inv).toFixed(3) + 'px';
+  };
+}
+
+function setCss(el, css) {
+  if (el.__css !== css) {
+    el.style.cssText = css;
+    el.__css = css;
+  }
+}
+
+function setAttr(el, k, v) {
+  const prop = '__a_' + k;
+  if (el[prop] !== v) {
+    el.setAttribute(k, v);
+    el[prop] = v;
+  }
+}
+
+function setText(el, t) {
+  if (el.__txt !== t) {
+    el.textContent = t;
+    el.__txt = t;
+  }
+}
+
+function kidsOf(container) {
+  return container.childNodes || container.children;
+}
+
+function acquireChild(container, idx, kind, makeFn) {
+  const kids = kidsOf(container);
+  const cur = kids[idx];
+  if (cur && cur.__zk === kind) return cur;
+  const el = makeFn();
+  el.__zk = kind;
+  if (cur) {
+    if (typeof container.insertBefore === 'function' && typeof container.removeChild === 'function') {
+      container.insertBefore(el, cur);
+      container.removeChild(cur);
+    } else {
+      kids[idx] = el;
+    }
+  } else {
+    container.appendChild(el);
+  }
+  return el;
+}
+
+function trimChildren(container, count) {
+  const kids = kidsOf(container);
+  while (kids.length > count) {
+    if (typeof container.removeChild === 'function') container.removeChild(kids[kids.length - 1]);
+    else kids.pop();
+  }
+}
+
 // One record must fit the program's single read buffer (WasmPlatform.Host.zan ReadBufBytes);
 // a larger record could never be consumed and would stall the record stream.
 export const MAX_RECORD_BYTES = 65536;
@@ -33,7 +162,6 @@ const EV = { MOVE: 1, DOWN: 2, UP: 3, KEY_DOWN: 4, KEY_UP: 5, CHAR: 6, RESIZE: 7
 const POINTER_OUTSIDE = -10000;
 const CURSORS = ['default', 'pointer', 'text', 'ew-resize', 'ns-resize', 'crosshair', 'grabbing', 'grab', 'not-allowed'];
 const IME_MODES = ['text', 'numeric', 'decimal', 'tel', 'email', 'text', 'url'];
-// KeyboardEvent.code -> Windows virtual key, for keys whose legacy keyCode is missing or ambiguous.
 const CODE_VK = { Backspace: 8, Tab: 9, Enter: 13, NumpadEnter: 13, ShiftLeft: 16, ShiftRight: 16, ControlLeft: 17,
   ControlRight: 17, AltLeft: 18, AltRight: 18, Pause: 19, CapsLock: 20, Escape: 27, Space: 32, PageUp: 33,
   PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Insert: 45,
@@ -49,15 +177,12 @@ export function medianRateCenti(deltas) {
 }
 
 // Measures the display's refresh rate with its own free-running rAF chain, independent of the
-// frames the program asks for. Sampling the program's own requestFrame callbacks measured the
-// program's pace instead (10 ms frames on a 144 Hz panel read as 72 Hz, and App.Render's
-// stale-vsync check then locked it there). Runs for a short window at startup and again on
-// resize / DPR change / becoming visible (the window may have moved to another monitor); the
-// last good rate is kept while a new window is sampling.
+// frames the program asks for.
 export class RefreshSampler {
-  constructor(raf, frames = 24) {
+  constructor(raf, frames = 24, onRate = null) {
     this.raf = raf;
     this.frames = frames;
+    this.onRate = onRate;
     this.rateCenti = 0;
     this.gen = 0;
     this.running = false;
@@ -66,12 +191,12 @@ export class RefreshSampler {
   start() {
     const gen = ++this.gen;
     const deltas = [];
-    const maxTicks = this.frames * 4; // background/throttled tabs: give up instead of spinning forever
+    const maxTicks = this.frames * 4;
     let ticks = 0;
     let last = 0;
     this.running = true;
     const tick = (ts) => {
-      if (gen !== this.gen) return; // superseded by a newer start()
+      if (gen !== this.gen) return;
       ticks++;
       if (last > 0) {
         const d = ts - last;
@@ -80,7 +205,11 @@ export class RefreshSampler {
       last = ts;
       if (deltas.length >= this.frames || ticks >= maxTicks) {
         const rate = medianRateCenti(deltas);
-        if (rate > 0) this.rateCenti = rate;
+        if (rate > 0) {
+          const prev = this.rateCenti;
+          this.rateCenti = rate;
+          if (rate !== prev && typeof this.onRate === 'function') this.onRate(rate);
+        }
         this.running = false;
         return;
       }
@@ -106,6 +235,10 @@ export class ZanGuiHost {
     this.pendingHtmlMsg = null;
     this.htmlRafPending = false;
     this.lastHtmlBuf = null;
+    this._gradUid = 0;
+    this._hdrBytes = new Uint8Array(HEADER);
+    this._hdrView = new DataView(this._hdrBytes.buffer);
+    this._padZeros = new Uint8Array(4);
     this.raf = opts.requestAnimationFrame || ((cb) => requestAnimationFrame(cb));
     this.log = opts.log || ((stream, text) => (stream === 'stderr' ? console.error : console.log)(text));
     this.onExit = opts.onExit || (() => {});
@@ -127,10 +260,12 @@ export class ZanGuiHost {
     }
     this.encoder = new TextEncoder();
     this.frameWanted = false;
-    this.refresh = new RefreshSampler(this.raf);
+    this.exited = false;
+    this.refresh = new RefreshSampler(this.raf, 24, (rate) => {
+      if (!this.exited) this.push(REC.FRAME, 0, 0, 0, rate);
+    });
     this.heldPaste = null;
     this.clipboard = '';
-    this.exited = false;
     this.deviceW = 0;
     this.deviceH = 0;
     this.wheelRemX = 0;
@@ -143,6 +278,15 @@ export class ZanGuiHost {
 
   // ---- records into the program ----
 
+  _writeRing(off, cap, src, len) {
+    const start = off % cap;
+    const first = Math.min(len, cap - start);
+    this.ringBytes.set(src.subarray(0, first), RING_DATA + start);
+    if (first < len) {
+      this.ringBytes.set(src.subarray(first, len), RING_DATA);
+    }
+  }
+
   push(kind, x = 0, y = 0, button = 0, code = 0, mods = 0, flag = 0, text = '') {
     if (this.pushSink) {
       this.pushSink(kind, x, y, button, code, mods, flag, text);
@@ -150,18 +294,49 @@ export class ZanGuiHost {
     }
     const payload = text ? capRecordPayload(this.encoder.encode(text)) : null;
     const plen = payload ? payload.length : 0;
-    const rec = new Uint8Array(HEADER + ((plen + 3) & ~3));
-    const dv = new DataView(rec.buffer);
-    [kind, x, y, button, code, mods, flag, plen].forEach((v, i) => dv.setInt32(i * 4, v | 0, true));
-    if (payload) rec.set(payload, HEADER);
-    if (!this.shared) { this.seed.push(rec); return true; }
+    const paddedPayload = (plen + 3) & ~3;
+    const recLen = HEADER + paddedPayload;
+    if (!this.shared) {
+      const rec = new Uint8Array(recLen);
+      const dv = new DataView(rec.buffer);
+      dv.setInt32(0, kind | 0, true);
+      dv.setInt32(4, x | 0, true);
+      dv.setInt32(8, y | 0, true);
+      dv.setInt32(12, button | 0, true);
+      dv.setInt32(16, code | 0, true);
+      dv.setInt32(20, mods | 0, true);
+      dv.setInt32(24, flag | 0, true);
+      dv.setInt32(28, plen | 0, true);
+      if (payload) rec.set(payload, HEADER);
+      this.seed.push(rec);
+      return true;
+    }
     const cap = this.ring[3];
     const head = Atomics.load(this.ring, 2);
     const tail = Atomics.load(this.ring, 1);
     const free = (head - tail - 1 + cap) % cap;
-    if (rec.length > free) return false; // program stalled; drop rather than block the page
-    for (let i = 0; i < rec.length; i++) this.ringBytes[RING_DATA + ((tail + i) % cap)] = rec[i];
-    Atomics.store(this.ring, 1, (tail + rec.length) % cap);
+    if (recLen > free) return false; // program stalled; drop rather than block the page
+    if (!this._hdrBytes) {
+      this._hdrBytes = new Uint8Array(HEADER);
+      this._hdrView = new DataView(this._hdrBytes.buffer);
+      this._padZeros = new Uint8Array(4);
+    }
+    const hdv = this._hdrView;
+    hdv.setInt32(0, kind | 0, true);
+    hdv.setInt32(4, x | 0, true);
+    hdv.setInt32(8, y | 0, true);
+    hdv.setInt32(12, button | 0, true);
+    hdv.setInt32(16, code | 0, true);
+    hdv.setInt32(20, mods | 0, true);
+    hdv.setInt32(24, flag | 0, true);
+    hdv.setInt32(28, plen | 0, true);
+    this._writeRing(tail, cap, this._hdrBytes, HEADER);
+    if (plen > 0) {
+      this._writeRing(tail + HEADER, cap, payload, plen);
+      const pad = paddedPayload - plen;
+      if (pad > 0) this._writeRing(tail + HEADER + plen, cap, this._padZeros, pad);
+    }
+    Atomics.store(this.ring, 1, (tail + recLen) % cap);
     Atomics.add(this.ring, 0, 1);
     Atomics.notify(this.ring, 0);
     return true;
@@ -185,7 +360,7 @@ export class ZanGuiHost {
       this.push(EV.RESIZE, w, h);
       changed = true;
     }
-    if (changed && this.refresh) this.refresh.start(); // may now be on a different monitor
+    if (changed && this.refresh) this.refresh.start();
   }
 
   measureCanvas() {
@@ -209,14 +384,12 @@ export class ZanGuiHost {
     return this.refresh.rateCenti;
   }
 
-  // ---- zan-audio: WebAudio output (zan-audio-page.js owns the AudioContext/worklet) ----
+  // ---- zan-audio: WebAudio output ----
 
   audioMessage(msg) {
     if (!this.audio) this.audio = new ZanAudioOutput({ log: this.log });
     this.audio.handle(msg);
   }
-
-  // ---- end zan-audio ----
 
   // ---- messages from the worker ----
 
@@ -229,12 +402,12 @@ export class ZanGuiHost {
 
   handleMessage(msg) {
     if (msg.t === 'present') this.present(msg);
-    else if (msg.t === 'present_bitmap') this.presentBitmap(msg); // zan-webgl
-    else if (msg.t === 'draw_batch') this.queueHtml(msg); // HostVectorBackend HTML/SVG DOM (rAF coalesced)
+    else if (msg.t === 'present_bitmap') this.presentBitmap(msg);
+    else if (msg.t === 'draw_batch') this.queueHtml(msg);
     else if (msg.t === 'op') this.handleOp(msg);
     else if (msg.t === 'stdout' || msg.t === 'stderr') this.log(msg.t, msg.text);
-    else if (msg.t === 'audio') this.audioMessage(msg); // zan-audio
-    else if (msg.t === 'download') this.download(msg); // Gui.Dialogs
+    else if (msg.t === 'audio') this.audioMessage(msg);
+    else if (msg.t === 'download') this.download(msg);
     else if (msg.t === 'exit') {
       this.exited = true;
       if (msg.error) this.log('stderr', msg.error);
@@ -267,7 +440,6 @@ export class ZanGuiHost {
     if (this.onPresent) this.onPresent(msg);
   }
 
-  // zan-webgl: the worker rendered with WebGL2 and transferred the frame; one GPU drawImage.
   presentBitmap(msg) {
     if (this.canvas.width !== msg.width || this.canvas.height !== msg.height) {
       this.canvas.width = msg.width;
@@ -279,8 +451,8 @@ export class ZanGuiHost {
     if (this.onPresent) this.onPresent(Object.assign({ rects: [], gpu: true }, msg));
   }
 
-  // HostVectorBackend: decode packed 2D command stream into real HTML/SVG DOM elements
-  // rendered with native OS system fonts (zero font downloads, zero FreeType).
+  // HostVectorBackend: decode packed 2D command stream and reconcile in-place against live HTML/SVG DOM
+  // elements rendered with native OS system fonts (zero font downloads, zero full-tree teardown).
   ensureHtmlRoot() {
     if (this.domRoot || typeof document === 'undefined') return this.domRoot;
     const parent = this.canvas.parentElement || document.body;
@@ -296,7 +468,6 @@ export class ZanGuiHost {
       WebkitFontSmoothing: 'antialiased', MozOsxFontSmoothing: 'grayscale',
     });
     parent.appendChild(root);
-    // Release unused full-screen canvas backing texture in HTML/SVG mode (CSS still handles pointer hits).
     if (this.canvas && (this.canvas.width > 1 || this.canvas.height > 1)) {
       this.canvas.width = 1;
       this.canvas.height = 1;
@@ -314,44 +485,48 @@ export class ZanGuiHost {
     }
     const bytes = msg.buf instanceof Uint8Array ? msg.buf : new Uint8Array(msg.buf);
     const prev = this.lastHtmlBuf;
-    if (prev && prev.byteLength === bytes.byteLength) {
-      let same = true;
-      for (let i = 0; i < bytes.byteLength; i++) {
-        if (prev[i] !== bytes[i]) { same = false; break; }
-      }
-      if (same) {
-        if (this.onPresent) this.onPresent(Object.assign({ rects: [], html: true, skipped: true }, msg));
-        return;
-      }
+    if (prev && bytesEqualFast(prev, bytes)) {
+      if (this.onPresent) this.onPresent(Object.assign({ rects: [], html: true, skipped: true }, msg));
+      return;
     }
     this.lastHtmlBuf = bytes;
+    if (this._gradUid === undefined) this._gradUid = 0;
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const inv = 100 / (msg.scale || Math.round(this.dpr * 100) || 100);
-    const px = (v) => (v * inv).toFixed(3) + 'px';
+    const scaleVal = msg.scale || Math.round((this.dpr || 1) * 100) || 100;
+    const inv = 100 / scaleVal;
+    const invPx = inv.toFixed(3) + 'px';
+    const px = makePxFormatter(scaleVal, inv);
     const clampR = (r, w, h) => Math.min(Math.max(0, r), Math.min(w, h) * 0.5);
-    const rgba = (c) => {
-      const a = (c >>> 24) & 255;
-      const r = (c >>> 16) & 255;
-      const g = (c >>> 8) & 255;
-      const b = c & 255;
-      return a === 255 ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},${(a / 255).toFixed(3)})`;
-    };
-    const SVG_NS = 'http://www.w3.org/2000/svg';
-    const frag = document.createDocumentFragment();
+
     const clipStack = [];
-    let parent = frag;
+    let rootIdx = 0;
+    let activeClip = null;
+    let clipIdx = 0;
     let offX = 0;
     let offY = 0;
+
+    const closeActiveClip = () => {
+      if (activeClip) {
+        trimChildren(activeClip, clipIdx);
+        activeClip = null;
+        clipIdx = 0;
+      }
+    };
+    const acquireNode = (kind, makeFn) => {
+      if (activeClip) return acquireChild(activeClip, clipIdx++, kind, makeFn);
+      return acquireChild(root, rootIdx++, kind, makeFn);
+    };
     const openClipDiv = (x0, y0, x1, y1) => {
-      const clip = document.createElement('div');
-      clip.style.cssText = `position:absolute;left:${px(x0)};top:${px(y0)};width:${px(Math.max(0, x1 - x0))};height:${px(Math.max(0, y1 - y0))};overflow:hidden;`;
-      frag.appendChild(clip);
-      parent = clip;
+      closeActiveClip();
+      const clip = acquireChild(root, rootIdx++, 'clip', () => document.createElement('div'));
+      setCss(clip, `position:absolute;left:${px(x0)};top:${px(y0)};width:${px(Math.max(0, x1 - x0))};height:${px(Math.max(0, y1 - y0))};overflow:hidden;`);
+      activeClip = clip;
+      clipIdx = 0;
       offX = x0;
       offY = y0;
     };
+
     let pos = 0;
-    let gradSeq = 0;
     let lineBatch = null;
     const flushLines = () => {
       if (!lineBatch) return;
@@ -361,10 +536,19 @@ export class ZanGuiHost {
       const minX = b.minX - pad, minY = b.minY - pad;
       const bw = Math.max(1, b.maxX - b.minX + pad * 2);
       const bh = Math.max(1, b.maxY - b.minY + pad * 2);
-      const svg = document.createElementNS(SVG_NS, 'svg');
-      svg.setAttribute('viewBox', `0 0 ${bw} ${bh}`);
-      svg.setAttribute('shape-rendering', 'geometricPrecision');
-      svg.style.cssText = `position:absolute;left:${px(minX - b.offX)};top:${px(minY - b.offY)};width:${px(bw)};height:${px(bh)};overflow:visible;`;
+      const svg = acquireNode('lines', () => {
+        const s = document.createElementNS(SVG_NS, 'svg');
+        s.setAttribute('shape-rendering', 'geometricPrecision');
+        const p = document.createElementNS(SVG_NS, 'path');
+        p.setAttribute('fill', 'none');
+        p.setAttribute('stroke-linecap', 'round');
+        p.setAttribute('stroke-linejoin', 'round');
+        s.appendChild(p);
+        s.__p = p;
+        return s;
+      });
+      setAttr(svg, 'viewBox', `0 0 ${bw} ${bh}`);
+      setCss(svg, `position:absolute;left:${px(minX - b.offX)};top:${px(minY - b.offY)};width:${px(bw)};height:${px(bh)};overflow:visible;`);
       let d = '';
       let prevX = NaN, prevY = NaN;
       const segs = b.segs;
@@ -378,16 +562,16 @@ export class ZanGuiHost {
         }
         prevX = x1; prevY = y1;
       }
-      const p = document.createElementNS(SVG_NS, 'path');
-      p.setAttribute('d', d);
-      p.setAttribute('fill', 'none');
-      p.setAttribute('stroke', rgba(b.argb));
-      p.setAttribute('stroke-width', String(Math.max(1, b.thick)));
-      p.setAttribute('stroke-linecap', 'round');
-      p.setAttribute('stroke-linejoin', 'round');
-      svg.appendChild(p);
-      b.parent.appendChild(svg);
+      const p = svg.__p;
+      setAttr(p, 'd', d);
+      setAttr(p, 'stroke', rgbaCss(b.argb));
+      setAttr(p, 'stroke-width', String(Math.max(1, b.thick)));
     };
+
+    const makeDiv = () => document.createElement('div');
+    const makeSpan = () => document.createElement('span');
+    const makeCanvas = () => document.createElement('canvas');
+
     const end = bytes.byteLength;
     const i32 = () => { const v = dv.getInt32(pos, true); pos += 4; return v; };
     const readStr = () => {
@@ -397,15 +581,21 @@ export class ZanGuiHost {
       pos += len;
       return s;
     };
+
     while (pos < end) {
       const cmd = bytes[pos++];
       if (cmd !== 17 && lineBatch) flushLines();
       if (cmd === 1) { // Clear
+        closeActiveClip();
         clipStack.length = 0;
-        parent = frag;
+        rootIdx = 0;
         offX = 0;
         offY = 0;
-        root.style.background = rgba(i32());
+        const bg = rgbaCss(i32());
+        if (root.__bg !== bg) {
+          root.style.background = bg;
+          root.__bg = bg;
+        }
       } else if (cmd === 2) { // SetClip
         const x = i32(), y = i32(), w = i32(), h = i32();
         let nx0 = x, ny0 = y, nx1 = x + Math.max(0, w), ny1 = y + Math.max(0, h);
@@ -432,41 +622,36 @@ export class ZanGuiHost {
           const top = clipStack[clipStack.length - 1];
           openClipDiv(top.x0, top.y0, top.x1, top.y1);
         } else {
-          parent = frag;
+          closeActiveClip();
           offX = 0;
           offY = 0;
         }
       } else if (cmd === 4) { // FillRect
         const x = i32(), y = i32(), w = i32(), h = i32(), argb = i32();
         if (w <= 0 || h <= 0) continue;
-        const el = document.createElement('div');
-        el.style.cssText = `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};background:${rgba(argb)};`;
-        parent.appendChild(el);
+        const el = acquireNode('box', makeDiv);
+        setCss(el, `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};background:${rgbaCss(argb)};`);
       } else if (cmd === 5) { // FillRoundRect
         const x = i32(), y = i32(), w = i32(), h = i32(), r = i32(), argb = i32();
         if (w <= 0 || h <= 0) continue;
-        const el = document.createElement('div');
-        el.style.cssText = `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};border-radius:${px(clampR(r, w, h))};background:${rgba(argb)};`;
-        parent.appendChild(el);
+        const el = acquireNode('box', makeDiv);
+        setCss(el, `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};border-radius:${px(clampR(r, w, h))};background:${rgbaCss(argb)};`);
       } else if (cmd === 6) { // FillLinearGradient
         const x = i32(), y = i32(), w = i32(), h = i32(), r = i32(), ca = i32(), cb = i32(), horiz = i32();
         if (w <= 0 || h <= 0) continue;
-        const el = document.createElement('div');
-        el.style.cssText = `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};border-radius:${px(clampR(r, w, h))};background:linear-gradient(${horiz ? '90deg' : '180deg'},${rgba(ca)},${rgba(cb)});`;
-        parent.appendChild(el);
+        const el = acquireNode('box', makeDiv);
+        setCss(el, `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};border-radius:${px(clampR(r, w, h))};background:linear-gradient(${horiz ? '90deg' : '180deg'},${rgbaCss(ca)},${rgbaCss(cb)});`);
       } else if (cmd === 7) { // DrawDropShadow
         const x = i32(), y = i32(), w = i32(), h = i32(), r = i32(), blur = i32(), oy = i32(), argb = i32();
         if (w <= 0 || h <= 0) continue;
-        const el = document.createElement('div');
-        el.style.cssText = `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};border-radius:${px(clampR(r, w, h))};box-shadow:0 ${px(oy)} ${px(Math.max(0, blur))} ${rgba(argb)};`;
-        parent.appendChild(el);
-      } else if (cmd === 8) { // DrawRoundRectBorder (subpixel-exact inset stroke, no Retina 2x bloat or corner fringe)
+        const el = acquireNode('box', makeDiv);
+        setCss(el, `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};border-radius:${px(clampR(r, w, h))};box-shadow:0 ${px(oy)} ${px(Math.max(0, blur))} ${rgbaCss(argb)};`);
+      } else if (cmd === 8) { // DrawRoundRectBorder
         const x = i32(), y = i32(), w = i32(), h = i32(), r = i32(), argb = i32();
         if (w <= 0 || h <= 0) continue;
-        const el = document.createElement('div');
-        el.style.cssText = `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};border-radius:${px(clampR(r, w, h))};box-shadow:inset 0 0 0 ${inv.toFixed(3)}px ${rgba(argb)};`;
-        parent.appendChild(el);
-      } else if (cmd === 9) { // DrawFlowBorder (SVG linearGradient stroke, no mask-composite corner fringe)
+        const el = acquireNode('box', makeDiv);
+        setCss(el, `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};border-radius:${px(clampR(r, w, h))};box-shadow:inset 0 0 0 ${invPx} ${rgbaCss(argb)};`);
+      } else if (cmd === 9) { // DrawFlowBorder
         const x = i32(), y = i32(), w = i32(), h = i32(), r = i32(), ca = i32(), cb = i32(), phaseMilli = i32();
         if (w <= 0 || h <= 0) continue;
         const rad = phaseMilli / 1000;
@@ -474,73 +659,82 @@ export class ZanGuiHost {
         const half = sw * 0.5;
         const rw = Math.max(0, w - sw), rh = Math.max(0, h - sw);
         const cr = Math.max(0, clampR(r, w, h) - half);
-        const gid = 'zfg' + (++gradSeq);
-        const svg = document.createElementNS(SVG_NS, 'svg');
-        svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
-        svg.setAttribute('shape-rendering', 'geometricPrecision');
-        svg.style.cssText = `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};overflow:visible;`;
-        const defs = document.createElementNS(SVG_NS, 'defs');
-        const lg = document.createElementNS(SVG_NS, 'linearGradient');
-        lg.setAttribute('id', gid);
+        const svg = acquireNode('flow', () => {
+          const gid = 'zfg' + (++this._gradUid);
+          const s = document.createElementNS(SVG_NS, 'svg');
+          s.setAttribute('shape-rendering', 'geometricPrecision');
+          const defs = document.createElementNS(SVG_NS, 'defs');
+          const lg = document.createElementNS(SVG_NS, 'linearGradient');
+          lg.setAttribute('id', gid);
+          const s1 = document.createElementNS(SVG_NS, 'stop');
+          s1.setAttribute('offset', '0%');
+          const s2 = document.createElementNS(SVG_NS, 'stop');
+          s2.setAttribute('offset', '100%');
+          lg.appendChild(s1); lg.appendChild(s2); defs.appendChild(lg); s.appendChild(defs);
+          const rect = document.createElementNS(SVG_NS, 'rect');
+          rect.setAttribute('fill', 'none');
+          rect.setAttribute('stroke', `url(#${gid})`);
+          s.appendChild(rect);
+          s.__lg = lg; s.__s1 = s1; s.__s2 = s2; s.__rect = rect;
+          return s;
+        });
+        setAttr(svg, 'viewBox', `0 0 ${w} ${h}`);
+        setCss(svg, `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};overflow:visible;`);
         const dx = Math.cos(rad) * 0.5, dy = Math.sin(rad) * 0.5;
-        lg.setAttribute('x1', (0.5 - dx).toFixed(3));
-        lg.setAttribute('y1', (0.5 - dy).toFixed(3));
-        lg.setAttribute('x2', (0.5 + dx).toFixed(3));
-        lg.setAttribute('y2', (0.5 + dy).toFixed(3));
-        const s1 = document.createElementNS(SVG_NS, 'stop');
-        s1.setAttribute('offset', '0%'); s1.setAttribute('stop-color', rgba(ca));
-        const s2 = document.createElementNS(SVG_NS, 'stop');
-        s2.setAttribute('offset', '100%'); s2.setAttribute('stop-color', rgba(cb));
-        lg.appendChild(s1); lg.appendChild(s2); defs.appendChild(lg); svg.appendChild(defs);
-        const rect = document.createElementNS(SVG_NS, 'rect');
-        rect.setAttribute('x', half.toFixed(2));
-        rect.setAttribute('y', half.toFixed(2));
-        rect.setAttribute('width', rw.toFixed(2));
-        rect.setAttribute('height', rh.toFixed(2));
-        rect.setAttribute('rx', cr.toFixed(2));
-        rect.setAttribute('ry', cr.toFixed(2));
-        rect.setAttribute('fill', 'none');
-        rect.setAttribute('stroke', `url(#${gid})`);
-        rect.setAttribute('stroke-width', sw.toFixed(2));
-        svg.appendChild(rect);
-        parent.appendChild(svg);
+        setAttr(svg.__lg, 'x1', (0.5 - dx).toFixed(3));
+        setAttr(svg.__lg, 'y1', (0.5 - dy).toFixed(3));
+        setAttr(svg.__lg, 'x2', (0.5 + dx).toFixed(3));
+        setAttr(svg.__lg, 'y2', (0.5 + dy).toFixed(3));
+        setAttr(svg.__s1, 'stop-color', rgbaCss(ca));
+        setAttr(svg.__s2, 'stop-color', rgbaCss(cb));
+        const rect = svg.__rect;
+        const halfStr = half.toFixed(2);
+        const crStr = cr.toFixed(2);
+        setAttr(rect, 'x', halfStr);
+        setAttr(rect, 'y', halfStr);
+        setAttr(rect, 'width', rw.toFixed(2));
+        setAttr(rect, 'height', rh.toFixed(2));
+        setAttr(rect, 'rx', crStr);
+        setAttr(rect, 'ry', crStr);
+        setAttr(rect, 'stroke-width', sw.toFixed(2));
       } else if (cmd === 10) { // BlurRoundRect
         const x = i32(), y = i32(), w = i32(), h = i32(), r = i32(), blur = i32();
         if (w <= 0 || h <= 0) continue;
-        const el = document.createElement('div');
+        const el = acquireNode('box', makeDiv);
         const bpx = px(Math.max(1, blur));
-        el.style.cssText = `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};border-radius:${px(clampR(r, w, h))};backdrop-filter:blur(${bpx});-webkit-backdrop-filter:blur(${bpx});`;
-        parent.appendChild(el);
+        setCss(el, `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};border-radius:${px(clampR(r, w, h))};backdrop-filter:blur(${bpx});-webkit-backdrop-filter:blur(${bpx});`);
       } else if (cmd === 11) { // DrawSpotlight
         const x = i32(), y = i32(), w = i32(), h = i32(), r = i32(), mx = i32(), my = i32(), sr = i32(), argb = i32();
         if (w <= 0 || h <= 0) continue;
-        const el = document.createElement('div');
-        el.style.cssText = `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};border-radius:${px(clampR(r, w, h))};background:radial-gradient(circle ${px(Math.max(1, sr))} at ${px(mx - x)} ${px(my - y)},${rgba(argb)},transparent);`;
-        parent.appendChild(el);
+        const el = acquireNode('box', makeDiv);
+        setCss(el, `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};border-radius:${px(clampR(r, w, h))};background:radial-gradient(circle ${px(Math.max(1, sr))} at ${px(mx - x)} ${px(my - y)},${rgbaCss(argb)},transparent);`);
       } else if (cmd === 12) { // DrawRadialOrb
         const cx = i32(), cy = i32(), r = i32(), argb = i32(), maxA = i32();
         if (r <= 0) continue;
         const cr = (argb >>> 16) & 255, cg = (argb >>> 8) & 255, cb = argb & 255;
         const alpha = (Math.max(0, Math.min(255, maxA)) / 255).toFixed(3);
-        const el = document.createElement('div');
-        el.style.cssText = `position:absolute;left:${px(cx - r - offX)};top:${px(cy - r - offY)};width:${px(r * 2)};height:${px(r * 2)};border-radius:50%;background:radial-gradient(circle,rgba(${cr},${cg},${cb},${alpha}) 0%,rgba(${cr},${cg},${cb},0) 70%);`;
-        parent.appendChild(el);
-      } else if (cmd === 13) { // FillCircle (SVG geometricPrecision, no CSS box-snap flat sides)
+        const el = acquireNode('box', makeDiv);
+        setCss(el, `position:absolute;left:${px(cx - r - offX)};top:${px(cy - r - offY)};width:${px(r * 2)};height:${px(r * 2)};border-radius:50%;background:radial-gradient(circle,rgba(${cr},${cg},${cb},${alpha}) 0%,rgba(${cr},${cg},${cb},0) 70%);`);
+      } else if (cmd === 13) { // FillCircle
         const cx = i32(), cy = i32(), r = i32(), argb = i32();
         if (r <= 0) continue;
         const d = r * 2;
-        const svg = document.createElementNS(SVG_NS, 'svg');
-        svg.setAttribute('viewBox', `0 0 ${d} ${d}`);
-        svg.setAttribute('shape-rendering', 'geometricPrecision');
-        svg.style.cssText = `position:absolute;left:${px(cx - r - offX)};top:${px(cy - r - offY)};width:${px(d)};height:${px(d)};overflow:visible;`;
-        const circ = document.createElementNS(SVG_NS, 'circle');
-        circ.setAttribute('cx', String(r));
-        circ.setAttribute('cy', String(r));
-        circ.setAttribute('r', String(r));
-        circ.setAttribute('fill', rgba(argb));
-        svg.appendChild(circ);
-        parent.appendChild(svg);
-      } else if (cmd === 14) { // DrawSpinner (SVG round-capped arc, no 45-deg CSS border miter notch)
+        const svg = acquireNode('circ', () => {
+          const s = document.createElementNS(SVG_NS, 'svg');
+          s.setAttribute('shape-rendering', 'geometricPrecision');
+          const c = document.createElementNS(SVG_NS, 'circle');
+          s.appendChild(c);
+          s.__c = c;
+          return s;
+        });
+        setAttr(svg, 'viewBox', `0 0 ${d} ${d}`);
+        setCss(svg, `position:absolute;left:${px(cx - r - offX)};top:${px(cy - r - offY)};width:${px(d)};height:${px(d)};overflow:visible;`);
+        const rStr = String(r);
+        setAttr(svg.__c, 'cx', rStr);
+        setAttr(svg.__c, 'cy', rStr);
+        setAttr(svg.__c, 'r', rStr);
+        setAttr(svg.__c, 'fill', rgbaCss(argb));
+      } else if (cmd === 14) { // DrawSpinner
         const cx = i32(), cy = i32(), r = i32(), thick = i32(), argb = i32(), phaseMilli = i32();
         if (r <= 0) continue;
         const sw = Math.max(1.5, thick);
@@ -550,59 +744,68 @@ export class ZanGuiHost {
         const innerR = Math.max(1, r - sw * 0.5);
         const circLen = 2 * Math.PI * innerR;
         const arcLen = circLen * 0.68;
-        const svg = document.createElementNS(SVG_NS, 'svg');
-        svg.setAttribute('viewBox', `0 0 ${d} ${d}`);
-        svg.setAttribute('shape-rendering', 'geometricPrecision');
-        svg.style.cssText = `position:absolute;left:${px(cx - c - offX)};top:${px(cy - c - offY)};width:${px(d)};height:${px(d)};overflow:visible;transform:rotate(${(phaseMilli / 1000).toFixed(3)}rad);`;
-        const circ = document.createElementNS(SVG_NS, 'circle');
-        circ.setAttribute('cx', String(c));
-        circ.setAttribute('cy', String(c));
-        circ.setAttribute('r', innerR.toFixed(2));
-        circ.setAttribute('fill', 'none');
-        circ.setAttribute('stroke', rgba(argb));
-        circ.setAttribute('stroke-width', sw.toFixed(2));
-        circ.setAttribute('stroke-linecap', 'round');
-        circ.setAttribute('stroke-dasharray', `${arcLen.toFixed(2)} ${circLen.toFixed(2)}`);
-        svg.appendChild(circ);
-        parent.appendChild(svg);
+        const svg = acquireNode('spin', () => {
+          const s = document.createElementNS(SVG_NS, 'svg');
+          s.setAttribute('shape-rendering', 'geometricPrecision');
+          const ci = document.createElementNS(SVG_NS, 'circle');
+          ci.setAttribute('fill', 'none');
+          ci.setAttribute('stroke-linecap', 'round');
+          s.appendChild(ci);
+          s.__c = ci;
+          return s;
+        });
+        setAttr(svg, 'viewBox', `0 0 ${d} ${d}`);
+        setCss(svg, `position:absolute;left:${px(cx - c - offX)};top:${px(cy - c - offY)};width:${px(d)};height:${px(d)};overflow:visible;transform:rotate(${(phaseMilli / 1000).toFixed(3)}rad);`);
+        const cStr = String(c);
+        setAttr(svg.__c, 'cx', cStr);
+        setAttr(svg.__c, 'cy', cStr);
+        setAttr(svg.__c, 'r', innerR.toFixed(2));
+        setAttr(svg.__c, 'stroke', rgbaCss(argb));
+        setAttr(svg.__c, 'stroke-width', sw.toFixed(2));
+        setAttr(svg.__c, 'stroke-dasharray', `${arcLen.toFixed(2)} ${circLen.toFixed(2)}`);
       } else if (cmd === 15) { // DrawText
         const x = i32(), y = i32(), maxW = i32(), maxH = i32(), argb = i32(), fontSize = i32(), flags = i32();
         const text = readStr();
         if (!text) continue;
         const bold = (flags & 1) !== 0;
         const centered = (flags & 2) !== 0;
-        const el = document.createElement('span');
-        el.textContent = text;
+        const el = acquireNode('txt', makeSpan);
+        setText(el, text);
         const hCss = maxH > 0 ? `height:${px(maxH)};` : '';
         const lhCss = maxH > 0 ? px(maxH) : '1';
         const clipCss = maxW > 0 ? `width:${px(maxW)};text-align:${centered ? 'center' : 'left'};overflow:hidden;text-overflow:ellipsis;` : '';
-        el.style.cssText = `position:absolute;left:${px(x - offX)};top:${px(y - offY)};display:block;${hCss}${clipCss}color:${rgba(argb)};font-size:${px(fontSize)};font-weight:${bold ? 600 : 400};line-height:${lhCss};white-space:pre;`;
-        parent.appendChild(el);
+        setCss(el, `position:absolute;left:${px(x - offX)};top:${px(y - offY)};display:block;${hCss}${clipCss}color:${rgbaCss(argb)};font-size:${px(fontSize)};font-weight:${bold ? 600 : 400};line-height:${lhCss};white-space:pre;`);
       } else if (cmd === 16) { // DrawImage
         const x = i32(), y = i32(), w = i32(), h = i32(), iw = i32(), ih = i32();
         const byteLen = iw * ih * 4;
         if (iw > 0 && ih > 0 && pos + byteLen <= end) {
-          const cv = document.createElement('canvas');
-          cv.width = iw;
-          cv.height = ih;
-          const c2d = cv.getContext('2d');
-          if (c2d) {
-            const cp = new Uint8ClampedArray(byteLen);
-            cp.set(bytes.subarray(pos, pos + byteLen));
-            c2d.putImageData(new ImageData(cp, iw, ih), 0, 0);
+          const cv = acquireNode('img', makeCanvas);
+          const hash = fnv1a32(bytes, pos, byteLen);
+          if (cv.__iw !== iw || cv.__ih !== ih || cv.__hash !== hash) {
+            if (cv.width !== iw) cv.width = iw;
+            if (cv.height !== ih) cv.height = ih;
+            const c2d = typeof cv.getContext === 'function' ? cv.getContext('2d') : null;
+            if (c2d) {
+              const cp = new Uint8ClampedArray(byteLen);
+              cp.set(bytes.subarray(pos, pos + byteLen));
+              c2d.putImageData(new ImageData(cp, iw, ih), 0, 0);
+            }
+            cv.__iw = iw;
+            cv.__ih = ih;
+            cv.__hash = hash;
           }
-          cv.style.cssText = `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};`;
-          parent.appendChild(cv);
+          setCss(cv, `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};`);
         }
         pos += Math.max(0, byteLen);
       } else if (cmd === 17) { // DrawLine (batch consecutive matching segments into one smooth SVG <path>)
         const x0 = i32(), y0 = i32(), x1 = i32(), y1 = i32(), thick = i32(), argb = i32();
-        if (lineBatch && (lineBatch.thick !== thick || lineBatch.argb !== argb || lineBatch.parent !== parent)) {
+        const curContainer = activeClip || root;
+        if (lineBatch && (lineBatch.thick !== thick || lineBatch.argb !== argb || lineBatch.container !== curContainer)) {
           flushLines();
         }
         if (!lineBatch) {
           lineBatch = {
-            thick, argb, parent, offX, offY,
+            thick, argb, container: curContainer, offX, offY,
             minX: Math.min(x0, x1), maxX: Math.max(x0, x1),
             minY: Math.min(y0, y1), maxY: Math.max(y0, y1),
             segs: [x0, y0, x1, y1],
@@ -622,40 +825,41 @@ export class ZanGuiHost {
         const x = i32(), y = i32(), w = i32(), h = i32(), argb = i32(), fill = i32(), sw = i32();
         const d = readStr();
         if (!d || w <= 0 || h <= 0) continue;
-        const svg = document.createElementNS(SVG_NS, 'svg');
-        svg.setAttribute('viewBox', '0 0 24 24');
-        svg.setAttribute('preserveAspectRatio', 'none');
-        svg.setAttribute('shape-rendering', 'geometricPrecision');
-        svg.style.cssText = `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};overflow:visible;`;
-        const p = document.createElementNS(SVG_NS, 'path');
-        p.setAttribute('d', d);
-        const col = rgba(argb);
+        const svg = acquireNode('path', () => {
+          const s = document.createElementNS(SVG_NS, 'svg');
+          s.setAttribute('viewBox', '0 0 24 24');
+          s.setAttribute('preserveAspectRatio', 'none');
+          s.setAttribute('shape-rendering', 'geometricPrecision');
+          const p = document.createElementNS(SVG_NS, 'path');
+          s.appendChild(p);
+          s.__p = p;
+          return s;
+        });
+        setCss(svg, `position:absolute;left:${px(x - offX)};top:${px(y - offY)};width:${px(w)};height:${px(h)};overflow:visible;`);
+        const p = svg.__p;
+        setAttr(p, 'd', d);
+        const col = rgbaCss(argb);
         if (fill) {
-          p.setAttribute('fill', col);
-          p.setAttribute('stroke', 'none');
+          setAttr(p, 'fill', col);
+          setAttr(p, 'stroke', 'none');
         } else {
-          p.setAttribute('fill', 'none');
-          p.setAttribute('stroke', col);
-          p.setAttribute('stroke-width', (Math.max(1, sw) * inv).toFixed(2));
-          p.setAttribute('vector-effect', 'non-scaling-stroke');
-          p.setAttribute('stroke-linecap', 'round');
-          p.setAttribute('stroke-linejoin', 'round');
+          setAttr(p, 'fill', 'none');
+          setAttr(p, 'stroke', col);
+          setAttr(p, 'stroke-width', (Math.max(1, sw) * inv).toFixed(2));
+          setAttr(p, 'vector-effect', 'non-scaling-stroke');
+          setAttr(p, 'stroke-linecap', 'round');
+          setAttr(p, 'stroke-linejoin', 'round');
         }
-        svg.appendChild(p);
-        parent.appendChild(svg);
       } else {
         break;
       }
     }
     if (lineBatch) flushLines();
-    root.replaceChildren(frag);
+    closeActiveClip();
+    trimChildren(root, rootIdx);
     if (this.onPresent) this.onPresent(Object.assign({ rects: [], html: true }, msg));
   }
 
-  // Gui.Dialogs (WasmFileDialog): a=0 open / 2 folder, b=1 multiple, text=accept list. Reply REC.FILE_DIALOG,
-  // code 0 ok / 1 cancel / 2 error, payload lines "relative name\tblob URL" the worker then imports.
-  // input.click() needs the user activation of the click that opened the dialog (still live: the op
-  // arrives a few ms later); browsers that drop it report cancel.
   fileDialog(m) {
     if (typeof document === 'undefined') { this.push(REC.FILE_DIALOG, 0, 0, 0, 2, 0, 0, 'no document'); return; }
     for (const u of this.pickedUrls || []) URL.revokeObjectURL(u);
@@ -686,7 +890,6 @@ export class ZanGuiHost {
     try { input.click(); } catch (e) { finish(2, String(e)); }
   }
 
-  // Gui.Dialogs: SaveFile on the web writes under /downloads/; the closed file becomes a download.
   download(msg) {
     if (typeof document === 'undefined' || typeof Blob === 'undefined') return;
     const url = URL.createObjectURL(new Blob([msg.bytes]));
@@ -733,7 +936,7 @@ export class ZanGuiHost {
         if (typeof location !== 'undefined' && location.hash !== h) location.hash = h;
         break;
       }
-      default: break; // hello / window_size / close: nothing to do for a fill-the-container canvas
+      default: break;
     }
   }
 
@@ -894,8 +1097,6 @@ export class ZanGuiHost {
     ime.addEventListener('keyup', (e) => {
       if (e.isComposing) return;
       const vk = keyToVk(e.code, e.keyCode);
-      // A held Ctrl+V keydown has not been sent yet: queue its keyup behind it so the program
-      // never sees UP before DOWN (which would leave V stuck down).
       if (this.heldPaste && this.heldPaste.vk === vk) { this.heldPaste.upMods = this.mods(e); return; }
       this.push(EV.KEY_UP, 0, 0, 0, vk, this.mods(e));
     });
@@ -923,6 +1124,7 @@ export class ZanGuiHost {
       window.addEventListener('hashchange', () => this.push(REC.HASH_CHANGE, 0, 0, 0, 0, 0, 0, location.hash || ''));
     }
     document.addEventListener('visibilitychange', () => {
+      this.wheelRemX = 0; this.wheelRemY = 0; this.wheelDirX = 0; this.wheelDirY = 0;
       this.push(REC.VISIBILITY, 0, 0, 0, document.hidden ? 0 : 1);
       if (!document.hidden) this.refresh.start();
     });
@@ -950,6 +1152,7 @@ export class ZanGuiHost {
     }
     if (window.matchMedia) watchDpr();
     this.push(REC.FOCUS, 0, 0, 0, document.hasFocus() ? 1 : 0);
+    if (document.hidden) this.push(REC.VISIBILITY, 0, 0, 0, 0);
   }
 
   onKeyDown(e) {
@@ -958,12 +1161,10 @@ export class ZanGuiHost {
     const m = this.mods(e);
     const ctrl = (m & 1) !== 0;
     const alt = (m & 4) !== 0;
-    // Ctrl+V: the program reads the clipboard mirror while handling the key, so hold the key
-    // until the browser's paste event has delivered the text (or a short timeout).
     if (ctrl && !alt && vk === 86) {
       this.heldPaste = { vk, m };
       setTimeout(() => this.releaseHeldPaste(), 100);
-      return; // default action produces the paste event
+      return;
     }
     this.sendKey(vk, m);
     const named = e.key && e.key.length > 1;
@@ -1002,7 +1203,6 @@ export class ZanGuiHost {
 
   start(worker, wasm, opts = {}) {
     this.worker = worker;
-    // Seed before _start: DPI, size, layout attach, initial hash. Without a size the first poll sees 0x0.
     this.push(REC.DPI, 0, 0, 0, Math.round(this.dpr * 100));
     if (opts.width && opts.height) this.setDeviceSize(opts.width, opts.height);
     else this.measureCanvas();
@@ -1011,9 +1211,9 @@ export class ZanGuiHost {
       ? opts.initialHash
       : (typeof location !== 'undefined' && location.hash ? location.hash : '');
     if (initHash) this.push(REC.HASH_CHANGE, 0, 0, 0, 0, 0, 0, initHash);
-    this.refresh.start(); // startup sampling window (no-op restart if the size seed already began one)
+    this.refresh.start();
     const msg = { t: 'start', args: opts.args || ['app.wasm'], env: opts.env || {}, files: opts.files || {}, fonts: (opts.fonts || []).map((u) => String(new URL(u, typeof location !== 'undefined' ? location.href : undefined))) };
-    msg.webgl = opts.webgl !== false; // zan-webgl: false forces the CPU backend (putImageData)
+    msg.webgl = opts.webgl !== false;
     if (wasm instanceof WebAssembly.Module) msg.module = wasm; else msg.wasm = wasm;
     if (this.shared) msg.ring = this.ringBuf;
     else {

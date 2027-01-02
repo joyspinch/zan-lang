@@ -10,6 +10,7 @@
 //   - Concurrent async HTTP bridge (fetch + AbortController on Web; wx/tt.request + abort on mini-program)
 //   - Persistent KV storage bridge (localStorage/sessionStorage on Web; wx/tt storageSync on mini-program)
 //   - Browser URL hash routing bridge (location.hash <-> REC.HASH_CHANGE)
+//   - Subpixel wheel accumulation, background visibility hibernation & native mini-game keyboard bridge
 
 import { ZanGuiWorkerRuntime } from './zan-gui-worker.js';
 import { renderDrawBatchToCanvas2D } from './zan-gui-canvas2d.js';
@@ -46,15 +47,12 @@ function normalizeHash(h) {
 }
 
 async function compileOrLoadWasm(opts, cache) {
-  // 1) WeChat Mini-Program / Mini-Game
   if (typeof WXWebAssembly !== 'undefined' && WXWebAssembly && typeof opts.wasmPath === 'string') {
     return { kind: 'wx', path: opts.wasmPath };
   }
-  // 2) Douyin Mini-Program / Mini-Game
   if (typeof tt !== 'undefined' && tt && tt.WebAssembly && typeof opts.wasmPath === 'string') {
     return { kind: 'tt', path: opts.wasmPath };
   }
-  // 3) Standard WebAssembly: cache compiled WebAssembly.Module for instant hot restart()
   if (cache.module) return { kind: 'module', module: cache.module };
   let bytes = opts.wasmBytes;
   if (!bytes && typeof opts.wasmPath === 'string' && typeof fetch === 'function') {
@@ -110,7 +108,7 @@ export async function startZanMiniProgram(opts) {
     || (typeof requestAnimationFrame === 'function' ? (cb) => requestAnimationFrame(cb) : (cb) => setTimeout(() => cb(Date.now()), 16));
 
   const wasmCache = { module: null };
-  const pendingHttp = new Map(); // reqId -> { abort(), timerId }
+  const pendingHttp = new Map();
   let stopped = false;
   let crashed = false;
   let stepScheduled = false;
@@ -118,6 +116,11 @@ export async function startZanMiniProgram(opts) {
   let runtime = null;
   let instance = null;
   let epoch = 0;
+  let wheelRemX = 0, wheelRemY = 0, wheelDirX = 0, wheelDirY = 0;
+  let kbActive = false;
+  let kbValue = '';
+
+  const resetWheel = () => { wheelRemX = 0; wheelRemY = 0; wheelDirX = 0; wheelDirY = 0; };
 
   const cancelAllHttp = () => {
     for (const [, entry] of pendingHttp) {
@@ -159,7 +162,6 @@ export async function startZanMiniProgram(opts) {
       deliverHttp(myEpoch, reqId, status, text);
     };
 
-    // Mini-program native request path (wx.request / tt.request)
     if (hostApi && typeof hostApi.request === 'function' && !opts.fetch) {
       let timedOut = false;
       let aborted = false;
@@ -232,7 +234,7 @@ export async function startZanMiniProgram(opts) {
   const handleStorageOp = (msg) => {
     const reqId = msg.reqId | 0;
     const isSession = msg.store === 1;
-    const action = msg.action | 0; // 1=get, 2=set, 3=remove
+    const action = msg.action | 0;
     const fullKey = storagePrefix + (msg.key || '');
     const myEpoch = epoch;
     let status = 200;
@@ -370,6 +372,54 @@ export async function startZanMiniProgram(opts) {
     return e ? [e] : [];
   };
 
+  const onHostKeyboardInput = (res) => {
+    if (!kbActive || stopped || crashed || !runtime) return;
+    const next = res && typeof res.value === 'string' ? res.value : '';
+    let common = 0;
+    const minLen = Math.min(kbValue.length, next.length);
+    while (common < minLen && kbValue.charCodeAt(common) === next.charCodeAt(common)) common++;
+    const dels = Array.from(kbValue.slice(common)).length;
+    const ins = next.slice(common);
+    kbValue = next;
+    for (let i = 0; i < dels; i++) runtime.pushRecord(EV.KEY_DOWN, 0, 0, 0, 8, 0);
+    if (ins) runtime.pushRecord(REC.TEXT, 0, 0, 0, 0, 0, 0, ins);
+    if (dels > 0 || ins) pump();
+  };
+  const onHostKeyboardConfirm = (res) => {
+    if (!kbActive || stopped || crashed || !runtime) return;
+    if (res && typeof res.value === 'string' && res.value !== kbValue) onHostKeyboardInput(res);
+    runtime.pushRecord(EV.KEY_DOWN, 0, 0, 0, 13, 0);
+    pump();
+  };
+  const onHostKeyboardComplete = () => {
+    kbActive = false;
+    kbValue = '';
+  };
+  if (hostApi) {
+    if (typeof hostApi.onKeyboardInput === 'function') hostApi.onKeyboardInput(onHostKeyboardInput);
+    if (typeof hostApi.onKeyboardConfirm === 'function') hostApi.onKeyboardConfirm(onHostKeyboardConfirm);
+    if (typeof hostApi.onKeyboardComplete === 'function') hostApi.onKeyboardComplete(onHostKeyboardComplete);
+  }
+
+  const setVisibility = (visible) => {
+    if (stopped || crashed || !runtime) return;
+    resetWheel();
+    runtime.pushRecord(REC.VISIBILITY, 0, 0, 0, visible ? 1 : 0);
+    pump();
+  };
+  const onHostShow = () => setVisibility(true);
+  const onHostHide = () => setVisibility(false);
+  if (hostApi) {
+    if (typeof hostApi.onShow === 'function') hostApi.onShow(onHostShow);
+    if (typeof hostApi.onHide === 'function') hostApi.onHide(onHostHide);
+  }
+  const onDocVisibility = () => {
+    if (typeof document !== 'undefined') setVisibility(!document.hidden);
+  };
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', onDocVisibility);
+  }
+
   const onBrowserHashChange = () => {
     if (stopped || crashed || !runtime || typeof location === 'undefined') return;
     runtime.pushRecord(REC.HASH_CHANGE, 0, 0, 0, 0, 0, 0, location.hash || '');
@@ -384,6 +434,16 @@ export async function startZanMiniProgram(opts) {
     stopped = true;
     if (timerId !== null) { clearTimeout(timerId); timerId = null; }
     cancelAllHttp();
+    if (hostApi) {
+      if (typeof hostApi.offKeyboardInput === 'function') hostApi.offKeyboardInput(onHostKeyboardInput);
+      if (typeof hostApi.offKeyboardConfirm === 'function') hostApi.offKeyboardConfirm(onHostKeyboardConfirm);
+      if (typeof hostApi.offKeyboardComplete === 'function') hostApi.offKeyboardComplete(onHostKeyboardComplete);
+      if (typeof hostApi.offShow === 'function') hostApi.offShow(onHostShow);
+      if (typeof hostApi.offHide === 'function') hostApi.offHide(onHostHide);
+    }
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', onDocVisibility);
+    }
     if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
       window.removeEventListener('hashchange', onBrowserHashChange);
     }
@@ -397,6 +457,9 @@ export async function startZanMiniProgram(opts) {
     stopped = false;
     crashed = false;
     stepScheduled = false;
+    resetWheel();
+    kbActive = false;
+    kbValue = '';
     if (timerId !== null) { clearTimeout(timerId); timerId = null; }
     cancelAllHttp();
 
@@ -434,11 +497,17 @@ export async function startZanMiniProgram(opts) {
             }
           } else if (msg.op === 'ime_open' && hostApi) {
             if (msg.a) {
+              kbActive = true;
+              kbValue = '';
               if (typeof hostApi.showKeyboard === 'function') {
                 hostApi.showKeyboard({ defaultValue: '', maxLength: 4096, multiple: false, confirmHold: false, confirmType: 'done' });
               }
-            } else if (typeof hostApi.hideKeyboard === 'function') {
-              hostApi.hideKeyboard();
+            } else {
+              kbActive = false;
+              kbValue = '';
+              if (typeof hostApi.hideKeyboard === 'function') {
+                hostApi.hideKeyboard();
+              }
             }
           } else if (msg.op === 'close') {
             destroy();
@@ -450,9 +519,12 @@ export async function startZanMiniProgram(opts) {
       },
     });
 
-    // Seed host-driven non-blocking flag + initial DPI + size + focus + current hash BEFORE _start().
+    // Seed host-driven non-blocking flag + initial DPI + refresh rate + size + focus + current hash BEFORE _start().
     runtime.pushRecord(REC.HOST_DRIVEN, 0, 0, 0, 1);
     runtime.pushRecord(REC.DPI, 0, 0, 0, Math.round(dpr * 100));
+    if (opts.refreshRateHz >= 30 && opts.refreshRateHz <= 480) {
+      runtime.pushRecord(REC.FRAME, 0, 0, 0, Math.round(opts.refreshRateHz * 100));
+    }
     runtime.pushRecord(EV.RESIZE, devW, devH);
     runtime.pushRecord(REC.FOCUS, 0, 0, 0, 1);
     const initialHash = typeof opts.initialHash === 'string'
@@ -489,6 +561,8 @@ export async function startZanMiniProgram(opts) {
     pump,
     isCrashed() { return crashed; },
     cancelAllHttp,
+    onShow() { setVisibility(true); },
+    onHide() { setVisibility(false); },
     async restart() {
       if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
         window.removeEventListener('hashchange', onBrowserHashChange);
@@ -504,6 +578,8 @@ export async function startZanMiniProgram(opts) {
         if (canvas.height !== devH) canvas.height = devH;
       } else if (kind === REC.DPI && code >= 50) {
         dpr = code / 100;
+      } else if (kind === EV.BLUR || (kind === REC.FOCUS && code === 0)) {
+        resetWheel();
       }
       runtime.pushRecord(kind, x, y, button, code, mods, flag, text);
       pump();
@@ -568,11 +644,34 @@ export async function startZanMiniProgram(opts) {
     onWheel(xCss, yCss, deltaY, mods = 0, deltaX = 0) {
       if (stopped || crashed || !runtime) return;
       const x = Math.round(xCss * dpr), y = Math.round(yCss * dpr);
-      const dy = Math.round(deltaY * dpr);
-      const dx = Math.round(deltaX * dpr);
-      if (dy !== 0) runtime.pushRecord(EV.WHEEL, x, y, 0, dy, mods);
-      if (dx !== 0) runtime.pushRecord(EV.WHEEL, x, y, 1, dx, mods);
-      if (dy !== 0 || dx !== 0) pump();
+      let pushed = false;
+      if (deltaY) {
+        const rawY = deltaY * dpr;
+        const dirY = rawY > 0 ? 1 : -1;
+        if (wheelDirY !== 0 && wheelDirY !== dirY) wheelRemY = 0;
+        wheelDirY = dirY;
+        wheelRemY += rawY;
+        const dy = Math.round(wheelRemY) | 0;
+        if (dy !== 0) {
+          wheelRemY -= dy;
+          runtime.pushRecord(EV.WHEEL, x, y, 0, dy, mods);
+          pushed = true;
+        }
+      }
+      if (deltaX) {
+        const rawX = deltaX * dpr;
+        const dirX = rawX > 0 ? 1 : -1;
+        if (wheelDirX !== 0 && wheelDirX !== dirX) wheelRemX = 0;
+        wheelDirX = dirX;
+        wheelRemX += rawX;
+        const dx = Math.round(wheelRemX) | 0;
+        if (dx !== 0) {
+          wheelRemX -= dx;
+          runtime.pushRecord(EV.WHEEL, x, y, 1, dx, mods);
+          pushed = true;
+        }
+      }
+      if (pushed) pump();
     },
     onKeyDown(vk, mods = 0) {
       if (stopped || crashed || !runtime) return;

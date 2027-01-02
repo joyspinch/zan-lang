@@ -109,6 +109,9 @@ export class ZanGuiWorkerRuntime {
     this.ring = opts.ring ? new Int32Array(opts.ring) : null;
     this.ringBytes = opts.ring ? new Uint8Array(opts.ring) : null;
     this.seedQueue = opts.seed ? splitRecords(new Uint8Array(opts.seed)) : []; // fallback when no SharedArrayBuffer
+    this.seedHead = 0;
+    this._hdrBuf = new Uint8Array(HEADER);
+    this._hdrView = new DataView(this._hdrBuf.buffer);
     this.sleepCell = typeof SharedArrayBuffer !== 'undefined' ? new Int32Array(new SharedArrayBuffer(4)) : null;
     this.memory = null;
     this.fds = new Map();
@@ -122,13 +125,52 @@ export class ZanGuiWorkerRuntime {
     this.webglAllowed = opts.webgl !== false;     // zan-webgl: page may force the CPU backend
     this.webglCanvas = opts.webglCanvas || null;  // zan-webgl: test hook (w, h) => OffscreenCanvas-like
     this.webgl = null;
-    this.decoder = new TextDecoder();
-    this.encoder = new TextEncoder();
+    this.decoder = typeof TextDecoder !== 'undefined' ? new TextDecoder() : null;
+    this.encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
   }
 
   view() { return new DataView(this.memory.buffer); }
   bytes(ptr, len) { return new Uint8Array(this.memory.buffer, ptr, len); }
-  str(ptr, len) { return this.decoder.decode(this.bytes(ptr, len).slice()); }
+  decodeBytes(u8, opts) {
+    if (!u8 || u8.byteLength === 0) return '';
+    if (this.decoder) {
+      const view = (typeof SharedArrayBuffer !== 'undefined' && u8.buffer instanceof SharedArrayBuffer) ? u8.slice() : u8;
+      return opts ? this.decoder.decode(view, opts) : this.decoder.decode(view);
+    }
+    let out = '';
+    for (let i = 0; i < u8.length;) {
+      const b0 = u8[i++];
+      if (b0 < 0x80) { out += String.fromCharCode(b0); continue; }
+      if ((b0 & 0xe0) === 0xc0 && i < u8.length) {
+        out += String.fromCharCode(((b0 & 0x1f) << 6) | (u8[i++] & 0x3f));
+      } else if ((b0 & 0xf0) === 0xe0 && i + 1 < u8.length) {
+        out += String.fromCharCode(((b0 & 0x0f) << 12) | ((u8[i++] & 0x3f) << 6) | (u8[i++] & 0x3f));
+      } else if ((b0 & 0xf8) === 0xf0 && i + 2 < u8.length) {
+        const cp = (((b0 & 0x07) << 18) | ((u8[i++] & 0x3f) << 12) | ((u8[i++] & 0x3f) << 6) | (u8[i++] & 0x3f)) - 0x10000;
+        out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+      }
+    }
+    return out;
+  }
+  encodeText(text) {
+    if (!text) return new Uint8Array(0);
+    if (this.encoder) return this.encoder.encode(text);
+    const bytes = [];
+    for (let i = 0; i < text.length; i++) {
+      let cp = text.charCodeAt(i);
+      if (cp < 0x80) bytes.push(cp);
+      else if (cp < 0x800) bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+      else if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < text.length) {
+        const lo = text.charCodeAt(++i);
+        cp = 0x10000 + (((cp - 0xd800) << 10) | (lo - 0xdc00));
+        bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+      } else {
+        bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+      }
+    }
+    return new Uint8Array(bytes);
+  }
+  str(ptr, len) { return len > 0 ? this.decodeBytes(this.bytes(ptr, len)) : ''; }
 
   imports() {
     const self = this;
@@ -136,7 +178,7 @@ export class ZanGuiWorkerRuntime {
       args_sizes_get(argcPtr, bufSizePtr) {
         const dv = self.view();
         dv.setUint32(argcPtr, self.args.length, true);
-        dv.setUint32(bufSizePtr, self.args.reduce((n, a) => n + self.encoder.encode(a).length + 1, 0), true);
+        dv.setUint32(bufSizePtr, self.args.reduce((n, a) => n + self.encodeText(a).length + 1, 0), true);
         return ERRNO.SUCCESS;
       },
       args_get(argvPtr, bufPtr) { return self.writeStrings(self.args, argvPtr, bufPtr); },
@@ -144,7 +186,7 @@ export class ZanGuiWorkerRuntime {
         const list = Object.entries(self.env).map(([k, v]) => k + '=' + v);
         const dv = self.view();
         dv.setUint32(countPtr, list.length, true);
-        dv.setUint32(bufSizePtr, list.reduce((n, a) => n + self.encoder.encode(a).length + 1, 0), true);
+        dv.setUint32(bufSizePtr, list.reduce((n, a) => n + self.encodeText(a).length + 1, 0), true);
         return ERRNO.SUCCESS;
       },
       environ_get(envPtr, bufPtr) { return self.writeStrings(Object.entries(self.env).map(([k, v]) => k + '=' + v), envPtr, bufPtr); },
@@ -190,13 +232,13 @@ export class ZanGuiWorkerRuntime {
         if (!f || !f.preopen) return ERRNO.BADF;
         const dv = self.view();
         dv.setUint8(outPtr, 0);
-        dv.setUint32(outPtr + 4, self.encoder.encode(f.preopen).length, true);
+        dv.setUint32(outPtr + 4, self.encodeText(f.preopen).length, true);
         return ERRNO.SUCCESS;
       },
       fd_prestat_dir_name(fd, pathPtr, pathLen) {
         const f = self.fds.get(fd);
         if (!f || !f.preopen) return ERRNO.BADF;
-        self.bytes(pathPtr, pathLen).set(self.encoder.encode(f.preopen).subarray(0, pathLen));
+        self.bytes(pathPtr, pathLen).set(self.encodeText(f.preopen).subarray(0, pathLen));
         return ERRNO.SUCCESS;
       },
       fd_readdir(fd, bufPtr, bufLen, cookie, outPtr) { return self.readDir(fd, bufPtr, bufLen, Number(cookie), outPtr); },
@@ -245,14 +287,14 @@ export class ZanGuiWorkerRuntime {
 
   now(id) {
     if (id === 0) return BigInt(Date.now()) * 1000000n;
-    return BigInt(Math.round(performance.now() * 1000)) * 1000n;
+    return BigInt(Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) * 1000)) * 1000n;
   }
 
   writeStrings(list, ptrsPtr, bufPtr) {
     const dv = this.view();
     let off = bufPtr;
     list.forEach((s, i) => {
-      const b = this.encoder.encode(s);
+      const b = this.encodeText(s);
       dv.setUint32(ptrsPtr + i * 4, off, true);
       this.bytes(off, b.length).set(b);
       dv.setUint8(off + b.length, 0);
@@ -278,14 +320,15 @@ export class ZanGuiWorkerRuntime {
     const f = this.fds.get(fd);
     if (!f) return ERRNO.BADF;
     const parts = this.gather(iovs, iovsLen);
-    const total = parts.reduce((n, p) => n + p.len, 0);
+    let total = 0;
+    for (let i = 0; i < parts.length; i++) total += parts[i].len;
     if (f.kind === 'device') {
       this.deviceCommand(parts, total);
     } else if (f.kind === 'audio') {
       f.dev.command(parts, total);
     } else if (f.kind === 'stdio') {
       if (!f.out) return ERRNO.BADF;
-      for (const p of parts) f.buf += this.decoder.decode(this.bytes(p.ptr, p.len).slice(), { stream: true });
+      for (const p of parts) f.buf += this.decodeBytes(this.bytes(p.ptr, p.len), { stream: true });
       let nl;
       while ((nl = f.buf.indexOf('\n')) >= 0) {
         this.post({ t: f.out, text: f.buf.slice(0, nl) });
@@ -430,7 +473,7 @@ export class ZanGuiWorkerRuntime {
     let used = 0;
     for (let i = cookie; i < entries.length && used < bufLen; i++) {
       const [name, child] = entries[i];
-      const nb = this.encoder.encode(name);
+      const nb = this.encodeText(name);
       const rec = new Uint8Array(24 + nb.length);
       const rv = new DataView(rec.buffer);
       rv.setBigUint64(0, BigInt(i + 1), true);
@@ -465,9 +508,14 @@ export class ZanGuiWorkerRuntime {
       head = new DataView(all.buffer, 0, HEADER);
       payload = all.subarray(HEADER);
     }
-    const h = [];
-    for (let i = 0; i < 8; i++) h.push(head.getInt32(i * 4, true));
-    const [op, a, b, c, d, e, f, payloadLen] = h;
+    const op = head.getInt32(0, true);
+    const a = head.getInt32(4, true);
+    const b = head.getInt32(8, true);
+    const c = head.getInt32(12, true);
+    const d = head.getInt32(16, true);
+    const e = head.getInt32(20, true);
+    const f = head.getInt32(24, true);
+    const payloadLen = head.getInt32(28, true);
     if (payload && payload.length > payloadLen) payload = payload.subarray(0, payloadLen);
     if (op === OP.GL_BATCH) {                     // zan-webgl
       if (this.webgl && payload) this.webgl.execute(payload, a >>> 0);
@@ -509,16 +557,16 @@ export class ZanGuiWorkerRuntime {
     }
     if (op === OP.FILE_IMPORT) { this.importPicked(payload, a >>> 0); return; }
     if (op === OP.HTTP_REQ) {
-      const raw = payload ? payload.slice() : new Uint8Array(0);
+      const raw = payload || new Uint8Array(0);
       const mEnd = Math.min(Math.max(0, d), raw.length);
       const uEnd = Math.min(mEnd + Math.max(0, e), raw.length);
       const hEnd = Math.min(uEnd + Math.max(0, f), raw.length);
       this.post({
         t: 'op', op: 'http_req', reqId: a, timeoutMs: b,
-        method: this.decoder.decode(raw.subarray(0, mEnd)) || 'GET',
-        url: this.decoder.decode(raw.subarray(mEnd, uEnd)),
-        headers: this.decoder.decode(raw.subarray(uEnd, hEnd)),
-        body: this.decoder.decode(raw.subarray(hEnd)),
+        method: this.decodeBytes(raw.subarray(0, mEnd)) || 'GET',
+        url: this.decodeBytes(raw.subarray(mEnd, uEnd)),
+        headers: this.decodeBytes(raw.subarray(uEnd, hEnd)),
+        body: this.decodeBytes(raw.subarray(hEnd)),
       });
       return;
     }
@@ -527,16 +575,16 @@ export class ZanGuiWorkerRuntime {
       return;
     }
     if (op === OP.STORAGE_OP) {
-      const raw = payload ? payload.slice() : new Uint8Array(0);
+      const raw = payload || new Uint8Array(0);
       const kEnd = c === 2 ? Math.min(Math.max(0, d), raw.length) : raw.length;
       this.post({
         t: 'op', op: 'storage_op', reqId: a, store: b, action: c,
-        key: this.decoder.decode(raw.subarray(0, kEnd)),
-        value: c === 2 ? this.decoder.decode(raw.subarray(kEnd)) : '',
+        key: this.decodeBytes(raw.subarray(0, kEnd)),
+        value: c === 2 ? this.decodeBytes(raw.subarray(kEnd)) : '',
       });
       return;
     }
-    const text = payload && payload.length ? this.decoder.decode(payload.slice()) : '';
+    const text = payload && payload.length ? this.decodeBytes(payload) : '';
     this.post({ t: 'op', op: OP_NAMES[op] || String(op), a, b, c, d, e, f, text });
   }
 
@@ -545,7 +593,7 @@ export class ZanGuiWorkerRuntime {
   importPicked(payload, cell) {
     let ok = 0;
     try {
-      const [url, path] = this.decoder.decode(payload.slice()).split('\n');
+      const [url, path] = this.decodeBytes(payload).split('\n');
       if (typeof XMLHttpRequest !== 'undefined' && url && path) {
         const x = new XMLHttpRequest();
         x.open('GET', url, false);
@@ -571,27 +619,7 @@ export class ZanGuiWorkerRuntime {
   // ---- GUI device: records (host -> program) ----
 
   pushRecord(kind, x = 0, y = 0, button = 0, code = 0, mods = 0, flag = 0, text = '') {
-    let payload = null;
-    if (text) {
-      if (typeof TextEncoder !== 'undefined') {
-        payload = new TextEncoder().encode(text);
-      } else {
-        const bytes = [];
-        for (let i = 0; i < text.length; i++) {
-          let cp = text.charCodeAt(i);
-          if (cp < 0x80) bytes.push(cp);
-          else if (cp < 0x800) bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
-          else if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < text.length) {
-            const lo = text.charCodeAt(++i);
-            cp = 0x10000 + (((cp - 0xd800) << 10) | (lo - 0xdc00));
-            bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
-          } else {
-            bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
-          }
-        }
-        payload = new Uint8Array(bytes);
-      }
-    }
+    const payload = text ? this.encodeText(text) : null;
     const plen = payload ? payload.length : 0;
     const rec = new Uint8Array(HEADER + ((plen + 3) & ~3));
     const dv = new DataView(rec.buffer);
@@ -609,12 +637,17 @@ export class ZanGuiWorkerRuntime {
 
   ringAvailable() {
     if (this.ring) return Atomics.load(this.ring, 1) !== Atomics.load(this.ring, 2);
-    return this.seedQueue.length > 0;
+    return (this.seedQueue.length - (this.seedHead || 0)) > 0;
   }
 
   ringRead(off, len, out, outOff) {
     const cap = this.ring[3];
-    for (let i = 0; i < len; i++) out[outOff + i] = this.ringBytes[RING_DATA + ((off + i) % cap)];
+    const start = off % cap;
+    const first = Math.min(len, cap - start);
+    out.set(this.ringBytes.subarray(RING_DATA + start, RING_DATA + start + first), outOff);
+    if (first < len) {
+      out.set(this.ringBytes.subarray(RING_DATA, RING_DATA + (len - first)), outOff + first);
+    }
   }
 
   deviceRead(parts) {
@@ -622,23 +655,33 @@ export class ZanGuiWorkerRuntime {
     const dst = this.bytes(parts[0].ptr, parts[0].len); // WasiGuiDevice reads with a single iovec
     let used = 0;
     if (!this.ring) {
-      while (this.seedQueue.length) {
-        const rec = this.seedQueue[0];
-        if (rec.length > dst.length) { this.seedQueue.shift(); continue; } // can never fit: drop, don't stall
+      const q = this.seedQueue;
+      let h = this.seedHead || 0;
+      while (h < q.length) {
+        const rec = q[h];
+        if (rec.length > dst.length) { h++; continue; } // can never fit: drop, don't stall
         if (used + rec.length > dst.length) break;
         dst.set(rec, used);
         used += rec.length;
-        this.seedQueue.shift();
+        h++;
       }
+      if (h >= q.length) { q.length = 0; this.seedHead = 0; }
+      else if (h > 256 && h * 2 >= q.length) { this.seedQueue = q.slice(h); this.seedHead = 0; }
+      else { this.seedHead = h; }
       return used;
+    }
+    if (!this._hdrBuf) {
+      this._hdrBuf = new Uint8Array(HEADER);
+      this._hdrView = new DataView(this._hdrBuf.buffer);
     }
     const cap = this.ring[3];
     let head = Atomics.load(this.ring, 2);
     const tail = Atomics.load(this.ring, 1);
-    const hdr = new Uint8Array(HEADER);
+    const hdr = this._hdrBuf;
+    const hdv = this._hdrView;
     while (head !== tail) {
       this.ringRead(head, HEADER, hdr, 0);
-      const payloadLen = new DataView(hdr.buffer).getInt32(28, true);
+      const payloadLen = Math.max(0, hdv.getInt32(28, true));
       const size = HEADER + ((payloadLen + 3) & ~3);
       if (size > dst.length) { head = (head + size) % cap; continue; } // can never fit: skip, don't spin
       if (used + size > dst.length) break;
@@ -651,9 +694,10 @@ export class ZanGuiWorkerRuntime {
   }
 
   sleepUntil(deadlineMs, watchDevice) {
+    const nowFn = typeof performance !== 'undefined' ? () => performance.now() : () => Date.now();
     for (;;) {
       if (watchDevice && this.ringAvailable()) return true;
-      const left = deadlineMs - performance.now();
+      const left = deadlineMs - nowFn();
       if (left <= 0) return false;
       if (watchDevice && this.ring) {
         const seq = Atomics.load(this.ring, 0);
@@ -663,13 +707,14 @@ export class ZanGuiWorkerRuntime {
         Atomics.wait(this.sleepCell, 0, 0, Math.min(left, 1000));
       } else {
         // No SharedArrayBuffer: input cannot reach a busy worker anyway; bounded spin keeps pacing.
-        const until = performance.now() + Math.min(left, 16);
-        while (performance.now() < until) { /* spin */ }
+        const until = nowFn() + Math.min(left, 16);
+        while (nowFn() < until) { /* spin */ }
       }
     }
   }
 
   pollOneoff(inPtr, outPtr, nsubs, outCountPtr) {
+    const nowFn = typeof performance !== 'undefined' ? () => performance.now() : () => Date.now();
     const dv = this.view();
     const subs = [];
     let deadline = Infinity;
@@ -681,9 +726,9 @@ export class ZanGuiWorkerRuntime {
         const id = dv.getUint32(s + 16, true);
         const timeout = Number(dv.getBigUint64(s + 24, true)) / 1e6;
         const abs = (dv.getUint16(s + 40, true) & 1) !== 0;
-        const nowMs = id === 0 ? Date.now() : performance.now();
+        const nowMs = id === 0 ? Date.now() : nowFn();
         const rel = abs ? timeout - nowMs : timeout;
-        const at = performance.now() + Math.max(0, rel);
+        const at = nowFn() + Math.max(0, rel);
         subs.push({ userdata, tag, at });
         deadline = Math.min(deadline, at);
       } else {
@@ -694,9 +739,9 @@ export class ZanGuiWorkerRuntime {
     const immediate = subs.some((s) => s.tag !== 0 && !(this.fds.get(s.fd) && this.fds.get(s.fd).kind === 'device'));
     if (!immediate) {
       if (deadline === Infinity && !watchDevice) return ERRNO.INVAL;
-      this.sleepUntil(deadline === Infinity ? performance.now() + 1e9 : deadline, watchDevice);
+      this.sleepUntil(deadline === Infinity ? nowFn() + 1e9 : deadline, watchDevice);
     }
-    const nowMs = performance.now();
+    const nowMs = nowFn();
     let n = 0;
     for (const s of subs) {
       let ready = false;
@@ -784,10 +829,14 @@ export class ZanAudioDevice {
     let off = 0;
     for (const p of parts) { all.set(this.rt.bytes(p.ptr, p.len), off); off += p.len; }
     const dv = new DataView(all.buffer);
-    const h = [];
-    for (let i = 0; i < 8; i++) h.push(dv.getInt32(i * 4, true));
-    const [op, a, b, c, d, e] = h;
-    const payload = all.subarray(HEADER, HEADER + Math.min(h[7], total - HEADER));
+    const op = dv.getInt32(0, true);
+    const a = dv.getInt32(4, true);
+    const b = dv.getInt32(8, true);
+    const c = dv.getInt32(12, true);
+    const d = dv.getInt32(16, true);
+    const e = dv.getInt32(20, true);
+    const plen = dv.getInt32(28, true);
+    const payload = all.subarray(HEADER, HEADER + Math.min(plen, total - HEADER));
     if (op === AUDIO_OP.OPEN) this.open(a, b, c, d, e);
     else if (op === AUDIO_OP.WRITE) this.write(a, payload);
     else if (op === AUDIO_OP.START) this.setRunning(true);
@@ -856,25 +905,20 @@ export class ZanAudioDevice {
     if (parts.length === 0 || parts[0].len < HEADER) return 0;
     const dv = new DataView(this.rt.memory.buffer, parts[0].ptr, HEADER);
     const queued = this.ring ? (Atomics.load(this.ring, 0) - this.readCounter()) | 0 : 0;
-    const vals = [AUDIO_STATUS, queued, this.ring ? this.ring[2] : 0, this.sampleRate, this.ring ? this.readCounter() : 0, 0, 0, 0];
-    vals.forEach((v, i) => dv.setInt32(i * 4, v | 0, true));
+    dv.setInt32(0, AUDIO_STATUS, true);
+    dv.setInt32(4, queued | 0, true);
+    dv.setInt32(8, this.ring ? (this.ring[2] | 0) : 0, true);
+    dv.setInt32(12, this.sampleRate | 0, true);
+    dv.setInt32(16, this.ring ? (this.readCounter() | 0) : 0, true);
+    dv.setInt32(20, 0, true);
+    dv.setInt32(24, 0, true);
+    dv.setInt32(28, 0, true);
     return HEADER;
   }
 }
 // ==== end zan-audio ===========================================================================
 
 // ==== zan-webgl: WebGL2 command stream (GPU backend for 2D GUI + 3D) ===========================
-// The other half of packages/Zan.Gui/src/Gui/Platform/Wasm/WebGlBridge.zan / WebGlProcs.zan —
-// keep GL_OP and the argument layouts in sync. The program's GL entry points encode each call as
-// int32 words [op | argc << 8, args...] into a command buffer in linear memory and hand it over
-// with fd_write on /dev/zan-gui (OP.GL_BATCH, a = result cell). Commands that read or write the
-// program's memory (uploads, read-backs, queries) are flushed at once and run synchronously here;
-// object names are allocated by the program and passed inline. The context lives on this
-// worker's own OffscreenCanvas; a present blits to its default framebuffer and the frame goes to
-// the page as a transferred ImageBitmap (no CPU read-back, no putImageData copy).
-// WebGL2 lacks texture swizzles and BGRA uploads; both are emulated (R/B swapped on upload), and
-// a texture bound to an active sampler unit while attached to the draw framebuffer is unbound
-// for that draw (WebGL rejects such feedback loops outright; desktop/ES drivers tolerate them).
 
 const GL_OP = {
   ENABLE: 1, DISABLE: 2, BLEND_FUNC: 3, BLEND_FUNC_SEPARATE: 4, BLEND_EQUATION: 5, VIEWPORT: 6, SCISSOR: 7,
@@ -906,14 +950,12 @@ const GLE = {
   PACK_ALIGNMENT: 0x0D05, COMPILE_STATUS: 0x8B81, LINK_STATUS: 0x8B82, INFO_LOG_LENGTH: 0x8B84,
   INVALID_ENUM: 0x0500,
 };
-// glEnable/glDisable capabilities WebGL2 accepts (desktop-only caps are dropped, not errored)
 const GL_CAPS = new Set([0x0BE2, 0x0B44, 0x0B71, 0x0BD0, 0x8037, 0x809E, 0x80A0, 0x0C11, 0x0B90, 0x8C89]);
 const GL_TYPED = { 0x1400: Int8Array, 0x1401: Uint8Array, 0x1402: Int16Array, 0x1403: Uint16Array, 0x1404: Int32Array,
   0x1405: Uint32Array, 0x1406: Float32Array, 0x140B: Uint16Array, 0x84FA: Uint32Array, 0x8363: Uint16Array,
   0x8033: Uint16Array, 0x8034: Uint16Array, 0x8368: Uint32Array, 0x8C3B: Uint32Array, 0x8C3E: Uint32Array };
 
 export class ZanWebGl {
-  // canvasFactory(w, h) → OffscreenCanvas-like (tests inject one); default: OffscreenCanvas.
   static create(rt, canvasFactory) {
     try {
       const make = canvasFactory || ((w, h) => (typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(w, h) : null));
@@ -932,18 +974,18 @@ export class ZanWebGl {
     this.rt = rt;
     this.canvas = canvas;
     this.gl = gl;
-    this.objs = new Map();             // program-side name -> WebGL object
-    this.names = new WeakMap();        // WebGL object -> name (glGet* of bindings)
-    this.locs = [];                    // uniform location id -> WebGLUniformLocation
-    this.locCache = new Map();         // "program/name" -> location id
+    this.objs = new Map();
+    this.names = new WeakMap();
+    this.locs = [];
+    this.locCache = new Map();
     this.unpack = { rowLength: 0, skipRows: 0, skipPixels: 0 };
     this.packAlignment = 4;
-    this.swizzled = new Set();         // textures sampled with R/B swapped (TEXTURE_SWIZZLE emulation)
+    this.swizzled = new Set();
     this.activeUnit = 0;
-    this.units = new Array(32).fill(0); // TEXTURE_2D binding per unit (names)
+    this.units = new Array(32).fill(0);
     this.drawFbo = 0;
     this.readFbo = 0;
-    this.attach = new Map();           // fbo name -> Map(attachment -> texture name)
+    this.attach = new Map();
     this.pendingError = 0;
     this.aniso = gl.getExtension('EXT_texture_filter_anisotropic');
     gl.getExtension('EXT_color_buffer_float');
@@ -953,8 +995,6 @@ export class ZanWebGl {
     this.maxTexture = gl.getParameter(0x0D33) | 0;
     this.stats = { batches: 0, commands: 0, draws: 0, syncs: 0, presents: 0, errors: 0 };
     this.warned = false;
-    this.encoder = new TextEncoder();
-    this.decoder = new TextDecoder();
   }
 
   destroy() {
@@ -971,12 +1011,11 @@ export class ZanWebGl {
     const all = new Uint8Array(this.mem());
     let end = ptr;
     while (end < all.length && all[end] !== 0) end++;
-    return this.decoder.decode(all.slice(ptr, end));
+    return this.rt.decodeBytes(all.subarray(ptr, end));
   }
-  // UTF-8 into [ptr, ptr+cap) with a NUL; returns bytes written (without NUL).
   writeStr(ptr, cap, text) {
     if (!ptr || cap <= 0) return 0;
-    const b = this.encoder.encode(text || '');
+    const b = this.rt.encodeText(text || '');
     const n = Math.min(b.length, cap - 1);
     const dst = this.u8(ptr, n + 1);
     dst.set(b.subarray(0, n));
@@ -986,7 +1025,7 @@ export class ZanWebGl {
   typedView(type, ptr) {
     const T = GL_TYPED[type] || Uint8Array;
     const buf = this.mem();
-    if (ptr % T.BYTES_PER_ELEMENT !== 0) return new T(buf.slice(ptr)); // unaligned: copy (rare)
+    if (ptr % T.BYTES_PER_ELEMENT !== 0) return new T(buf.slice(ptr));
     return new T(buf, ptr, Math.floor((buf.byteLength - ptr) / T.BYTES_PER_ELEMENT));
   }
   floats(base, idx, ptr, inline, count) {
@@ -995,7 +1034,6 @@ export class ZanWebGl {
     return new Float32Array(this.mem(), ptr, count);
   }
 
-  // Run one batch. payload: Uint8Array over the command words (normally a view into linear memory).
   execute(payload, resultPtr) {
     const n = payload.length >> 2;
     const i32 = new Int32Array(payload.buffer, payload.byteOffset, n);
@@ -1174,7 +1212,6 @@ export class ZanWebGl {
     this.stats.draws++;
     const att = this.drawFbo ? this.attach.get(this.drawFbo) : null;
     if (!att || att.size === 0) { fn(); return; }
-    // WebGL refuses draws whose program samples a texture attached to the draw framebuffer.
     const gl = this.gl;
     const unbound = [];
     for (const tex of att.values()) {
@@ -1274,7 +1311,7 @@ export class ZanWebGl {
     for (let k = 0; k < count; k++) {
       const p = dv.getUint32(strs + k * 4, true);
       const len = lens ? dv.getInt32(lens + k * 4, true) : -1;
-      src += len < 0 ? this.cstr(p) : this.decoder.decode(this.u8(p, len).slice());
+      src += len < 0 ? this.cstr(p) : this.rt.decodeBytes(this.u8(p, len));
     }
     this.gl.shaderSource(s, src);
   }
@@ -1287,7 +1324,7 @@ export class ZanWebGl {
     let v;
     if (pname === GLE.INFO_LOG_LENGTH) {
       const log = isShader ? gl.getShaderInfoLog(o) : gl.getProgramInfoLog(o);
-      v = log ? this.encoder.encode(log).length + 1 : 0;
+      v = log ? this.rt.encodeText(log).length + 1 : 0;
     } else {
       v = isShader ? gl.getShaderParameter(o, pname) : gl.getProgramParameter(o, pname);
     }
@@ -1361,7 +1398,6 @@ export class ZanWebGl {
     return fmt;
   }
 
-  // Tight RGBA copy of a w×h upload with R and B swapped (honours the unpack row length / skips).
   swappedRgba(ptr, w, h) {
     const src = new Uint8Array(this.mem());
     const rowLen = this.unpack.rowLength > 0 ? this.unpack.rowLength : w;
@@ -1451,10 +1487,6 @@ async function bootstrap() {
     return;
   }
   const start = await startPromise;
-  // ---- font preload (Zan side: Gui.Engine.Font.SystemFontCatalog scans /fonts) ----
-  // start.fonts: font URLs fetched before _start and mounted as /fonts/<file name>. A file
-  // named ui.* becomes the primary UI font; every font in /fonts also joins the per-codepoint
-  // fallback chain (CJK / emoji / symbols), loaded lazily on the first missing glyph.
   const files = Object.assign({}, start.files || {});
   for (const url of start.fonts || []) {
     try {
@@ -1463,7 +1495,6 @@ async function bootstrap() {
       else post({ t: 'stderr', text: 'font preload failed: ' + url + ' (' + res.status + ')\n' });
     } catch (err) { post({ t: 'stderr', text: 'font preload failed: ' + url + '\n' }); }
   }
-  // ---- end font preload ----
   const runtime = new ZanGuiWorkerRuntime({ post, args: start.args, env: start.env, files, ring: start.ring, seed: start.seed,
     webgl: start.webgl, webglCanvas: globalThis.zanWebGlCanvasFactory || null });
   try {
