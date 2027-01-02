@@ -257,7 +257,10 @@ def render_zan_registry(entries):
         "        HashSet<string> codes = new HashSet<string>();",
     ])
     for family in sorted(by_family):
-        out.append("        DiagCodes.Add%s(codes);" % family)
+        if all(level == "W" for _c, level in by_family[family]):
+            out.append("        DiagCodes.AddWarnings%s(codes);" % family)
+        else:
+            out.append("        DiagCodes.Add%s(codes);" % family)
     out.extend([
         "        return codes;",
         "    }",
@@ -285,11 +288,12 @@ def render_zan_registry(entries):
     ])
     for family in sorted(by_family):
         codes = by_family[family]
-        out.append("    private static void Add%s(HashSet<string> codes) {" % family)
-        for code_id, _level in codes:
-            out.append('        codes.Add("%s");' % code_id)
-        out.append("    }")
-        out.append("")
+        if not all(level == "W" for _c, level in codes):
+            out.append("    private static void Add%s(HashSet<string> codes) {" % family)
+            for code_id, _level in codes:
+                out.append('        codes.Add("%s");' % code_id)
+            out.append("    }")
+            out.append("")
         warns = [c for c, level in codes if level == "W"]
         if warns:
             out.append("    private static void AddWarnings%s(HashSet<string> codes) {" % family)
