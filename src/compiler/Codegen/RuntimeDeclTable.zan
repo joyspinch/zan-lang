@@ -4,7 +4,6 @@ using Zan.Compiler.Llvm;
 
 namespace Zan.Compiler.Codegen;
 
-// Cached pair of (LLVM function value handle, LLVM function type handle).
 internal struct RuntimeFnEntry {
     public nint FnVal;
     public nint FnTy;
@@ -15,25 +14,63 @@ internal struct RuntimeFnEntry {
     }
 }
 
-// Lazily declares external Zan Core Runtime C ABI functions inside an LlvmModule.
-// All signatures match src/runtime/Core/*.zan [Export("...")] definitions 100%.
+/// <summary>
+/// Lazily declares external Zan Core Runtime C ABI functions inside an LlvmModule
+/// and centralizes declaration attribute contracts across direct and extern calls.
+/// </summary>
 public class RuntimeDeclTable {
+    public const int AttrNone = 0;
+    public const int AttrNoUnwind = 1;
+    public const int AttrWillReturn = 2;
+    public const int AttrNwWr = 3;
+    public const int AttrReadOnly = 7;
+    public const int AttrArgMemRead = 11;
+    public const int AttrNonNull = 19;
+    public const int AttrNonNullAlias = 51;
+    public const int AttrCold = 65;
+    public const int AttrColdWr = 67;
+    public const int AttrColdNoRet = 193;
+
     private LlvmContext ctx;
     private LlvmModule mod;
     private Dictionary<string, RuntimeFnEntry> cache;
-
-    /// <summary>libc size_t ABI on 32-bit targets; libc names declared here go through it.</summary>
-    public LibcAbi? Libc;
-    // sizeof(CoreEhTls) on the target (CurrentExc, PendingExc, TryDepth); 0 = unknown.
-    public ulong EhTlsBytes;
-
     private nint[] emptyParms;
+    private nint tyVoid;
+    private nint tyPtr;
+    private nint tyI8;
+    private nint tyI32;
+    private nint tyI64;
+    private nint tyF32;
+    private nint tyF64;
+
+    public LibcAbi? Libc;
+    public ulong EhTlsBytes;
 
     public RuntimeDeclTable(LlvmContext ctx, LlvmModule mod) {
         this.ctx = ctx;
         this.mod = mod;
         this.cache = new Dictionary<string, RuntimeFnEntry>();
         this.emptyParms = new nint[0];
+        this.tyVoid = ctx.VoidType();
+        this.tyPtr = ctx.PtrType();
+        this.tyI8 = ctx.Int8Type();
+        this.tyI32 = ctx.Int32Type();
+        this.tyI64 = ctx.Int64Type();
+        this.tyF32 = ctx.FloatType();
+        this.tyF64 = ctx.DoubleType();
+    }
+
+    private nint MapSigCode(int ch, nint customTy) {
+        switch (ch) {
+            case 118: return this.tyVoid; // 'v'
+            case 112: return this.tyPtr;  // 'p'
+            case 98: return this.tyI8;    // 'b'
+            case 105: return this.tyI32;  // 'i'
+            case 108: return this.tyI64;  // 'l'
+            case 102: return this.tyF32;  // 'f'
+            case 100: return this.tyF64;  // 'd'
+            default: return customTy;     // 'x'
+        }
     }
 
     private RuntimeFnEntry GetOrDeclare(string name, nint retTy, nint[] paramTys) {
@@ -44,9 +81,7 @@ public class RuntimeDeclTable {
         nint fnTy = this.ctx.FunctionType(retTy, paramTys, false);
         LibcAbi? libc = this.Libc;
         nint fnVal = libc != null ? libc.Resolve(name, retTy, paramTys, false) : (nint)0;
-        if (fnVal == 0) {
-            fnVal = this.mod.GetNamedFunction(name);
-        }
+        if (fnVal == 0) { fnVal = this.mod.GetNamedFunction(name); }
         if (fnVal == 0) {
             fnVal = this.mod.AddFunction(name, fnTy);
             this.mod.SetLinkage(fnVal, LlvmLinkage.External);
@@ -56,589 +91,240 @@ public class RuntimeDeclTable {
         return entry;
     }
 
-    private RuntimeFnEntry CacheOrDeclareFn(string name, nint fnTy, nint libcFn) {
-        nint fnVal = libcFn;
-        if (fnVal == 0) {
-            fnVal = this.mod.GetNamedFunction(name);
+    public void ApplyAttrMask(nint fnVal, int mask) {
+        if (mask == 0 || fnVal == 0 || !this.mod.IsDeclaration(fnVal)) { return; }
+        if ((mask & 16) != 0 && this.ctx.FunctionReturnType(fnVal) == this.tyPtr) {
+            if ((mask & 32) != 0) { this.mod.AddEnumAttr(fnVal, 0U, "noalias", false); }
+            this.mod.AddEnumAttr(fnVal, 0U, "nonnull", false);
+            this.mod.AddValueAttr(fnVal, 0U, "align", 8UL, false);
         }
-        if (fnVal == 0) {
-            fnVal = this.mod.AddFunction(name, fnTy);
-            this.mod.SetLinkage(fnVal, LlvmLinkage.External);
-        }
-        RuntimeFnEntry entry = new RuntimeFnEntry(fnVal, fnTy);
-        this.cache[name] = entry;
-        return entry;
+        if ((mask & 64) != 0) { this.mod.AddFunctionAttr(fnVal, "cold"); }
+        if ((mask & 1) != 0) { this.mod.AddFunctionAttr(fnVal, "nounwind"); }
+        if ((mask & 2) != 0) { this.mod.AddFunctionAttr(fnVal, "willreturn"); }
+        if ((mask & 128) != 0) { this.mod.AddFunctionAttr(fnVal, "noreturn"); }
+        if ((mask & 4) != 0) { this.mod.AddFunctionAttrValue(fnVal, "memory", 21UL); }
+        if ((mask & 8) != 0) { this.mod.AddFunctionAttrValue(fnVal, "memory", 1UL); }
     }
 
-    private bool TryGetCached(string name, out nint fnVal, out nint fnTy) {
+    public void ApplyKnownExternAttrs(string mangled, nint fnVal) {
+        int mask = RuntimeDeclTable.KnownExternAttrMask(mangled);
+        if (mask != 0) { this.ApplyAttrMask(fnVal, mask); }
+    }
+
+    private static int KnownExternAttrMask(string mangled) {
+        switch (mangled) {
+            case "zan_str_index_char":
+            case "zan_str_index_of":
+            case "zan_str_starts_with":
+            case "zan_str_clen":
+            case "zan_str_cmp":
+            case "zan_str_eq":
+            case "zan_str_len":
+            case "zan_str_hash":
+                return AttrArgMemRead;
+            case "zan_str_alloc":
+            case "zan_arr_new":
+            case "zan_arc_alloc":
+            case "zan_arc_alloc_named":
+                return AttrNonNullAlias;
+            case "zan_str_slice":
+            case "zan_str_fmt_i64":
+            case "zan_str_fmt_f64":
+            case "zan_str_join_ptrs":
+            case "zan_str_concat":
+            case "zan_str_new":
+            case "zan_str_from_i64":
+            case "zan_str_from_u64":
+            case "zan_str_from_f64":
+            case "zan_str_from_f32":
+            case "zan_str_from_bool":
+            case "zan_str_from_char":
+                return AttrNonNull;
+            case "zan_eh_try_depth":
+            case "zan_eh_current_get":
+            case "zan_eh_pending_get":
+            case "zan_eh_current_set":
+            case "zan_eh_pending_set":
+            case "zan_eh_pending_clear":
+            case "zan_arc_retain":
+            case "zan_str_retain":
+            case "zan_str_release":
+            case "zan_str_replace":
+            case "zan_arr_grow_unique":
+            case "zan_str_fmt_i64_buf":
+            case "zan_str_fmt_u64_buf":
+            case "zan_str_fmt_f64_buf":
+            case "zan_str_fmt_f32_buf":
+            case "zan_str_fmt_i64_spec_buf":
+            case "zan_str_fmt_f64_spec_buf":
+            case "zan_str_sort_ptrs":
+            case "zan_arr_retain":
+            case "zan_weak_create":
+            case "zan_weak_upgrade":
+            case "zan_weak_release":
+            case "memcpy":
+            case "memmove":
+            case "memset":
+            case "memcmp":
+            case "zan_file_attributes":
+            case "zan_file_length":
+            case "zan_file_fopen":
+            case "zan_file_rename":
+            case "zan_file_read_path":
+            case "zan_file_time":
+            case "zan_pkg_fopen":
+            case "fclose":
+            case "fread":
+            case "fwrite":
+            case "fseek":
+            case "opendir":
+            case "closedir":
+            case "zan_stopwatch_ticks":
+            case "zan_stopwatch_frequency":
+            case "zan_parallel_processor_count":
+                return AttrNwWr;
+            case "zan_arc_release":
+            case "zan_arr_release":
+            case "zan_monitor_enter":
+            case "zan_monitor_exit":
+                return AttrNoUnwind;
+            default:
+                return AttrNone;
+        }
+    }
+
+    private nint Decl(string name, string sig, int attrMask, out nint fnTy) {
+        return this.DeclCustom(name, sig, 0, attrMask, out fnTy);
+    }
+
+    private nint DeclCustom(string name, string sig, nint customTy, int attrMask, out nint fnTy) {
         RuntimeFnEntry existing = new RuntimeFnEntry(0, 0);
         if (this.cache.TryGetValue(name, out existing)) {
-            fnTy = existing.FnTy; fnVal = existing.FnVal;
-            return true;
+            fnTy = existing.FnTy;
+            return existing.FnVal;
         }
-        fnVal = 0; fnTy = 0;
-        return false;
-    }
-
-    private nint FinishDeclare(string name, nint fty, nint libcFn, out nint fnTy) {
-        RuntimeFnEntry e = this.CacheOrDeclareFn(name, fty, libcFn);
+        nint retTy = this.MapSigCode(sig[0] & 255, customTy);
+        int arity = sig.Length - 1;
+        nint[] parms = arity == 0 ? this.emptyParms : new nint[arity];
+        for (int i = 0; i < arity; i = i + 1) {
+            parms[i] = this.MapSigCode(sig[i + 1] & 255, customTy);
+        }
+        RuntimeFnEntry e = this.GetOrDeclare(name, retTy, parms);
+        this.ApplyAttrMask(e.FnVal, attrMask);
         fnTy = e.FnTy;
         return e.FnVal;
     }
 
-    private nint MarkDeclAttrs(nint fnVal, int flags) {
-        if (!this.mod.IsDeclaration(fnVal)) { return fnVal; }
-        if ((flags & 1) != 0) { this.mod.AddFunctionAttr(fnVal, "nounwind"); }
-        if ((flags & 2) != 0) { this.mod.AddFunctionAttr(fnVal, "willreturn"); }
-        if ((flags & 4) != 0) { this.mod.AddFunctionAttrValue(fnVal, "memory", 21UL); }
-        return fnVal;
-    }
-
-    private nint GetOrDeclare0(string name, nint retTy, out nint fnTy) {
-        nint fnVal = 0;
-        if (this.TryGetCached(name, out fnVal, out fnTy)) { return fnVal; }
-        RuntimeFnEntry e = this.GetOrDeclare(name, retTy, this.emptyParms);
-        fnTy = e.FnTy; return e.FnVal;
-    }
-
-    private nint GetOrDeclare1(string name, nint retTy, nint p0, out nint fnTy) {
-        nint fnVal = 0;
-        if (this.TryGetCached(name, out fnVal, out fnTy)) { return fnVal; }
-        LibcAbi? libc = this.Libc;
-        return this.FinishDeclare(name, this.ctx.FunctionType(retTy, p0, false),
-            libc != null ? libc.Resolve1(name, retTy, p0) : (nint)0, out fnTy);
-    }
-
-    private nint GetOrDeclare2(string name, nint retTy, nint p0, nint p1, out nint fnTy) {
-        nint fnVal = 0;
-        if (this.TryGetCached(name, out fnVal, out fnTy)) { return fnVal; }
-        LibcAbi? libc = this.Libc;
-        return this.FinishDeclare(name, this.ctx.FunctionType(retTy, p0, p1, false),
-            libc != null ? libc.Resolve2(name, retTy, p0, p1) : (nint)0, out fnTy);
-    }
-
-    private nint GetOrDeclare3(string name, nint retTy, nint p0, nint p1, nint p2, out nint fnTy) {
-        nint fnVal = 0;
-        if (this.TryGetCached(name, out fnVal, out fnTy)) { return fnVal; }
-        LibcAbi? libc = this.Libc;
-        return this.FinishDeclare(name, this.ctx.FunctionType(retTy, p0, p1, p2, false),
-            libc != null ? libc.Resolve3(name, retTy, p0, p1, p2) : (nint)0, out fnTy);
-    }
-
-    private nint GetOrDeclare4(string name, nint retTy, nint p0, nint p1, nint p2, nint p3, out nint fnTy) {
-        nint fnVal = 0;
-        if (this.TryGetCached(name, out fnVal, out fnTy)) { return fnVal; }
-        LibcAbi? libc = this.Libc;
-        return this.FinishDeclare(name, this.ctx.FunctionType(retTy, p0, p1, p2, p3, false),
-            libc != null ? libc.Resolve4(name, retTy, p0, p1, p2, p3) : (nint)0, out fnTy);
-    }
-
-    private nint GetOrDeclare5(string name, nint retTy, nint p0, nint p1, nint p2, nint p3, nint p4, out nint fnTy) {
-        nint fnVal = 0;
-        if (this.TryGetCached(name, out fnVal, out fnTy)) { return fnVal; }
-        return this.FinishDeclare(name, this.ctx.FunctionType(retTy, p0, p1, p2, p3, p4, false), 0, out fnTy);
-    }
-
-    private nint GetOrDeclare6(string name, nint retTy, nint p0, nint p1, nint p2, nint p3, nint p4, nint p5, out nint fnTy) {
-        nint fnVal = 0;
-        if (this.TryGetCached(name, out fnVal, out fnTy)) { return fnVal; }
-        return this.FinishDeclare(name, this.ctx.FunctionType(retTy, p0, p1, p2, p3, p4, p5, false), 0, out fnTy);
-    }
-
-    private nint GetOrDeclare7(string name, nint retTy, nint p0, nint p1, nint p2, nint p3, nint p4, nint p5, nint p6, out nint fnTy) {
-        nint fnVal = 0;
-        if (this.TryGetCached(name, out fnVal, out fnTy)) { return fnVal; }
-        nint[] parms = new nint[7];
-        parms[0] = p0; parms[1] = p1; parms[2] = p2; parms[3] = p3; parms[4] = p4; parms[5] = p5; parms[6] = p6;
-        RuntimeFnEntry e = this.GetOrDeclare(name, retTy, parms);
-        fnTy = e.FnTy; return e.FnVal;
-    }
-
-    private nint GetOrDeclareReadOnly1(string name, nint retTy, nint p0, out nint fnTy) {
-        nint fnVal = 0;
-        return this.TryGetCached(name, out fnVal, out fnTy) ? fnVal : this.MarkDeclAttrs(this.GetOrDeclare1(name, retTy, p0, out fnTy), 7);
-    }
-
-    private nint GetOrDeclareReadOnly2(string name, nint retTy, nint p0, nint p1, out nint fnTy) {
-        nint fnVal = 0;
-        return this.TryGetCached(name, out fnVal, out fnTy) ? fnVal : this.MarkDeclAttrs(this.GetOrDeclare2(name, retTy, p0, p1, out fnTy), 7);
-    }
-
-    private nint GetOrDeclareNoUnwind1(string name, nint retTy, nint p0, out nint fnTy) {
-        nint fnVal = 0;
-        return this.TryGetCached(name, out fnVal, out fnTy) ? fnVal : this.MarkDeclAttrs(this.GetOrDeclare1(name, retTy, p0, out fnTy), 1);
-    }
-
-    private nint GetOrDeclareNoUnwind2(string name, nint retTy, nint p0, nint p1, out nint fnTy) {
-        nint fnVal = 0;
-        return this.TryGetCached(name, out fnVal, out fnTy) ? fnVal : this.MarkDeclAttrs(this.GetOrDeclare2(name, retTy, p0, p1, out fnTy), 1);
-    }
-
-    private nint GetOrDeclareNoUnwindWillReturn0(string name, nint retTy, out nint fnTy) {
-        nint fnVal = 0;
-        return this.TryGetCached(name, out fnVal, out fnTy) ? fnVal : this.MarkDeclAttrs(this.GetOrDeclare0(name, retTy, out fnTy), 3);
-    }
-
-    private nint GetOrDeclareNoUnwindWillReturn1(string name, nint retTy, nint p0, out nint fnTy) {
-        nint fnVal = 0;
-        return this.TryGetCached(name, out fnVal, out fnTy) ? fnVal : this.MarkDeclAttrs(this.GetOrDeclare1(name, retTy, p0, out fnTy), 3);
-    }
-
-    private nint GetOrDeclareNoUnwindWillReturn2(string name, nint retTy, nint p0, nint p1, out nint fnTy) {
-        nint fnVal = 0;
-        return this.TryGetCached(name, out fnVal, out fnTy) ? fnVal : this.MarkDeclAttrs(this.GetOrDeclare2(name, retTy, p0, p1, out fnTy), 3);
-    }
-
-    private nint GetOrDeclareNoUnwindWillReturn3(string name, nint retTy, nint p0, nint p1, nint p2, out nint fnTy) {
-        nint fnVal = 0;
-        return this.TryGetCached(name, out fnVal, out fnTy) ? fnVal : this.MarkDeclAttrs(this.GetOrDeclare3(name, retTy, p0, p1, p2, out fnTy), 3);
-    }
-
-    private nint GetOrDeclareNoUnwindWillReturn4(string name, nint retTy, nint p0, nint p1, nint p2, nint p3, out nint fnTy) {
-        nint fnVal = 0;
-        return this.TryGetCached(name, out fnVal, out fnTy) ? fnVal : this.MarkDeclAttrs(this.GetOrDeclare4(name, retTy, p0, p1, p2, p3, out fnTy), 3);
-    }
-
-    private nint GetOrDeclareNoUnwindWillReturn5(string name, nint retTy, nint p0, nint p1, nint p2, nint p3, nint p4, out nint fnTy) {
-        nint fnVal = 0;
-        return this.TryGetCached(name, out fnVal, out fnTy) ? fnVal : this.MarkDeclAttrs(this.GetOrDeclare5(name, retTy, p0, p1, p2, p3, p4, out fnTy), 3);
-    }
-
-    // Declares (once) an external function by name; used for C++ ABI entry points
-    // (__gxx_personality_v0, __cxa_begin_catch) and small runtime hooks.
     public nint GetExternFn(string name, nint retTy, nint[] paramTys, out nint fnTy) {
         RuntimeFnEntry e = this.GetOrDeclare(name, retTy, paramTys);
         fnTy = e.FnTy;
         return e.FnVal;
     }
 
-    public nint GetExternFn0(string name, nint retTy, out nint fnTy) {
-        return this.GetOrDeclare0(name, retTy, out fnTy);
-    }
+    public nint GetExternFn0(string name, nint retTy, out nint fnTy) => this.GetExternFn(name, retTy, this.emptyParms, out fnTy);
 
-    public nint GetExternFn1(string name, nint retTy, nint p0, out nint fnTy) {
-        return this.GetOrDeclare1(name, retTy, p0, out fnTy);
-    }
+    public nint GetExternFn1(string name, nint retTy, nint p0, out nint fnTy) =>
+        this.GetExternFn(name, retTy, new nint[] { p0 }, out fnTy);
 
-    public nint GetExternFn2(string name, nint retTy, nint p0, nint p1, out nint fnTy) {
-        return this.GetOrDeclare2(name, retTy, p0, p1, out fnTy);
-    }
+    public nint GetExternFn2(string name, nint retTy, nint p0, nint p1, out nint fnTy) =>
+        this.GetExternFn(name, retTy, new nint[] { p0, p1 }, out fnTy);
 
-    public nint GetExternFn3(string name, nint retTy, nint p0, nint p1, nint p2, out nint fnTy) {
-        return this.GetOrDeclare3(name, retTy, p0, p1, p2, out fnTy);
-    }
-
-    private void MarkNonNullRet(nint fnVal, bool noAlias) {
-        if (this.ctx.FunctionReturnType(fnVal) == this.ctx.PtrType()) {
-            if (noAlias) {
-                this.mod.AddEnumAttr(fnVal, 0U, "noalias", false);
-            }
-            this.mod.AddEnumAttr(fnVal, 0U, "nonnull", false);
-            this.mod.AddValueAttr(fnVal, 0U, "align", 8UL, false);
-        }
-        this.mod.AddFunctionAttr(fnVal, "nounwind");
-        this.mod.AddFunctionAttr(fnVal, "willreturn");
-    }
-
-    private void MarkColdNoUnwind(nint fnVal, bool noReturn) {
-        this.mod.AddFunctionAttr(fnVal, "cold");
-        this.mod.AddFunctionAttr(fnVal, "nounwind");
-        if (noReturn) {
-            this.mod.AddFunctionAttr(fnVal, "noreturn");
-        }
-    }
-
-    private nint FinishNonNullRet(nint fnVal, bool noAlias) {
-        if (this.mod.IsDeclaration(fnVal)) { this.MarkNonNullRet(fnVal, noAlias); }
-        return fnVal;
-    }
-
-    private nint FinishCold(nint fnVal, bool noReturn) {
-        if (this.mod.IsDeclaration(fnVal)) { this.MarkColdNoUnwind(fnVal, noReturn); }
-        return fnVal;
-    }
-
-    private nint GetOrDeclareNonNullRet1(string name, nint p0, bool noAlias, out nint fnTy) {
-        nint fnVal = 0;
-        return this.TryGetCached(name, out fnVal, out fnTy) ? fnVal : this.FinishNonNullRet(this.GetOrDeclare1(name, this.ctx.PtrType(), p0, out fnTy), noAlias);
-    }
-
-    private nint GetOrDeclareNonNullRet2(string name, nint p0, nint p1, bool noAlias, out nint fnTy) {
-        nint fnVal = 0;
-        return this.TryGetCached(name, out fnVal, out fnTy) ? fnVal : this.FinishNonNullRet(this.GetOrDeclare2(name, this.ctx.PtrType(), p0, p1, out fnTy), noAlias);
-    }
-
-    private nint GetOrDeclareNonNullRet3(string name, nint p0, nint p1, nint p2, bool noAlias, out nint fnTy) {
-        nint fnVal = 0;
-        return this.TryGetCached(name, out fnVal, out fnTy) ? fnVal : this.FinishNonNullRet(this.GetOrDeclare3(name, this.ctx.PtrType(), p0, p1, p2, out fnTy), noAlias);
-    }
-
-    private nint GetOrDeclareCold1(string name, nint p0, bool noReturn, out nint fnTy) {
-        nint fnVal = 0;
-        return this.TryGetCached(name, out fnVal, out fnTy) ? fnVal : this.FinishCold(this.GetOrDeclare1(name, this.ctx.VoidType(), p0, out fnTy), noReturn);
-    }
-
-    private nint GetOrDeclareCold2(string name, nint p0, nint p1, bool noReturn, out nint fnTy) {
-        nint fnVal = 0;
-        return this.TryGetCached(name, out fnVal, out fnTy) ? fnVal : this.FinishCold(this.GetOrDeclare2(name, this.ctx.VoidType(), p0, p1, out fnTy), noReturn);
-    }
+    public nint GetExternFn3(string name, nint retTy, nint p0, nint p1, nint p2, out nint fnTy) =>
+        this.GetExternFn(name, retTy, new nint[] { p0, p1, p2 }, out fnTy);
 
     // ---- ARC Object Allocation & Reference Counting (CoreArc.zan) ----
-
-    // nint zan_arc_alloc(long bodySize, uint siteId, uint flags)
-    public nint GetArcAlloc(out nint fnTy) =>
-        this.GetOrDeclareNonNullRet3("zan_arc_alloc", this.ctx.Int64Type(), this.ctx.Int32Type(), this.ctx.Int32Type(), true, out fnTy);
-
-    // nint zan_arc_alloc_named(long bodySize, uint siteId, uint flags, nint siteLabel)
-    public nint GetArcAllocNamed(out nint fnTy) {
-        nint fnVal = 0;
-        return this.TryGetCached("zan_arc_alloc_named", out fnVal, out fnTy) ? fnVal
-            : this.FinishNonNullRet(this.GetOrDeclare4("zan_arc_alloc_named", this.ctx.PtrType(), this.ctx.Int64Type(), this.ctx.Int32Type(), this.ctx.Int32Type(), this.ctx.PtrType(), out fnTy), true);
-    }
-
-    // void zan_arc_retain(nint obj)
-    public nint GetArcRetain(out nint fnTy) {
-        return this.GetOrDeclareNoUnwindWillReturn1("zan_arc_retain", this.ctx.VoidType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_arc_release(nint obj)
-    public nint GetArcRelease(out nint fnTy) {
-        return this.GetOrDeclareNoUnwind1("zan_arc_release", this.ctx.VoidType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    public nint GetArcDropFrameExc(out nint fnTy) {
-        return this.GetOrDeclareNoUnwind1("zan_arc_drop_frame_exc", this.ctx.VoidType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_arc_release_last(nint obj) -- final release after an inline decrement hit 0
-    public nint GetArcReleaseLast(out nint fnTy) {
-        return this.GetOrDeclareCold1("zan_arc_release_last", this.ctx.PtrType(), false, out fnTy);
-    }
-
-    // void zan_arc_release_last_na(nint obj) -- thread-confined final release (no Acquire fence)
-    public nint GetArcReleaseLastNa(out nint fnTy) {
-        return this.GetOrDeclareCold1("zan_arc_release_last_na", this.ctx.PtrType(), false, out fnTy);
-    }
-
-    // void zan_str_release_last(nint s) -- final string release after an inline decrement hit 0
-    public nint GetStrReleaseLast(out nint fnTy) {
-        nint fnVal = this.GetOrDeclareCold1("zan_str_release_last", this.ctx.PtrType(), false, out fnTy);
-        if (this.mod.IsDeclaration(fnVal)) {
-            this.mod.AddFunctionAttr(fnVal, "willreturn");
-        }
-        return fnVal;
-    }
-
-    // nint zan_weak_create(nint target)
-    public nint GetWeakCreate(out nint fnTy) {
-        return this.GetOrDeclareNoUnwindWillReturn1("zan_weak_create", this.ctx.PtrType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // nint zan_weak_upgrade(nint weakRef)
-    public nint GetWeakUpgrade(out nint fnTy) {
-        return this.GetOrDeclareNoUnwindWillReturn1("zan_weak_upgrade", this.ctx.PtrType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_weak_release(nint weakRef)
-    public nint GetWeakRelease(out nint fnTy) {
-        return this.GetOrDeclareNoUnwindWillReturn1("zan_weak_release", this.ctx.VoidType(), this.ctx.PtrType(), out fnTy);
-    }
+    public nint GetArcAlloc(out nint fnTy) => this.Decl("zan_arc_alloc", "plii", AttrNonNullAlias, out fnTy);
+    public nint GetArcAllocNamed(out nint fnTy) => this.Decl("zan_arc_alloc_named", "pliip", AttrNonNullAlias, out fnTy);
+    public nint GetArcRetain(out nint fnTy) => this.Decl("zan_arc_retain", "vp", AttrNwWr, out fnTy);
+    public nint GetArcRelease(out nint fnTy) => this.Decl("zan_arc_release", "vp", AttrNoUnwind, out fnTy);
+    public nint GetArcDropFrameExc(out nint fnTy) => this.Decl("zan_arc_drop_frame_exc", "vp", AttrNoUnwind, out fnTy);
+    public nint GetArcReleaseLast(out nint fnTy) => this.Decl("zan_arc_release_last", "vp", AttrCold, out fnTy);
+    public nint GetArcReleaseLastNa(out nint fnTy) => this.Decl("zan_arc_release_last_na", "vp", AttrCold, out fnTy);
+    public nint GetStrReleaseLast(out nint fnTy) => this.Decl("zan_str_release_last", "vp", AttrColdWr, out fnTy);
+    public nint GetWeakCreate(out nint fnTy) => this.Decl("zan_weak_create", "pp", AttrNwWr, out fnTy);
+    public nint GetWeakUpgrade(out nint fnTy) => this.Decl("zan_weak_upgrade", "pp", AttrNwWr, out fnTy);
+    public nint GetWeakRelease(out nint fnTy) => this.Decl("zan_weak_release", "vp", AttrNwWr, out fnTy);
 
     // ---- Strings (CoreStr.zan) ----
+    public nint GetStrRetain(out nint fnTy) => this.Decl("zan_str_retain", "vp", AttrNwWr, out fnTy);
+    public nint GetStrRelease(out nint fnTy) => this.Decl("zan_str_release", "vp", AttrNwWr, out fnTy);
+    public nint GetStrConcat(out nint fnTy) => this.Decl("zan_str_concat", "ppp", AttrNonNull, out fnTy);
+    public nint GetStrEq(out nint fnTy) => this.Decl("zan_str_eq", "ipp", AttrReadOnly, out fnTy);
+    public nint GetStrCmp(out nint fnTy) => this.Decl("zan_str_cmp", "ipp", AttrReadOnly, out fnTy);
+    public nint GetStrLen(out nint fnTy) => this.Decl("zan_str_len", "lp", AttrReadOnly, out fnTy);
+    public nint GetStrCLen(out nint fnTy) => this.Decl("zan_str_clen", "lp", AttrReadOnly, out fnTy);
+    public nint GetStrFmtI64Buf(out nint fnTy) => this.Decl("zan_str_fmt_i64_buf", "llp", AttrNwWr, out fnTy);
+    public nint GetStrFmtU64Buf(out nint fnTy) => this.Decl("zan_str_fmt_u64_buf", "llp", AttrNwWr, out fnTy);
+    public nint GetStrFmtF64Buf(out nint fnTy) => this.Decl("zan_str_fmt_f64_buf", "ldpl", AttrNwWr, out fnTy);
+    public nint GetStrFmtF32Buf(out nint fnTy) => this.Decl("zan_str_fmt_f32_buf", "lfpl", AttrNwWr, out fnTy);
+    public nint GetStrFmtI64SpecBuf(out nint fnTy) => this.Decl("zan_str_fmt_i64_spec_buf", "llpipl", AttrNwWr, out fnTy);
+    public nint GetStrFmtF64SpecBuf(out nint fnTy) => this.Decl("zan_str_fmt_f64_spec_buf", "ldppl", AttrNwWr, out fnTy);
+    public nint GetStrFromI64(out nint fnTy) => this.Decl("zan_str_from_i64", "pl", AttrNonNull, out fnTy);
+    public nint GetStrFromF64(out nint fnTy) => this.Decl("zan_str_from_f64", "pd", AttrNonNull, out fnTy);
+    public nint GetStrFromF32(out nint fnTy) => this.Decl("zan_str_from_f32", "pf", AttrNonNull, out fnTy);
+    public nint GetStrNew(out nint fnTy) => this.Decl("zan_str_new", "ppl", AttrNonNull, out fnTy);
+    public nint GetStrAlloc(out nint fnTy) => this.Decl("zan_str_alloc", "pl", AttrNonNullAlias, out fnTy);
+    public nint GetStrSortPtrs(out nint fnTy) => this.Decl("zan_str_sort_ptrs", "vpll", AttrNwWr, out fnTy);
+    public nint GetStrHash(out nint fnTy) => this.Decl("zan_str_hash", "lp", AttrReadOnly, out fnTy);
+    public nint GetStrFromU64(out nint fnTy) => this.Decl("zan_str_from_u64", "pl", AttrNonNull, out fnTy);
+    public nint GetStrFromBool(out nint fnTy) => this.Decl("zan_str_from_bool", "pi", AttrNonNull, out fnTy);
+    public nint GetStrFromChar(out nint fnTy) => this.Decl("zan_str_from_char", "pi", AttrNonNull, out fnTy);
 
-    // void zan_str_retain(nint s)
-    public nint GetStrRetain(out nint fnTy) {
-        return this.GetOrDeclareNoUnwindWillReturn1("zan_str_retain", this.ctx.VoidType(), this.ctx.PtrType(), out fnTy);
-    }
+    // ---- Arrays & Core Runtime Hooks (CoreArr.zan / CoreGuard.zan) ----
+    public nint GetArrNew(out nint fnTy) => this.Decl("zan_arr_new", "plll", AttrNonNullAlias, out fnTy);
+    public nint GetArrGrowUnique(out nint fnTy) => this.Decl("zan_arr_grow_unique", "ipll", AttrNwWr, out fnTy);
+    public nint GetArrRetain(out nint fnTy) => this.Decl("zan_arr_retain", "vp", AttrNwWr, out fnTy);
+    public nint GetArrRelease(out nint fnTy) => this.Decl("zan_arr_release", "vpp", AttrNoUnwind, out fnTy);
+    public nint GetArrReleaseLast(out nint fnTy) => this.Decl("zan_arr_release_last", "vpp", AttrCold, out fnTy);
+    public nint GetArrLen(out nint fnTy) => this.Decl("zan_arr_len", "lp", AttrReadOnly, out fnTy);
+    public nint GetArrBoundsCheck(out nint fnTy) => this.Decl("zan_arr_bounds_check", "vpl", AttrCold, out fnTy);
+    public nint GetCoreRegisterDtors(out nint fnTy) => this.Decl("zan_core_register_dtors", "vpl", AttrNone, out fnTy);
+    public nint GetCoreRegisterDtorsEx(out nint fnTy) => this.Decl("zan_core_register_dtors_ex", "vplpl", AttrNone, out fnTy);
+    public nint GetCoreSetStrict(out nint fnTy) => this.Decl("zan_core_set_strict", "vi", AttrNone, out fnTy);
+    public nint GetCoreGuardOob(out nint fnTy) => this.Decl("zan_core_guard_oob", "vi", AttrCold, out fnTy);
+    public nint GetCoreGuardReport(nint intPtrType, out nint fnTy) => this.DeclCustom("zan_core_guard_report", "vx", intPtrType, AttrCold, out fnTy);
+    public nint GetCoreEnableArcGuard(out nint fnTy) => this.Decl("zan_core_enable_arc_guard", "vi", AttrNone, out fnTy);
+    public nint GetCoreEnableArcProfile(out nint fnTy) => this.Decl("zan_core_enable_arc_profile", "vi", AttrNone, out fnTy);
+    public nint GetCrashInstallBacktrace(out nint fnTy) => this.Decl("zan_crash_install_backtrace", "v", AttrNone, out fnTy);
+    public nint GetCoreEnableLeakCheck(out nint fnTy) => this.Decl("zan_core_enable_leak_check", "vi", AttrNone, out fnTy);
+    public nint GetCoreReportLeaks(out nint fnTy) => this.Decl("zan_core_report_leaks", "v", AttrNone, out fnTy);
+    public nint GetCoreSetAllocHook(out nint fnTy) => this.Decl("zan_core_set_alloc_hook", "vp", AttrNone, out fnTy);
+    public nint GetCoreSetLiveHooks(out nint fnTy) => this.Decl("zan_core_set_live_hooks", "vpp", AttrNone, out fnTy);
+    public nint GetRtAllocAdd(out nint fnTy) => this.Decl("zan_rt_alloc_add", "vl", AttrNone, out fnTy);
+    public nint GetTaskProfileAllocAdd(out nint fnTy) => this.Decl("zan_task_profile_alloc_add", "vl", AttrNone, out fnTy);
+    public nint GetTaskProfileWait(out nint fnTy) => this.Decl("zan_task_profile_wait", "vppiip", AttrNone, out fnTy);
+    public nint GetTaskProfileCheckpoint(out nint fnTy) => this.Decl("zan_task_profile_checkpoint", "vp", AttrNone, out fnTy);
+    public nint GetRtLiveRegister(out nint fnTy) => this.Decl("zan_rt_live_register", "vpl", AttrNone, out fnTy);
+    public nint GetRtLiveRegisterNamed(out nint fnTy) => this.Decl("zan_rt_live_register_named", "vplp", AttrNone, out fnTy);
+    public nint GetRtLiveUnregister(out nint fnTy) => this.Decl("zan_rt_live_unregister", "vp", AttrNone, out fnTy);
+    public nint GetRtRegisterSiteFieldGraphs(out nint fnTy) => this.Decl("zan_rt_register_site_field_graphs", "vppl", AttrNone, out fnTy);
+    public nint GetRtRegisterSiteFieldGraphsEx(out nint fnTy) => this.Decl("zan_rt_register_site_field_graphs_ex", "vplplp", AttrNone, out fnTy);
+    public nint GetRtRegisterLeakMeta(out nint fnTy) => this.Decl("zan_rt_register_leak_meta", "vplpplpl", AttrNone, out fnTy);
+    public nint GetRtLiveEnable(out nint fnTy) => this.Decl("zan_rt_live_enable", "vi", AttrNone, out fnTy);
+    public nint GetRtLeakCycles(out nint fnTy) => this.Decl("zan_rt_leak_cycles", "lpplpi", AttrNone, out fnTy);
+    public nint GetCoreSetLeakCyclesHook(out nint fnTy) => this.Decl("zan_core_set_leak_cycles_hook", "vp", AttrNone, out fnTy);
 
-    // void zan_str_release(nint s)
-    public nint GetStrRelease(out nint fnTy) {
-        return this.GetOrDeclareNoUnwindWillReturn1("zan_str_release", this.ctx.VoidType(), this.ctx.PtrType(), out fnTy);
-    }
+    // ---- Exceptions & TLS State (CoreEh.zan) ----
+    public nint GetEhPanicUnhandled(out nint fnTy) => this.Decl("zan_eh_panic_unhandled", "vp", AttrColdNoRet, out fnTy);
+    public nint GetEhPanicUnhandledVt(out nint fnTy) => this.Decl("zan_eh_panic_unhandled_vt", "vpp", AttrColdNoRet, out fnTy);
+    public nint GetEhCurrentGet(out nint fnTy) => this.Decl("zan_eh_current_get", "p", AttrNwWr, out fnTy);
+    public nint GetEhCurrentSet(out nint fnTy) => this.Decl("zan_eh_current_set", "vp", AttrNwWr, out fnTy);
+    public nint GetEhPendingSet(out nint fnTy) => this.Decl("zan_eh_pending_set", "vp", AttrNwWr, out fnTy);
+    public nint GetEhPendingClear(out nint fnTy) => this.Decl("zan_eh_pending_clear", "v", AttrNwWr, out fnTy);
+    public nint GetEhPendingGet(out nint fnTy) => this.Decl("zan_eh_pending_get", "p", AttrNwWr, out fnTy);
 
-    // nint zan_str_concat(nint a, nint b)
-    public nint GetStrConcat(out nint fnTy) {
-        return this.GetOrDeclareNonNullRet2("zan_str_concat", this.ctx.PtrType(), this.ctx.PtrType(), false, out fnTy);
-    }
-
-    // int zan_str_eq(nint a, nint b)
-    public nint GetStrEq(out nint fnTy) {
-        return this.GetOrDeclareReadOnly2("zan_str_eq", this.ctx.Int32Type(), this.ctx.PtrType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // int zan_str_cmp(nint a, nint b)
-    public nint GetStrCmp(out nint fnTy) {
-        return this.GetOrDeclareReadOnly2("zan_str_cmp", this.ctx.Int32Type(), this.ctx.PtrType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // long zan_str_len(nint s)
-    public nint GetStrLen(out nint fnTy) {
-        return this.GetOrDeclareReadOnly1("zan_str_len", this.ctx.Int64Type(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // long zan_str_clen(nint s)
-    public nint GetStrCLen(out nint fnTy) {
-        return this.GetOrDeclareReadOnly1("zan_str_clen", this.ctx.Int64Type(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // long zan_str_fmt_*_buf(...)
-    public nint GetStrFmtI64Buf(out nint fnTy) => this.GetOrDeclareNoUnwindWillReturn2("zan_str_fmt_i64_buf", this.ctx.Int64Type(), this.ctx.Int64Type(), this.ctx.PtrType(), out fnTy);
-    public nint GetStrFmtU64Buf(out nint fnTy) => this.GetOrDeclareNoUnwindWillReturn2("zan_str_fmt_u64_buf", this.ctx.Int64Type(), this.ctx.Int64Type(), this.ctx.PtrType(), out fnTy);
-    public nint GetStrFmtF64Buf(out nint fnTy) => this.GetOrDeclareNoUnwindWillReturn3("zan_str_fmt_f64_buf", this.ctx.Int64Type(), this.ctx.DoubleType(), this.ctx.PtrType(), this.ctx.Int64Type(), out fnTy);
-    public nint GetStrFmtF32Buf(out nint fnTy) => this.GetOrDeclareNoUnwindWillReturn3("zan_str_fmt_f32_buf", this.ctx.Int64Type(), this.ctx.FloatType(), this.ctx.PtrType(), this.ctx.Int64Type(), out fnTy);
-    public nint GetStrFmtI64SpecBuf(out nint fnTy) => this.GetOrDeclareNoUnwindWillReturn5("zan_str_fmt_i64_spec_buf", this.ctx.Int64Type(), this.ctx.Int64Type(), this.ctx.PtrType(), this.ctx.Int32Type(), this.ctx.PtrType(), this.ctx.Int64Type(), out fnTy);
-    public nint GetStrFmtF64SpecBuf(out nint fnTy) => this.GetOrDeclareNoUnwindWillReturn4("zan_str_fmt_f64_spec_buf", this.ctx.Int64Type(), this.ctx.DoubleType(), this.ctx.PtrType(), this.ctx.PtrType(), this.ctx.Int64Type(), out fnTy);
-
-    // nint zan_str_from_i64(long v)
-    public nint GetStrFromI64(out nint fnTy) {
-        return this.GetOrDeclareNonNullRet1("zan_str_from_i64", this.ctx.Int64Type(), false, out fnTy);
-    }
-
-    // nint zan_str_from_f64(double v)
-    public nint GetStrFromF64(out nint fnTy) {
-        return this.GetOrDeclareNonNullRet1("zan_str_from_f64", this.ctx.DoubleType(), false, out fnTy);
-    }
-
-    // nint zan_str_from_f32(float v)
-    public nint GetStrFromF32(out nint fnTy) {
-        return this.GetOrDeclareNonNullRet1("zan_str_from_f32", this.ctx.FloatType(), false, out fnTy);
-    }
-
-    // nint zan_str_new(nint bytes, long len)
-    public nint GetStrNew(out nint fnTy) {
-        return this.GetOrDeclareNonNullRet2("zan_str_new", this.ctx.PtrType(), this.ctx.Int64Type(), false, out fnTy);
-    }
-
-    // nint zan_str_alloc(long len) -- contents uninitialized, caller writes all len bytes
-    public nint GetStrAlloc(out nint fnTy) {
-        return this.GetOrDeclareNonNullRet1("zan_str_alloc", this.ctx.Int64Type(), true, out fnTy);
-    }
-
-    // void zan_str_sort_ptrs(nint ptrs, long lo, long hi)
-    public nint GetStrSortPtrs(out nint fnTy) => this.GetOrDeclareNoUnwindWillReturn3("zan_str_sort_ptrs", this.ctx.VoidType(), this.ctx.PtrType(), this.ctx.Int64Type(), this.ctx.Int64Type(), out fnTy);
-
-    // ulong zan_str_hash(nint s)
-    public nint GetStrHash(out nint fnTy) {
-        return this.GetOrDeclareReadOnly1("zan_str_hash", this.ctx.Int64Type(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // nint zan_str_from_u64(ulong v)
-    public nint GetStrFromU64(out nint fnTy) {
-        return this.GetOrDeclareNonNullRet1("zan_str_from_u64", this.ctx.Int64Type(), false, out fnTy);
-    }
-
-    // nint zan_str_from_bool(int b)
-    public nint GetStrFromBool(out nint fnTy) {
-        return this.GetOrDeclareNonNullRet1("zan_str_from_bool", this.ctx.Int32Type(), false, out fnTy);
-    }
-
-    // nint zan_str_from_char(uint cp)
-    public nint GetStrFromChar(out nint fnTy) {
-        return this.GetOrDeclareNonNullRet1("zan_str_from_char", this.ctx.Int32Type(), false, out fnTy);
-    }
-
-    // ---- Arrays (CoreArr.zan) ----
-
-    // nint zan_arr_new(long count, long elemSize, long meta)
-    public nint GetArrNew(out nint fnTy) =>
-        this.GetOrDeclareNonNullRet3("zan_arr_new", this.ctx.Int64Type(), this.ctx.Int64Type(), this.ctx.Int64Type(), true, out fnTy);
-
-    // int zan_arr_grow_unique(nint* slot, long newCount, long elemSize)
-    public nint GetArrGrowUnique(out nint fnTy) {
-        return this.GetOrDeclareNoUnwindWillReturn3("zan_arr_grow_unique", this.ctx.Int32Type(), this.ctx.PtrType(), this.ctx.Int64Type(), this.ctx.Int64Type(), out fnTy);
-    }
-
-    // void zan_arr_retain(nint arr)
-    public nint GetArrRetain(out nint fnTy) {
-        return this.GetOrDeclareNoUnwindWillReturn1("zan_arr_retain", this.ctx.VoidType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_arr_release(nint arr, nint elemReleaseFn)
-    public nint GetArrRelease(out nint fnTy) {
-        return this.GetOrDeclareNoUnwind2("zan_arr_release", this.ctx.VoidType(), this.ctx.PtrType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_arr_release_last(nint arr, nint elemReleaseFn)
-    public nint GetArrReleaseLast(out nint fnTy) {
-        return this.GetOrDeclareCold2("zan_arr_release_last", this.ctx.PtrType(), this.ctx.PtrType(), false, out fnTy);
-    }
-
-    // long zan_arr_len(nint arr)
-    public nint GetArrLen(out nint fnTy) {
-        return this.GetOrDeclareReadOnly1("zan_arr_len", this.ctx.Int64Type(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_arr_bounds_check(nint arr, long idx)
-    public nint GetArrBoundsCheck(out nint fnTy) {
-        return this.GetOrDeclareCold2("zan_arr_bounds_check", this.ctx.PtrType(), this.ctx.Int64Type(), false, out fnTy);
-    }
-
-    // void zan_core_register_dtors(nint dtorTable, long count)
-    public nint GetCoreRegisterDtors(out nint fnTy) {
-        return this.GetOrDeclare2("zan_core_register_dtors", this.ctx.VoidType(), this.ctx.PtrType(), this.ctx.Int64Type(), out fnTy);
-    }
-
-    // void zan_core_register_dtors_ex(nint genTable, long genCount, nint clsTable, long clsCount)
-    public nint GetCoreRegisterDtorsEx(out nint fnTy) {
-        return this.GetOrDeclare4("zan_core_register_dtors_ex", this.ctx.VoidType(), this.ctx.PtrType(), this.ctx.Int64Type(), this.ctx.PtrType(), this.ctx.Int64Type(), out fnTy);
-    }
-
-    // void zan_core_set_strict(int enabled)
-    public nint GetCoreSetStrict(out nint fnTy) {
-        return this.GetOrDeclare1("zan_core_set_strict", this.ctx.VoidType(), this.ctx.Int32Type(), out fnTy);
-    }
-
-    // void zan_core_guard_oob(int isNull)
-    public nint GetCoreGuardOob(out nint fnTy) {
-        return this.GetOrDeclareCold1("zan_core_guard_oob", this.ctx.Int32Type(), false, out fnTy);
-    }
-
-    // void zan_core_guard_report(nint message)
-    public nint GetCoreGuardReport(nint intPtrType, out nint fnTy) {
-        return this.GetOrDeclareCold1("zan_core_guard_report", intPtrType, false, out fnTy);
-    }
-
-    // void zan_core_enable_arc_guard(int enabled)
-    public nint GetCoreEnableArcGuard(out nint fnTy) {
-        return this.GetOrDeclare1("zan_core_enable_arc_guard", this.ctx.VoidType(), this.ctx.Int32Type(), out fnTy);
-    }
-
-    // void zan_core_enable_arc_profile(int enabled)
-    public nint GetCoreEnableArcProfile(out nint fnTy) {
-        return this.GetOrDeclare1("zan_core_enable_arc_profile", this.ctx.VoidType(), this.ctx.Int32Type(), out fnTy);
-    }
-
-    // void zan_crash_install_backtrace()
-    public nint GetCrashInstallBacktrace(out nint fnTy) {
-        return this.GetOrDeclare0("zan_crash_install_backtrace", this.ctx.VoidType(), out fnTy);
-    }
-
-    // void zan_core_enable_leak_check(int enabled)
-    public nint GetCoreEnableLeakCheck(out nint fnTy) {
-        return this.GetOrDeclare1("zan_core_enable_leak_check", this.ctx.VoidType(), this.ctx.Int32Type(), out fnTy);
-    }
-
-    // void zan_core_report_leaks()
-    public nint GetCoreReportLeaks(out nint fnTy) {
-        return this.GetOrDeclare0("zan_core_report_leaks", this.ctx.VoidType(), out fnTy);
-    }
-
-    // void zan_core_set_alloc_hook(ptr fn)
-    public nint GetCoreSetAllocHook(out nint fnTy) {
-        return this.GetOrDeclare1("zan_core_set_alloc_hook", this.ctx.VoidType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_core_set_live_hooks(ptr regObjFn, ptr unregFn)
-    public nint GetCoreSetLiveHooks(out nint fnTy) {
-        return this.GetOrDeclare2("zan_core_set_live_hooks", this.ctx.VoidType(), this.ctx.PtrType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_rt_alloc_add(i64 bytes)
-    public nint GetRtAllocAdd(out nint fnTy) {
-        return this.GetOrDeclare1("zan_rt_alloc_add", this.ctx.VoidType(), this.ctx.Int64Type(), out fnTy);
-    }
-
-    // void zan_task_profile_alloc_add(i64 bytes): request-profile allocation accounting
-    public nint GetTaskProfileAllocAdd(out nint fnTy) {
-        return this.GetOrDeclare1("zan_task_profile_alloc_add", this.ctx.VoidType(), this.ctx.Int64Type(), out fnTy);
-    }
-
-    // void zan_task_profile_wait(ptr frame, ptr file, i32 line, i32 col, ptr kind)
-    public nint GetTaskProfileWait(out nint fnTy) {
-        return this.GetOrDeclare5("zan_task_profile_wait", this.ctx.VoidType(), this.ctx.PtrType(), this.ctx.PtrType(), this.ctx.Int32Type(), this.ctx.Int32Type(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_task_profile_checkpoint(ptr frame)
-    public nint GetTaskProfileCheckpoint(out nint fnTy) {
-        return this.GetOrDeclare1("zan_task_profile_checkpoint", this.ctx.VoidType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_rt_live_register(ptr obj, i64 size)
-    public nint GetRtLiveRegister(out nint fnTy) {
-        return this.GetOrDeclare2("zan_rt_live_register", this.ctx.VoidType(), this.ctx.PtrType(), this.ctx.Int64Type(), out fnTy);
-    }
-
-    // void zan_rt_live_register_named(ptr obj, i64 size, ptr source)
-    public nint GetRtLiveRegisterNamed(out nint fnTy) {
-        return this.GetOrDeclare3("zan_rt_live_register_named", this.ctx.VoidType(), this.ctx.PtrType(), this.ctx.Int64Type(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_rt_live_unregister(ptr obj)
-    public nint GetRtLiveUnregister(out nint fnTy) {
-        return this.GetOrDeclare1("zan_rt_live_unregister", this.ctx.VoidType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_rt_register_site_field_graphs(ptr graphs, ptr tynames, i64 count)
-    public nint GetRtRegisterSiteFieldGraphs(out nint fnTy) {
-        return this.GetOrDeclare3("zan_rt_register_site_field_graphs", this.ctx.VoidType(), this.ctx.PtrType(), this.ctx.PtrType(), this.ctx.Int64Type(), out fnTy);
-    }
-
-    // void zan_rt_register_site_field_graphs_ex(ptr genGraphs, i64 genCount, ptr clsGraphs, i64 clsCount, ptr arcReleaseFn)
-    public nint GetRtRegisterSiteFieldGraphsEx(out nint fnTy) {
-        return this.GetOrDeclare5("zan_rt_register_site_field_graphs_ex", this.ctx.VoidType(), this.ctx.PtrType(), this.ctx.Int64Type(), this.ctx.PtrType(), this.ctx.Int64Type(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_rt_register_leak_meta(ptr siteFNames, i64 siteCount, ptr genNames, ptr genFNames, i64 genCount, ptr clsFNames, i64 clsCount)
-    public nint GetRtRegisterLeakMeta(out nint fnTy) =>
-        this.GetOrDeclare7("zan_rt_register_leak_meta", this.ctx.VoidType(), this.ctx.PtrType(), this.ctx.Int64Type(), this.ctx.PtrType(), this.ctx.PtrType(), this.ctx.Int64Type(), this.ctx.PtrType(), this.ctx.Int64Type(), out fnTy);
-
-    // void zan_rt_live_enable(i32 enabled)
-    public nint GetRtLiveEnable(out nint fnTy) {
-        return this.GetOrDeclare1("zan_rt_live_enable", this.ctx.VoidType(), this.ctx.Int32Type(), out fnTy);
-    }
-
-    // i64 zan_rt_leak_cycles(ptr siteNames, ptr fieldNames, i64 siteCount, ptr logFh, i32 print)
-    public nint GetRtLeakCycles(out nint fnTy) {
-        return this.GetOrDeclare5("zan_rt_leak_cycles", this.ctx.Int64Type(), this.ctx.PtrType(), this.ctx.PtrType(), this.ctx.Int64Type(), this.ctx.PtrType(), this.ctx.Int32Type(), out fnTy);
-    }
-
-    // void zan_core_set_leak_cycles_hook(ptr fn)
-    public nint GetCoreSetLeakCyclesHook(out nint fnTy) {
-        return this.GetOrDeclare1("zan_core_set_leak_cycles_hook", this.ctx.VoidType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // ---- Exceptions & Console IO (CoreEh.zan) ----
-
-    // void zan_eh_panic_unhandled(nint exc)
-    public nint GetEhPanicUnhandled(out nint fnTy) {
-        return this.GetOrDeclareCold1("zan_eh_panic_unhandled", this.ctx.PtrType(), true, out fnTy);
-    }
-
-    // void zan_eh_panic_unhandled_vt(nint exc, nint vt)
-    public nint GetEhPanicUnhandledVt(out nint fnTy) {
-        return this.GetOrDeclareCold2("zan_eh_panic_unhandled_vt", this.ctx.PtrType(), this.ctx.PtrType(), true, out fnTy);
-    }
-
-    // nint zan_eh_current_get()
-    public nint GetEhCurrentGet(out nint fnTy) {
-        return this.GetOrDeclareNoUnwindWillReturn0("zan_eh_current_get", this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_eh_current_set(nint exc)
-    public nint GetEhCurrentSet(out nint fnTy) {
-        return this.GetOrDeclareNoUnwindWillReturn1("zan_eh_current_set", this.ctx.VoidType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // nint zan_eh_tls_get() -> &CoreEhTls { [+0] CurrentExc, [+8] PendingExc, [+16] TryDepth }
     public nint GetEhTlsGet(out nint fnTy) {
         RuntimeFnEntry existing = new RuntimeFnEntry(0, 0);
         if (this.cache.TryGetValue("zan_eh_tls_get", out existing)) {
             fnTy = existing.FnTy;
             return existing.FnVal;
         }
-        // Attributes only on external declarations: a runtime compiled into the module defines it
-        // (returning nint), and a memory(none) claim on that body would be false. EhCodegen puts
-        // the same contract on each call site instead.
-        RuntimeFnEntry e = this.GetOrDeclare("zan_eh_tls_get", this.ctx.PtrType(), this.emptyParms);
+        RuntimeFnEntry e = this.GetOrDeclare("zan_eh_tls_get", this.tyPtr, this.emptyParms);
         if (this.mod.IsDeclaration(e.FnVal)) {
-            // Same pointer for every call on a thread (a coroutine step never migrates mid-call):
-            // memory(none) lets LLVM CSE the per-inlined-callee lookups and hoist them out of loops.
             this.mod.AddFunctionAttr(e.FnVal, "nounwind");
             this.mod.AddFunctionAttr(e.FnVal, "willreturn");
             this.mod.AddFunctionAttrValue(e.FnVal, "memory", 0UL);
-            // Every lowered function already dereferences the block unconditionally (post-call
-            // PendingExc checks); saying so lets LICM hoist those checks out of loops.
-            if (this.EhTlsBytes > 0UL && this.ctx.FunctionReturnType(e.FnVal) == this.ctx.PtrType()) {
+            if (this.EhTlsBytes > 0UL && this.ctx.FunctionReturnType(e.FnVal) == this.tyPtr) {
                 this.mod.AddValueAttr(e.FnVal, 0U, "nonnull", 0UL, false);
                 this.mod.AddValueAttr(e.FnVal, 0U, "dereferenceable", this.EhTlsBytes, false);
             }
@@ -647,294 +333,60 @@ public class RuntimeDeclTable {
         return e.FnVal;
     }
 
-    // void zan_eh_pending_set(nint exc)
-    public nint GetEhPendingSet(out nint fnTy) {
-        return this.GetOrDeclareNoUnwindWillReturn1("zan_eh_pending_set", this.ctx.VoidType(), this.ctx.PtrType(), out fnTy);
-    }
+    // ---- Stackless "ZCOF" Coroutine & IO-Reactor Runtime ----
+    public nint GetCoFrameAllocFast(out nint fnTy) => this.Decl("__zan_co_frame_alloc_fast", "pl", AttrNone, out fnTy);
+    public nint GetCoFrameFreeFast(out nint fnTy) => this.Decl("__zan_co_frame_free_fast", "vp", AttrNone, out fnTy);
+    public nint GetCoFrameRetireKeep(out nint fnTy) => this.Decl("__zan_co_frame_retire_keep", "vp", AttrNone, out fnTy);
+    public nint GetArcSetCoRetire(out nint fnTy) => this.Decl("zan_arc_set_co_retire", "vp", AttrNone, out fnTy);
+    public nint GetArcSetCoFree(out nint fnTy) => this.Decl("zan_arc_set_co_free", "vp", AttrNone, out fnTy);
+    public nint GetCoSchedInit(out nint fnTy) => this.Decl("zan_co_sched_init", "v", AttrNone, out fnTy);
+    public nint GetCoReady(out nint fnTy) => this.Decl("zan_co_ready", "vpp", AttrNone, out fnTy);
+    public nint GetCoDelay(out nint fnTy) => this.Decl("zan_co_delay", "vlpp", AttrNone, out fnTy);
+    public nint GetCoSchedRun(out nint fnTy) => this.Decl("zan_co_sched_run", "v", AttrNone, out fnTy);
+    public nint GetCoSchedRunUntil(out nint fnTy) => this.Decl("zan_co_sched_run_until", "vp", AttrNone, out fnTy);
+    public nint GetCoPoll(out nint fnTy) => this.Decl("zan_co_poll", "i", AttrNone, out fnTy);
+    public nint GetCoLiveAdd(out nint fnTy) => this.Decl("zan_co_live_add", "vp", AttrNone, out fnTy);
+    public nint GetCoLiveHas(out nint fnTy) => this.Decl("zan_co_live_has", "ip", AttrNone, out fnTy);
+    public nint GetCoTaskToken(out nint fnTy) => this.Decl("zan_co_task_token", "lppp", AttrNone, out fnTy);
+    public nint GetTaskIsDone(out nint fnTy) => this.Decl("zan_task_isdone", "il", AttrNone, out fnTy);
+    public nint GetTaskAcquire(out nint fnTy) => this.Decl("zan_task_acquire", "pli", AttrNone, out fnTy);
+    public nint GetTaskUnpin(out nint fnTy) => this.Decl("zan_task_unpin", "vp", AttrNone, out fnTy);
+    public nint GetTaskFrameCancel(out nint fnTy) => this.Decl("zan_task_frame_cancel", "vp", AttrNone, out fnTy);
+    public nint GetJoinComplete(out nint fnTy) => this.Decl("zan_join_complete", "vp", AttrNone, out fnTy);
+    public nint GetJoinCompletePostFence(out nint fnTy) => this.Decl("zan_join_complete_post_fence", "vp", AttrNone, out fnTy);
+    public nint GetCoCancelChain(out nint fnTy) => this.Decl("zan_co_cancel_chain", "vp", AttrNone, out fnTy);
+    public nint GetCoExtWake(out nint fnTy) => this.Decl("zan_co_ext_wake", "vp", AttrNone, out fnTy);
+    public nint GetJoinWait2(out nint fnTy) => this.Decl("zan_join_wait2", "ilpp", AttrNone, out fnTy);
+    public nint GetJoinOutcome(out nint fnTy) => this.Decl("zan_join_outcome", "plpp", AttrNone, out fnTy);
+    public nint GetGatePark(out nint fnTy) => this.Decl("zan_gate_park", "vlpp", AttrNone, out fnTy);
+    public nint GetGateParkTicket(out nint fnTy) => this.Decl("zan_gate_park_ticket", "vllpp", AttrNone, out fnTy);
+    public nint GetIoWaitCo(out nint fnTy) => this.Decl("zan_io_wait_co", "vlipp", AttrNone, out fnTy);
+    public nint GetIoRecvCo(out nint fnTy) => this.Decl("zan_io_recv_co", "vlpippp", AttrNone, out fnTy);
+    public nint GetIoRecvToCo(out nint fnTy) => this.Decl("zan_io_recv_to_co", "vlpilppp", AttrNone, out fnTy);
+    public nint GetIoAcceptCo(out nint fnTy) => this.Decl("zan_io_accept_co", "vlppp", AttrNone, out fnTy);
+    public nint GetIoResolveCo(out nint fnTy) => this.Decl("zan_io_resolve_co", "vpppp", AttrNone, out fnTy);
+    public nint GetIoResolveSaCo(out nint fnTy) => this.Decl("zan_io_resolve_sa_co", "vpipippp", AttrNone, out fnTy);
+    public nint GetBlockingCheckedCo(out nint fnTy) => this.Decl("zan_rt_blocking_checked_co", "vpillllpppp", AttrNone, out fnTy);
+    public nint GetJoinNew(out nint fnTy) => this.Decl("zan_join_new", "lii", AttrNone, out fnTy);
+    public nint GetJoinBind(out nint fnTy) => this.Decl("zan_join_bind", "ilpi", AttrNone, out fnTy);
+    public nint GetJoinCancel(out nint fnTy) => this.Decl("zan_join_cancel", "vl", AttrNone, out fnTy);
 
-    // void zan_eh_pending_clear()
-    public nint GetEhPendingClear(out nint fnTy) {
-        return this.GetOrDeclareNoUnwindWillReturn0("zan_eh_pending_clear", this.ctx.VoidType(), out fnTy);
-    }
-
-    // nint zan_eh_pending_get()
-    public nint GetEhPendingGet(out nint fnTy) {
-        return this.GetOrDeclareNoUnwindWillReturn0("zan_eh_pending_get", this.ctx.PtrType(), out fnTy);
-    }
-
-    // ---- Stackless "ZCOF" Coroutine & M:N Scheduler Runtime (IoSched / CoRuntime / RtTimer*) ----
-
-    // ptr __zan_co_frame_alloc_fast(ulong size)
-    public nint GetCoFrameAllocFast(out nint fnTy) {
-        return this.GetOrDeclare1("__zan_co_frame_alloc_fast", this.ctx.PtrType(), this.ctx.Int64Type(), out fnTy);
-    }
-
-    // void __zan_co_frame_free_fast(ptr frame)
-    public nint GetCoFrameFreeFast(out nint fnTy) {
-        return this.GetOrDeclare1("__zan_co_frame_free_fast", this.ctx.VoidType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void __zan_co_frame_retire_keep(ptr frame)
-    public nint GetCoFrameRetireKeep(out nint fnTy) {
-        return this.GetOrDeclare1("__zan_co_frame_retire_keep", this.ctx.VoidType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_arc_set_co_retire(ptr fn)
-    public nint GetArcSetCoRetire(out nint fnTy) {
-        return this.GetOrDeclare1("zan_arc_set_co_retire", this.ctx.VoidType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_arc_set_co_free(ptr fn)
-    public nint GetArcSetCoFree(out nint fnTy) {
-        return this.GetOrDeclare1("zan_arc_set_co_free", this.ctx.VoidType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_co_sched_init()
-    public nint GetCoSchedInit(out nint fnTy) {
-        return this.GetOrDeclare0("zan_co_sched_init", this.ctx.VoidType(), out fnTy);
-    }
-
-    // void zan_co_ready(ptr frame, ptr step)
-    public nint GetCoReady(out nint fnTy) {
-        return this.GetOrDeclare2("zan_co_ready", this.ctx.VoidType(), this.ctx.PtrType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_co_delay(i64 ms, ptr frame, ptr step)
-    public nint GetCoDelay(out nint fnTy) {
-        return this.GetOrDeclare3("zan_co_delay", this.ctx.VoidType(), this.ctx.Int64Type(), this.ctx.PtrType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_co_sched_run()
-    public nint GetCoSchedRun(out nint fnTy) {
-        return this.GetOrDeclare0("zan_co_sched_run", this.ctx.VoidType(), out fnTy);
-    }
-
-    // void zan_co_sched_run_until(ptr donePtr)
-    public nint GetCoSchedRunUntil(out nint fnTy) {
-        return this.GetOrDeclare1("zan_co_sched_run_until", this.ctx.VoidType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // int zan_co_poll()
-    public nint GetCoPoll(out nint fnTy) {
-        return this.GetOrDeclare0("zan_co_poll", this.ctx.Int32Type(), out fnTy);
-    }
-
-    // void zan_co_live_add(ptr frame)
-    public nint GetCoLiveAdd(out nint fnTy) {
-        return this.GetOrDeclare1("zan_co_live_add", this.ctx.VoidType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // int zan_co_live_has(ptr frame)
-    public nint GetCoLiveHas(out nint fnTy) {
-        return this.GetOrDeclare1("zan_co_live_has", this.ctx.Int32Type(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // u64 zan_co_task_token(ptr frame, ptr done, ptr cancel)
-    public nint GetCoTaskToken(out nint fnTy) {
-        return this.GetOrDeclare3("zan_co_task_token", this.ctx.Int64Type(), this.ctx.PtrType(), this.ctx.PtrType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // int zan_task_isdone(u64 token)
-    public nint GetTaskIsDone(out nint fnTy) {
-        return this.GetOrDeclare1("zan_task_isdone", this.ctx.Int32Type(), this.ctx.Int64Type(), out fnTy);
-    }
-
-    // ptr zan_task_acquire(u64 token, int consume)
-    public nint GetTaskAcquire(out nint fnTy) {
-        return this.GetOrDeclare2("zan_task_acquire", this.ctx.PtrType(), this.ctx.Int64Type(), this.ctx.Int32Type(), out fnTy);
-    }
-
-    // void zan_task_unpin(ptr frame)
-    public nint GetTaskUnpin(out nint fnTy) {
-        return this.GetOrDeclare1("zan_task_unpin", this.ctx.VoidType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_task_frame_cancel(ptr frame) — structured cancel: marks the frame and walks
-    // its registry subtree (await edge + TaskTree 1-to-N children).
-    public nint GetTaskFrameCancel(out nint fnTy) {
-        return this.GetOrDeclare1("zan_task_frame_cancel", this.ctx.VoidType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_join_complete(ptr frame)
-    public nint GetJoinComplete(out nint fnTy) {
-        return this.GetOrDeclare1("zan_join_complete", this.ctx.VoidType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_join_complete_post_fence(ptr frame)
-    public nint GetJoinCompletePostFence(out nint fnTy) {
-        return this.GetOrDeclare1("zan_join_complete_post_fence", this.ctx.VoidType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_co_cancel_chain(ptr frame)
-    public nint GetCoCancelChain(out nint fnTy) {
-        return this.GetOrDeclare1("zan_co_cancel_chain", this.ctx.VoidType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_co_ext_wake(ptr frame)
-    public nint GetCoExtWake(out nint fnTy) {
-        return this.GetOrDeclare1("zan_co_ext_wake", this.ctx.VoidType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // int zan_join_wait2(long entry, ptr frame, ptr step)
-    public nint GetJoinWait2(out nint fnTy) {
-        return this.GetOrDeclare3("zan_join_wait2", this.ctx.Int32Type(), this.ctx.Int64Type(), this.ctx.PtrType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // ptr zan_join_outcome(long entry, ptr resultOut, ptr ownedOut)
-    public nint GetJoinOutcome(out nint fnTy) {
-        return this.GetOrDeclare3("zan_join_outcome", this.ctx.PtrType(), this.ctx.Int64Type(), this.ctx.PtrType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_gate_park(i64 handle, ptr frame, ptr step)
-    public nint GetGatePark(out nint fnTy) {
-        return this.GetOrDeclare3("zan_gate_park", this.ctx.VoidType(), this.ctx.Int64Type(), this.ctx.PtrType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_gate_park_ticket(i64 handle, i64 ticket, ptr frame, ptr step)
-    public nint GetGateParkTicket(out nint fnTy) {
-        return this.GetOrDeclare4("zan_gate_park_ticket", this.ctx.VoidType(), this.ctx.Int64Type(), this.ctx.Int64Type(), this.ctx.PtrType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // ---- Async Socket IO-Reactor & Join Hooks (IoReactor.zan / IoDns.zan / RtTimerCo.zan) ----
-
-    // void zan_io_wait_co(nint fd, int interest, ptr frame, ptr step)
-    public nint GetIoWaitCo(out nint fnTy) {
-        return this.GetOrDeclare4("zan_io_wait_co", this.ctx.VoidType(), this.ctx.Int64Type(), this.ctx.Int32Type(), this.ctx.PtrType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_io_recv_co(nint fd, ptr buf, int len, ptr frame, ptr step, ptr out_n)
-    public nint GetIoRecvCo(out nint fnTy) {
-        return this.GetOrDeclare6("zan_io_recv_co", this.ctx.VoidType(), this.ctx.Int64Type(), this.ctx.PtrType(), this.ctx.Int32Type(), this.ctx.PtrType(), this.ctx.PtrType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_io_recv_to_co(nint fd, ptr buf, int len, long timeout_ms, ptr frame, ptr step, ptr out_n)
-    public nint GetIoRecvToCo(out nint fnTy) =>
-        this.GetOrDeclare7("zan_io_recv_to_co", this.ctx.VoidType(), this.ctx.Int64Type(), this.ctx.PtrType(), this.ctx.Int32Type(), this.ctx.Int64Type(), this.ctx.PtrType(), this.ctx.PtrType(), this.ctx.PtrType(), out fnTy);
-
-    // void zan_io_accept_co(nint fd, ptr frame, ptr step, ptr out_fd)
-    public nint GetIoAcceptCo(out nint fnTy) =>
-        this.GetOrDeclare4("zan_io_accept_co", this.ctx.VoidType(), this.ctx.Int64Type(), this.ctx.PtrType(), this.ctx.PtrType(), this.ctx.PtrType(), out fnTy);
-
-    // void zan_io_resolve_co(ptr host, ptr frame, ptr step, ptr out_i32)
-    public nint GetIoResolveCo(out nint fnTy) =>
-        this.GetOrDeclare4("zan_io_resolve_co", this.ctx.VoidType(), this.ctx.PtrType(), this.ctx.PtrType(), this.ctx.PtrType(), this.ctx.PtrType(), out fnTy);
-
-    // void zan_io_resolve_sa_co(ptr name, int port, ptr buf, int cap, ptr frame, ptr step, ptr out_i32)
-    public nint GetIoResolveSaCo(out nint fnTy) =>
-        this.GetOrDeclare7("zan_io_resolve_sa_co", this.ctx.VoidType(), this.ctx.PtrType(), this.ctx.Int32Type(), this.ctx.PtrType(), this.ctx.Int32Type(), this.ctx.PtrType(), this.ctx.PtrType(), this.ctx.PtrType(), out fnTy);
-
-    // void zan_rt_blocking_checked_co(ptr fn, int argc, i64 a0, i64 a1, i64 a2, i64 a3,
-    //                                 ptr frame, ptr step, ptr out64, ptr statusPtr)
-    public nint GetBlockingCheckedCo(out nint fnTy) {
-        RuntimeFnEntry existing = new RuntimeFnEntry(0, 0);
-        if (this.cache.TryGetValue("zan_rt_blocking_checked_co", out existing)) {
-            fnTy = existing.FnTy;
-            return existing.FnVal;
-        }
-        nint[] parms = new nint[10];
-        parms[0] = this.ctx.PtrType();
-        parms[1] = this.ctx.Int32Type();
-        parms[2] = this.ctx.Int64Type();
-        parms[3] = this.ctx.Int64Type();
-        parms[4] = this.ctx.Int64Type();
-        parms[5] = this.ctx.Int64Type();
-        parms[6] = this.ctx.PtrType();
-        parms[7] = this.ctx.PtrType();
-        parms[8] = this.ctx.PtrType();
-        parms[9] = this.ctx.PtrType();
-        RuntimeFnEntry e = this.GetOrDeclare("zan_rt_blocking_checked_co", this.ctx.VoidType(), parms);
-        fnTy = e.FnTy;
-        return e.FnVal;
-    }
-
-    // long zan_join_new(int npairs, int any)
-    public nint GetJoinNew(out nint fnTy) {
-        return this.GetOrDeclare2("zan_join_new", this.ctx.Int64Type(), this.ctx.Int32Type(), this.ctx.Int32Type(), out fnTy);
-    }
-
-    // int zan_join_bind(long entry, ptr frame, int idx)
-    public nint GetJoinBind(out nint fnTy) {
-        return this.GetOrDeclare3("zan_join_bind", this.ctx.Int32Type(), this.ctx.Int64Type(), this.ctx.PtrType(), this.ctx.Int32Type(), out fnTy);
-    }
-
-    // void zan_join_cancel(long entry)
-    public nint GetJoinCancel(out nint fnTy) {
-        return this.GetOrDeclare1("zan_join_cancel", this.ctx.VoidType(), this.ctx.Int64Type(), out fnTy);
-    }
-
-    // void zan_io_print_str(nint s)
-    public nint GetIoPrintStr(out nint fnTy) {
-        return this.GetOrDeclareNoUnwindWillReturn1("zan_io_print_str", this.ctx.VoidType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_io_println_str(nint s)
-    public nint GetIoPrintlnStr(out nint fnTy) {
-        return this.GetOrDeclareNoUnwindWillReturn1("zan_io_println_str", this.ctx.VoidType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_io_eprintln_str(nint s)
-    public nint GetIoEprintlnStr(out nint fnTy) {
-        return this.GetOrDeclareNoUnwindWillReturn1("zan_io_eprintln_str", this.ctx.VoidType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    // void zan_io_print_i64(long v)
-    public nint GetIoPrintI64(out nint fnTy) {
-        return this.GetOrDeclareNoUnwindWillReturn1("zan_io_print_i64", this.ctx.VoidType(), this.ctx.Int64Type(), out fnTy);
-    }
-
-    // void zan_io_println_i64(long v)
-    public nint GetIoPrintlnI64(out nint fnTy) {
-        return this.GetOrDeclareNoUnwindWillReturn1("zan_io_println_i64", this.ctx.VoidType(), this.ctx.Int64Type(), out fnTy);
-    }
-
-    // void zan_io_println_f64(double v)
-    public nint GetIoPrintlnF64(out nint fnTy) {
-        return this.GetOrDeclareNoUnwindWillReturn1("zan_io_println_f64", this.ctx.VoidType(), this.ctx.DoubleType(), out fnTy);
-    }
-
-    // ulong strlen(ptr s)
-    public nint GetCStrlen(out nint fnTy) {
-        return this.GetOrDeclareReadOnly1("strlen", this.ctx.Int64Type(), this.ctx.PtrType(), out fnTy);
-    }
+    // ---- Console IO & Libc ----
+    public nint GetIoPrintStr(out nint fnTy) => this.Decl("zan_io_print_str", "vp", AttrNwWr, out fnTy);
+    public nint GetIoPrintlnStr(out nint fnTy) => this.Decl("zan_io_println_str", "vp", AttrNwWr, out fnTy);
+    public nint GetIoEprintlnStr(out nint fnTy) => this.Decl("zan_io_eprintln_str", "vp", AttrNwWr, out fnTy);
+    public nint GetIoPrintI64(out nint fnTy) => this.Decl("zan_io_print_i64", "vl", AttrNwWr, out fnTy);
+    public nint GetIoPrintlnI64(out nint fnTy) => this.Decl("zan_io_println_i64", "vl", AttrNwWr, out fnTy);
+    public nint GetIoPrintlnF64(out nint fnTy) => this.Decl("zan_io_println_f64", "vd", AttrNwWr, out fnTy);
+    public nint GetCStrlen(out nint fnTy) => this.Decl("strlen", "lp", AttrReadOnly, out fnTy);
 
     // ---- 128-bit Decimal Runtime (src/runtime/ZanDecimalRuntime.zan) ----
-
-    public nint GetDecimalBinOp(string suffix, out nint fnTy) {
-        string sym = "__" + "zan_decimal_" + suffix;
-        return this.GetOrDeclareNoUnwindWillReturn3(sym, this.ctx.VoidType(), this.ctx.PtrType(), this.ctx.PtrType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    public nint GetDecimalHash(out nint fnTy) {
-        return this.GetOrDeclareReadOnly1("zan_decimal_hash", this.ctx.Int64Type(), this.ctx.PtrType(), out fnTy);
-    }
-
-    public nint GetDecimalCmp(out nint fnTy) {
-        string sym = "__" + "zan_decimal_cmp";
-        return this.GetOrDeclareReadOnly2(sym, this.ctx.Int32Type(), this.ctx.PtrType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    public nint GetDecimalFromF64(out nint fnTy) {
-        string sym = "__" + "zan_decimal_from_double";
-        return this.GetOrDeclareNoUnwindWillReturn2(sym, this.ctx.VoidType(), this.ctx.DoubleType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    public nint GetDecimalToI64(out nint fnTy) {
-        string sym = "__" + "zan_decimal_to_int64";
-        return this.GetOrDeclareNoUnwindWillReturn1(sym, this.ctx.Int64Type(), this.ctx.PtrType(), out fnTy);
-    }
-
-    public nint GetDecimalToF64(out nint fnTy) {
-        string sym = "__" + "zan_decimal_to_double";
-        return this.GetOrDeclareReadOnly1(sym, this.ctx.DoubleType(), this.ctx.PtrType(), out fnTy);
-    }
-
-    public nint GetDecimalToString(out nint fnTy) {
-        string sym = "__" + "zan_decimal_to_string";
-        return this.GetOrDeclareNoUnwindWillReturn3(sym, this.ctx.Int32Type(), this.ctx.PtrType(), this.ctx.PtrType(), this.ctx.Int64Type(), out fnTy);
-    }
-
-    public nint GetDecimalParse(out nint fnTy) {
-        string sym = "__" + "zan_decimal_parse";
-        return this.GetOrDeclareNoUnwindWillReturn3(sym, this.ctx.Int8Type(), this.ctx.PtrType(), this.ctx.Int64Type(), this.ctx.PtrType(), out fnTy);
-    }
+    public nint GetDecimalBinOp(string suffix, out nint fnTy) => this.Decl("__" + "zan_decimal_" + suffix, "vppp", AttrNwWr, out fnTy);
+    public nint GetDecimalHash(out nint fnTy) => this.Decl("zan_decimal_hash", "lp", AttrReadOnly, out fnTy);
+    public nint GetDecimalCmp(out nint fnTy) => this.Decl("__" + "zan_decimal_cmp", "ipp", AttrReadOnly, out fnTy);
+    public nint GetDecimalFromF64(out nint fnTy) => this.Decl("__" + "zan_decimal_from_double", "vdp", AttrNwWr, out fnTy);
+    public nint GetDecimalToI64(out nint fnTy) => this.Decl("__" + "zan_decimal_to_int64", "lp", AttrNwWr, out fnTy);
+    public nint GetDecimalToF64(out nint fnTy) => this.Decl("__" + "zan_decimal_to_double", "dp", AttrReadOnly, out fnTy);
+    public nint GetDecimalToString(out nint fnTy) => this.Decl("__" + "zan_decimal_to_string", "ippl", AttrNwWr, out fnTy);
+    public nint GetDecimalParse(out nint fnTy) => this.Decl("__" + "zan_decimal_parse", "bppl", AttrNwWr, out fnTy);
 }
