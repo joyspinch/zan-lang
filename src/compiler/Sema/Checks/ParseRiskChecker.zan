@@ -40,9 +40,14 @@ public class ParseRiskChecker : SemaCheckContext {
     private List<int> sites;   // (caller symbol, call node, escaping mask) triples
     private int parseName;
     private int addName;
+    private int clearName;
+    private int lenName;
+    private int countName;
     private int resultName;
     private int waitName;
     private int isCompletedName;
+    private int listFullId;
+    private int guidFullId;
     private int taskTypeSym;
     private int taskJoinTypeSym;
     // A positive use is the local, return or argument node receiving a task.
@@ -123,6 +128,11 @@ public class ParseRiskChecker : SemaCheckContext {
                                      SourceMap sourceMap, List<string> entryFiles, bool strict, bool strictStrings, bool strictThrows, bool strictTasks,
                                      int[] callbackSigs, int parseId, int addId, int resultId, int waitId,
                                      int isCompId, int taskFullId, int taskJoinFullId) {
+        int clearId = interner != null ? interner.FindId("Clear") : 0;
+        int lenId = interner != null ? interner.FindId("Length") : 0;
+        int countId = interner != null ? interner.FindId("Count") : 0;
+        int listId = interner != null ? interner.FindId("System.Collections.Generic.List") : 0;
+        int guidId = interner != null ? interner.FindId("System.Guid") : 0;
         ReceiverDispatch dispatch = new ReceiverDispatch(arena, sema);
         ParseRiskChecker c = new ParseRiskChecker(arena, sema, interner, diag, dispatch);
         List<int> types = c.CollectTypes(sourceMap, entryFiles, taskFullId, taskJoinFullId);
@@ -132,9 +142,14 @@ public class ParseRiskChecker : SemaCheckContext {
             pass.callbackSigs = callbackSigs;
             pass.parseName = parseId;
             pass.addName = addId;
+            pass.clearName = clearId;
+            pass.lenName = lenId;
+            pass.countName = countId;
             pass.resultName = resultId;
             pass.waitName = waitId;
             pass.isCompletedName = isCompId;
+            pass.listFullId = listId;
+            pass.guidFullId = guidId;
             pass.taskTypeSym = c.taskTypeSym;
             pass.taskJoinTypeSym = c.taskJoinTypeSym;
             pass.user = c.user;
@@ -880,9 +895,9 @@ public class ParseRiskChecker : SemaCheckContext {
         if (eff <= 0) { return false; }
         SemaType t = this.sema.Types.GetType(eff);
         if (t.Kind == TypeKind.Array) { return t.Rank == 1 && this.IsTask(t.ElemTypeId); }
-        return t.Kind == TypeKind.GenericInst && t.SymId > 0 && t.ArgLen == 1 &&
-            (this.IsTask(this.sema.Types.GetTypeArg(eff, 0)) || this.sema.Types.GetTypeArg(eff, 0) == this.sema.Types.TypeI64) &&
-            this.interner.Get(this.sema.Symbols.GetSymbol(t.SymId).FullNameId) == "System.Collections.Generic.List";
+        return t.Kind == TypeKind.GenericInst && t.SymId > 0 && t.ArgLen == 1 && this.listFullId > 0 &&
+            this.sema.Symbols.GetSymbol(t.SymId).FullNameId == this.listFullId &&
+            (this.IsTask(this.sema.Types.GetTypeArg(eff, 0)) || this.sema.Types.GetTypeArg(eff, 0) == this.sema.Types.TypeI64);
     }
 
     // List<long> stores only the generation token. A temporary task can
@@ -976,9 +991,8 @@ public class ParseRiskChecker : SemaCheckContext {
         if (this.batchScopes[local] != this.branch) { return false; }
         if (call) {
             if (this.sema.Types.GetType(this.sema.Types.UnwrapNullable(this.sema.Symbols.GetSymbol(local).TypeId)).Kind != TypeKind.GenericInst) { return false; }
-            string name = this.interner.Get(target.NameId);
-            if (name == "Clear" && n.ListLen == 0) { slots.Clear(); return true; }
-            if (name != "Add" || n.ListLen != 1) { return false; }
+            if (this.clearName > 0 && target.NameId == this.clearName && n.ListLen == 0) { slots.Clear(); return true; }
+            if (target.NameId != this.addName || n.ListLen != 1) { return false; }
             this.StoreItem(slots, slots.Count, this.arena.GetChild(id, 0), caller, mask);
             return true;
         }
@@ -1181,8 +1195,7 @@ public class ParseRiskChecker : SemaCheckContext {
             if ((n.Kind == AstKind.Call || n.Kind == AstKind.Assign) && n.A >= 0 && this.BatchWrite(id, n, caller, mask)) { return; }
             if (n.Kind == AstKind.MemberAccess && n.A >= 0 && this.arena.GetNode(n.A).Kind == AstKind.Ident &&
                 this.batches.ContainsKey(this.sema.GetNodeSymbol(n.A))) {
-                string name = this.interner.Get(n.NameId);
-                if (name == "Length" || name == "Count") { return; }
+                if (n.NameId > 0 && (n.NameId == this.lenName || n.NameId == this.countName)) { return; }
             }
             // Aliasing, ref/out, reassignment or arbitrary calls may mutate the batch.
             if (n.Kind == AstKind.Ident) { this.batches.Remove(this.sema.GetNodeSymbol(id)); }
@@ -1418,10 +1431,11 @@ public class ParseRiskChecker : SemaCheckContext {
 
     private int GuidMask(int id, int dest) {
         if (dest <= 0) { return 0; }
+        if (this.guidFullId <= 0) { return 0; }
         Symbol ctor = this.sema.Symbols.GetSymbol(dest);
         if (ctor.Kind != SymbolKind.Ctor || ctor.ParentSymId <= 0 || this.sema.Symbols.GetParamCount(ctor.Id) != 1 ||
             this.sema.Symbols.GetSymbol(this.sema.Symbols.GetParam(dest, 0)).TypeId != this.sema.Types.TypeString ||
-            this.interner.Get(this.sema.Symbols.GetSymbol(ctor.ParentSymId).FullNameId) != "System.Guid") { return 0; }
+            this.sema.Symbols.GetSymbol(ctor.ParentSymId).FullNameId != this.guidFullId) { return 0; }
         AstNode arg = this.arena.GetNode(this.arena.GetChild(id, 0));
         if (arg.Kind == AstKind.NamedArg) { arg = this.arena.GetNode(arg.A); }
         if (arg.Kind != AstKind.LitString) { return ExceptionHandlers.Format; }

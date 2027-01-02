@@ -97,7 +97,7 @@ set(_stage1_link "${CMAKE_BINARY_DIR}/zanc2.next${CMAKE_EXECUTABLE_SUFFIX}")
 set(_stage2_link "${CMAKE_BINARY_DIR}/zanc2_stage2.next${CMAKE_EXECUTABLE_SUFFIX}")
 set(_promote_compiler ${_promote_file} "${_zanc2_stage2_exe}" "${_zanc_promoted_exe}")
 add_custom_command(OUTPUT "${_zanc2_exe}"
-  COMMAND "${_bootstrap_compiler}" ${_zanc2_srcs} ${_zanc2_stage1_stdlib} ${_bootstrap_flags} -O2 --codegen-units=0 -o "${_stage1_link}"
+  COMMAND "${_bootstrap_compiler}" ${_zanc2_srcs} ${_zanc2_stage1_stdlib} ${_bootstrap_flags} --no-build-cache -O2 --codegen-units=0 -o "${_stage1_link}"
   COMMAND ${_install_compiler} "${_stage1_link}" "${_zanc2_exe}"
   DEPENDS zanc_host_toolchain ${_publisher_dep} ${_bootstrap_deps} ${_zanc2_link_rt_srcs} ${_zanc2_srcs} ${_stdlib_srcs}
   COMMENT "Building pure-Zan compiler (zanc2)"
@@ -109,7 +109,7 @@ set(_core_candidate "${CMAKE_BINARY_DIR}/zanc2_zanrt_core.next${CMAKE_C_OUTPUT_E
 add_custom_command(OUTPUT "${_zanc2_rt_core_obj}"
   COMMAND "${_zanc2_exe}"
           ${_zanc2_rt_core_srcs}
-          -c -O2 -o "${_core_candidate}"
+          --no-build-cache -c -O2 -o "${_core_candidate}"
   COMMAND ${_install_compiler} "${_core_candidate}" "${_zanc2_rt_core_obj}"
   DEPENDS ${_zanc2_tgt} "${_zanc2_exe}" ${_publisher_dep} ${_zanc2_rt_core_srcs}
   COMMENT "Building pure-Zan Core micro-runtime (zanc2_zanrt_core) via zanc2"
@@ -122,7 +122,7 @@ endif()
 add_custom_command(OUTPUT "${_zanc2_stage2_exe}"
   COMMAND "${_zanc2_exe}"
           ${_zanc2_srcs}
-          ${_zanc2_stdlib} --runtime-obj "${_zanc2_rt_core_obj}" ${_selfhost_icon_args}
+          ${_zanc2_stdlib} --no-build-cache --runtime-obj "${_zanc2_rt_core_obj}" ${_selfhost_icon_args}
           -O2 --codegen-units=0 -o "${_stage2_link}"
   COMMAND ${_install_compiler} "${_stage2_link}" "${_zanc2_stage2_exe}"
   DEPENDS zanc_host_toolchain ${_publisher_dep} ${_zanc2_tgt} "${_zanc2_exe}" "${_zanc2_rt_core_obj}"
@@ -137,7 +137,7 @@ set(_zanc2_stage2_check "${CMAKE_BINARY_DIR}/zanc2_stage2.checked")
 # rule copies whenever Stage2 changes; the zanc target re-copies (no-op when
 # identical) so a deleted build/zanc is restored on the next build.
 add_custom_command(OUTPUT "${_zanc2_stage2_check}"
-  COMMAND "${_zanc2_stage2_exe}" --check-only ${_zanc2_stdlib} ${_zanc2_srcs}
+  COMMAND "${_zanc2_stage2_exe}" --check-only --no-build-cache ${_zanc2_stdlib} ${_zanc2_srcs}
   COMMAND ${_promote_compiler}
   COMMAND ${CMAKE_COMMAND} -E touch "${_zanc2_stage2_check}"
   DEPENDS "${_zanc2_stage2_exe}" ${_zanc2_srcs} ${_stdlib_srcs}

@@ -25,6 +25,15 @@ public class SafetyIronRulesChecker : SemaCheckContext {
     private int curRetTypeId;
     private int methodDepth;
     private Dictionary<int, int> localOriginTypeSym;
+    private sbyte[] reflNameCache;
+    private int idGetType;
+    private int idTypeInfoFull;
+    private int idTypeFull;
+    private int idObjectFull;
+    private int idPrint;
+    private int idPrintln;
+    private int idDebug;
+    private int idConsole;
 
     private static readonly string PatTmpExact = "/tm" + "p";
     private static readonly string PatTmpSlash = "/tm" + "p/";
@@ -56,6 +65,15 @@ public class SafetyIronRulesChecker : SemaCheckContext {
         this.curRetTypeId = 0;
         this.methodDepth = 0;
         this.localOriginTypeSym = new Dictionary<int, int>();
+        this.reflNameCache = new sbyte[(interner != null ? interner.Count() : 0) + 1];
+        this.idGetType = interner != null ? interner.FindId("GetType") : 0;
+        this.idTypeInfoFull = interner != null ? interner.FindId("System.TypeInfo") : 0;
+        this.idTypeFull = interner != null ? interner.FindId("System.Type") : 0;
+        this.idObjectFull = interner != null ? interner.FindId("System.Object") : 0;
+        this.idPrint = interner != null ? interner.FindId("print") : 0;
+        this.idPrintln = interner != null ? interner.FindId("println") : 0;
+        this.idDebug = interner != null ? interner.FindId("Debug") : 0;
+        this.idConsole = interner != null ? interner.FindId("Console") : 0;
     }
 
     public static void Check(
@@ -385,17 +403,27 @@ public class SafetyIronRulesChecker : SemaCheckContext {
         if (this.publishMode) { this.CheckPublishDebugCall(n); }
     }
 
+    private bool IsReflectionMemberNameId(int nameId) {
+        if (nameId <= 0 || nameId >= this.reflNameCache.Length) { return false; }
+        sbyte c = this.reflNameCache[nameId];
+        if (c != 0) { return c > 0; }
+        bool ok = SafetyIronRulesChecker.IsReflectionMemberCall(this.interner.Get(nameId));
+        this.reflNameCache[nameId] = ok ? (sbyte)1 : (sbyte)-1;
+        return ok;
+    }
+
     private void CheckReflectionCall(in AstNode n) {
         if (n.A < 0) { return; }
         AstNode callee = this.arena.GetNode(n.A);
-        if (callee.Kind != AstKind.MemberAccess || callee.A < 0 || callee.NameId <= 0) { return; }
-        string mName = this.interner.Get(callee.NameId);
-        if (!SafetyIronRulesChecker.IsReflectionMemberCall(mName)) { return; }
+        if (callee.Kind != AstKind.MemberAccess || callee.A < 0 || !this.IsReflectionMemberNameId(callee.NameId)) { return; }
 
         int recvSym = this.UnwrapTypeSym(this.sema.GetNodeType(callee.A));
         if (recvSym <= 0) { return; }
-        string recvFull = this.SymFullName(recvSym);
-        if (recvFull != "System.TypeInfo" && recvFull != "System.Type") { return; }
+        int recvFullId = this.sema.Symbols.GetSymbol(recvSym).FullNameId;
+        if (recvFullId <= 0 || (recvFullId != this.idTypeInfoFull && recvFullId != this.idTypeFull)) {
+            string recvFull = this.SymFullName(recvSym);
+            if (recvFull != "System.TypeInfo" && recvFull != "System.Type") { return; }
+        }
 
         int targetTypeSym = this.InferReflectTargetSym(callee.A);
         if (targetTypeSym <= 0) { return; }
@@ -405,6 +433,7 @@ public class SafetyIronRulesChecker : SemaCheckContext {
         }
         if ((ts.ExtraFlags & (SymExtraFlags.Reflectable() | SymExtraFlags.ReflectClosedDispatch())) != 0) { return; }
 
+        string mName = this.interner.Get(callee.NameId);
         string tName = this.SymName(targetTypeSym);
         this.ReportRule(this.strictReflect, "E3126", "W2230",
             "reflection call '" + mName + "' targets '" + tName + "' which is not marked [Reflectable]",
@@ -412,14 +441,14 @@ public class SafetyIronRulesChecker : SemaCheckContext {
     }
 
     private int InferReflectTargetSym(int exprNodeId) {
-        if (exprNodeId < 0 || exprNodeId >= this.arena.NodeCount()) { return 0; }
+        if (exprNodeId < 0 || exprNodeId >= this.nodeCount) { return 0; }
         AstNode en = this.arena.GetNode(exprNodeId);
         if (en.Kind == AstKind.TypeOf && en.A >= 0) {
             return this.UnwrapTypeSym(this.sema.GetNodeType(en.A));
         }
         if (en.Kind == AstKind.Call && en.A >= 0) {
             AstNode c = this.arena.GetNode(en.A);
-            if (c.Kind == AstKind.MemberAccess && c.A >= 0 && c.NameId > 0 && this.interner.Get(c.NameId) == "GetType") {
+            if (c.Kind == AstKind.MemberAccess && c.A >= 0 && this.idGetType > 0 && c.NameId == this.idGetType) {
                 return this.InferReflectTargetSym(c.A);
             }
         }
@@ -435,8 +464,13 @@ public class SafetyIronRulesChecker : SemaCheckContext {
         if (exprTid > 0) {
             SemaType ti = this.sema.Types.GetType(exprTid);
             if ((ti.Kind == TypeKind.Class || ti.Kind == TypeKind.Struct || ti.Kind == TypeKind.GenericInst) && ti.SymId > 0) {
-                string full = this.SymFullName(ti.SymId);
-                if (full != "System.TypeInfo" && full != "System.Type" && full != "System.Object") { return ti.SymId; }
+                int fullId = this.sema.Symbols.GetSymbol(ti.SymId).FullNameId;
+                if (fullId > 0) {
+                    if (fullId != this.idTypeInfoFull && fullId != this.idTypeFull && fullId != this.idObjectFull) { return ti.SymId; }
+                } else {
+                    string full = this.SymFullName(ti.SymId);
+                    if (full != "System.TypeInfo" && full != "System.Type" && full != "System.Object") { return ti.SymId; }
+                }
             }
         }
         return 0;
@@ -451,8 +485,8 @@ public class SafetyIronRulesChecker : SemaCheckContext {
         if (n.A < 0) { return; }
         AstNode callee = this.arena.GetNode(n.A);
         if (callee.Kind == AstKind.Ident && callee.NameId > 0) {
-            string fn = this.interner.Get(callee.NameId);
-            if (fn == "print" || fn == "println") {
+            if (callee.NameId == this.idPrint || callee.NameId == this.idPrintln) {
+                string fn = this.interner.Get(callee.NameId);
                 this.ReportRule(this.strictPublishDebug, "E3127", "W2231",
                     "bare debug output '" + fn + "(...)' in --publish build",
                     "replace with structured logging or remove before release", n.Span);
@@ -460,10 +494,13 @@ public class SafetyIronRulesChecker : SemaCheckContext {
             return;
         }
         if (callee.Kind != AstKind.MemberAccess || callee.A < 0 || callee.NameId <= 0) { return; }
-        string mName = this.interner.Get(callee.NameId);
         AstNode recv = this.arena.GetNode(callee.A);
-        if (recv.Kind != AstKind.Ident || recv.NameId <= 0) { return; }
-        string rName = this.interner.Get(recv.NameId);
+        if (recv.Kind != AstKind.Ident || recv.NameId <= 0 ||
+            (recv.NameId != this.idDebug && recv.NameId != this.idConsole)) {
+            return;
+        }
+        string rName = recv.NameId == this.idDebug ? "Debug" : "Console";
+        string mName = this.interner.Get(callee.NameId);
         if (rName == "Debug" && (mName == "Print" || mName == "WriteLine" || mName == "Write" || mName == "Assert")) {
             this.ReportRule(true, "E3127", "W2231",
                 "debug call 'Debug." + mName + "(...)' left in --publish build",
