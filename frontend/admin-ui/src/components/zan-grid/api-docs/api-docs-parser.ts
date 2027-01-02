@@ -120,10 +120,16 @@ export function parseTextParams(text: string, defaultLoc: string): ParamItem[] {
     });
 }
 
+type UnknownRecord = Record<string, unknown>;
+
+function toRecord(value: unknown): UnknownRecord {
+  return value && typeof value === 'object' ? (value as UnknownRecord) : {};
+}
+
 export function buildBodyExample(params: ParamItem[]): string {
   const bodyParams = params.filter(p => p.in === 'body');
   if (bodyParams.length === 0) return '{}';
-  const obj: Record<string, any> = {};
+  const obj: UnknownRecord = {};
   bodyParams.forEach(p => {
     if (p.defaultVal) {
       if (p.type === 'integer' || p.type === 'number') {
@@ -145,46 +151,57 @@ export function buildBodyExample(params: ParamItem[]): string {
   return JSON.stringify(obj, null, 2);
 }
 
-export function extractOpenApiParams(op: any): ParamItem[] {
+export function extractOpenApiParams(op: unknown): ParamItem[] {
+  const opRecord = toRecord(op);
   const list: ParamItem[] = [];
-  if (Array.isArray(op?.parameters)) {
-    for (const p of op.parameters) {
+  if (Array.isArray(opRecord.parameters)) {
+    for (const rawParam of opRecord.parameters) {
+      const p = toRecord(rawParam);
+      const schema = toRecord(p.schema);
       list.push({
-        name: String(p?.name || ''),
-        in: String(p?.in || 'query'),
-        type: String(p?.schema?.type || 'string'),
-        required: Boolean(p?.required),
-        defaultVal: p?.schema?.default !== undefined ? String(p.schema.default) : '',
-        description: String(p?.description || '')
+        name: String(p.name || ''),
+        in: String(p.in || 'query'),
+        type: String(schema.type || 'string'),
+        required: Boolean(p.required),
+        defaultVal: schema.default !== undefined ? String(schema.default) : '',
+        description: String(p.description || '')
       });
     }
   }
-  const bodySchema =
-    op?.requestBody?.content?.['application/json']?.schema ||
-    op?.requestBody?.content?.['application/x-www-form-urlencoded']?.schema;
-  if (bodySchema?.properties && typeof bodySchema.properties === 'object') {
-    const reqSet = new Set<string>(Array.isArray(bodySchema.required) ? bodySchema.required : []);
-    for (const [k, prop] of Object.entries<any>(bodySchema.properties)) {
+  const reqBody = toRecord(opRecord.requestBody);
+  const content = toRecord(reqBody.content);
+  const bodySchema = toRecord(
+    toRecord(content['application/json']).schema ||
+      toRecord(content['application/x-www-form-urlencoded']).schema
+  );
+  if (bodySchema.properties && typeof bodySchema.properties === 'object') {
+    const reqSet = new Set<string>(
+      Array.isArray(bodySchema.required) ? bodySchema.required.map(String) : []
+    );
+    for (const [k, rawProp] of Object.entries(bodySchema.properties as UnknownRecord)) {
+      const prop = toRecord(rawProp);
       list.push({
         name: k,
         in: 'body',
-        type: String(prop?.type || 'string'),
+        type: String(prop.type || 'string'),
         required: reqSet.has(k),
-        defaultVal: prop?.default !== undefined ? String(prop.default) : '',
-        description: String(prop?.description || '')
+        defaultVal: prop.default !== undefined ? String(prop.default) : '',
+        description: String(prop.description || '')
       });
     }
   }
   return list;
 }
 
-export function extractOpenApiResponses(op: any, fallbackText: string, fallbackSample: string): ResponseItem[] {
+export function extractOpenApiResponses(op: unknown, fallbackText: string, fallbackSample: string): ResponseItem[] {
+  const opRecord = toRecord(op);
   const items: ResponseItem[] = [];
-  if (op?.responses && typeof op.responses === 'object') {
-    for (const [status, spec] of Object.entries<any>(op.responses)) {
-      const contentObj = spec?.content && typeof spec.content === 'object' ? spec.content : {};
+  if (opRecord.responses && typeof opRecord.responses === 'object') {
+    for (const [status, rawSpec] of Object.entries(opRecord.responses as UnknownRecord)) {
+      const spec = toRecord(rawSpec);
+      const contentObj = spec.content && typeof spec.content === 'object' ? (spec.content as UnknownRecord) : {};
       const contentType = Object.keys(contentObj)[0] || 'application/json';
-      const media = contentObj[contentType] || {};
+      const media = toRecord(contentObj[contentType]);
       const example =
         media.example !== undefined
           ? typeof media.example === 'string'
@@ -194,7 +211,7 @@ export function extractOpenApiResponses(op: any, fallbackText: string, fallbackS
       const schema = media.schema ? JSON.stringify(media.schema, null, 2) : '';
       items.push({
         status,
-        description: String(spec?.description || ''),
+        description: String(spec.description || ''),
         contentType,
         example,
         schema

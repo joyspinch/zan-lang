@@ -1,4 +1,6 @@
-export function filterPickerRows(rows: any[], keyword: string): any[] {
+type UnknownRecord = Record<string, unknown>;
+
+export function filterPickerRows<T extends UnknownRecord = UnknownRecord>(rows: T[], keyword: string): T[] {
   const kw = keyword.trim().toLowerCase();
   if (!kw) return rows;
   return rows.filter(row =>
@@ -14,12 +16,12 @@ export interface PickerDataColumnSpec {
 }
 
 export function buildPickerDataColumns(
-  rawCols: any[],
-  rows: any[],
+  rawCols: UnknownRecord[],
+  rows: UnknownRecord[],
   maxAutoColumns = 6
 ): PickerDataColumnSpec[] {
   if (Array.isArray(rawCols) && rawCols.length > 0) {
-    return rawCols.map((c: any) => ({
+    return rawCols.map(c => ({
       title: String(c.title || c.headerName || c.label || c.key || c.field || ''),
       key: String(c.key || c.field || ''),
       width: c.width ? Number(c.width) : undefined,
@@ -34,6 +36,8 @@ export function buildPickerDataColumns(
   return [];
 }
 
-export function resolvePickerRowKey(row: any, rowKeyField: string): string | number {
-  return row?.[rowKeyField] ?? row?.id ?? JSON.stringify(row);
+export function resolvePickerRowKey(row: UnknownRecord, rowKeyField: string): string | number {
+  const raw = row?.[rowKeyField] ?? row?.id;
+  if (typeof raw === 'string' || typeof raw === 'number') return raw;
+  return JSON.stringify(row);
 }

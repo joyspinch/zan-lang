@@ -1,15 +1,17 @@
-import { defineComponent, h, markRaw } from 'vue';
+import { defineComponent, h, markRaw, type VNode } from 'vue';
 import { NButton, NDropdown, NPopconfirm, NSpace } from 'naive-ui';
 import { getButtonType } from '../table-core/column-helpers';
-import { matchesConditionRules } from '../protocol/protocol-normalizer';
+import { matchesConditionRules, type RowSelectableRule } from '../protocol/protocol-normalizer';
 import { isDestructiveActionName, resolveInlineActionType, splitInlineRowActions } from './cell-helpers';
+
+type UnknownRecord = Record<string, unknown>;
 
 export const ActionButtonsCell = markRaw(
   defineComponent({
     name: 'ZanTableActionButtonsCell',
     props: {
       buttons: {
-        type: Array as () => any[],
+        type: Array as () => UnknownRecord[],
         default: () => []
       },
       row: {
@@ -28,17 +30,22 @@ export const ActionButtonsCell = markRaw(
           { size: 4 },
           () =>
             cellProps.buttons
-              .filter(btn => matchesConditionRules(cellProps.row as Record<string, any>, btn?.visibleWhen ?? btn?.VisibleWhen))
+              .filter(btn =>
+                matchesConditionRules(
+                  cellProps.row as UnknownRecord,
+                  (btn?.visibleWhen ?? btn?.VisibleWhen) as RowSelectableRule | null | undefined
+                )
+              )
               .map((button, index) =>
                 h(
                   NButton,
                   {
-                    key: `${button.Action || button.Name || index}`,
+                    key: `${String(button.Action || button.Name || index)}`,
                     size: 'tiny',
-                    type: getButtonType(button.Type),
+                    type: getButtonType(typeof button.Type === 'string' ? button.Type : undefined),
                     onClick: () => cellProps.onAction(button, cellProps.row)
                   },
-                  () => button.Name || button.Action || `操作${index + 1}`
+                  () => String(button.Name || button.Action || `操作${index + 1}`)
                 )
               )
         );
@@ -51,7 +58,7 @@ export const InlineRowActionsCell = markRaw(
     name: 'ZanTableInlineRowActionsCell',
     props: {
       actions: {
-        type: Array as () => any[],
+        type: Array as () => UnknownRecord[],
         default: () => []
       },
       row: {
@@ -67,15 +74,15 @@ export const InlineRowActionsCell = markRaw(
       return () => {
         const { primaryButtons, overflowButtons } = splitInlineRowActions(
           cellProps.actions,
-          cellProps.row as Record<string, any>
+          cellProps.row as UnknownRecord
         );
         if (primaryButtons.length === 0 && overflowButtons.length === 0) return null;
 
-        const children: any[] = primaryButtons.map((btn, idx) =>
+        const children: VNode[] = primaryButtons.map((btn, idx) =>
           h(
             NButton,
             {
-              key: `inline-${btn.Action || btn.Name || idx}`,
+              key: `inline-${String(btn.Action || btn.Name || idx)}`,
               size: 'tiny',
               text: true,
               type: resolveInlineActionType(btn),
@@ -85,14 +92,14 @@ export const InlineRowActionsCell = markRaw(
                 cellProps.onAction(btn, cellProps.row);
               }
             },
-            () => btn.Name || btn.name || btn.Action || '操作'
+            () => String(btn.Name || btn.name || btn.Action || '操作')
           )
         );
 
         if (overflowButtons.length > 0) {
           const dropdownOptions = overflowButtons.map((btn, idx) => ({
             key: String(idx),
-            label: btn.Name || btn.name || btn.Action || `操作${idx + 1}`,
+            label: String(btn.Name || btn.name || btn.Action || `操作${idx + 1}`),
             props: isDestructiveActionName(String(btn.Name || btn.name || ''))
               ? { style: { color: 'var(--zan-status-error-text)' } }
               : undefined

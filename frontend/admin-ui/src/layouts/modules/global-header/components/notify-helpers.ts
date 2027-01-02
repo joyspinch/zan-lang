@@ -1,3 +1,9 @@
+type UnknownRecord = Record<string, unknown>;
+
+function toRecord(value: unknown): UnknownRecord {
+  return value && typeof value === 'object' ? (value as UnknownRecord) : {};
+}
+
 export interface NotifyItem {
   id: number;
   kind: string;
@@ -26,26 +32,27 @@ export function notifyKindLabel(kind: string): string {
 }
 
 export function parseUnreadPayload(raw: unknown): UnreadPayloadResult {
-  const body =
-    raw && typeof raw === 'object' && 'data' in raw && (raw as any).data && typeof (raw as any).data === 'object'
-      ? (raw as any).data
-      : raw;
-  const count = Math.max(0, Number((body as any)?.count ?? 0) || 0);
-  const list = Array.isArray((body as any)?.items) ? (body as any).items : [];
-  const items: NotifyItem[] = list.map((it: any, idx: number) => ({
-    id: Number(it?.id ?? idx + 1) || 0,
-    kind: String(it?.kind || ''),
-    content: String(it?.content || '').trim(),
-    link: String(it?.link || '').trim(),
-    createdAt: String(it?.createdAt || '').trim()
-  }));
+  const root = toRecord(raw);
+  const body = root.data && typeof root.data === 'object' ? toRecord(root.data) : root;
+  const count = Math.max(0, Number(body.count ?? 0) || 0);
+  const list = Array.isArray(body.items) ? body.items : [];
+  const items: NotifyItem[] = list.map((rawItem, idx: number) => {
+    const it = toRecord(rawItem);
+    return {
+      id: Number(it.id ?? idx + 1) || 0,
+      kind: String(it.kind || ''),
+      content: String(it.content || '').trim(),
+      link: String(it.link || '').trim(),
+      createdAt: String(it.createdAt || '').trim()
+    };
+  });
   return { count, items };
 }
 
 export function parseSseUnreadCount(rawData: unknown): number | null {
   try {
-    const parsed = JSON.parse(String(rawData || '{}'));
-    const nextCount = Number(parsed?.count);
+    const parsed = toRecord(JSON.parse(String(rawData || '{}')));
+    const nextCount = Number(parsed.count);
     if (Number.isFinite(nextCount)) {
       return Math.max(0, nextCount);
     }

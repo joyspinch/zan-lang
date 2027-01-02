@@ -1,3 +1,5 @@
+type UnknownRecord = Record<string, unknown>;
+
 export interface KpiCardItem {
   key: string;
   label: string;
@@ -38,7 +40,7 @@ export function fmtUptimeMs(ms: number): string {
   return d > 0 ? `${d}天 ${hms}` : hms;
 }
 
-export function fmtCount(n: any): string {
+export function fmtCount(n: unknown): string {
   const v = Number(n ?? 0);
   if (!Number.isFinite(v)) return String(n ?? '0');
   return v.toLocaleString('zh-CN');
@@ -77,7 +79,7 @@ export function computeLatencyGrade(avgUs: unknown): string {
   return '建议排查慢接口';
 }
 
-export function buildLiveSeriesRows(series: Array<Record<string, any>>, nowSec = Math.floor(Date.now() / 1000)) {
+export function buildLiveSeriesRows(series: UnknownRecord[], nowSec = Math.floor(Date.now() / 1000)) {
   return series.map(pt => {
     const rawT = Number(pt.t);
     let label = '';
@@ -121,19 +123,23 @@ const legacyMetricPaths = new Map<string, string>([
 
 export function buildBusinessKpis(stats: unknown): KpiCardItem[] {
   if (!Array.isArray(stats)) return [];
-  return stats.map((st, idx) => ({
-    key: `stat-${idx}-${String(st?.label || idx)}`,
-    label: String(st?.label || '业务指标'),
-    value: st?.value ?? '0',
-    subText: String(st?.description || ''),
-    path: String(st?.path ?? legacyMetricPaths.get(st?.label) ?? '').trim(),
-    icon: String(st?.icon || businessIcon(String(st?.label || ''))),
-    tone: st?.tone
-  }));
+  return stats.map((rawSt, idx) => {
+    const st = rawSt && typeof rawSt === 'object' ? (rawSt as UnknownRecord) : {};
+    const label = String(st.label || '业务指标');
+    return {
+      key: `stat-${idx}-${String(st.label || idx)}`,
+      label,
+      value: typeof st.value === 'string' || typeof st.value === 'number' ? st.value : String(st.value ?? '0'),
+      subText: String(st.description || ''),
+      path: String(st.path ?? legacyMetricPaths.get(label) ?? '').trim(),
+      icon: String(st.icon || businessIcon(label)),
+      tone: st.tone as KpiCardItem['tone']
+    };
+  });
 }
 
 export function buildOverviewKpis(
-  overviewData: Record<string, any>,
+  overviewData: UnknownRecord,
   liveUptimeMs: number,
   sseConnected: boolean,
   successRatePct: number,
@@ -141,12 +147,17 @@ export function buildOverviewKpis(
   showGlobalMetrics = true
 ): KpiCardItem[] {
   const showUsers = overviewData.showUsersCard !== false;
-  const scopeDesc = overviewData.scopeLabel ? `${overviewData.scopeLabel} · 可管理账号` : '当前权限范围可管理账号';
+  const scopeDesc = overviewData.scopeLabel
+    ? `${String(overviewData.scopeLabel)} · 可管理账号`
+    : '当前权限范围可管理账号';
   const userCard: KpiCardItem = {
     key: 'users',
     path: '/admin/system/users',
     label: '系统用户',
-    value: overviewData.users ?? '—',
+    value:
+      typeof overviewData.users === 'string' || typeof overviewData.users === 'number'
+        ? overviewData.users
+        : '—',
     subText: showGlobalMetrics
       ? overviewData.dbDown
         ? '数据库未就绪'
@@ -176,7 +187,7 @@ export function buildOverviewKpis(
       key: 'errors',
       label: '错误请求',
       value: fmtCount(errs),
-      subText: `错误率 ${overviewData.errorRate || '0.0%'} · 成功率 ${successRatePct}%`,
+      subText: `错误率 ${String(overviewData.errorRate || '0.0%')} · 成功率 ${successRatePct}%`,
       badgeText: errs === 0 ? '零异常' : '需关注',
       icon: errs === 0 ? 'mdi:shield-check-outline' : 'mdi:alert-circle-outline',
       tone: errs === 0 ? 'success' : 'error'
@@ -201,12 +212,12 @@ export function buildOverviewKpis(
   ];
 }
 
-export function buildMonitorKpis(todayData: Record<string, any>): KpiCardItem[] {
+export function buildMonitorKpis(todayData: UnknownRecord): KpiCardItem[] {
   const errs = Number(todayData.errors ?? 0);
   return [
     {
       key: 'today_calls',
-      label: `${todayData.day || '当日'} 请求量`,
+      label: `${String(todayData.day || '当日')} 请求量`,
       value: fmtCount(todayData.calls ?? 0),
       subText: '当日累计处理请求数',
       badgeText: '吞吐',
@@ -224,7 +235,7 @@ export function buildMonitorKpis(todayData: Record<string, any>): KpiCardItem[] 
     {
       key: 'today_avg',
       label: '当日平均耗时',
-      value: fmtDurUs(todayData.avg_us),
+      value: fmtDurUs(Number(todayData.avg_us ?? 0)),
       subText: '所有路由加权均值',
       badgeText: '均值',
       icon: 'mdi:lightning-bolt-outline'
@@ -232,7 +243,7 @@ export function buildMonitorKpis(todayData: Record<string, any>): KpiCardItem[] 
     {
       key: 'today_max',
       label: '当日峰值耗时',
-      value: fmtDurUs(todayData.max_us),
+      value: fmtDurUs(Number(todayData.max_us ?? 0)),
       subText: '单请求最大耗时峰值',
       badgeText: '峰值',
       icon: 'mdi:speedometer'
@@ -240,7 +251,7 @@ export function buildMonitorKpis(todayData: Record<string, any>): KpiCardItem[] 
   ];
 }
 
-export function buildHistoryKpis(historyData: Record<string, any>): KpiCardItem[] {
+export function buildHistoryKpis(historyData: UnknownRecord): KpiCardItem[] {
   const errs = Number(historyData.errors ?? 0);
   return [
     {

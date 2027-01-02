@@ -19,17 +19,19 @@ import { useGeneralFormRemoteEffects } from './useGeneralFormRemoteEffects';
 import { hasSectionFields, useGeneralFormLoader } from './useGeneralFormLoader';
 import { useGeneralFormSubmit } from './useGeneralFormSubmit';
 
+type UnknownRecord = Record<string, unknown>;
+
 interface Props {
   apiObj: string;
   store: string;
   title?: string;
   local?: boolean;
-  data?: Record<string, any>;
-  params?: Record<string, any>;
-  chooseRow?: any[];
+  data?: UnknownRecord;
+  params?: UnknownRecord;
+  chooseRow?: UnknownRecord[];
   tab?: string;
   config?: FormConfig;
-  columns?: any[];
+  columns?: UnknownRecord[];
   innerKey?: string;
   innerName?: string;
   showActions?: boolean;
@@ -70,7 +72,7 @@ const continueButton = ref<InstanceType<typeof NButton>>();
 const schemaFormRef = ref<InstanceType<typeof ZanNaiveFormRenderer> | null>(null);
 const formModel = ref<ZanFormData>({});
 const initialFormModel = ref<ZanFormData>({});
-const baseSubmitData = ref<Record<string, any>>({});
+const baseSubmitData = ref<UnknownRecord>({});
 const runtimeSaveUrl = ref('');
 const batchRowsMetas = ref<BatchRowsMeta[]>([]);
 const schemaConfig = ref<ZanFormSchema>({

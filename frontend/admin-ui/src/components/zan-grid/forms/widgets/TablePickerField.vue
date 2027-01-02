@@ -6,9 +6,11 @@ import type { ZanFormData, ZanFormField } from '@/components/zan-grid/forms/engi
 import { useShellStore } from '@/store/modules/shell';
 import { usePickerTable, type PickerTabItem } from '../../composables/usePickerTable';
 
+type UnknownRecord = Record<string, unknown>;
+
 interface Props {
   field: ZanFormField;
-  modelValue?: any;
+  modelValue?: unknown;
   formData?: ZanFormData;
   disabled?: boolean;
   readonly?: boolean;
@@ -22,19 +24,19 @@ const props = withDefaults(defineProps<Props>(), {
 });
 
 const emit = defineEmits<{
-  'update:modelValue': [value: any];
+  'update:modelValue': [value: unknown];
 }>();
 
 const shellStore = useShellStore();
-const cfg = computed<Record<string, any>>(() => (props.field?.props || {}) as Record<string, any>);
+const cfg = computed<UnknownRecord>(() => (props.field?.props || {}) as UnknownRecord);
 const rowKeyField = computed(() => String(cfg.value.rowKey || cfg.value.idField || 'id'));
 const valueMode = computed<'ids' | 'rows'>(() => (cfg.value.valueMode === 'rows' ? 'rows' : 'ids'));
 const multiple = computed(() => cfg.value.multiple !== false);
-const tabs = computed<PickerTabItem[]>(() => (Array.isArray(cfg.value.tabs) ? cfg.value.tabs : []));
+const tabs = computed<PickerTabItem[]>(() => (Array.isArray(cfg.value.tabs) ? (cfg.value.tabs as PickerTabItem[]) : []));
 
 function getDependsFields(): string[] {
-  if (Array.isArray(cfg.value.dependsOn)) return cfg.value.dependsOn;
-  return cfg.value.dependsOn ? [cfg.value.dependsOn] : [];
+  if (Array.isArray(cfg.value.dependsOn)) return cfg.value.dependsOn.map(String);
+  return cfg.value.dependsOn ? [String(cfg.value.dependsOn)] : [];
 }
 
 const { activeTab, keyword, loading, rows, filteredRows, tableColumns, resolveRowKey, loadRows } = usePickerTable({
@@ -44,13 +46,15 @@ const { activeTab, keyword, loading, rows, filteredRows, tableColumns, resolveRo
   multiple,
   maxAutoColumns: 5,
   selectionDisabled: () => props.disabled || props.readonly,
-  getStaticRows: () => (Array.isArray(cfg.value.rows) ? cfg.value.rows : undefined),
+  getStaticRows: () => (Array.isArray(cfg.value.rows) ? (cfg.value.rows as UnknownRecord[]) : undefined),
   resolveUrl: currentTab => String(currentTab?.url || cfg.value.url || cfg.value.optionsUrl || '').trim(),
   resolveMethod: () => String(cfg.value.method || 'post').trim().toLowerCase(),
   buildParams: (currentTab, kw) => {
-    const extraParams: Record<string, any> = {
+    const cfgParams =
+      cfg.value.params && typeof cfg.value.params === 'object' ? (cfg.value.params as UnknownRecord) : {};
+    const extraParams: UnknownRecord = {
       ...shellStore.contextParams,
-      ...(cfg.value.params || {}),
+      ...cfgParams,
       ...(currentTab?.params || {})
     };
     if (kw && cfg.value.remoteSearch === true) {
@@ -69,7 +73,7 @@ const checkedKeys = computed<DataTableRowKey[]>(() => {
   const val = props.modelValue;
   if (!Array.isArray(val)) return [];
   return val
-    .map(item => (item && typeof item === 'object' ? item[rowKeyField.value] : item))
+    .map(item => (item && typeof item === 'object' ? (item as UnknownRecord)[rowKeyField.value] : item))
     .filter(v => v !== undefined && v !== null) as DataTableRowKey[];
 });
 
@@ -79,9 +83,12 @@ function handleCheck(keys: DataTableRowKey[]) {
   if (valueMode.value === 'rows') {
     const keySet = new Set(normalizedKeys.map(k => String(k)));
     const prevRows = Array.isArray(props.modelValue) ? props.modelValue : [];
-    const byKey = new Map<string, any>();
+    const byKey = new Map<string, UnknownRecord>();
     prevRows.forEach(r => {
-      if (r && typeof r === 'object') byKey.set(String(resolveRowKey(r)), r);
+      if (r && typeof r === 'object') {
+        const rec = r as UnknownRecord;
+        byKey.set(String(resolveRowKey(rec)), rec);
+      }
     });
     rows.value.forEach(r => {
       byKey.set(String(resolveRowKey(r)), r);
