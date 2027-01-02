@@ -105,9 +105,10 @@ export function cloneThemeData<T>(input: T): T {
   if (Array.isArray(input)) {
     return input.map(item => cloneThemeData(item)) as unknown as T;
   }
-  const out: Record<string, any> = {};
-  for (const key of Object.keys(input as Record<string, any>)) {
-    out[key] = cloneThemeData((input as Record<string, any>)[key]);
+  const source = input as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(source)) {
+    out[key] = cloneThemeData(source[key]);
   }
   return out as T;
 }
@@ -117,10 +118,12 @@ export function mergeThemeSettings(
   values: Partial<App.Theme.ThemeSetting> | Record<string, unknown>,
   defaults = themeSettings
 ): App.Theme.ThemeSetting {
-  const input = (values || {}) as Record<string, any>;
-  const merged = defu(input, cloneThemeData(defaults)) as App.Theme.ThemeSetting & Record<string, any>;
-  if (input.compactLayout == null && input.header?.height != null) {
-    merged.compactLayout = input.header.height <= 44;
+  const input = (values || {}) as Record<string, unknown>;
+  const merged = defu(input, cloneThemeData(defaults)) as App.Theme.ThemeSetting & Record<string, unknown>;
+  const inputHeader =
+    input.header && typeof input.header === 'object' ? (input.header as Record<string, unknown>) : null;
+  if (input.compactLayout == null && typeof inputHeader?.height === 'number') {
+    merged.compactLayout = inputHeader.height <= 44;
   }
   if (merged.gridDensity !== 'auto' && !Object.prototype.hasOwnProperty.call(gridRowHeights, merged.gridDensity)) {
     merged.gridDensity = 'auto';
@@ -133,7 +136,7 @@ export function mergeThemeSettings(
   }
   delete merged.recommendColor;
   if (merged.sider) {
-    const siderRecord = merged.sider as Record<string, any>;
+    const siderRecord = merged.sider as unknown as Record<string, unknown>;
     delete siderRecord.mixWidth;
     delete siderRecord.mixCollapsedWidth;
     delete siderRecord.mixChildMenuWidth;

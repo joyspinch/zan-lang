@@ -29,9 +29,11 @@ import DashboardOverviewSection from '../dashboard/DashboardOverviewSection.vue'
 import MonitorTracesDrawer from '../dashboard/MonitorTracesDrawer.vue';
 import MonitorDiagnosticsDrawer from '../dashboard/MonitorDiagnosticsDrawer.vue';
 
+type UnknownRecord = Record<string, unknown>;
+
 interface Props {
   apiObj: string;
-  conf: Record<string, any>;
+  conf: UnknownRecord;
 }
 
 const props = defineProps<Props>();
@@ -47,8 +49,8 @@ const mode = computed<'overview' | 'monitor' | 'history'>(() => {
 
 const title = computed(() => String(props.conf?.title || '仪表盘'));
 const subtitle = computed(() => String(props.conf?.subtitle || ''));
-const meta = computed<Record<string, any>>(() =>
-  props.conf?.meta && typeof props.conf.meta === 'object' ? props.conf.meta : {}
+const meta = computed<UnknownRecord>(() =>
+  props.conf?.meta && typeof props.conf.meta === 'object' ? (props.conf.meta as UnknownRecord) : {}
 );
 const currentUserName = computed(() => String(authStore.userInfo.NickName || authStore.userInfo.UserName || '管理员'));
 
@@ -138,14 +140,17 @@ const quickLinks = computed<QuickLinkItem[]>(() => {
   const rawList = Array.isArray(props.conf?.quickLinks) ? props.conf.quickLinks : [];
   if (rawList.length > 0) {
     return rawList
-      .map((item: any) => ({
-        label: String(item?.label || item?.title || ''),
-        desc: String(item?.desc || item?.group || ''),
-        icon: String(item?.icon || 'mdi:view-grid-outline'),
-        color: String(item?.color || quickLinkStyle.color),
-        bg: String(item?.bg || quickLinkStyle.bg),
-        path: String(item?.path || '').trim()
-      }))
+      .map((rawItem: unknown) => {
+        const item = rawItem && typeof rawItem === 'object' ? (rawItem as UnknownRecord) : {};
+        return {
+          label: String(item.label || item.title || ''),
+          desc: String(item.desc || item.group || ''),
+          icon: String(item.icon || 'mdi:view-grid-outline'),
+          color: String(item.color || quickLinkStyle.color),
+          bg: String(item.bg || quickLinkStyle.bg),
+          path: String(item.path || '').trim()
+        };
+      })
       .filter((item: QuickLinkItem) => Boolean(item.path) && hasRoutePermission(item.path));
   }
   const currentPath = String(props.apiObj || '').split('?')[0];
@@ -154,7 +159,7 @@ const quickLinks = computed<QuickLinkItem[]>(() => {
   for (const r of router.getRoutes()) {
     if (fallback.length >= 6) break;
     const p = String(r.path || '').trim();
-    const routeMeta = (r.meta || {}) as Record<string, any>;
+    const routeMeta = (r.meta || {}) as UnknownRecord;
     if (!p || p === currentPath || resumed.has(p) || routeMeta.hideInMenu || routeMeta.constant || r.children?.length) {
       continue;
     }
@@ -192,8 +197,8 @@ const historyRouteColumns = createHistoryRouteColumns(openDiagnostics);
       :current-user-name="currentUserName"
       :show-server-metrics="showServerMetrics"
       :sse-connected="sseConnected"
-      :scope-label="overviewData.scopeLabel"
-      :scope-mode="overviewData.scopeMode"
+      :scope-label="typeof overviewData.scopeLabel === 'string' ? overviewData.scopeLabel : undefined"
+      :scope-mode="typeof overviewData.scopeMode === 'string' ? overviewData.scopeMode : undefined"
       :meta="meta"
       :loading="loading"
       :monitor-url="monitorUrl"

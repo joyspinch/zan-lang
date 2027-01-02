@@ -1,3 +1,9 @@
+type UnknownRecord = Record<string, unknown>;
+
+function toRecord(value: unknown): UnknownRecord {
+  return value && typeof value === 'object' ? (value as UnknownRecord) : {};
+}
+
 export const INSTANT_FILTER_TYPES = new Set([
   'select',
   'dropdown',
@@ -12,16 +18,18 @@ export const INSTANT_FILTER_TYPES = new Set([
   'timepicker'
 ]);
 
-export function filterControlValue(item: any, params: Record<string, unknown>) {
-  const value = params[item.Field || item.field];
+export function filterControlValue(item: UnknownRecord, params: UnknownRecord) {
+  const fieldKey = String(item.Field || item.field || '');
+  const value = params[fieldKey];
   if (value != null) return value;
+  const itemProps = toRecord(item.props);
   // Keep cleared controls controlled without adding empty values to the submitted query.
   switch (String(item.Type || item.type).toLowerCase()) {
     case 'transfer':
     case 'checkboxgroup':
       return [];
     case 'slider':
-      return item.props?.range ? [item.min ?? 0, item.max ?? 100] : item.min ?? 0;
+      return itemProps.range ? [item.min ?? 0, item.max ?? 100] : item.min ?? 0;
     case 'rate':
       return 0;
     case 'switch':
@@ -37,20 +45,20 @@ export function isInstantFilterType(type?: string): boolean {
   return INSTANT_FILTER_TYPES.has(String(type || 'input').toLowerCase());
 }
 
-export function getFilterPlaceholder(item: any): string {
+export function getFilterPlaceholder(item: UnknownRecord | null | undefined): string {
   const explicit = String(item?.Placeholder || item?.placeholder || '').trim();
   if (explicit) return explicit;
   const type = String(item?.Type || item?.type || 'input').toLowerCase();
   const prefix = INSTANT_FILTER_TYPES.has(type) ? '请选择' : '请输入';
-  return `${prefix}${item?.Name || item?.label || ''}`;
+  return `${prefix}${String(item?.Name || item?.label || '')}`;
 }
 
 export function buildFilterComponentProps(
-  item: any,
-  resolveOptions?: (item: any) => any[]
-): Record<string, any> {
-  const componentProps: Record<string, any> = { ...(item.props || {}) };
-  const type = (item.Type || item.type || 'input').toLowerCase();
+  item: UnknownRecord,
+  resolveOptions?: (item: UnknownRecord) => unknown[]
+): UnknownRecord {
+  const componentProps: UnknownRecord = { ...toRecord(item.props) };
+  const type = String(item.Type || item.type || 'input').toLowerCase();
 
   switch (type) {
     case 'textarea':
@@ -69,7 +77,8 @@ export function buildFilterComponentProps(
     case 'daterange':
     case 'datetime':
     case 'datetimerange': {
-      const pickerType = type === 'date' || type === 'datepicker' ? item.dateType || 'date' : type;
+      const pickerType =
+        type === 'date' || type === 'datepicker' ? String(item.dateType || 'date') : type;
       const format = pickerType.startsWith('datetime') ? 'yyyy-MM-dd HH:mm:ss' : 'yyyy-MM-dd';
       componentProps.type = pickerType;
       componentProps.clearable = item.clearable !== false;

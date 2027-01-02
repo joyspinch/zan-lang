@@ -11,6 +11,12 @@ import {
   sectionSortRank
 } from './api-docs-parser';
 
+type UnknownRecord = Record<string, unknown>;
+
+function toRecord(value: unknown): UnknownRecord {
+  return value && typeof value === 'object' ? (value as UnknownRecord) : {};
+}
+
 export interface ApiDocsGroup {
   block: string;
   items: ApiEndpoint[];
@@ -31,13 +37,13 @@ export interface ApiDocsFilterState {
 
 const MAJOR_SECTION_SET = new Set(['/api', '/admin']);
 
-export function mergeApiDocsEndpoints(listRows: Record<string, any>[], specRes: Record<string, any> | null): ApiEndpoint[] {
-  const opMap = new Map<string, any>();
+export function mergeApiDocsEndpoints(listRows: UnknownRecord[], specRes: UnknownRecord | null): ApiEndpoint[] {
+  const opMap = new Map<string, UnknownRecord>();
   if (specRes?.paths && typeof specRes.paths === 'object') {
-    for (const [p, methodsObj] of Object.entries<any>(specRes.paths)) {
+    for (const [p, methodsObj] of Object.entries(specRes.paths as UnknownRecord)) {
       if (!methodsObj || typeof methodsObj !== 'object') continue;
-      for (const [m, op] of Object.entries<any>(methodsObj)) {
-        opMap.set(`${m.toUpperCase()} ${p}`, op);
+      for (const [m, op] of Object.entries(methodsObj as UnknownRecord)) {
+        opMap.set(`${m.toUpperCase()} ${p}`, toRecord(op));
       }
     }
   }
@@ -55,20 +61,23 @@ export function mergeApiDocsEndpoints(listRows: Record<string, any>[], specRes: 
     const op = opMap.get(key);
     let params: ParamItem[] = [];
     if (Array.isArray(row.paramItems) && row.paramItems.length > 0) {
-      params = row.paramItems.map((p: any) => ({
-        name: String(p.name || ''),
-        in: String(p.in || 'query'),
-        type: String(p.type || 'string'),
-        required: Boolean(p.required),
-        defaultVal: String(p.default || ''),
-        description: String(p.description || '')
-      }));
+      params = row.paramItems.map(rawParam => {
+        const p = toRecord(rawParam);
+        return {
+          name: String(p.name || ''),
+          in: String(p.in || 'query'),
+          type: String(p.type || 'string'),
+          required: Boolean(p.required),
+          defaultVal: String(p.default || ''),
+          description: String(p.description || '')
+        };
+      });
     } else if (op) {
       params = extractOpenApiParams(op);
     } else {
       params = [
-        ...parseTextParams(row.params, 'query'),
-        ...parseTextParams(row.requestBody, 'body')
+        ...parseTextParams(String(row.params || ''), 'query'),
+        ...parseTextParams(String(row.requestBody || ''), 'body')
       ];
     }
 
@@ -178,8 +187,11 @@ export function groupApiDocsEndpoints(endpoints: ApiEndpoint[]): ApiDocsGroup[] 
   return Array.from(map.entries()).map(([block, items]) => ({ block, items }));
 }
 
-export function extractApiDocsListRows(listRes: any): Record<string, any>[] {
-  if (Array.isArray(listRes?.data?.data)) return listRes.data.data;
-  if (Array.isArray(listRes?.data)) return listRes.data;
+export function extractApiDocsListRows(listRes: unknown): UnknownRecord[] {
+  const root = toRecord(listRes);
+  const data = root.data;
+  if (Array.isArray(data)) return data as UnknownRecord[];
+  const nested = toRecord(data).data;
+  if (Array.isArray(nested)) return nested as UnknownRecord[];
   return [];
 }

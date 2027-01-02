@@ -27,6 +27,12 @@ export {
   SYSTEM_FIELD_NAMES
 };
 
+type UnknownRecord = Record<string, unknown>;
+
+function toRecord(value: unknown): UnknownRecord {
+  return value && typeof value === 'object' ? (value as UnknownRecord) : {};
+}
+
 function shouldRenderLegacyItem(item: FormItem) {
   if (item.show === false) return false;
   if (item.component !== 'divider' && !item.field) return false;
@@ -36,22 +42,28 @@ function shouldRenderLegacyItem(item: FormItem) {
 function buildSelectOptions(item: FormItem): ZanFormOption[] {
   const dictOptions = item.dataSource?.type === 'dict' ? item.dataSource.dictOptions : undefined;
   const manualOptions = item.dataSource?.type === 'manual' ? item.dataSource.manualOptions : undefined;
-  const options = dictOptions || manualOptions || item.options || [];
+  const options = (dictOptions || manualOptions || item.options || []) as unknown[];
 
-  return options.map((option: any) => ({
-    label: String(option.label ?? option.value ?? ''),
-    value: option.value ?? '',
-    disabled: option.disabled,
-    children: 'children' in option && Array.isArray(option.children)
-      ? option.children.map((child: any) => ({
-          label: String(child.label ?? child.value ?? ''),
-          value: child.value ?? '',
-          disabled: child.disabled
-        }))
-      : undefined,
-    fields: Array.isArray(option.fields) ? cloneFormValue(option.fields) : undefined,
-    sections: Array.isArray(option.sections) ? cloneFormValue(option.sections) : undefined
-  }));
+  return options.map(rawOption => {
+    const option = toRecord(rawOption);
+    return {
+      label: String(option.label ?? option.value ?? ''),
+      value: (option.value ?? '') as ZanFormOption['value'],
+      disabled: typeof option.disabled === 'boolean' ? option.disabled : undefined,
+      children: Array.isArray(option.children)
+        ? option.children.map(rawChild => {
+            const child = toRecord(rawChild);
+            return {
+              label: String(child.label ?? child.value ?? ''),
+              value: (child.value ?? '') as ZanFormOption['value'],
+              disabled: typeof child.disabled === 'boolean' ? child.disabled : undefined
+            };
+          })
+        : undefined,
+      fields: Array.isArray(option.fields) ? cloneFormValue(option.fields) : undefined,
+      sections: Array.isArray(option.sections) ? cloneFormValue(option.sections) : undefined
+    } as ZanFormOption;
+  });
 }
 
 const BUILTIN_CUSTOM_WIDGET_COMPONENTS = new Set(['table-picker', 'matrix-7x24', 'region-grid', 'perm-matrix']);
@@ -148,6 +160,7 @@ export function buildZanFormFields(
   const forceReadonly = options?.forceReadonly === true;
 
   return items.filter(shouldRenderLegacyItem).map((item, index) => {
+    const ext = item as unknown as UnknownRecord;
     const schemaComponent = mapLegacyComponentToSchema(item);
     const required = Boolean(item.required || item.rules?.some(rule => rule.required));
     const fallbackField = item.component === 'divider' ? `__divider_${index}` : item.field;
@@ -174,7 +187,7 @@ export function buildZanFormFields(
       span: item.span || 12,
       defaultValue: normalizeFieldValue(item, item.defaultValue) as ZanFormField['defaultValue'],
       placeholder: defaultPlaceholder,
-      help: (item as any).help,
+      help: typeof ext.help === 'string' ? ext.help : undefined,
       required,
       disabled: forceDisabled || item.disabled,
       readonly: forceReadonly || item.readonly,
@@ -182,8 +195,8 @@ export function buildZanFormFields(
       disabledWhen: item.disabledWhen,
       readonlyWhen: item.readonlyWhen,
       requiredWhen: item.requiredWhen,
-      optionsWhen: cloneFormValue((item as any).optionsWhen),
-      propsWhen: cloneFormValue((item as any).propsWhen),
+      optionsWhen: cloneFormValue(ext.optionsWhen),
+      propsWhen: cloneFormValue(ext.propsWhen),
       rules: item.rules?.map(rule => ({
         required: rule.required,
         message: rule.message,
@@ -198,7 +211,7 @@ export function buildZanFormFields(
         (BUILTIN_CUSTOM_WIDGET_COMPONENTS.has(normalizeComponentName(item.component))
           ? normalizeComponentName(item.component)
           : undefined),
-      children: Array.isArray((item as any).children) ? cloneFormValue((item as any).children) : undefined
+      children: Array.isArray(ext.children) ? cloneFormValue(ext.children) : undefined
     } as ZanFormField;
   });
 }

@@ -1,6 +1,12 @@
+type UnknownRecord = Record<string, unknown>;
+
+function toRecord(value: unknown): UnknownRecord {
+  return value && typeof value === 'object' ? (value as UnknownRecord) : {};
+}
+
 export interface PresetAction {
   label: string;
-  values: Record<string, any>;
+  values: UnknownRecord;
   link?: string;
 }
 
@@ -24,7 +30,7 @@ export interface FormTabSpec {
   resetAfterSubmit?: boolean;
   presets?: PresetAction[];
   actions?: ExtraAction[];
-  formItems: any[];
+  formItems: UnknownRecord[];
 }
 
 export interface SummaryCard {
@@ -41,14 +47,14 @@ export function mapToneTagType(tone?: string): 'default' | 'primary' | 'info' | 
   return 'default';
 }
 
-export function normalizeSummaryCards(conf: Record<string, any> | null | undefined): SummaryCard[] {
-  if (Array.isArray(conf?.summary)) return conf.summary;
-  if (Array.isArray(conf?.Summary)) return conf.Summary;
+export function normalizeSummaryCards(conf: UnknownRecord | null | undefined): SummaryCard[] {
+  if (Array.isArray(conf?.summary)) return conf.summary as SummaryCard[];
+  if (Array.isArray(conf?.Summary)) return conf.Summary as SummaryCard[];
   return [];
 }
 
 export function normalizeFormTabs(
-  conf: Record<string, any> | null | undefined,
+  conf: UnknownRecord | null | undefined,
   fallbackTitle: string,
   defaultSubmitUrl: string
 ): FormTabSpec[] {
@@ -58,23 +64,30 @@ export function normalizeFormTabs(
       ? conf.Tabs
       : [];
   if (rawTabs.length > 0) {
-    return rawTabs.map((t: any, idx: number) => ({
-      key: String(t.key || t.label || `tab-${idx}`),
-      label: String(t.label || t.key || `分组 ${idx + 1}`),
-      description: t.description ? String(t.description) : undefined,
-      submitUrl: t.submitUrl ? String(t.submitUrl) : undefined,
-      submitLabel: t.submitLabel ? String(t.submitLabel) : '保存',
-      hideSubmit: Boolean(t.hideSubmit),
-      resetAfterSubmit: Boolean(t.resetAfterSubmit),
-      presets: Array.isArray(t.presets) ? t.presets : [],
-      actions: Array.isArray(t.actions) ? t.actions : [],
-      formItems: Array.isArray(t.formItems) ? t.formItems : Array.isArray(t.FormItems) ? t.FormItems : []
-    }));
+    return rawTabs.map((rawTab, idx: number) => {
+      const t = toRecord(rawTab);
+      return {
+        key: String(t.key || t.label || `tab-${idx}`),
+        label: String(t.label || t.key || `分组 ${idx + 1}`),
+        description: t.description ? String(t.description) : undefined,
+        submitUrl: t.submitUrl ? String(t.submitUrl) : undefined,
+        submitLabel: t.submitLabel ? String(t.submitLabel) : '保存',
+        hideSubmit: Boolean(t.hideSubmit),
+        resetAfterSubmit: Boolean(t.resetAfterSubmit),
+        presets: Array.isArray(t.presets) ? (t.presets as PresetAction[]) : [],
+        actions: Array.isArray(t.actions) ? (t.actions as ExtraAction[]) : [],
+        formItems: Array.isArray(t.formItems)
+          ? (t.formItems as UnknownRecord[])
+          : Array.isArray(t.FormItems)
+            ? (t.FormItems as UnknownRecord[])
+            : []
+      };
+    });
   }
   const flatItems = Array.isArray(conf?.formItems)
-    ? conf.formItems
+    ? (conf.formItems as UnknownRecord[])
     : Array.isArray(conf?.FormItems)
-      ? conf.FormItems
+      ? (conf.FormItems as UnknownRecord[])
       : [];
   return [
     {
@@ -84,15 +97,15 @@ export function normalizeFormTabs(
       submitLabel: String(conf?.submitLabel || '保存'),
       hideSubmit: Boolean(conf?.hideSubmit),
       resetAfterSubmit: Boolean(conf?.resetAfterSubmit),
-      presets: Array.isArray(conf?.presets) ? conf.presets : [],
-      actions: Array.isArray(conf?.actions) ? conf.actions : [],
+      presets: Array.isArray(conf?.presets) ? (conf.presets as PresetAction[]) : [],
+      actions: Array.isArray(conf?.actions) ? (conf.actions as ExtraAction[]) : [],
       formItems: flatItems
     }
   ];
 }
 
 export function formatSubmitDetail(data: unknown): string {
-  if (data && typeof data === 'object' && Object.keys(data as Record<string, any>).length > 0) {
+  if (data && typeof data === 'object' && Object.keys(data as UnknownRecord).length > 0) {
     return JSON.stringify(data, null, 2);
   }
   return '';

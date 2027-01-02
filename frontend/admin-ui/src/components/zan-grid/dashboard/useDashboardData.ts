@@ -13,6 +13,8 @@ import {
   type DashboardHistoryQuery
 } from './dashboard-data-helpers';
 
+type UnknownRecord = Record<string, unknown>;
+
 export interface DashboardChartHooks {
   renderOverviewChart: () => void;
   renderLiveChart: () => void;
@@ -25,7 +27,7 @@ export interface DashboardChartHooks {
 
 export interface UseDashboardDataOptions {
   getApiObj: () => string;
-  getConf: () => Record<string, any>;
+  getConf: () => UnknownRecord;
   mode: ComputedRef<'overview' | 'monitor' | 'history'>;
   getCharts: () => DashboardChartHooks;
   cancelDrawerRequests: () => void;
@@ -40,13 +42,13 @@ export function useDashboardData(options: UseDashboardDataOptions) {
   let uptimeTimer: ReturnType<typeof setInterval> | null = null;
   let uptimeOrigin = 0;
 
-  const overviewData = shallowRef<Record<string, any>>({});
+  const overviewData = shallowRef<UnknownRecord>({});
   const liveUptimeMs = ref(0);
 
   const monitorDay = ref('');
-  const todayData = shallowRef<Record<string, any>>({});
-  const snapshotData = shallowRef<Record<string, any>>({});
-  const liveSeries = shallowRef<Array<Record<string, any>>>([]);
+  const todayData = shallowRef<UnknownRecord>({});
+  const snapshotData = shallowRef<UnknownRecord>({});
+  const liveSeries = shallowRef<UnknownRecord[]>([]);
   const alerts = shallowRef<Array<{ msg: string }>>([]);
 
   const historyQuery = reactive<DashboardHistoryQuery>({
@@ -58,7 +60,7 @@ export function useDashboardData(options: UseDashboardDataOptions) {
     route: '',
     by: 'calls'
   });
-  const historyData = shallowRef<Record<string, any>>({});
+  const historyData = shallowRef<UnknownRecord>({});
 
   const showServerMetrics = computed(() => shouldShowServerMetrics(getConf(), overviewData.value));
 

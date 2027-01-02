@@ -16,14 +16,28 @@ import {
   resolveConfirmActionTarget
 } from './confirm-action-helpers';
 
+type UnknownRecord = Record<string, unknown>;
+
+function extractErrorMessage(err: unknown): string {
+  if (err && typeof err === 'object') {
+    const record = err as UnknownRecord;
+    const response =
+      record.response && typeof record.response === 'object' ? (record.response as UnknownRecord) : null;
+    const data = response?.data && typeof response.data === 'object' ? (response.data as UnknownRecord) : null;
+    if (typeof data?.msg === 'string' && data.msg) return data.msg;
+    if (typeof record.message === 'string' && record.message) return record.message;
+  }
+  return '操作失败';
+}
+
 interface Props {
   apiObj: string;
   store: string;
   title?: string;
   local?: boolean;
-  data?: Record<string, any>;
-  params?: Record<string, any>;
-  chooseRow?: any[];
+  data?: UnknownRecord;
+  params?: UnknownRecord;
+  chooseRow?: UnknownRecord[];
   tab?: string;
   innerKey?: string;
   innerName?: string;
@@ -105,7 +119,7 @@ async function handleConfirm() {
 
     const response =
       method === 'get'
-        ? await request<Api.Common.Response<any>>({ url: targetUrl, method: 'get', params: payload })
+        ? await request<Api.Common.Response<unknown>>({ url: targetUrl, method: 'get', params: payload })
         : await postDataAsync(props.local, targetUrl, payload);
 
     if (!response?.error) {
@@ -123,12 +137,11 @@ async function handleConfirm() {
         props.onClose?.();
       }
     } else {
-      const message = (response.error as any)?.response?.data?.msg || response.error.message || '操作失败';
-      window.$message?.error(message);
+      window.$message?.error(extractErrorMessage(response.error));
       if (requireDangerGuard.value) generateMathQuestion();
     }
-  } catch (err: any) {
-    window.$message?.error(err?.message || '操作失败');
+  } catch (err: unknown) {
+    window.$message?.error(extractErrorMessage(err));
     if (requireDangerGuard.value) generateMathQuestion();
   } finally {
     submitting.value = false;

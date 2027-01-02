@@ -16,7 +16,7 @@ declare namespace Api {
     }
 
     /** common params of paginating query list data */
-    interface PaginatingQueryRecord<T = any> extends PaginatingCommonParams {
+    interface PaginatingQueryRecord<T = unknown> extends PaginatingCommonParams {
       records: T[];
     }
 
@@ -32,7 +32,7 @@ declare namespace Api {
     type EnableStatus = '1' | '2';
 
     /** common record */
-    type CommonRecord<T = any> = {
+    type CommonRecord<T = Record<string, unknown>> = {
       /** record id */
       id: number;
       /** record creator */
@@ -54,13 +54,13 @@ declare namespace Api {
       /** configuration */
       Conf: ListConfConf;
       /** filters data */
-      Filters: any[];
+      Filters: Record<string, unknown>[];
       /** right filters data */
-      FilterRight: any[];
+      FilterRight: Record<string, unknown>[];
       /** tools data */
       Tools: ListConfTool[];
       /** context menu items */
-      MenuItems: any[] | Record<string, any[]>;
+      MenuItems: Record<string, unknown>[] | Record<string, Record<string, unknown>[]>;
       /** columns data */
       Columns: ListConfColumn[];
     }
@@ -96,7 +96,7 @@ declare namespace Api {
       Flex: number;
       /** context */
       context: {
-        data?: any;
+        data?: unknown;
       };
     }
 
@@ -147,7 +147,7 @@ declare namespace Api {
     }
 
     /** listConf interface response */
-    interface Response<T = any> {
+    interface Response<T = unknown> {
       /** response code */
       resp_code: string;
       /** status */
