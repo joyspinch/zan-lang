@@ -1,6 +1,6 @@
 import type { ComputedRef, Ref } from 'vue';
 import type { GridContextMenuContext, GridCustomContextMenuItem } from '@/components/zan-grid/grid';
-import { hasFilterStrategyState } from '../filter-strategy-storage';
+import { hasFilterStrategyState, type ZanTableFilterStrategyState } from '../filter-strategy-storage';
 import {
   NAVIGATE_ACTION_PREFIX,
   SERVER_MENU_ACTION_KEY_PREFIX,
@@ -18,7 +18,8 @@ import {
   resolveServerMenuItemsForTab,
   resolveServerMenuRowRequirement,
   shouldShowServerMenuItemForTab,
-  type ServerContextMenuNode
+  type ServerContextMenuNode,
+  type ServerMenuItem
 } from './model/context-menu-helpers';
 
 export {
@@ -35,34 +36,41 @@ export {
   resolveServerMenuRowRequirement
 };
 
+type RowRecord = Record<string, unknown>;
+
+interface ContextRowEnvelope {
+  rowData?: RowRecord;
+  data?: RowRecord;
+  row?: RowRecord;
+  record?: RowRecord;
+}
+
 export interface UseZanContextMenuOptions {
-  menuItems: Ref<any[] | Record<string, any[]>>;
+  menuItems: Ref<ServerMenuItem[] | Record<string, ServerMenuItem[]>>;
   activeTabKey: ComputedRef<string>;
-  rows: Ref<any[]>;
+  rows: Ref<RowRecord[]>;
   loading: Ref<boolean>;
-  getRowId: (row: any) => any;
-  getSelection: () => any[];
-  getCurrentFilterStrategyState: () => any;
-  resolveContextChartCandidate: (context?: GridContextMenuContext | null) => any;
+  getRowId: (row: RowRecord) => string | number;
+  getSelection: () => RowRecord[];
+  getCurrentFilterStrategyState: () => ZanTableFilterStrategyState;
+  resolveContextChartCandidate: (context?: GridContextMenuContext | null) => unknown;
 }
 
 export function useZanContextMenu(options: UseZanContextMenuOptions) {
   const getCurrentServerMenuItems = () =>
     resolveServerMenuItemsForTab(options.menuItems.value, options.activeTabKey.value);
 
-  const getContextRow = (context?: GridContextMenuContext | null) =>
-    (context as any)?.rowData ??
-    (context as any)?.data ??
-    (context as any)?.row ??
-    (context as any)?.record ??
-    null;
+  const getContextRow = (context?: GridContextMenuContext | null): RowRecord | null => {
+    const raw = context as (GridContextMenuContext & ContextRowEnvelope) | null | undefined;
+    return raw?.rowData ?? raw?.data ?? raw?.row ?? raw?.record ?? null;
+  };
 
-  const isSameRow = (left: any, right: any) => {
+  const isSameRow = (left: RowRecord | null | undefined, right: RowRecord | null | undefined) => {
     if (!left || !right) return false;
     return String(options.getRowId(left)) === String(options.getRowId(right));
   };
 
-  const getContextActionRows = (context?: GridContextMenuContext | null) => {
+  const getContextActionRows = (context?: GridContextMenuContext | null): RowRecord[] => {
     const selectedRows = options.getSelection();
     const contextRow = getContextRow(context);
     if (contextRow) {
@@ -72,20 +80,20 @@ export function useZanContextMenu(options: UseZanContextMenuOptions) {
     return selectedRows;
   };
 
-  const resolveServerMenuDisabled = (item: any, context?: GridContextMenuContext | null) => {
+  const resolveServerMenuDisabled = (item: ServerMenuItem, context?: GridContextMenuContext | null) => {
     if (item?.disabled === true || item?.Disabled === true) return true;
     if (!resolveServerMenuRowRequirement(item)) return false;
     return getContextActionRows(context).length === 0;
   };
 
   const buildServerContextMenuNodes = (
-    items: any[],
+    items: ServerMenuItem[],
     context?: GridContextMenuContext | null,
     parentPath = 'root'
   ): GridCustomContextMenuItem[] => {
     const nodes: ServerContextMenuNode[] = [];
 
-    items.forEach((item: any, index: number) => {
+    items.forEach((item: ServerMenuItem, index: number) => {
       if (!item || !shouldShowServerMenuItemForTab(item, options.activeTabKey.value)) return;
 
       const path = `${parentPath}_${index}`;
@@ -118,8 +126,11 @@ export function useZanContextMenu(options: UseZanContextMenuOptions) {
     return compactContextMenuSeparators(nodes);
   };
 
-  const findServerMenuItemByKey = (items: any[], key: string, parentPath = 'root'): any | null =>
-    findServerMenuItemByKeyInTab(items, key, options.activeTabKey.value, parentPath);
+  const findServerMenuItemByKey = (
+    items: ServerMenuItem[],
+    key: string,
+    parentPath = 'root'
+  ): ServerMenuItem | null => findServerMenuItemByKeyInTab(items, key, options.activeTabKey.value, parentPath);
 
   const buildContextMenuItems = (context: GridContextMenuContext): GridCustomContextMenuItem[] => {
     const hasCopyTarget = Boolean(context.selectedRangeData || (context.field && context.column));

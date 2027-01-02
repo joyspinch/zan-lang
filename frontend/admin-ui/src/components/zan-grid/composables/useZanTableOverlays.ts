@@ -1,12 +1,15 @@
 import { computed, defineAsyncComponent, type ComputedRef, type Ref, type ShallowRef } from 'vue';
 import type { ColumnDef, GridApi, GridContextMenuContext } from '@/components/zan-grid/grid';
+import type { OpenNaiveLayerOptions } from '../layer-helper';
 import { resolveContextChartCandidate as resolveGridContextChartCandidate } from '../panels/chart-adapter';
 import {
   cloneFilterStrategyState,
   defaultFilterStrategyProvider,
-  type ZanTableFilterStrategyProvider
+  type ZanTableFilterStrategyProvider,
+  type ZanTableFilterStrategyState
 } from '../filter-strategy-storage';
 import { getServerMenuAction, SERVER_MENU_ACTION_KEY_PREFIX } from './useZanContextMenu';
+import type { ServerMenuItem } from './model/context-menu-helpers';
 import {
   buildFilterStrategyTableKey,
   resolveRowByDomMeta,
@@ -16,12 +19,14 @@ import {
 const FilterStrategyContent = defineAsyncComponent(() => import('../modals/FilterStrategyContent.vue'));
 const GridChartContent = defineAsyncComponent(() => import('../modals/GridChartContent.vue'));
 
+type RowRecord = Record<string, unknown>;
+
 export interface UseZanTableOverlaysOptions {
   gridRef: Ref<GridApi | null>;
-  rows: ShallowRef<any[]>;
-  columnConfigs: Ref<any[]>;
-  getRowId: (row: any) => string | number;
-  getSelection: () => any[];
+  rows: ShallowRef<RowRecord[]>;
+  columnConfigs: Ref<RowRecord[]>;
+  getRowId: (row: RowRecord) => string | number;
+  getSelection: () => RowRecord[];
   getCurrentApiRoot: () => string;
   getTableName: () => string;
   getPropTab: () => string;
@@ -30,12 +35,12 @@ export interface UseZanTableOverlaysOptions {
   layoutScope: Ref<string>;
   activeTabKey: ComputedRef<string>;
   memoryScope: string;
-  defaultRowDblClickAction: ComputedRef<any | null>;
-  openNaiveLayer: (options: any) => any;
-  getCurrentServerMenuItems: () => any[];
-  findServerMenuItemByKey: (items: any[], key: string) => any;
-  getContextActionRows: (context: GridContextMenuContext) => any[];
-  openActionLayer: (action: string, item?: any, explicitRows?: any[]) => void;
+  defaultRowDblClickAction: ComputedRef<RowRecord | null>;
+  openNaiveLayer: (options: OpenNaiveLayerOptions) => Promise<string | undefined>;
+  getCurrentServerMenuItems: () => ServerMenuItem[];
+  findServerMenuItemByKey: (items: ServerMenuItem[], key: string) => ServerMenuItem | null;
+  getContextActionRows: (context: GridContextMenuContext) => RowRecord[];
+  openActionLayer: (action: string, item?: RowRecord, explicitRows?: RowRecord[]) => void;
   refresh: () => void;
   clearColumnFilters: () => void;
 }
@@ -78,7 +83,7 @@ export function useZanTableOverlays(options: UseZanTableOverlaysOptions) {
         provider: resolvedFilterStrategyProvider.value,
         tableKey,
         currentState: getCurrentFilterStrategyState(),
-        onApplyState: (state: any) => {
+        onApplyState: (state?: ZanTableFilterStrategyState | null) => {
           if (tableKey !== filterStrategyTableKey.value) return;
           options.gridRef.value?.setFilterModel(state?.filterModel || []);
           options.gridRef.value?.setAdvancedFilterModel(state?.advancedFilterModel || null);
@@ -116,7 +121,7 @@ export function useZanTableOverlays(options: UseZanTableOverlaysOptions) {
     });
   };
 
-  const handleCellClick = (matchedRow: any, column: ColumnDef, event: MouseEvent) => {
+  const handleCellClick = (matchedRow: RowRecord, column: ColumnDef, event: MouseEvent) => {
     // Grid has already applied the row-number range on mousedown.
     if (column.kind === 'rowNumber' || column.kind === 'selection') return;
     const target = event.target as HTMLElement | null;
@@ -144,7 +149,7 @@ export function useZanTableOverlays(options: UseZanTableOverlaysOptions) {
     // Do not hijack inline-editable cells
     const fieldName = td.getAttribute('data-field') || '';
     if (fieldName) {
-      const colCfg = options.columnConfigs.value.find((c: any) => (c.field || c.prop) === fieldName);
+      const colCfg = options.columnConfigs.value.find(c => (c.field || c.prop) === fieldName);
       if (colCfg?.editable) return;
     }
     const defaultAction = options.defaultRowDblClickAction.value;

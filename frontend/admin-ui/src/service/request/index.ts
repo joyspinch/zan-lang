@@ -1,5 +1,5 @@
 import axios from 'axios';
-import type { AxiosError, AxiosInstance, AxiosResponse, InternalAxiosRequestConfig } from 'axios';
+import type { AxiosError, AxiosHeaders, AxiosInstance, AxiosResponse, InternalAxiosRequestConfig } from 'axios';
 import { useAuthStore } from '@/store/modules/auth';
 import { getRefreshToken, setRefreshToken, setToken } from '@/store/modules/auth/shared';
 import { useShellStore } from '@/store/modules/shell';
@@ -17,7 +17,24 @@ const { baseURL } = getServiceBaseURL(import.meta.env, isHttpProxy);
 
 const xsrf = { xsrfCookieName: 'csrf_token', xsrfHeaderName: 'X-CSRF-Token' };
 
+type UnknownRecord = Record<string, unknown>;
 type RetriableRequestConfig = InternalAxiosRequestConfig & { _authRetried?: boolean };
+
+interface BackendEnvelope {
+  resp_code?: string | number;
+  code?: string | number;
+  msg?: string;
+  error?: string;
+  data?: unknown;
+}
+
+function asEnvelope(value: unknown): BackendEnvelope {
+  return value && typeof value === 'object' ? (value as BackendEnvelope) : {};
+}
+
+function asRecord(value: unknown): UnknownRecord | undefined {
+  return value && typeof value === 'object' ? (value as UnknownRecord) : undefined;
+}
 
 let logoutResetPromise: Promise<void> | null = null;
 let refreshTokenPromise: Promise<string | null> | null = null;
@@ -64,8 +81,8 @@ async function trySingleFlightRefresh(): Promise<string | null> {
       }
     )
     .then(resp => {
-      const root = resp.data as Record<string, any> | undefined;
-      const payload = (root?.data && typeof root.data === 'object' ? root.data : root) as Record<string, any> | undefined;
+      const root = asRecord(resp.data);
+      const payload = asRecord(root?.data) ?? root;
       const nextAccess = String(payload?.AccessToken || payload?.accessToken || payload?.token || '').trim();
       if (!nextAccess) return null;
       setToken(nextAccess);
@@ -89,7 +106,7 @@ async function trySingleFlightRefresh(): Promise<string | null> {
 }
 
 async function handleUnauthorizedReplay(
-  error: AxiosError<App.Service.Response<any>>,
+  error: AxiosError<App.Service.Response<unknown>>,
   instance: AxiosInstance
 ): Promise<AxiosResponse | null> {
   const httpStatus = Number(error.response?.status || 0);
@@ -105,10 +122,10 @@ async function handleUnauthorizedReplay(
   }
 
   config._authRetried = true;
-  if (config.headers && typeof (config.headers as any).set === 'function') {
-    (config.headers as any).set('Authorization', `Bearer ${nextToken}`);
+  if (config.headers && typeof config.headers.set === 'function') {
+    config.headers.set('Authorization', `Bearer ${nextToken}`);
   } else {
-    config.headers = Object.assign({}, config.headers, { Authorization: `Bearer ${nextToken}` }) as any;
+    config.headers = Object.assign({}, config.headers, { Authorization: `Bearer ${nextToken}` }) as AxiosHeaders;
   }
   return instance(config);
 }
@@ -123,7 +140,7 @@ export const request = createFlatRequest(
     defaultState: {
       errMsgStack: []
     } as RequestInstanceState,
-    transform(response: AxiosResponse<App.Service.Response<any>>) {
+    transform(response: AxiosResponse<App.Service.Response<unknown>>) {
       const payload = response.data?.data;
       if (payload && typeof payload === 'object' && ('task' in payload || 'taskId' in payload)) {
         try {
@@ -140,13 +157,13 @@ export const request = createFlatRequest(
       return config;
     },
     isBackendSuccess(response) {
-      const data = response.data as any;
-      const code = data?.resp_code ?? data?.code;
+      const data = asEnvelope(response.data);
+      const code = data.resp_code ?? data.code;
       return String(code) === import.meta.env.VITE_SERVICE_SUCCESS_CODE || code === 0;
     },
     async onBackendFail(response) {
-      const rawData = response.data as any;
-      const responseCode = String(rawData?.resp_code ?? rawData?.code ?? '');
+      const rawData = asEnvelope(response.data);
+      const responseCode = String(rawData.resp_code ?? rawData.code ?? '');
 
       function handleLogout() {
         void triggerSingleFlightLogout();
@@ -167,7 +184,7 @@ export const request = createFlatRequest(
         return null;
       }
 
-      if (useShellStore().triggerBlockingCode(responseCode, rawData?.msg, rawData?.data || rawData)) {
+      if (useShellStore().triggerBlockingCode(responseCode, rawData.msg, asRecord(rawData.data) ?? asRecord(rawData))) {
         return null;
       }
 
@@ -213,14 +230,14 @@ export const request = createFlatRequest(
 
       let message = error.message;
       let backendErrorCode = '';
-      const rawData = error.response?.data as any;
-      const responseCode = String(rawData?.resp_code ?? rawData?.code ?? '');
+      const rawData = asEnvelope(error.response?.data);
+      const responseCode = String(rawData.resp_code ?? rawData.code ?? '');
 
       if (error.code === BACKEND_ERROR_CODE) {
-        message = rawData?.msg || message;
+        message = rawData.msg || message;
         backendErrorCode = responseCode;
       }
-      message = rawData?.error || rawData?.msg || message;
+      message = rawData.error || rawData.msg || message;
 
       const httpStatus = Number(error.response?.status || 0);
       const reqUrl = String(error.config?.url || '');
@@ -229,7 +246,7 @@ export const request = createFlatRequest(
       }
 
       const blockingCode = backendErrorCode || responseCode;
-      if (blockingCode && useShellStore().triggerBlockingCode(blockingCode, message, rawData?.data || rawData)) {
+      if (blockingCode && useShellStore().triggerBlockingCode(blockingCode, message, asRecord(rawData.data) ?? asRecord(rawData))) {
         return;
       }
 

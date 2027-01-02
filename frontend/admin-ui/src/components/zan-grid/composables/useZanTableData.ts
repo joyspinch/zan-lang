@@ -21,6 +21,8 @@ import {
   resolveListErrorMessage
 } from './model/table-data-helpers';
 
+type UnknownRecord = Record<string, unknown>;
+
 export interface ZanTableConfState {
   showPages: boolean;
   pageSize: number;
@@ -36,7 +38,11 @@ export interface ZanTableConfState {
   selectableWhen: RowSelectableRule | null;
 }
 
-export function syncServerSortParams(conf: Pick<ZanTableConfState, 'showPages'>, params: Record<string, any>, sortModel: SortModelItem[]) {
+export function syncServerSortParams(
+  conf: Pick<ZanTableConfState, 'showPages'>,
+  params: UnknownRecord,
+  sortModel: SortModelItem[]
+) {
   if (!conf.showPages) return;
   if (sortModel.length > 0) {
     params.sortField = sortModel.map(item => item.field).join(',');
@@ -50,42 +56,42 @@ export function syncServerSortParams(conf: Pick<ZanTableConfState, 'showPages'>,
 export interface UseZanTableDataOptions {
   getApiObjRoot: () => string;
   getPropTab: () => string;
-  getTableParams: () => Record<string, any>;
-  getPrefetchedConf: () => Record<string, any> | null;
-  getContextParams: () => Record<string, any>;
+  getTableParams: () => UnknownRecord;
+  getPrefetchedConf: () => UnknownRecord | null;
+  getContextParams: () => UnknownRecord;
   getContextRevision: () => number;
   isPageActive: Ref<boolean>;
   isUnmounted: Ref<boolean>;
-  params: Record<string, any>;
+  params: UnknownRecord;
   conf: ZanTableConfState;
   activeApiObj: Ref<string>;
-  tabs: Ref<any[]>;
+  tabs: Ref<UnknownRecord[]>;
   tabMode: Ref<'tags' | 'pages'>;
   activePageTab: Ref<string>;
   isPageTabs: ComputedRef<boolean>;
   activeTabField: ComputedRef<string>;
-  tools: Ref<any[]>;
-  menuItems: Ref<any[] | Record<string, any[]>>;
+  tools: Ref<UnknownRecord[]>;
+  menuItems: Ref<UnknownRecord[] | Record<string, UnknownRecord[]>>;
   summaryCards: Ref<SummaryCardItem[]>;
   columnPresets: Ref<ColumnPresetItem[]>;
   headerCharts: Ref<HeaderChartSpec[]>;
-  formItems: Ref<any[]>;
-  rightFormItems: Ref<any[]>;
-  columnConfigs: Ref<any[]>;
+  formItems: Ref<UnknownRecord[]>;
+  rightFormItems: Ref<UnknownRecord[]>;
+  columnConfigs: Ref<UnknownRecord[]>;
   defaultHiddenFields: Ref<Set<string>>;
   searchExpanded: Ref<boolean>;
   leftPanel: Ref<LeftPanelSpec | null>;
   leftPanelSelectedValue: Ref<string | number | null>;
-  rows: Ref<any[]>;
+  rows: Ref<UnknownRecord[]>;
   currentPage: Ref<number>;
-  syncRows: (list: any[]) => void;
+  syncRows: (list: UnknownRecord[]) => void;
   clearOptionsCache: () => void;
   clearInferredColumnTypes: () => void;
   detachCellSaves: () => void;
   loadPreferences: (apiObj: string) => void;
   resetQueryParams: () => void;
-  onDataChange: (res: any, data: any[]) => void;
-  onDataReload: (data: any[]) => void;
+  onDataChange: (res: unknown, data: UnknownRecord[]) => void;
+  onDataReload: (data: UnknownRecord[]) => void;
 }
 
 export function useZanTableData(options: UseZanTableDataOptions) {
@@ -136,7 +142,7 @@ export function useZanTableData(options: UseZanTableDataOptions) {
   const refreshError = ref('');
   const filteredResult = ref(false);
 
-  type ListQuery = { apiObj: string; data: Record<string, any> };
+  type ListQuery = { apiObj: string; data: UnknownRecord };
   const listQuery = createPageQuery<ListQuery>();
   let interruptedQuery: ListQuery | undefined;
   let displayedKey = '';
@@ -149,10 +155,10 @@ export function useZanTableData(options: UseZanTableDataOptions) {
 
   const resettableFields = computed(() =>
     [...formItems.value, ...rightFormItems.value]
-      .map(item => item.Field || item.field)
+      .map(item => String(item.Field || item.field || ''))
       .filter(
         field =>
-          field &&
+          Boolean(field) &&
           !Object.prototype.hasOwnProperty.call(getTableParams(), field) &&
           field !== leftPanel.value?.paramField &&
           (!tabs.value.length || field !== activeTabField.value)
@@ -212,10 +218,13 @@ export function useZanTableData(options: UseZanTableDataOptions) {
     }, 120);
 
     try {
-      const res: any = await getListAsync(conf.Local, input.apiObj, input.data, read.signal);
+      const res = (await getListAsync(conf.Local, input.apiObj, input.data, read.signal)) as {
+        error?: unknown;
+        data?: unknown;
+      };
       if (read.signal.aborted) return;
       if (res?.error) throw res.error;
-      const responseData = res?.data ?? {};
+      const responseData = (res?.data ?? {}) as UnknownRecord;
       const { rows: data, total: nextTotal } = extractListResponseData(responseData);
 
       listError.value = '';
@@ -233,8 +242,9 @@ export function useZanTableData(options: UseZanTableDataOptions) {
 
       onDataChange(res, data);
       onDataReload(data);
-    } catch (error: any) {
-      if (read.signal.aborted || error?.code === 'ERR_CANCELED') return;
+    } catch (error: unknown) {
+      const errCode = error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
+      if (read.signal.aborted || errCode === 'ERR_CANCELED') return;
       const reason = resolveListErrorMessage(error);
       if (displayedKey === read.key) {
         refreshError.value = reason;
@@ -260,7 +270,7 @@ export function useZanTableData(options: UseZanTableDataOptions) {
 
   async function loadTableConf(
     apiObj: string,
-    opts: { keepTabs?: boolean; rawConf?: Record<string, any> | null; confParams?: Record<string, any> } = {}
+    opts: { keepTabs?: boolean; rawConf?: UnknownRecord | null; confParams?: UnknownRecord } = {}
   ) {
     clearLocalCaches();
     confAbortController?.abort();
@@ -342,7 +352,7 @@ export function useZanTableData(options: UseZanTableDataOptions) {
     getData(true);
   }
 
-  async function loadTable(initialRawConf?: Record<string, any> | null) {
+  async function loadTable(initialRawConf?: UnknownRecord | null) {
     const rootApi = getApiObjRoot();
     if (!rootApi || isUnmounted.value) return;
     const currentNav = ++navSeq;
@@ -372,7 +382,7 @@ export function useZanTableData(options: UseZanTableDataOptions) {
     }
   }
 
-  async function switchPageTab(tabIndex: string, overrideParams?: Record<string, any>) {
+  async function switchPageTab(tabIndex: string, overrideParams?: UnknownRecord) {
     if (!tabIndex || isUnmounted.value) return;
     const currentNav = ++navSeq;
     cancelListRead();

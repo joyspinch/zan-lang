@@ -47,6 +47,22 @@ export type {
   ShellTenantSwitcherOption
 };
 
+type UnknownRecord = Record<string, unknown>;
+
+interface RequestErrorShape {
+  message?: string;
+  response?: {
+    data?: {
+      msg?: string;
+    };
+  };
+}
+
+function getRequestErrorMessage(error: unknown, fallback: string): string {
+  const err = error as RequestErrorShape | null | undefined;
+  return err?.response?.data?.msg || err?.message || fallback;
+}
+
 const CONTEXT_STORAGE_PREFIX = 'zan_shell_ctx_';
 
 export const useShellStore = defineStore('shell', () => {
@@ -80,7 +96,7 @@ export const useShellStore = defineStore('shell', () => {
   const allowCompanyOverride = ref(false);
   const tenantSwitcher = ref<ShellTenantSwitcherConfig | null>(null);
   const impersonateBusy = ref(false);
-  const extraMeta = ref<Record<string, any>>({});
+  const extraMeta = ref<UnknownRecord>({});
 
   const contextParams = computed<Record<string, string>>(() => {
     const cfg = contextSwitcher.value;
@@ -115,7 +131,7 @@ export const useShellStore = defineStore('shell', () => {
     let options = normalizeContextOptions(cfg.options);
     if (options.length === 0 && cfg.optionsUrl) {
       try {
-        const res = await request<any>({ url: cfg.optionsUrl, method: 'get' });
+        const res = await request<unknown>({ url: cfg.optionsUrl, method: 'get' });
         if (!res?.error) {
           options = normalizeContextOptions(res?.data);
         }
@@ -152,7 +168,7 @@ export const useShellStore = defineStore('shell', () => {
       try {
         const res = await getShellMetaAsync(urlCompany || undefined);
         if (revision !== metaRevision || res?.error || !res?.data) return;
-        const meta = res.data as Record<string, any>;
+        const meta = res.data as UnknownRecord;
         protocolVersion.value = String(meta.protocolVersion || '1.1');
         siteTitle.value = sanitizeMetaText(meta.siteTitle);
         loginSubtitle.value = String(meta.loginSubtitle || '').trim();
@@ -162,9 +178,18 @@ export const useShellStore = defineStore('shell', () => {
         headerBadges.value = normalizeHeaderBadges(meta.headerBadges);
         globalSearchUrl.value = String(meta.globalSearchUrl || '').trim();
         notifyConfig.value = normalizeNotifyConfig(meta.notify);
-        capabilities.value = meta.capabilities && typeof meta.capabilities === 'object' ? meta.capabilities : {};
-        blockingCodes.value = meta.blockingCodes && typeof meta.blockingCodes === 'object' ? meta.blockingCodes : {};
-        taskStreamConfig.value = meta.taskStream && typeof meta.taskStream === 'object' ? meta.taskStream : {};
+        capabilities.value =
+          meta.capabilities && typeof meta.capabilities === 'object'
+            ? (meta.capabilities as Record<string, boolean>)
+            : {};
+        blockingCodes.value =
+          meta.blockingCodes && typeof meta.blockingCodes === 'object'
+            ? (meta.blockingCodes as Record<string, ShellBlockingCodeRule>)
+            : {};
+        taskStreamConfig.value =
+          meta.taskStream && typeof meta.taskStream === 'object'
+            ? (meta.taskStream as ShellTaskStreamConfig)
+            : {};
         externalAuth.value = normalizeExternalAuthConfig(meta.externalAuth);
         extraMeta.value = meta;
 
@@ -174,14 +199,19 @@ export const useShellStore = defineStore('shell', () => {
         companyName.value = String(meta.companyName || '');
         isPlatformHost.value = Boolean(meta.isPlatformHost);
         isImpersonating.value = Boolean(meta.isImpersonating);
+        const impersonationMeta =
+          meta.impersonation && typeof meta.impersonation === 'object'
+            ? (meta.impersonation as { exitUrl?: unknown })
+            : undefined;
         impersonationExitUrl.value = String(
-          meta.impersonationExitUrl || meta.impersonation?.exitUrl || ''
+          meta.impersonationExitUrl || impersonationMeta?.exitUrl || ''
         ).trim();
         allowCompanyOverride.value = Boolean(meta.allowCompanyOverride);
         tenantSwitcher.value = normalizeTenantSwitcherConfig(meta.tenantSwitcher, tenantId.value);
 
-        if (meta.contextSwitcher && typeof meta.contextSwitcher === 'object' && meta.contextSwitcher.paramName) {
-          contextSwitcher.value = meta.contextSwitcher as ShellContextSwitcherConfig;
+        const rawContextSwitcher = meta.contextSwitcher as Partial<ShellContextSwitcherConfig> | null | undefined;
+        if (rawContextSwitcher && typeof rawContextSwitcher === 'object' && rawContextSwitcher.paramName) {
+          contextSwitcher.value = rawContextSwitcher as ShellContextSwitcherConfig;
           await loadContextOptions(contextSwitcher.value, revision);
         } else {
           contextSwitcher.value = null;
@@ -218,7 +248,7 @@ export const useShellStore = defineStore('shell', () => {
     impersonationExitUrl.value = '';
   }
 
-  function triggerBlockingCode(code: string, fallbackMessage?: string, payload?: Record<string, any>): boolean {
+  function triggerBlockingCode(code: string, fallbackMessage?: string, payload?: UnknownRecord): boolean {
     const key = String(code || '').trim();
     if (!key || !Object.prototype.hasOwnProperty.call(blockingCodes.value, key)) return false;
     const next = buildActiveBlockingState(key, blockingCodes.value[key], fallbackMessage, payload);
@@ -236,18 +266,18 @@ export const useShellStore = defineStore('shell', () => {
     if (!cur?.recheckUrl || blockingRechecking.value) return false;
     blockingRechecking.value = true;
     try {
-      const res = await request<Record<string, any>>({
+      const res = await request<UnknownRecord>({
         url: cur.recheckUrl,
         method: 'get'
       });
       if (res?.error) {
-        const msg = (res.error as any)?.response?.data?.msg || res.error.message || '刷新状态失败';
-        window.$message?.error(msg);
+        window.$message?.error(getRequestErrorMessage(res.error, '刷新状态失败'));
         return false;
       }
       const data = res?.data;
+      const shop = data?.shop && typeof data.shop === 'object' ? (data.shop as { subscribeStatus?: unknown }) : undefined;
       const stillExpired =
-        data?.shop?.subscribeStatus === 'expired' || data?.expired === true || data?.stillBlocked === true;
+        shop?.subscribeStatus === 'expired' || data?.expired === true || data?.stillBlocked === true;
       if (stillExpired) {
         window.$message?.warning('当前订购或权限状态尚未恢复，请先前往处理后再刷新');
         return false;
@@ -261,7 +291,7 @@ export const useShellStore = defineStore('shell', () => {
     }
   }
 
-  async function applySessionSwitch(payload: Record<string, any>) {
+  async function applySessionSwitch(payload: UnknownRecord) {
     const nextToken = typeof payload?.token === 'string' ? payload.token.trim() : '';
     if (nextToken) {
       setToken(nextToken);
@@ -295,7 +325,7 @@ export const useShellStore = defineStore('shell', () => {
     if (!exitUrl || impersonateBusy.value) return;
     impersonateBusy.value = true;
     try {
-      const res = await request<Record<string, any>>({
+      const res = await request<UnknownRecord>({
         url: exitUrl,
         method: 'post'
       });
@@ -303,8 +333,7 @@ export const useShellStore = defineStore('shell', () => {
         window.$message?.success('已退出代管，正在返回平台管理端');
         await applySessionSwitch(res.data);
       } else {
-        const msg = (res?.error as any)?.response?.data?.msg || res?.error?.message || '退出代管失败';
-        window.$message?.error(msg);
+        window.$message?.error(getRequestErrorMessage(res?.error, '退出代管失败'));
       }
     } finally {
       impersonateBusy.value = false;
@@ -323,7 +352,7 @@ export const useShellStore = defineStore('shell', () => {
     if (!cfg.switchUrl) return;
     impersonateBusy.value = true;
     try {
-      const res = await request<Record<string, any>>({
+      const res = await request<UnknownRecord>({
         url: cfg.switchUrl,
         method: 'post',
         data: { id: nextId }
@@ -333,8 +362,7 @@ export const useShellStore = defineStore('shell', () => {
         window.$message?.success(`正在切入代管：${picked?.label || `企业 #${nextId}`}`);
         await applySessionSwitch(res.data);
       } else {
-        const msg = (res?.error as any)?.response?.data?.msg || res?.error?.message || '切换企业代管视角失败';
-        window.$message?.error(msg);
+        window.$message?.error(getRequestErrorMessage(res?.error, '切换企业代管视角失败'));
       }
     } finally {
       impersonateBusy.value = false;

@@ -1,6 +1,6 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import type { ComputedRef, Ref } from 'vue';
-import type { DataTableColumns, DataTableRowKey } from 'naive-ui';
+import type { DataTableColumn, DataTableColumns, DataTableRowKey } from 'naive-ui';
 import { request } from '@/service/request';
 import { unwrapListPayload } from '@/utils/payload';
 import {
@@ -9,15 +9,17 @@ import {
   resolvePickerRowKey
 } from './model/picker-table-helpers';
 
+type RowRecord = Record<string, unknown>;
+
 export interface PickerTabItem {
   key: string;
   label: string;
   url?: string;
-  params?: Record<string, any>;
+  params?: RowRecord;
 }
 
 export interface UsePickerTableOptions {
-  cfg: ComputedRef<Record<string, any>>;
+  cfg: ComputedRef<RowRecord>;
   tabs: ComputedRef<PickerTabItem[]>;
   rowKeyField: ComputedRef<string>;
   multiple: ComputedRef<boolean>;
@@ -25,18 +27,18 @@ export interface UsePickerTableOptions {
   selectionDisabled?: () => boolean;
   resolveUrl: (currentTab?: PickerTabItem) => string;
   resolveMethod: () => string;
-  buildParams: (currentTab?: PickerTabItem, keyword?: string) => Record<string, any>;
-  getStaticRows?: () => any[] | undefined;
+  buildParams: (currentTab?: PickerTabItem, keyword?: string) => RowRecord;
+  getStaticRows?: () => RowRecord[] | undefined;
 }
 
 export interface UsePickerTableReturn {
   activeTab: Ref<string>;
   keyword: Ref<string>;
   loading: Ref<boolean>;
-  rows: Ref<any[]>;
-  filteredRows: ComputedRef<any[]>;
-  tableColumns: ComputedRef<DataTableColumns<any>>;
-  resolveRowKey: (row: any) => DataTableRowKey;
+  rows: Ref<RowRecord[]>;
+  filteredRows: ComputedRef<RowRecord[]>;
+  tableColumns: ComputedRef<DataTableColumns<RowRecord>>;
+  resolveRowKey: (row: RowRecord) => DataTableRowKey;
   loadRows: () => Promise<void>;
 }
 
@@ -44,24 +46,29 @@ export function usePickerTable(options: UsePickerTableOptions): UsePickerTableRe
   const activeTab = ref('');
   const keyword = ref('');
   const loading = ref(false);
-  const rows = shallowRef<any[]>([]);
+  const rows = shallowRef<RowRecord[]>([]);
   let fetchController: AbortController | null = null;
   let fetchSeq = 0;
 
   const filteredRows = computed(() => filterPickerRows(rows.value, keyword.value));
 
-  const tableColumns = computed<DataTableColumns<any>>(() => {
-    const selectionCol: any = { type: 'selection', multiple: options.multiple.value };
-    if (options.selectionDisabled) {
-      selectionCol.disabled = options.selectionDisabled;
-    }
+  const tableColumns = computed<DataTableColumns<RowRecord>>(() => {
+    const selectionCol: DataTableColumn<RowRecord> = {
+      type: 'selection',
+      multiple: options.multiple.value,
+      ...(options.selectionDisabled ? { disabled: options.selectionDisabled } : {})
+    };
     return [
       selectionCol,
-      ...buildPickerDataColumns(options.cfg.value.columns, rows.value, options.maxAutoColumns)
+      ...(buildPickerDataColumns(
+        Array.isArray(options.cfg.value.columns) ? options.cfg.value.columns : [],
+        rows.value,
+        options.maxAutoColumns
+      ) as DataTableColumns<RowRecord>)
     ];
   });
 
-  function resolveRowKey(row: any): DataTableRowKey {
+  function resolveRowKey(row: RowRecord): DataTableRowKey {
     return resolvePickerRowKey(row, options.rowKeyField.value);
   }
 
@@ -86,10 +93,10 @@ export function usePickerTable(options: UsePickerTableOptions): UsePickerTableRe
       const params = options.buildParams(currentTab, keyword.value.trim());
       const res =
         method === 'get'
-          ? await request<any>({ url, method: 'get', params, signal: controller.signal } as any)
-          : await request<any>({ url, method: 'post', data: params, signal: controller.signal } as any);
+          ? await request<unknown>({ url, method: 'get', params, signal: controller.signal })
+          : await request<unknown>({ url, method: 'post', data: params, signal: controller.signal });
       if (seq !== fetchSeq || controller.signal.aborted || res?.error) return;
-      rows.value = unwrapListPayload(res?.data);
+      rows.value = unwrapListPayload<RowRecord>(res?.data);
     } finally {
       if (seq === fetchSeq) {
         loading.value = false;

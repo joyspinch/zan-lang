@@ -4,6 +4,7 @@ export const SERVER_MENU_ACTION_KEY_PREFIX = 'server_action_';
 export const NAVIGATE_ACTION_PREFIX = 'navigate:';
 
 type UnknownRecord = Record<string, unknown>;
+export type ServerMenuItem = UnknownRecord;
 
 function isRecord(value: unknown): value is UnknownRecord {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
