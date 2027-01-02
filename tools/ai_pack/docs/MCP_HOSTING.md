@@ -63,7 +63,10 @@ establish the policy or start the executable produces `sandbox-start-failed`.
 On Windows or macOS, use `--sandbox process` for trusted local execution with
 host permissions and Windows Job Object or POSIX process-group cleanup. The
 same two modes can be set through `MCP_SANDBOX`, with the command line taking
-precedence. `--no-exec` disables shell commands and GUI preview execution.
+precedence. `--sandbox process` also enables `http_request` (loopback, private,
+and remote HTTP(S) debugging) and `zsh` in `run_command`; control network access
+independently with `--allow-network` / `--no-network` (or `MCP_ALLOW_NETWORK` /
+`MCP_NO_NETWORK`). `--no-exec` disables shell commands and GUI preview execution.
 Compiler tools still use the configured sandbox policy.
 
 A successful HTTP `initialize` returns an `Mcp-Session-Id` header. Send it on
@@ -81,8 +84,12 @@ use stateless HTTP and rely on the process timeout.
 
 Compile and project-build calls use separate temporary directories and return
 compiler diagnostics. A GUI snapshot retains its own output directory under
-`_scratch/gui_snapshot` and returns that path. An index refresh holds a workspace
-lock while rebuilding `.zanmap`; a second refresh can retry if the lock is busy.
+`_scratch/gui_snapshot`, auto-detects `--stdlib-path` and `packages/` (or
+sibling `../zan-packages-split`), launches the real window on the host desktop,
+and on macOS captures the window via `CGWindowListCopyWindowInfo` +
+`screencapture` into an MCP `image/png` block (`capture_screenshot`, `wait_ms`,
+`keep_open`). An index refresh holds a workspace lock while rebuilding
+`.zanmap`; a second refresh can retry if the lock is busy.
 
 The built-in `McpClient` forwards session headers automatically. Use
 `await client.CloseAsync()` to send `DELETE`, release local connections, and

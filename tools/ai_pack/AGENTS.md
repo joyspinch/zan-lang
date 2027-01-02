@@ -16,8 +16,12 @@ Not connected? Connect it yourself, no human setup needed: run
 `<ZAN_MCP> --init-agent .` from the project root. It writes the client config
 files into this project (existing files are kept), and the client then starts
 the server automatically the next time the project opens — stdio MCP servers
-are spawned by the client, not run by hand. Until it is connected, work from
-`llms.txt` in the SDK root and compile with `<ZAN_SDK>/toolchain/zanc`.
+are spawned by the client, not run by hand. For trusted local development on
+macOS/Windows where you also need shell commands (`zsh`/`bash`), loopback HTTP
+debugging (`http_request`), and real-window GUI screenshots (`zan_gui_snapshot`),
+launch with `--stdio <project> --sdk-root <sdk> --sandbox process`. Until it is
+connected, work from `llms.txt` in the SDK root and compile with
+`<ZAN_SDK>/toolchain/zanc`.
 
 ## 0a. Read once, precisely, then edit
 
@@ -94,7 +98,9 @@ diagnostics from the top; a later error is often a consequence of the first.
 
 For GUI layouts, never tweak manual coordinates (Place/Float) inside auto-layout
 containers (Panel.Column, Panel.Row, Flex, Grid). Use `zan_gui_snapshot("src/App.zan")`
-to verify real layout tree, hit regions and layout-lint warnings.
+to launch the real window on the host desktop and inspect its layout tree, hit
+regions, layout-lint warnings, and returned window PNG screenshot (pass
+`keep_open: true` to keep the window open for interactive debugging).
 
 Without MCP:
 

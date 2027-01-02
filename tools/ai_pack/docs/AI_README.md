@@ -1,4 +1,4 @@
-﻿# AI_README — 怎么让 AI 用这个 SDK
+# AI_README — 怎么让 AI 用这个 SDK
 
 > 这份是给**人和团队**看的总说明（中文）。AI 客户端自己读的是英文的
 > `AGENTS.md` / `llms.txt` / skills——本文解释它们各自是什么、怎么接、怎么用。
@@ -51,15 +51,14 @@ AGENTS.md            AI 在 Zan 项目里必须守的规矩（短，先读它）
 | 查 API——写码前先查，别猜 | `zan_api_search`（符号检索）、`zan_lookup_symbol`（精确定位定义+签名+摘要）、`zan_list_members`（一个类型的全部成员）、`zan_read_context`（按符号名直接读那段源码窗口） |
 | 改之前评估影响 | `zan_find_refs`（谁引用它/谁继承它/多少是测试）、`zan_change_impact`（引用 + 受影响的路由和表）、`zan_project_overview`（工程全貌：模块/路由/实体） |
 | 服务器工程 | `zan_route_lookup`（URL→action→权限门）、`zan_orm_lookup`（实体→表→列→门面） |
-| 验证——说完要能证 | `zan_compile`（编译一个片段，返回结构化诊断）、`zan_build_project`（编译整个工程）、`zan_gui_snapshot`（GUI 全景快照与排版约束诊断） |
+| 验证——说完要能证 | `zan_compile`（编译一个片段，返回结构化诊断）、`zan_build_project`（编译整个工程）、`zan_gui_snapshot` / `zan_gui_preview`（宿主机真窗口拉起、布局树与排版约束诊断、macOS 自动窗口截屏 PNG 回传，支持 `keep_open: true` 保留窗口交互） |
 | 控件规格与示例 | `zan_example`（可编译的官方示例，带目录）、`zan_control_schema`（控件 PropSpec 目录：schema + Props/Events 规格） |
-| 文件与检索 | `list_dir` `read_file` `write_file` `edit_file` `search_text` `find_files` `run_command`、`mkdir`/`move_path`/`copy_path`/`delete_path`/`stat_path` |
+| 文件、命令与网络 | `list_dir` `read_file` `write_file` `edit_file` `search_text` `find_files` `run_command`（支持 `sh`/`bash`/`zsh`）、`http_request`（本地 `127.0.0.1` 与远程 HTTP(S) 接口联调）、`mkdir`/`move_path`/`copy_path`/`delete_path`/`stat_path` |
 | 扩展包生态管理 | `pkg_list_installed`（查看项目已装包）、`pkg_search`（查本地目录或索引）、`pkg_install`（从本地复制包，GitHub 依赖及锁文件用 `zan-pm`）、`pkg_info`（扩展包元数据详情） |
 | 索引维护 | `zan_refresh_index`（加过控制器/实体后重建语义索引）、`zan_refresh_knowledge`（重建 gallery） |
 | 技能 | `skills_list`（名字+一行摘要）、`skill_read`（读选中那一个的正文） |
 
-收权开关：`--read-only`（禁写）、`--no-exec`（禁 shell）。HTTP 共享部署见
-`MCP_HOSTING.md`（令牌走环境变量，不进配置文件）。
+常用模式与收权开关：macOS/Windows 本机可信开发推荐加 `--sandbox process`（同时启用 `run_command` 含 `zsh`、`http_request` 与 `zan_gui_snapshot` 真窗口调试；macOS 首次截屏需给宿主客户端开启「屏幕录制」权限）；独立网络开关 `--allow-network` / `--no-network`（环境变量 `MCP_ALLOW_NETWORK` / `MCP_NO_NETWORK`）；收权用 `--read-only`（禁写）、`--no-exec`（禁 shell 与 GUI 预览）。HTTP 共享部署见 `MCP_HOSTING.md`（令牌走环境变量，不进配置文件）。
 
 ## 4. Skills（按需读一个，别全读）
 

@@ -1,20 +1,26 @@
 ---
 name: zan-mcp
-description: Drive the Zan SDK through its MCP server (stdio or hosted HTTP) — tool catalog, read/edit without re-reading, skills over MCP, safety flags, shared deployment. Use when connecting an AI client to Zan or when an MCP call misbehaves.
+description: Drive the Zan SDK through its MCP server (stdio or hosted HTTP) — auto-configuration, --sandbox process local dev mode (run_command with zsh, http_request loopback/remote debugging, zan_gui_snapshot real desktop window + PNG screenshot), tool catalog, read/edit without re-reading, skills over MCP, safety flags, shared deployment. Use when connecting or configuring an AI client for Zan, debugging Zan CLI/HTTP/GUI apps via MCP, or when an MCP call misbehaves.
 ---
 
 # Using the Zan MCP server
 
 ## Connect a project
 
-Use `build/zan-mcp.exe` in the Windows source tree or `<ZAN_SDK>/tools/zan-mcp.exe` in an installed SDK. Substitute the actual executable path for `<ZAN_MCP>` below. Run initialization only when configuring the project.
+Use `build/zan-mcp` (macOS/Linux) or `build/zan-mcp.exe` (Windows) in a source tree, or `<ZAN_SDK>/tools/zan-mcp[.exe]` in an installed SDK. Substitute the actual executable path for `<ZAN_MCP>` below. Run initialization only when configuring the project.
 
 ```text
 <ZAN_MCP> --init-agent .
 <ZAN_MCP> --stdio .
 ```
 
-The first command installs project guidance, skills and client configurations. It preserves existing files by default. Review local changes before any `--force` overwrite. Check the generated command path and working directory, then reopen the project. The client starts the stdio process. The second command is for a direct probe. Send one JSON-RPC object per line and keep logs on stderr.
+For **trusted local full-dev mode on macOS or Windows** (unlocks `run_command` including `zsh`, `http_request` for `127.0.0.1`/remote HTTP debugging, and `zan_gui_snapshot` real desktop window launch + PNG capture without client sandbox prompts), configure the client with `--sandbox process`:
+
+```text
+<ZAN_MCP> --stdio <project> --sdk-root <sdk> --sandbox process
+```
+
+The `--init-agent .` command installs project guidance, skills and client configurations. It preserves existing files by default. Review local changes before any `--force` overwrite. Check the generated command path and working directory, then reopen the project. The client starts the stdio process. `--stdio` is also used for a direct probe: send one JSON-RPC object per line and keep logs on stderr.
 
 For HTTP, use `<ZAN_MCP> . --port 18848` and POST to `/`, `/mcp` or `/rpc`. For shared hosting follow the SDK's `ai/docs/MCP_HOSTING.md`. Check the bind address, `--token-env`, `--read-only`, `--no-exec` and `--frozen-tools` before exposing the service. Keep tokens outside project files.
 
@@ -40,6 +46,8 @@ Ask-the-toolchain tools (use these before file tools):
 | `zan_example` | `{topic?}` → the files of a shipped, build-verified program; no topic → the catalog (GUI, games, console, HTTP/MVC servers, IoT, DLL libraries). |
 | `zan_compile` | `{content, filename?}` → compiles that snippet in an isolated directory and returns `{ok, exitCode, diagnostics[], raw}` with file/line/column. The cheapest way to settle a language question. |
 | `zan_build_project` | `{entry?}` (defaults to `src/App.zan` / `src/main.zan`) → builds the workspace project, same structured diagnostics. |
+| `zan_gui_snapshot` / `zan_gui_preview` | `{entry?, capture_screenshot?, wait_ms?, keep_open?}` → compiles a GUI entry (auto-detecting `--stdlib-path` and `packages/` or sibling `../zan-packages-split`), launches the real window on the host desktop (outside headless client sandboxes), returns layout tree / lint / logs plus an MCP `image/png` window screenshot on macOS (`CGWindowListCopyWindowInfo` + `screencapture`). Set `keep_open: true` to leave the real window open for interactive debugging (`GUI_KEEP_OPEN_PID`); defaults `capture_screenshot: true`, `wait_ms: 1200`. |
+| `http_request` | `{url, method?, headers?, body?, timeoutMs?, maxResponseBytes?, followRedirects?}` → sends HTTP(S) requests to loopback (`127.0.0.1`/`localhost`), private, or remote endpoints for API debugging. Enabled automatically with `--sandbox process` or `--allow-network` (disabled by `--no-network`). |
 | `pkg_list_installed` | `{}` → list installed packages in project's `.zan-packages/`. |
 | `pkg_search` | `{query}` searches the local catalog by name, namespace or description. Without a catalog, only local package names are searched. |
 | `pkg_install` | `{name}` copies a locally available package to the project’s `.zan-packages/`. Check for local edits first. Use `zan-pm` for GitHub sources, dependency resolution and reproducible locks. |
@@ -47,7 +55,8 @@ Ask-the-toolchain tools (use these before file tools):
 
 Workspace tools: `list_dir`, `read_file`, `write_file`, `edit_file`, `mkdir`,
 `delete_path`, `move_path`, `copy_path`, `stat_path`, `find_files`,
-`search_text`, `run_command`, `health_check`, `skills_list`, `skill_read`.
+`search_text`, `run_command` (supports `sh`, `bash`, `zsh`), `http_request`,
+`health_check`, `skills_list`, `skill_read`.
 
 ### Reading and editing without reading twice
 
@@ -94,8 +103,13 @@ Refresh them after you add or move files.
   `..` segments are rejected — this is not negotiable, so do not try to reach
   outside; ask for the file to be added to the workspace instead.
 * `--read-only` fails every mutating tool (`write_file`, `edit_file`, …);
-  `--no-exec` removes `run_command`. If a call is refused for one of these, say
-  so instead of working around it.
+  `--no-exec` removes `run_command` and GUI preview execution; `--no-network` (or
+  `MCP_NO_NETWORK=1`) disables `http_request`, while `--allow-network` (or
+  `MCP_ALLOW_NETWORK=1`) or `--sandbox process` enables it. If a call is refused
+  for one of these, say so instead of working around it.
+* On macOS, if `zan_gui_snapshot` launches the window but `shot.png` is missing,
+  grant **Screen Recording** permission in System Settings to the host app
+  running `zan-mcp`.
 * An optional `zan_*` tool is absent when its backing file is: `knowledge\symbols.json`
   (api search), `knowledge\gallery.json` (examples), `toolchain\zanc.exe`
   (compile/build). Check `available` from `zan_start_here` before blaming the call.

@@ -116,7 +116,14 @@ regenerated separately when it is missing.
    or **`zan_compile {content, filename?}`** for a snippet compiled in an
    isolated directory — both return `{ok, exitCode, diagnostics[], raw}` with
    file/line/column, so the model fixes real errors instead of imagining them.
-7. **`run_command`** — run the program or the tests.
+7. **`run_command`** — run the program, git, or tests (`sh`, `bash`, or `zsh`).
+8. **`http_request`** — probe local (`127.0.0.1`/`localhost`) or remote HTTP(S)
+   endpoints directly from the MCP host (enabled with `--sandbox process` or
+   `--allow-network`).
+9. **`zan_gui_snapshot` / `zan_gui_preview`** — compile and launch a real GUI
+   window on the host desktop (outside headless client sandboxes), returning
+   layout tree, lint, logs, and on macOS a captured `image/png` window
+   screenshot (`capture_screenshot: true`, `wait_ms: 1200`, `keep_open: false`).
 
 Use `zan_find_refs {file: "src/App.zan", line: 12, col: 9}` to find reads and
 writes bound to a local variable or parameter. For files under a `zan.proj`
@@ -135,14 +142,17 @@ routes) — as produced by `tools/repomap` into `.zanmap/`.
 ## 4. Options worth knowing
 
 ```
-zan-mcp.exe --init-agent <project> [--force] # install the pack into a project
-zan-mcp.exe --stdio .                        # what the configs use
-zan-mcp.exe --stdio . --read-only            # refuse every mutating tool
-zan-mcp.exe --stdio . --no-exec              # keep files, drop run_command
-zan-mcp.exe . --port 18848                   # HTTP transport instead of stdio
-zan-mcp.exe . --host 0.0.0.0 --token-env ZAN_MCP_TOKEN   # reachable, authenticated
-zan-mcp.exe . --frozen-tools                 # same tool catalog for every workspace
-zan-mcp.exe . --skills <dir>                 # skills served by skills_list/skill_read
+zan-mcp --init-agent <project> [--force]     # install the pack into a project
+zan-mcp --stdio .                            # default stdio mode (sandbox required)
+zan-mcp --stdio . --sandbox process          # trusted local macOS/Windows full-dev mode (exec + http_request + GUI window)
+zan-mcp --stdio . --allow-network            # enable http_request independently (or MCP_ALLOW_NETWORK=1)
+zan-mcp --stdio . --no-network               # disable http_request even under --sandbox process (or MCP_NO_NETWORK=1)
+zan-mcp --stdio . --read-only                # refuse every mutating tool
+zan-mcp --stdio . --no-exec                  # keep files, drop run_command and GUI preview
+zan-mcp . --port 18848                       # HTTP transport instead of stdio
+zan-mcp . --host 0.0.0.0 --token-env ZAN_MCP_TOKEN   # reachable, authenticated
+zan-mcp . --frozen-tools                     # same tool catalog for every workspace
+zan-mcp . --skills <dir>                     # skills served by skills_list/skill_read
 ```
 
 One shared HTTP deployment for every project and client — `scripts\serve-mcp.ps1`
