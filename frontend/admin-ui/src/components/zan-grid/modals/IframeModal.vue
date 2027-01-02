@@ -4,10 +4,12 @@ import { NEmpty } from 'naive-ui';
 import { resolveCrudActionUrl } from '@/service/protocol';
 import { isSafeEmbedUrl } from '@/utils/browser/sanitize-html';
 
+type UnknownRecord = Record<string, unknown>;
+
 interface Props {
   apiObj: string;
-  data?: Record<string, any>;
-  chooseRow?: any[];
+  data?: UnknownRecord;
+  chooseRow?: UnknownRecord[];
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -15,7 +17,7 @@ const props = withDefaults(defineProps<Props>(), {
   chooseRow: () => []
 });
 
-function interpolate(template: string, row: Record<string, any>) {
+function interpolate(template: string, row: UnknownRecord) {
   return template.replace(/\{([^}]+)\}/g, (_, key: string) => {
     const val = row[key.trim()];
     return val === undefined || val === null ? '' : encodeURIComponent(String(val));

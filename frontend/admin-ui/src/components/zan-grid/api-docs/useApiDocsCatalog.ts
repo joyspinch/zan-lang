@@ -47,12 +47,12 @@ export function useApiDocsCatalog(options: UseApiDocsCatalogOptions) {
     loadError.value = '';
     try {
       const [listRes, specRes] = await Promise.all([
-        request<any>({
+        request<unknown>({
           url: listUrl.value,
           method: 'post',
           data: { all: 1, page: 1, pageSize: 500 },
           signal: controller.signal
-        } as any),
+        }),
         fetch(openapiUrl.value, { credentials: 'include', signal: controller.signal })
           .then(r => (r.ok ? r.json() : null))
           .catch(() => null)
@@ -76,9 +76,9 @@ export function useApiDocsCatalog(options: UseApiDocsCatalogOptions) {
       if (!selectedKey.value || !merged.some(e => e.key === selectedKey.value)) {
         selectedKey.value = merged[0]?.key || '';
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       if (reqId !== docsSeq || controller.signal.aborted) return;
-      loadError.value = err?.message || '加载接口文档失败';
+      loadError.value = err instanceof Error && err.message ? err.message : '加载接口文档失败';
     } finally {
       clearTimeout(timer);
       if (reqId === docsSeq) {

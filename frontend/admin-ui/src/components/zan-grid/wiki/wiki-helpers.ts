@@ -1,5 +1,7 @@
 import type { WikiDocDetail, WikiDocFormState, WikiSpace, WikiSpaceModalState } from './wiki-types';
 
+type UnknownRecord = Record<string, unknown>;
+
 export interface WikiDeptOption {
   label: string;
   value: number;
@@ -9,7 +11,10 @@ export function buildDeptOptions(departments: unknown): WikiDeptOption[] {
   const list = Array.isArray(departments) ? departments : [];
   return [
     { label: '通用空间', value: 0 },
-    ...list.map((d: any) => ({ label: String(d?.name ?? ''), value: Number(d?.id) }))
+    ...list.map(raw => {
+      const d = raw && typeof raw === 'object' ? (raw as UnknownRecord) : {};
+      return { label: String(d.name ?? ''), value: Number(d.id) };
+    })
   ];
 }
 
@@ -56,15 +61,15 @@ export function buildSpaceModalState(space?: WikiSpace): WikiSpaceModalState {
 }
 
 export function normalizeHistoryResponse(data: unknown): {
-  revisions: Array<Record<string, any>>;
+  revisions: UnknownRecord[];
   canRollback: boolean;
 } {
   if (!data || typeof data !== 'object') {
     return { revisions: [], canRollback: false };
   }
-  const obj = data as Record<string, any>;
+  const obj = data as UnknownRecord;
   return {
-    revisions: Array.isArray(obj.revisions) ? obj.revisions : [],
+    revisions: Array.isArray(obj.revisions) ? (obj.revisions as UnknownRecord[]) : [],
     canRollback: Boolean(obj.canRollback)
   };
 }

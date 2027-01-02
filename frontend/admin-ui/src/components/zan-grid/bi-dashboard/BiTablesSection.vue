@@ -1,15 +1,19 @@
 <script setup lang="ts">
 import { computed } from 'vue';
+import type { LocationQueryRaw } from 'vue-router';
 import { NButton, NCard, NDataTable, NEmpty } from 'naive-ui';
 import { buildBiTableColumns } from './bi-table-columns';
+import type { BiTableSpec } from './bi-table-data';
+
+type UnknownRecord = Record<string, unknown>;
 
 const props = defineProps<{
-  tables: Array<Record<string, any>>;
+  tables: BiTableSpec[];
 }>();
 
 const emit = defineEmits<{
-  (e: 'navigate', route?: string, query?: Record<string, any>): void;
-  (e: 'rowAction', btn: any, row: any): void;
+  (e: 'navigate', route?: string, query?: LocationQueryRaw): void;
+  (e: 'rowAction', btn: UnknownRecord, row: UnknownRecord): void;
 }>();
 
 const tableColumns = computed(() =>

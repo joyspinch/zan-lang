@@ -25,6 +25,34 @@ const emit = defineEmits<{
   'add-output-port': [node: WorkflowNode];
   'remove-output-port': [node: WorkflowNode, portId: string];
 }>();
+
+function getStringParam(node: WorkflowNode, key: string): string {
+  const val = node.params[key];
+  return val == null ? '' : String(val);
+}
+
+function getSelectParam(node: WorkflowNode, key: string): string | number | null {
+  const val = node.params[key];
+  return typeof val === 'string' || typeof val === 'number' ? val : null;
+}
+
+function getNumberParam(node: WorkflowNode, key: string): number | null {
+  const val = node.params[key];
+  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+  if (typeof val === 'string' && val.trim() !== '') {
+    const num = Number(val);
+    return Number.isFinite(num) ? num : null;
+  }
+  return null;
+}
+
+function getBoolParam(node: WorkflowNode, key: string): boolean {
+  return Boolean(node.params[key]);
+}
+
+function setParam(node: WorkflowNode | null, key: string, value: unknown) {
+  if (node) node.params[key] = value;
+}
 </script>
 
 <template>
@@ -50,41 +78,46 @@ const emit = defineEmits<{
             <span class="wf-field-label">{{ field.label }}</span>
             <NSelect
               v-if="field.kind === 'select'"
-              v-model:value="selectedNode.params[field.key]"
+              :value="getSelectParam(selectedNode, field.key)"
               size="small"
               :options="field.options || []"
               :disabled="readOnly"
+              @update:value="val => setParam(selectedNode, field.key, val)"
             />
             <NInputNumber
               v-else-if="field.kind === 'number'"
-              v-model:value="selectedNode.params[field.key]"
+              :value="getNumberParam(selectedNode, field.key)"
               size="small"
               :min="field.min"
               :max="field.max"
               :step="field.step || 1"
               :disabled="readOnly"
+              @update:value="val => setParam(selectedNode, field.key, val)"
             />
             <NSwitch
               v-else-if="field.kind === 'boolean'"
-              v-model:value="selectedNode.params[field.key]"
+              :value="getBoolParam(selectedNode, field.key)"
               size="small"
               :disabled="readOnly"
+              @update:value="val => setParam(selectedNode, field.key, val)"
             />
             <NInput
               v-else-if="field.kind === 'textarea'"
-              v-model:value="selectedNode.params[field.key]"
+              :value="getStringParam(selectedNode, field.key)"
               type="textarea"
               :autosize="{ minRows: 2, maxRows: 5 }"
               size="small"
               :placeholder="field.placeholder"
               :disabled="readOnly"
+              @update:value="val => setParam(selectedNode, field.key, val)"
             />
             <NInput
               v-else
-              v-model:value="selectedNode.params[field.key]"
+              :value="getStringParam(selectedNode, field.key)"
               size="small"
               :placeholder="field.placeholder"
               :disabled="readOnly"
+              @update:value="val => setParam(selectedNode, field.key, val)"
             />
           </div>
         </div>

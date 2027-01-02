@@ -1,3 +1,9 @@
+type UnknownRecord = Record<string, unknown>;
+
+function toRecord(value: unknown): UnknownRecord {
+  return value && typeof value === 'object' ? (value as UnknownRecord) : {};
+}
+
 export function splitApiObj(apiObj: string) {
   const source = String(apiObj || '').trim();
   const hashIndex = source.indexOf('#');
@@ -26,20 +32,22 @@ export function replaceApiController(apiObj: string, controllerName: string): st
   return `${nextPath}${query ? `?${query}` : ''}${hash}`;
 }
 
-export const getTabIndex = (tab: any): string =>
+export const getTabIndex = (tab: UnknownRecord | null | undefined): string =>
   String(tab?.Index ?? tab?.index ?? tab?.Value ?? tab?.value ?? '').trim();
 
-export const getTabField = (tab: any): string =>
+export const getTabField = (tab: UnknownRecord | null | undefined): string =>
   String(tab?.Field ?? tab?.field ?? '').trim() || 'tab';
 
-export function resolveTabMode(data: any): 'pages' | 'tags' {
+export function resolveTabMode(data: unknown): 'pages' | 'tags' {
+  const rec = toRecord(data);
+  const conf = toRecord(rec.Conf);
   const mode = String(
-    data?.Conf?.tabMode ||
-      data?.Conf?.TabMode ||
-      data?.Conf?.tabsMode ||
-      data?.Conf?.TabsMode ||
-      data?.tabMode ||
-      data?.TabMode ||
+    conf.tabMode ||
+      conf.TabMode ||
+      conf.tabsMode ||
+      conf.TabsMode ||
+      rec.tabMode ||
+      rec.TabMode ||
       ''
   ).toLowerCase();
 
@@ -51,9 +59,9 @@ export function resolveTabMode(data: any): 'pages' | 'tags' {
     return 'tags';
   }
 
-  return Array.isArray(data?.Tabs) &&
-    data.Tabs.length > 0 &&
-    (!Array.isArray(data?.Columns) || data.Columns.length === 0)
+  return Array.isArray(rec.Tabs) &&
+    rec.Tabs.length > 0 &&
+    (!Array.isArray(rec.Columns) || rec.Columns.length === 0)
     ? 'pages'
     : 'tags';
 }

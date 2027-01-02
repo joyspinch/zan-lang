@@ -1,8 +1,23 @@
 import { defineAsyncComponent, defineComponent, h, markRaw, ref, watch } from 'vue';
-import { NSelect } from 'naive-ui';
+import { NSelect, type SelectOption } from 'naive-ui';
 import type { LegacySelectOption } from './legacy-column-compat-core';
 
+type SelectModelValue = string | number | Array<string | number> | null;
+
 const IconPicker = defineAsyncComponent(() => import('@/components/common/IconPicker.vue'));
+
+function normalizeSelectModelValue(value: unknown, multiple: boolean): SelectModelValue {
+  if (multiple && typeof value === 'string') {
+    return value.split(',').filter(Boolean);
+  }
+  if (Array.isArray(value)) {
+    return value as Array<string | number>;
+  }
+  if (typeof value === 'string' || typeof value === 'number') {
+    return value;
+  }
+  return null;
+}
 
 export const LegacySelectCellEditor = markRaw(
   defineComponent({
@@ -27,16 +42,16 @@ export const LegacySelectCellEditor = markRaw(
     },
     setup(props) {
       const showMenu = ref(true);
-      const model = ref<any>(props.multiple && typeof props.value === 'string' ? props.value.split(',').filter(Boolean) : props.value);
+      const model = ref<SelectModelValue>(normalizeSelectModelValue(props.value, props.multiple));
 
       watch(
         () => props.value,
         value => {
-          model.value = props.multiple && typeof value === 'string' ? value.split(',').filter(Boolean) : value;
+          model.value = normalizeSelectModelValue(value, props.multiple);
         }
       );
 
-      const handleUpdate = (value: any) => {
+      const handleUpdate = (value: SelectModelValue) => {
         model.value = value;
         props.commit(props.multiple && Array.isArray(value) ? value.join(',') : value);
       };
@@ -44,7 +59,7 @@ export const LegacySelectCellEditor = markRaw(
       return () =>
         h(NSelect, {
           value: model.value,
-          options: props.options as any,
+          options: props.options as unknown as SelectOption[],
           multiple: props.multiple,
           show: showMenu.value,
           menuProps: {

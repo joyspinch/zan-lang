@@ -46,7 +46,7 @@ export interface WorkflowNode {
   collapsed?: boolean;
   inputs: WorkflowPort[];
   outputs: WorkflowPort[];
-  params: Record<string, any>;
+  params: Record<string, unknown>;
   paramSchema?: WorkflowParamField[];
   status?: WorkflowNodeStatus;
   progress?: number;
@@ -115,7 +115,7 @@ export interface WorkflowNodeTemplate {
   w?: number;
   inputs: WorkflowPort[];
   outputs: WorkflowPort[];
-  defaultParams: Record<string, any>;
+  defaultParams: Record<string, unknown>;
   paramSchema?: WorkflowParamField[];
 }
 

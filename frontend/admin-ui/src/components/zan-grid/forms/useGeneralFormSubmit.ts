@@ -10,11 +10,13 @@ import { type BatchRowsMeta, normalizeFormSubmitData } from './general-form-sche
 import { cloneFormValue } from './schema-adapter';
 import { isSuccessfulResponse } from './useGeneralFormLoader';
 
+type UnknownRecord = Record<string, unknown>;
+
 export interface UseGeneralFormSubmitOptions {
   getProps: () => {
     apiObj: string;
     local: boolean;
-    data: Record<string, any>;
+    data: UnknownRecord;
     showActions: boolean;
     layerId: string;
     onClose: () => void;
@@ -25,7 +27,7 @@ export interface UseGeneralFormSubmitOptions {
   hasFormItems: ComputedRef<boolean>;
   formModel: Ref<ZanFormData>;
   initialFormModel: Ref<ZanFormData>;
-  baseSubmitData: Ref<Record<string, any>>;
+  baseSubmitData: Ref<UnknownRecord>;
   runtimeSaveUrl: Ref<string>;
   batchRowsMetas: Ref<BatchRowsMeta[]>;
   schemaConfig: Ref<ZanFormSchema>;
@@ -102,8 +104,8 @@ export function useGeneralFormSubmit(options: UseGeneralFormSubmitOptions) {
       } else {
         saveError.value = response?.error?.response?.data?.msg || response?.error?.message || '提交失败，请重试';
       }
-    } catch (err: any) {
-      saveError.value = err?.message || '提交失败，请重试';
+    } catch (err: unknown) {
+      saveError.value = err instanceof Error && err.message ? err.message : '提交失败，请重试';
     } finally {
       submitting.value = false;
     }
