@@ -658,23 +658,48 @@ def main():
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--zanc", type=Path, help="compiler passed to the MCP server")
     parser.add_argument("--host-zanc", type=Path, help="C compiler used to build the MCP server")
+    parser.add_argument("--pkg-dir", type=Path,
+                        help="split package directory passed when rebuilding the MCP server")
+    parser.add_argument("--runtime-dir", type=Path,
+                        help="prebuilt pure-Zan runtime directory passed when rebuilding")
+    parser.add_argument("--no-build", action="store_true",
+                        help="skip rebuilding --exe and test the existing binary")
     parser.add_argument("--diagnostics", choices=("jsonl", "text"),
                         help="run one diagnostics matrix row, using a prebuilt --exe unless --host-zanc is given")
     args = parser.parse_args()
     if args.diagnostics and not args.zanc:
         parser.error("--diagnostics requires --zanc")
     host_zanc = args.host_zanc
-    if not args.diagnostics and host_zanc is None:
+    if not args.diagnostics and not args.no_build and host_zanc is None:
         host_zanc = args.zanc  # Preserve the CTest invocation.
-    if host_zanc:
+    if host_zanc and not args.no_build:
         args.exe.parent.mkdir(parents=True, exist_ok=True)
         source_dirs = ("tools/mcp_server", "tools/shared/gallery", "tools/shared/semantic_index")
         sources = [str(source.resolve()) for directory in source_dirs
                    for source in sorted((args.root / directory).glob("*.zan"))]
-        subprocess.run([str(host_zanc.resolve()), *sources, "--auto-stdlib", "--stdlib-path",
-                        str((args.root / "stdlib").resolve()), "--package-project",
-                        str(args.root.resolve()), "-o", str(args.exe.resolve())],
-                       cwd=args.root, check=True, timeout=120)
+        build_cmd = [str(host_zanc.resolve()), *sources, "--auto-stdlib", "--stdlib-path",
+                     str((args.root / "stdlib").resolve())]
+        pkg_dir = args.pkg_dir
+        if pkg_dir is None:
+            split_dir = args.root.resolve().parent / "zan-packages-split"
+            if (not (args.root / "packages").is_dir()
+                    and not (args.root / ".zan-packages").is_dir()
+                    and split_dir.is_dir()):
+                pkg_dir = split_dir
+        if pkg_dir is not None:
+            build_cmd.extend(("--pkg-dir", str(pkg_dir.resolve())))
+        else:
+            build_cmd.extend(("--package-project", str(args.root.resolve())))
+        runtime_dir = args.runtime_dir
+        if runtime_dir is None and sys.platform == "darwin":
+            arch = "macos-arm64" if os.uname().machine == "arm64" else "macos-x64"
+            candidate = args.root / "build" / "pure-zan-rt" / arch
+            if candidate.is_dir():
+                runtime_dir = candidate
+        if runtime_dir is not None:
+            build_cmd.extend(("--runtime-dir", str(runtime_dir.resolve())))
+        build_cmd.extend(("-o", str(args.exe.resolve())))
+        subprocess.run(build_cmd, cwd=args.root, check=True, timeout=180)
     args.work.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="mcp-process-", dir=args.work) as directory:
         workspace = Path(directory).resolve()
@@ -683,7 +708,11 @@ def main():
         if args.diagnostics:
             return
         exercise_http(args.exe.resolve(), args.root.resolve(), workspace)
-        exercise_http(args.exe.resolve(), args.root.resolve(), workspace / "workers", workers=2,
+        # macOS SO_REUSEPORT routes sequential loopback connections to the most
+        # recently bound socket rather than load-balancing across workers.
+        multi_workers = 1 if sys.platform == "darwin" else 2
+        exercise_http(args.exe.resolve(), args.root.resolve(), workspace / "workers",
+                      workers=multi_workers,
                       zanc=args.zanc.resolve() if args.zanc else None)
         cgroup = os.environ.get("ZAN_TEST_MCP_SANDBOX_CGROUP") if sys.platform == "linux" else None
         if cgroup:

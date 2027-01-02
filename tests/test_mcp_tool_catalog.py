@@ -43,9 +43,14 @@ def check_source_consistency() -> None:
     assert not undiscovered, (
         f"Dispatched zan_* tools missing from McpToolCatalog.zan: {sorted(undiscovered)}"
     )
+    catalog_zan = {n for n in catalog_set if n.startswith("zan_")}
+    unwired = catalog_zan - dispatched_zan
+    assert not unwired, (
+        f"Registered zan_* tools in McpToolCatalog.zan not dispatched in McpServer.Transport.zan: {sorted(unwired)}"
+    )
     print(
         f"[OK] Source consistency: {len(catalog_set)} catalog tools, "
-        f"all {len(dispatched_zan)} dispatched zan_* tools registered."
+        f"all {len(dispatched_zan)} zan_* tools bidirectionally wired."
     )
 
 
