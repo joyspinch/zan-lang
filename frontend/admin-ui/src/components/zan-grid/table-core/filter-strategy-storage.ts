@@ -48,14 +48,14 @@ const ADVANCED_OPERATOR_LABELS: Record<string, string> = {
   notBlank: '非空'
 };
 
-const cloneValue = (value: any): any => {
+const cloneValue = <T>(value: T): T => {
   if (value === null || value === undefined) {
     return value;
   }
   if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
     return value;
   }
-  return JSON.parse(JSON.stringify(value));
+  return JSON.parse(JSON.stringify(value)) as T;
 };
 
 const cloneFilterModel = (filterModel: FilterModelItem[] | null | undefined): FilterModelItem[] => {
@@ -131,11 +131,13 @@ const summarizeAdvancedFilterModel = (model: GridAdvancedFilterModel): string[] 
   return summary ? [summary] : [];
 };
 
-const summarizeTextFilterValue = (field: string, value: any): string => {
-  if (value && typeof value === 'object' && Array.isArray(value.conditions)) {
-    const relation = String(value.relation || 'and').toUpperCase();
-    const conditionText = value.conditions
-      .map((item: any) => {
+const summarizeTextFilterValue = (field: string, value: unknown): string => {
+  const record = value && typeof value === 'object' ? (value as Record<string, unknown>) : null;
+  if (record && Array.isArray(record.conditions)) {
+    const relation = String(record.relation || 'and').toUpperCase();
+    const conditionText = record.conditions
+      .map(rawItem => {
+        const item = rawItem && typeof rawItem === 'object' ? (rawItem as Record<string, unknown>) : {};
         const modeLabel = item.mode === 'exact' ? '=' : '包含';
         return `${field} ${modeLabel} ${formatValue(item.value)}`;
       })
@@ -146,22 +148,22 @@ const summarizeTextFilterValue = (field: string, value: any): string => {
   return `${field} 包含 ${formatValue(value)}`.trim();
 };
 
-const summarizeNumberOrDateFilterValue = (field: string, value: any): string => {
+const summarizeNumberOrDateFilterValue = (field: string, value: unknown): string => {
   if (!value || typeof value !== 'object') {
     return `${field} = ${formatValue(value)}`.trim();
   }
-
-  const operator = String(value.operator || 'eq');
+  const record = value as Record<string, unknown>;
+  const operator = String(record.operator || 'eq');
   if (operator === 'between') {
-    return `${field} 区间 ${formatValue(value.from)} ~ ${formatValue(value.to)}`;
+    return `${field} 区间 ${formatValue(record.from)} ~ ${formatValue(record.to)}`;
   }
   if (operator === 'gt') {
-    return `${field} > ${formatValue(value.value)}`;
+    return `${field} > ${formatValue(record.value)}`;
   }
   if (operator === 'lt') {
-    return `${field} < ${formatValue(value.value)}`;
+    return `${field} < ${formatValue(record.value)}`;
   }
-  return `${field} = ${formatValue(value.value)}`;
+  return `${field} = ${formatValue(record.value)}`;
 };
 
 const summarizeFilterModel = (filterModel: FilterModelItem[]): string[] => {

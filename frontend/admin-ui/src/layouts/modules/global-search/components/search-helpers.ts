@@ -35,19 +35,23 @@ export function filterSearchMenus<TMenu extends SearchableMenuItem>(
 }
 
 export function normalizeRemoteSearchHits(data: unknown): RemoteSearchHit[] {
-  const rawItems = Array.isArray((data as any)?.items)
-    ? ((data as any).items as any[])
+  const dataRecord = data && typeof data === 'object' ? (data as Record<string, unknown>) : null;
+  const rawItems: unknown[] = Array.isArray(dataRecord?.items)
+    ? dataRecord.items
     : Array.isArray(data)
-      ? (data as any[])
+      ? data
       : [];
 
   return rawItems
-    .map((it: any) => ({
-      module: String(it?.module || ''),
-      group: String(it?.group || '业务'),
-      title: String(it?.title || '').trim(),
-      link: String(it?.link || '').trim()
-    }))
+    .map(raw => {
+      const it = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+      return {
+        module: String(it.module || ''),
+        group: String(it.group || '业务'),
+        title: String(it.title || '').trim(),
+        link: String(it.link || '').trim()
+      };
+    })
     .filter(it => Boolean(it.title) && isSafeSearchLink(it.link));
 }
 

@@ -179,9 +179,10 @@ export const useTaskStore = defineStore('task', () => {
     const task = tasks.value.find(t => t.id === taskId);
     if (!task) return;
 
-    let payload: any = {};
+    let payload: Record<string, unknown> = {};
     try {
-      payload = rawData ? JSON.parse(rawData) : {};
+      const parsed: unknown = rawData ? JSON.parse(rawData) : {};
+      payload = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : { msg: rawData };
     } catch {
       payload = { msg: rawData };
     }
@@ -314,8 +315,9 @@ export const useTaskStore = defineStore('task', () => {
         if (!controller.signal.aborted && streams.get(taskId) === controller) {
           scheduleReconnect(taskId);
         }
-      } catch (err: any) {
-        if (controller.signal.aborted || err?.name === 'AbortError') return;
+      } catch (err: unknown) {
+        const errName = err && typeof err === 'object' && 'name' in err ? String((err as { name?: unknown }).name) : '';
+        if (controller.signal.aborted || errName === 'AbortError') return;
         if (streams.get(taskId) === controller) {
           scheduleReconnect(taskId);
         }
@@ -324,7 +326,7 @@ export const useTaskStore = defineStore('task', () => {
   }
 
   /** 从任意后端接口响应自动挂接异步任务并订阅 SSE */
-  function attachTaskFromResponse(value: any, options: AttachTaskOptions = {}): TaskItem | null {
+  function attachTaskFromResponse(value: unknown, options: AttachTaskOptions = {}): TaskItem | null {
     const parsed = parseTaskPayload(value);
     if (!parsed) return null;
 
@@ -370,7 +372,7 @@ export const useTaskStore = defineStore('task', () => {
     const url = resolveTaskActionUrl(task, action);
     if (!url) return;
 
-    const res = await request<any>({
+    const res = await request<unknown>({
       url,
       method: 'post',
       data: { taskId, id: taskId }

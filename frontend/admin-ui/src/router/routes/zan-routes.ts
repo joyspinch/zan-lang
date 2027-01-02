@@ -98,18 +98,23 @@ export function getRouteName(path: string): ZanRouteKey | null {
 function wrapComponentWithName(component: ZanComponentLoader, name: string): ZanComponentLoader {
   if (typeof component === 'function') {
     return async () => {
-      const loader = component as () => Promise<any>;
-      const mod: any = await loader();
-      const comp = mod?.default || mod;
-      if (comp?.name === name) return comp;
+      const loader = component as () => Promise<unknown>;
+      const mod = await loader();
+      const modRecord = mod && typeof mod === 'object' ? (mod as Record<string, unknown>) : null;
+      const comp = modRecord && 'default' in modRecord && modRecord.default ? modRecord.default : mod;
       if (comp && typeof comp === 'object') {
-        return { ...comp, name };
+        const compRecord = comp as Record<string, unknown>;
+        if (compRecord.name === name) return comp as RouteComponent;
+        return { ...compRecord, name } as RouteComponent;
       }
-      return comp;
+      return comp as RouteComponent;
     };
   }
-  if (component && typeof component === 'object' && !(component as any).name) {
-    (component as any).name = name;
+  if (component && typeof component === 'object') {
+    const compRecord = component as Record<string, unknown>;
+    if (!compRecord.name) {
+      compRecord.name = name;
+    }
   }
   return component;
 }

@@ -1,5 +1,5 @@
 import axios, { AxiosError } from 'axios';
-import type { AxiosResponse, CreateAxiosDefaults, InternalAxiosRequestConfig } from 'axios';
+import type { AxiosRequestConfig, AxiosResponse, CreateAxiosDefaults, InternalAxiosRequestConfig } from 'axios';
 import type {
   CustomAxiosRequestConfig,
   FlatRequestInstance,
@@ -89,8 +89,8 @@ async function decodeBinaryJsonErrorIfNeeded(response: AxiosResponse): Promise<v
 }
 
 export function createFlatRequest<
-  ResponseData = any,
-  ApiData = any,
+  ResponseData = unknown,
+  ApiData = unknown,
   State extends Record<string, unknown> = Record<string, unknown>
 >(axiosConfig?: CreateAxiosDefaults, options?: RequestOption<ResponseData, ApiData, State>) {
   const transformFn =
@@ -118,7 +118,7 @@ export function createFlatRequest<
 
   function cleanupAbortController(config?: InternalAxiosRequestConfig | CustomAxiosRequestConfig) {
     if (!config?.headers) return;
-    const headers = config.headers as any;
+    const headers = config.headers as unknown as { get?: (key: string) => unknown } & Record<string, unknown>;
     const requestId = typeof headers.get === 'function' ? headers.get(REQUEST_ID_KEY) : headers[REQUEST_ID_KEY];
     if (requestId) {
       abortControllerMap.delete(String(requestId));
@@ -196,7 +196,7 @@ export function createFlatRequest<
         ...config,
         responseType: config.responseType === 'arrayBuffer' ? 'arraybuffer' : config.responseType
       };
-      const response: AxiosResponse<ResponseData> = await instance(normalizedConfig as any);
+      const response: AxiosResponse<ResponseData> = await instance(normalizedConfig as AxiosRequestConfig);
       const responseType = response.config?.responseType || 'json';
       const data = responseType === 'json' ? await transformFn(response) : response.data;
       return {

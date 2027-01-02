@@ -48,18 +48,30 @@ onMounted(() => {
   qnInfo.value = detectQianniuEnv();
 });
 
-async function submitExternalPayload(url: string, data: Record<string, any>, successMsg: string) {
+type UnknownRecord = Record<string, unknown>;
+
+function extractRequestErrorMessage(err: unknown, fallback: string): string {
+  if (err && typeof err === 'object') {
+    const record = err as UnknownRecord;
+    const resp = record.response && typeof record.response === 'object' ? (record.response as UnknownRecord) : null;
+    const respData = resp?.data && typeof resp.data === 'object' ? (resp.data as UnknownRecord) : null;
+    if (typeof respData?.msg === 'string' && respData.msg) return respData.msg;
+    if (typeof record.message === 'string' && record.message) return record.message;
+  }
+  return fallback;
+}
+
+async function submitExternalPayload(url: string, data: UnknownRecord, successMsg: string) {
   extLoading.value = true;
   try {
     clearExternalAuthAttemptFlag();
-    const res = await request<Record<string, any>>({
+    const res = await request<UnknownRecord>({
       url,
       method: 'post',
       data
     });
     if (res?.error) {
-      const msg = (res.error as any)?.response?.data?.msg || res.error.message || '登录失败';
-      window.$message?.error(msg);
+      window.$message?.error(extractRequestErrorMessage(res.error, '登录失败'));
       return;
     }
     const payload = res?.data || {};
@@ -114,7 +126,7 @@ async function startExternalAuth() {
     clearExternalAuthAttemptFlag();
     let targetUrl = String(ext.authorizeUrl || '').trim();
     if (!targetUrl && ext.authorizeEndpoint) {
-      const res = await request<Record<string, any>>({
+      const res = await request<UnknownRecord>({
         url: ext.authorizeEndpoint,
         method: 'get'
       });

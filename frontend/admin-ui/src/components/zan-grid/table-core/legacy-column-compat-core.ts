@@ -1,5 +1,11 @@
 import { resolveColumnComponentType } from './column-helpers';
 
+type UnknownRecord = Record<string, unknown>;
+
+function toRecord(value: unknown): UnknownRecord {
+  return value && typeof value === 'object' ? (value as UnknownRecord) : {};
+}
+
 export interface LegacySelectOption {
   label: string;
   value: string | number;
@@ -26,9 +32,10 @@ const LEGACY_SELECT_TYPES = new Set([
   'tree-select'
 ]);
 
-const isArrayOption = (item: any) => item && typeof item === 'object' && !Array.isArray(item);
+const isArrayOption = (item: unknown): item is UnknownRecord =>
+  Boolean(item) && typeof item === 'object' && !Array.isArray(item);
 
-export const normalizeLegacyOptions = (rawOptions: any): LegacySelectOption[] => {
+export const normalizeLegacyOptions = (rawOptions: unknown): LegacySelectOption[] => {
   if (!rawOptions) {
     return [];
   }
@@ -47,17 +54,18 @@ export const normalizeLegacyOptions = (rawOptions: any): LegacySelectOption[] =>
           return null;
         }
 
+        const rawType = item.type ?? item.Type;
         return {
           label: String(label),
-          value,
-          ...((item.type ?? item.Type) ? { type: item.type ?? item.Type } : {})
+          value: typeof value === 'number' ? value : String(value),
+          ...(rawType ? { type: String(rawType) } : {})
         };
       })
       .filter(Boolean) as LegacySelectOption[];
   }
 
   if (typeof rawOptions === 'object') {
-    return Object.entries(rawOptions).map(([value, label]) => ({
+    return Object.entries(rawOptions as UnknownRecord).map(([value, label]) => ({
       label: String(label),
       value
     }));
@@ -67,19 +75,20 @@ export const normalizeLegacyOptions = (rawOptions: any): LegacySelectOption[] =>
 };
 
 /** Normalize and index once per column, retaining the first entry for duplicate keys. */
-export function indexDictColumn(column: Record<string, any>) {
-  const options = normalizeLegacyOptions(column.options ?? column.Options ?? column.context?.options ?? column.context?.data);
+export function indexDictColumn(column: UnknownRecord) {
+  const ctx = toRecord(column.context);
+  const options = normalizeLegacyOptions(column.options ?? column.Options ?? ctx.options ?? ctx.data);
   const byValue = new Map<string, LegacySelectOption>();
   for (const option of options) {
     const key = String(option.value);
     if (!byValue.has(key)) byValue.set(key, option);
   }
-  const dictKey = column.context?.dict || column.DictKey || column.dictKey || (options.length ? '' : 'Status');
+  const dictKey = String(ctx.dict || column.DictKey || column.dictKey || (options.length ? '' : 'Status'));
   return { dictKey, options, byValue };
 }
 
 export const resolveLegacyEditorConfig = (
-  column: Record<string, any>,
+  column: UnknownRecord,
   dictOptions: LegacySelectOption[] = []
 ): LegacyEditorConfig | null => {
   const type = resolveColumnComponentType(column);
@@ -100,8 +109,9 @@ export const resolveLegacyEditorConfig = (
     return null;
   }
 
+  const ctx = toRecord(column.context);
   const multiple = type.includes('checkbox') || column.multiple === true || column.Multiple === true;
-  const options = normalizeLegacyOptions(column.options || column.Options || column.context?.options || column.context?.data);
+  const options = normalizeLegacyOptions(column.options || column.Options || ctx.options || ctx.data);
 
   return {
     kind: 'select',

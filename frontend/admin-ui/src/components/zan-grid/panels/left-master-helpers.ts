@@ -1,3 +1,5 @@
+type UnknownRecord = Record<string, unknown>;
+
 export interface MasterFieldConfig {
   idField: string;
   valueField: string;
@@ -9,14 +11,14 @@ export interface MasterFieldConfig {
 export interface MasterTreeNode {
   key: string;
   label: string;
-  _raw: Record<string, any>;
+  _raw: UnknownRecord;
   _parent: string;
   children?: MasterTreeNode[];
   [key: string]: unknown;
 }
 
 export function matchesMasterItem(
-  item: Record<string, any>,
+  item: UnknownRecord,
   term: string,
   fields: Pick<MasterFieldConfig, 'labelField' | 'subtitleField' | 'valueField'>
 ): boolean {
@@ -27,7 +29,7 @@ export function matchesMasterItem(
 }
 
 export function buildMasterTreeOptions(
-  items: readonly Record<string, any>[],
+  items: readonly UnknownRecord[],
   fields: Pick<MasterFieldConfig, 'idField' | 'valueField' | 'labelField' | 'parentField'>
 ): MasterTreeNode[] {
   const byId = new Map<string, MasterTreeNode>();
@@ -57,7 +59,7 @@ export function buildMasterTreeOptions(
 }
 
 export function mapMasterItemActionType(
-  act: Record<string, any>
+  act: UnknownRecord
 ): 'primary' | 'error' | 'warning' | 'info' | 'default' {
   const t = String(act?.Type || act?.type || '').toLowerCase();
   const n = String(act?.Name || act?.name || '');
