@@ -558,7 +558,7 @@ const exportCurrentPage = () => {
             v-for="item in tabs"
             :key="getTabIndex(item)"
             :value="getTabIndex(item)"
-            :label="item.Name || item.name"
+            :label="String(item.Name || item.name || '')"
           />
         </NRadioGroup>
         <NRadioGroup v-else :value="activeFilterTabValue" size="small" @update:value="handleFilterTabChange">
@@ -566,7 +566,7 @@ const exportCurrentPage = () => {
             v-for="(item, idx) in tabs"
             :key="`${getTabField(item)}:${getTabIndex(item)}:${idx}`"
             :value="getTabIndex(item)"
-            :label="item.Name || item.name"
+            :label="String(item.Name || item.name || '')"
           />
         </NRadioGroup>
       </div>

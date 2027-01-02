@@ -6,7 +6,7 @@ export interface RequestInstanceState {
   [key: string]: unknown;
 }
 
-export type ResponseTransform<Input = any, Output = any> = (input: Input) => Output | Promise<Output>;
+export type ResponseTransform<Input = unknown, Output = unknown> = (input: Input) => Output | Promise<Output>;
 
 export interface RequestOption<
   ResponseData,
@@ -40,7 +40,7 @@ interface ResponseMap {
 
 export type ResponseType = keyof ResponseMap | 'json';
 
-export type MappedType<R extends ResponseType, JsonType = any> = R extends keyof ResponseMap
+export type MappedType<R extends ResponseType, JsonType = unknown> = R extends keyof ResponseMap
   ? ResponseMap[R]
   : JsonType;
 

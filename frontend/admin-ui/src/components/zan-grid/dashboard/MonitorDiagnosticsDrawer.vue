@@ -3,13 +3,30 @@ import { computed } from 'vue';
 import { NAlert, NCard, NDrawer, NDrawerContent, NEmpty, NSpin, NStatistic } from 'naive-ui';
 import { fmtDurUs } from './monitor-formatters';
 
+interface DiagnosticsRouteSummary {
+  samples?: number;
+  failed?: number;
+  elapsed_us?: number;
+  max_us?: number;
+  sql_calls?: number;
+  sql_us?: number;
+  [key: string]: unknown;
+}
+
+interface DiagnosticsPayload {
+  routes?: DiagnosticsRouteSummary[];
+  sample_every?: number;
+  slow_sqls?: Array<string | { sql?: string }>;
+  [key: string]: unknown;
+}
+
 interface Props {
   show: boolean;
   loading: boolean;
   method: string;
   route: string;
   error: string;
-  data: any;
+  data: DiagnosticsPayload | null;
 }
 
 const props = defineProps<Props>();
@@ -18,7 +35,7 @@ const emit = defineEmits<{
   'update:show': [value: boolean];
 }>();
 
-const routeSummary = computed<Record<string, any> | null>(() => {
+const routeSummary = computed<DiagnosticsRouteSummary | null>(() => {
   const routes = props.data?.routes;
   if (Array.isArray(routes) && routes.length > 0) return routes[0];
   return null;
@@ -66,7 +83,7 @@ const routeSummary = computed<Record<string, any> | null>(() => {
                 :key="idx"
                 class="rounded border border-[var(--n-border-color)] p-2 font-mono"
               >
-                {{ sq.sql || sq }}
+                {{ typeof sq === 'string' ? sq : sq.sql || sq }}
               </div>
             </div>
           </NCard>

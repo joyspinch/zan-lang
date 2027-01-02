@@ -72,10 +72,10 @@ export function buildColumnSavePayload(state: ColModalState) {
   };
 }
 
-export function encodeInlinePatchValue(value: any): string {
+export function encodeInlinePatchValue(value: unknown): string {
   return typeof value === 'boolean' ? (value ? '1' : '0') : String(value);
 }
 
-export function extractCheckedAiDrafts(drafts: Array<Record<string, any>>): Array<Record<string, any>> {
+export function extractCheckedAiDrafts(drafts: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
   return drafts.filter(d => d._checked).map(({ _checked, ...rest }) => rest);
 }

@@ -22,7 +22,7 @@ import { mapToneTagType, useDynamicFormTabs } from '../forms/useDynamicFormTabs'
 
 interface Props {
   apiObj: string;
-  conf: Record<string, any>;
+  conf: Record<string, unknown>;
 }
 
 const props = defineProps<Props>();
@@ -115,7 +115,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
                   </div>
 
                   <ZanNaiveFormRenderer
-                    :ref="(el: any) => setTabFormRef(tab.key, el)"
+                    :ref="el => setTabFormRef(tab.key, el as InstanceType<typeof ZanNaiveFormRenderer> | null)"
                     :model-value="tab.values"
                     :schema="tab.schema"
                     :disabled="blocked"

@@ -1,12 +1,36 @@
 <script setup lang="ts">
+import type { LocationQueryRaw } from 'vue-router';
 import { NButton, NCard, NProgress, NTag } from 'naive-ui';
 
+interface BiPanelItem {
+  label?: string;
+  value?: string | number;
+  suffix?: string;
+  subtitle?: string;
+  badge?: string;
+  badgeType?: 'default' | 'primary' | 'info' | 'success' | 'warning' | 'error';
+  progress?: number | string;
+  route?: string;
+  query?: LocationQueryRaw;
+  [key: string]: unknown;
+}
+
+interface BiPanelSpec {
+  title?: string;
+  subtitle?: string;
+  route?: string;
+  routeLabel?: string;
+  columns?: number | string;
+  items?: BiPanelItem[];
+  [key: string]: unknown;
+}
+
 defineProps<{
-  panels: Array<Record<string, any>>;
+  panels: BiPanelSpec[];
 }>();
 
 const emit = defineEmits<{
-  (e: 'navigate', route?: string, query?: Record<string, any>): void;
+  (e: 'navigate', route?: string, query?: LocationQueryRaw): void;
 }>();
 </script>
 

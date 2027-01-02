@@ -6,14 +6,16 @@ export { getTabField, getTabIndex, replaceApiController, resolveTabMode, splitAp
 
 export const appendApiPath = (base: string, path: string) => resolveCrudActionUrl(base, path);
 
+type UnknownRecord = Record<string, unknown>;
+
 export interface UseZanTableTabsOptions {
-  params: Record<string, any>;
+  params: UnknownRecord;
   currentPage: Ref<number>;
   onRefresh: () => void;
 }
 
 export function useZanTableTabs(options: UseZanTableTabsOptions) {
-  const tabs = ref<any[]>([]);
+  const tabs = ref<UnknownRecord[]>([]);
   const tabMode = ref<'pages' | 'tags'>('tags');
   const activePageTab = ref('');
 

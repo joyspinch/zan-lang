@@ -16,7 +16,7 @@ import {
 
 interface Props {
   field: ZanFormField;
-  modelValue?: any;
+  modelValue?: unknown;
   disabled?: boolean;
   readonly?: boolean;
 }
@@ -31,7 +31,7 @@ const emit = defineEmits<{
   'update:modelValue': [value: number[][]];
 }>();
 
-const cfg = computed<Record<string, any>>(() => (props.field?.props || {}) as Record<string, any>);
+const cfg = computed<Record<string, unknown>>(() => (props.field?.props || {}) as Record<string, unknown>);
 const binaryOnly = computed(() => Boolean(cfg.value.binaryOnly));
 const maxValue = computed(() => {
   if (binaryOnly.value) return 100;
@@ -57,7 +57,9 @@ const endHour = ref(23);
 const fillValue = ref(100);
 
 const presets = computed<MatrixPreset[]>(() =>
-  Array.isArray(cfg.value.presets) && cfg.value.presets.length > 0 ? cfg.value.presets : DEFAULT_MATRIX_PRESETS
+  Array.isArray(cfg.value.presets) && cfg.value.presets.length > 0
+    ? (cfg.value.presets as MatrixPreset[])
+    : DEFAULT_MATRIX_PRESETS
 );
 
 function updateMatrix(next: number[][]) {

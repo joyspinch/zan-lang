@@ -35,17 +35,27 @@ export function normalizeTaskStatus(raw?: string): TaskStatus {
   return 'pending';
 }
 
-export function parseTaskPayload(value: any): ParsedTaskPayload | null {
+type UnknownRecord = Record<string, unknown>;
+
+function toRecord(value: unknown): UnknownRecord {
+  return value && typeof value === 'object' ? (value as UnknownRecord) : {};
+}
+
+export function parseTaskPayload(value: unknown): ParsedTaskPayload | null {
   if (!value || typeof value !== 'object') return null;
-  const candidate = value.task || value.data?.task || (value.taskId || value.data?.taskId ? value.data || value : null);
-  if (!candidate || typeof candidate !== 'object') return null;
+  const root = value as UnknownRecord;
+  const rootData = root.data && typeof root.data === 'object' ? (root.data as UnknownRecord) : null;
+  const rawCandidate =
+    root.task || rootData?.task || (root.taskId || rootData?.taskId ? rootData || root : null);
+  if (!rawCandidate || typeof rawCandidate !== 'object') return null;
+  const candidate = rawCandidate as UnknownRecord;
 
   const id = String(candidate.taskId ?? candidate.id ?? '').trim();
   if (!id) return null;
 
   const total = Number(candidate.totalCount ?? candidate.total ?? 0);
   const done = Number(candidate.doneCount ?? candidate.done ?? candidate.completedCount ?? 0);
-  const status = normalizeTaskStatus(candidate.status);
+  const status = normalizeTaskStatus(typeof candidate.status === 'string' ? candidate.status : undefined);
   const explicitProgress = Number(candidate.progress);
   let progress = Number.isFinite(explicitProgress) ? explicitProgress : 0;
   if (!Number.isFinite(explicitProgress)) {
@@ -61,17 +71,24 @@ export function parseTaskPayload(value: any): ParsedTaskPayload | null {
   );
 
   const steps: TaskStepItem[] | undefined = Array.isArray(candidate.steps)
-    ? candidate.steps.map((s: any, idx: number) => {
-        const stepStatus = normalizeTaskStatus(s?.status);
+    ? candidate.steps.map((rawStep, idx: number) => {
+        const s = toRecord(rawStep);
+        const stepStatus = normalizeTaskStatus(typeof s.status === 'string' ? s.status : undefined);
+        const rawMsg = s.message || s.error;
         return {
-          seq: Number(s?.seq ?? idx + 1),
-          label: String(s?.label || s?.title || s?.action || `步骤 ${idx + 1}`),
+          seq: Number(s.seq ?? idx + 1),
+          label: String(s.label || s.title || s.action || `步骤 ${idx + 1}`),
           status: stepStatus === 'minimized' ? 'pending' : stepStatus,
-          message: s?.message || s?.error || undefined,
-          dependsOnSeq: s?.dependsOnSeq == null ? undefined : Number(s.dependsOnSeq)
+          message: rawMsg ? String(rawMsg) : undefined,
+          dependsOnSeq: s.dependsOnSeq == null ? undefined : Number(s.dependsOnSeq)
         };
       })
     : undefined;
+
+  const pickUrl = (key: string): string | undefined => {
+    const val = candidate[key] || root[key] || rootData?.[key];
+    return typeof val === 'string' && val ? val : undefined;
+  };
 
   return {
     id,
@@ -79,10 +96,10 @@ export function parseTaskPayload(value: any): ParsedTaskPayload | null {
     msg,
     progress: Math.max(0, Math.min(100, Math.round(progress))),
     status,
-    streamUrl: candidate.streamUrl || value.streamUrl || value.data?.streamUrl || undefined,
-    cancelUrl: candidate.cancelUrl || value.cancelUrl || value.data?.cancelUrl || undefined,
-    retryUrl: candidate.retryUrl || value.retryUrl || value.data?.retryUrl || undefined,
-    rollbackUrl: candidate.rollbackUrl || value.rollbackUrl || value.data?.rollbackUrl || undefined,
+    streamUrl: pickUrl('streamUrl'),
+    cancelUrl: pickUrl('cancelUrl'),
+    retryUrl: pickUrl('retryUrl'),
+    rollbackUrl: pickUrl('rollbackUrl'),
     steps
   };
 }

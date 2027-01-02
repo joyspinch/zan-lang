@@ -7,6 +7,6 @@ export interface SimpleGridColumn {
   sortable?: boolean;
   filterable?: boolean;
   type?: 'text' | 'number' | 'date';
-  formatter?: (value: any, row: any) => string;
-  color?: string | ((value: any, row: any) => string | undefined);
+  formatter?: (value: unknown, row: Record<string, unknown>) => string;
+  color?: string | ((value: unknown, row: Record<string, unknown>) => string | undefined);
 }

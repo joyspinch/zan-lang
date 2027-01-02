@@ -2,11 +2,21 @@
 import { NButton, NCard, NDrawer, NDrawerContent, NPopconfirm, NSpace, NSpin, NTag } from 'naive-ui';
 import { sanitizeHtml } from '@/utils/browser/sanitize-html';
 
+interface WikiRevisionItem {
+  rev?: unknown;
+  editor?: unknown;
+  createdAt?: unknown;
+  note?: unknown;
+  current?: unknown;
+  bodyHtml?: unknown;
+  [key: string]: unknown;
+}
+
 interface Props {
   show: boolean;
   loading: boolean;
-  revisions: any[];
-  previewRev: any;
+  revisions: WikiRevisionItem[];
+  previewRev: WikiRevisionItem | null;
   canRollback: boolean;
 }
 
@@ -29,10 +39,10 @@ const emit = defineEmits<{
             <span>预览 r{{ previewRev.rev }}（{{ previewRev.editor }} · {{ previewRev.createdAt }}）</span>
             <NButton size="tiny" @click="emit('closePreview')">关闭预览</NButton>
           </div>
-          <div class="max-h-300px overflow-auto text-xs leading-6" v-html="sanitizeHtml(previewRev.bodyHtml)" />
+          <div class="max-h-300px overflow-auto text-xs leading-6" v-html="sanitizeHtml(String(previewRev.bodyHtml ?? ''))" />
         </div>
         <div class="flex flex-col gap-2">
-          <NCard v-for="rev in revisions" :key="rev.rev" size="small">
+          <NCard v-for="rev in revisions" :key="String(rev.rev ?? '')" size="small">
             <div class="flex items-center justify-between text-xs">
               <div>
                 <span class="font-semibold">r{{ rev.rev }}</span>
@@ -40,8 +50,8 @@ const emit = defineEmits<{
                 <span class="ml-2 opacity-70">{{ rev.note || '编辑' }}</span>
               </div>
               <NSpace :size="6">
-                <NButton size="tiny" secondary @click="emit('view', rev.rev)">查看</NButton>
-                <NPopconfirm v-if="canRollback && !rev.current" @positive-click="emit('rollback', rev.rev)">
+                <NButton size="tiny" secondary @click="emit('view', Number(rev.rev))">查看</NButton>
+                <NPopconfirm v-if="canRollback && !rev.current" @positive-click="emit('rollback', Number(rev.rev))">
                   <template #trigger>
                     <NButton size="tiny" type="warning" secondary>回滚</NButton>
                   </template>

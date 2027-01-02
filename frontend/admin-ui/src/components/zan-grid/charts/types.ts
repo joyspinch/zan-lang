@@ -161,7 +161,7 @@ export interface ZanChartOptions {
   title?: string
   categoryField: string
   series: ZanChartSeries[]
-  data: Array<Record<string, any>>
+  data: Array<Record<string, unknown>>
   width?: number
   height?: number
   autoFit?: boolean
@@ -185,7 +185,7 @@ export interface ZanChartOptions {
 }
 
 export interface ZanChartHandle {
-  update: (options: Partial<ZanChartOptions> & { data?: Array<Record<string, any>> }) => void
+  update: (options: Partial<ZanChartOptions> & { data?: Array<Record<string, unknown>> }) => void
   resetZoom: () => void
   toSvgString: () => string
   toDataUrl: (type?: 'image/png' | 'image/svg+xml') => Promise<string>

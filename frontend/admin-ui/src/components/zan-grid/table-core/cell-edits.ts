@@ -1,9 +1,9 @@
 type RowId = string | number;
 
 /** Grid emits shallow copies. Index by primary key only if the order changed. */
-export function changedFields<T extends Record<string, any>>(rows: T[], next: T[], rowId: (row: T) => RowId) {
+export function changedFields<T extends Record<string, unknown>>(rows: T[], next: T[], rowId: (row: T) => RowId) {
   let previous: Map<RowId, T> | undefined;
-  const changes: Array<{ row: T; field: string; value: any; previous: any }> = [];
+  const changes: Array<{ row: T; field: string; value: unknown; previous: unknown }> = [];
   for (let i = 0; i < next.length; i++) {
     const row = next[i];
     let before = rows[i];
