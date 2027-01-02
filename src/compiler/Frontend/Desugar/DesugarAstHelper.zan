@@ -1,0 +1,208 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Compiler.Base;
+
+namespace Zan.Compiler.Frontend;
+
+// Shared AST construction, synthetic-unit parsing, member/base splicing, and type-formatting
+// utilities used across all Frontend desugar passes.
+public class DesugarAstHelper {
+    public static string JoinNs(string curNs, string part) => curNs.Length > 0 ? (curNs + "." + part) : part;
+
+    public static string ShortName(string full) {
+        if (full == null || full.Length == 0) { return ""; }
+        string s = full.EndsWith('?') ? full.Substring(0, full.Length - 1) : full;
+        int dot = s.LastIndexOf('.');
+        return dot >= 0 ? s.Substring(dot + 1) : s;
+    }
+
+    public static int ParseSyntheticUnit(
+        SourceMap sourceMap, StringInterner interner, DiagEngine diag,
+        TargetSpec target, Parser parser, string virtualName, string src
+    ) {
+        int fileId = sourceMap.AddFile(virtualName, src);
+        List<Token> tokens = new Lexer(fileId, src, interner, diag, target).Tokenize();
+        return parser.ParseUnit(fileId, tokens);
+    }
+
+    public static void SetChildren(AstArena arena, int nodeId, ref AstNode n, List<int> children) {
+        ChildSlice slice = arena.AddChildList(children);
+        n.ListStart = slice.Start;
+        n.ListLen = slice.Length;
+        arena.SetNode(nodeId, n);
+    }
+
+    public static void AppendChildren(AstArena arena, int nodeId, List<int> extra) {
+        if (extra == null || extra.Count == 0) { return; }
+        AstNode n = arena.GetNode(nodeId);
+        List<int> all = new List<int>(n.ListLen + extra.Count);
+        for (int i = 0; i < n.ListLen; i = i + 1) { all.Add(arena.GetChild(nodeId, i)); }
+        for (int i = 0; i < extra.Count; i = i + 1) { all.Add(extra[i]); }
+        DesugarAstHelper.SetChildren(arena, nodeId, ref n, all);
+    }
+
+    public static void PrependChild(AstArena arena, int nodeId, int firstChildId) {
+        AstNode n = arena.GetNode(nodeId);
+        List<int> all = new List<int>(n.ListLen + 1);
+        all.Add(firstChildId);
+        for (int i = 0; i < n.ListLen; i = i + 1) { all.Add(arena.GetChild(nodeId, i)); }
+        DesugarAstHelper.SetChildren(arena, nodeId, ref n, all);
+    }
+
+    public static void AppendBaseType(AstArena arena, StringInterner interner, ref AstNode decl, string fullTypeName) {
+        AstNode ifaceRef = new AstNode(AstKind.TypeNamed, decl.Span);
+        ifaceRef.NameId = interner.Intern(fullTypeName);
+        int ifaceNodeId = arena.AllocNode(ifaceRef);
+        List<int> bases = new List<int>();
+        if (decl.B >= 0) {
+            AstNode bList = arena.GetNode(decl.B);
+            for (int i = 0; i < bList.ListLen; i = i + 1) { bases.Add(arena.GetChild(decl.B, i)); }
+        }
+        bases.Add(ifaceNodeId);
+        decl.B = arena.AllocNodeWithChildren(new AstNode(AstKind.NodeList, decl.Span), bases);
+    }
+
+    public static void SpliceFirstStubMembers(AstArena arena, int targetDeclId, ref AstNode targetDecl, int genUnitId) {
+        if (genUnitId < 0) {
+            arena.SetNode(targetDeclId, targetDecl);
+            return;
+        }
+        AstNode uNode = arena.GetNode(genUnitId);
+        if (uNode.ListLen <= 0) {
+            arena.SetNode(targetDeclId, targetDecl);
+            return;
+        }
+        int stubId = arena.GetChild(genUnitId, 0);
+        AstNode stub = arena.GetNode(stubId);
+        if (stub.ListLen <= 0) {
+            arena.SetNode(targetDeclId, targetDecl);
+            return;
+        }
+        List<int> members = new List<int>(targetDecl.ListLen + stub.ListLen);
+        for (int i = 0; i < targetDecl.ListLen; i = i + 1) { members.Add(arena.GetChild(targetDeclId, i)); }
+        for (int i = 0; i < stub.ListLen; i = i + 1) { members.Add(arena.GetChild(stubId, i)); }
+        DesugarAstHelper.SetChildren(arena, targetDeclId, ref targetDecl, members);
+    }
+
+    public static bool HasTopLevelDeclInNs(
+        AstArena arena, StringInterner interner, List<int> unitRoots,
+        AstKind kind, string targetNs, string targetName, int reqFlags, string reqMethodName
+    ) {
+        if (!interner.Contains(targetName)) { return false; }
+        for (int u = 0; u < unitRoots.Count; u = u + 1) {
+            if (DesugarAstHelper.FindDeclInNode(arena, interner, unitRoots[u], "", kind, targetNs, targetName, reqFlags, reqMethodName)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool FindDeclInNode(
+        AstArena arena, StringInterner interner, int nodeId, string curNs,
+        AstKind kind, string targetNs, string targetName, int reqFlags, string reqMethodName
+    ) {
+        if (nodeId < 0) { return false; }
+        AstNode n = arena.GetNode(nodeId);
+        if (n.Kind == kind && n.NameId > 0) {
+            if (curNs != targetNs || interner.Get(n.NameId) != targetName) { return false; }
+            if (reqFlags != 0 && (n.Flags & reqFlags) != reqFlags) { return false; }
+            if (reqMethodName.Length == 0) { return true; }
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                AstNode mem = arena.GetNode(arena.GetChild(nodeId, i));
+                if (mem.Kind == AstKind.MethodDecl && mem.NameId > 0 && interner.Get(mem.NameId) == reqMethodName) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (n.Kind == AstKind.Unit || n.Kind == AstKind.Namespace) {
+            string activeNs = (n.Kind == AstKind.Namespace && n.NameId > 0)
+                ? DesugarAstHelper.JoinNs(curNs, interner.Get(n.NameId)) : curNs;
+            for (int i = 0; i < n.ListLen; i = i + 1) {
+                int cid = arena.GetChild(nodeId, i);
+                AstNode cn = arena.GetNode(cid);
+                if (cn.Kind == AstKind.Namespace && cn.ListLen == 0 && cn.NameId > 0) {
+                    activeNs = DesugarAstHelper.JoinNs(curNs, interner.Get(cn.NameId));
+                    continue;
+                }
+                if (DesugarAstHelper.FindDeclInNode(arena, interner, cid, activeNs, kind, targetNs, targetName, reqFlags, reqMethodName)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    public static bool HasAttr(AstArena arena, StringInterner interner, int attrListId, string shortTarget, string qualPrefix) {
+        if (attrListId < 0) { return false; }
+        AstNode list = arena.GetNode(attrListId);
+        if (list.Kind != AstKind.NodeList) { return false; }
+        string fullAttr = shortTarget + "Attribute";
+        for (int i = 0; i < list.ListLen; i = i + 1) {
+            AstNode an = arena.GetNode(arena.GetChild(attrListId, i));
+            if (an.Kind != AstKind.AttrNode || an.NameId <= 0) { continue; }
+            string raw = interner.Get(an.NameId);
+            if (qualPrefix.Length == 0) {
+                string sn = DesugarAstHelper.ShortName(raw);
+                if (sn == shortTarget || sn == fullAttr) { return true; }
+            } else if (raw == shortTarget || raw == fullAttr ||
+                       raw == qualPrefix + "." + shortTarget || raw == qualPrefix + "." + fullAttr) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static int CloneTree(AstArena arena, int nodeId) {
+        if (nodeId < 0) { return -1; }
+        AstNode copy = arena.GetNode(nodeId);
+        copy.A = DesugarAstHelper.CloneTree(arena, copy.A);
+        copy.B = DesugarAstHelper.CloneTree(arena, copy.B);
+        copy.C = DesugarAstHelper.CloneTree(arena, copy.C);
+        copy.D = DesugarAstHelper.CloneTree(arena, copy.D);
+        if (copy.ListLen > 0) {
+            List<int> ch = new List<int>(copy.ListLen);
+            for (int i = 0; i < copy.ListLen; i = i + 1) {
+                ch.Add(DesugarAstHelper.CloneTree(arena, arena.GetChild(nodeId, i)));
+            }
+            return arena.AllocNodeWithChildren(copy, ch);
+        }
+        return arena.AllocNode(copy);
+    }
+
+    private static string FormatTypeList(AstArena arena, StringInterner interner, int nodeId, int count) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < count; i = i + 1) {
+            if (i > 0) { sb.Append(", "); }
+            sb.Append(DesugarAstHelper.FormatTypeNode(arena, interner, arena.GetChild(nodeId, i)));
+        }
+        return sb.ToString();
+    }
+
+    public static string FormatTypeNode(AstArena arena, StringInterner interner, int typeNodeId) {
+        if (typeNodeId < 0) { return "object"; }
+        AstNode t = arena.GetNode(typeNodeId);
+        if (t.Kind == AstKind.TypeNamed) { return t.NameId > 0 ? interner.Get(t.NameId) : "object"; }
+        if (t.Kind == AstKind.TypeArray) {
+            StringBuilder sb = new StringBuilder();
+            sb.Append(DesugarAstHelper.FormatTypeNode(arena, interner, t.A));
+            sb.Append('[');
+            long rank = t.IntVal > 1L ? t.IntVal : 1L;
+            for (long r = 1L; r < rank; r = r + 1L) { sb.Append(','); }
+            sb.Append(']');
+            return sb.ToString();
+        }
+        if (t.Kind == AstKind.TypeNullable) { return DesugarAstHelper.FormatTypeNode(arena, interner, t.A) + "?"; }
+        if (t.Kind == AstKind.TypePtr) { return DesugarAstHelper.FormatTypeNode(arena, interner, t.A) + "*"; }
+        if (t.Kind == AstKind.TypeRef) { return "ref " + DesugarAstHelper.FormatTypeNode(arena, interner, t.A); }
+        if (t.Kind == AstKind.TypeGeneric) {
+            string head = t.NameId > 0 ? interner.Get(t.NameId) : DesugarAstHelper.FormatTypeNode(arena, interner, t.A);
+            return head + "<" + DesugarAstHelper.FormatTypeList(arena, interner, typeNodeId, t.ListLen) + ">";
+        }
+        if (t.Kind == AstKind.TypeTuple) {
+            return "(" + DesugarAstHelper.FormatTypeList(arena, interner, typeNodeId, t.ListLen) + ")";
+        }
+        return "object";
+    }
+}

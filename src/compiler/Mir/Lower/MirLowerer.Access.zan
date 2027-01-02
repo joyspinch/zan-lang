@@ -343,37 +343,47 @@ public partial class MirLowerer {
         return true;
     }
 
-    private int LowerNullCondMemberRead(int nodeId, int exprType) {
-        AstNode n = this.Arena.GetNode(nodeId);
-        int recvLocal = this.LowerExpr(n.A);
-        int recvType = this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(n.A));
-        if (this.TryEnterNullChainKey(nodeId, recvLocal, recvType, n.Span)) {
-            int chainT = this.Sema.Types.UnwrapNullable(exprType);
-            return this.LowerMemberReadFromRecv(nodeId, recvLocal, this.Sema.Types.UnwrapNullable(recvType), chainT);
+    private int LowerNullCondAccess(int nodeId, int recvNodeId, int exprType, bool isCall, SourceSpan span) {
+        int recvLocal = this.LowerExpr(recvNodeId);
+        int recvType = isCall ? this.RecvTypeSubst(recvNodeId) : this.Sema.Types.UnwrapRef(this.GetNodeTypeSubst(recvNodeId));
+        bool isVoid = exprType == this.Sema.Types.TypeVoid;
+        int innerType = isVoid ? this.Sema.Types.TypeVoid : this.Sema.Types.UnwrapNullable(exprType);
+        if (this.TryEnterNullChainKey(nodeId, recvLocal, recvType, span)) {
+            return isCall
+                ? this.EmitNullCondCallBody(nodeId, recvLocal, recvType, innerType)
+                : this.LowerMemberReadFromRecv(nodeId, recvLocal, this.Sema.Types.UnwrapNullable(recvType), innerType);
         }
 
-        int resLocal = this.AllocTemp(exprType, n.Span);
-        this.EmitDefaultInitInto(resLocal, exprType, n.Span);
-        bool needsArc = this.NeedsArcType(exprType);
-
-        int isNonNull = this.EmitIsNonNullCheck(recvLocal, recvType, n.Span);
+        int resLocal = -1;
+        bool needsArc = !isVoid && this.NeedsArcType(exprType);
+        if (!isVoid) {
+            resLocal = this.AllocTemp(exprType, span);
+            this.EmitDefaultInitInto(resLocal, exprType, span);
+        }
+        int isNonNull = this.EmitIsNonNullCheck(recvLocal, recvType, span);
         int nonNullBB = this.curFunc.AddBlock();
         int mergeBB = this.curFunc.AddBlock();
-        this.Terminate(MirTerm.MakeBranch(isNonNull, nonNullBB, mergeBB, n.Span));
+        this.Terminate(MirTerm.MakeBranch(isNonNull, nonNullBB, mergeBB, span));
 
         this.SwitchToBlock(nonNullBB);
         List<int> savedTemps = this.SaveStmtTemps();
-        int innerType = this.Sema.Types.UnwrapNullable(exprType);
-        int memVal = this.LowerMemberReadFromRecv(nodeId, recvLocal, this.Sema.Types.UnwrapNullable(recvType), innerType);
-        this.EmitWrapOrCopyResult(resLocal, exprType, memVal, innerType, needsArc, n.Span);
-        this.RestoreStmtTemps(savedTemps, n.Span);
-        this.Terminate(MirTerm.MakeGoto(mergeBB, n.Span));
+        int innerVal = isCall
+            ? this.EmitNullCondCallBody(nodeId, recvLocal, recvType, innerType)
+            : this.LowerMemberReadFromRecv(nodeId, recvLocal, this.Sema.Types.UnwrapNullable(recvType), innerType);
+        if (!isVoid && innerVal >= 0) {
+            this.EmitWrapOrCopyResult(resLocal, exprType, innerVal, innerType, needsArc, span);
+        }
+        this.RestoreStmtTemps(savedTemps, span);
+        this.Terminate(MirTerm.MakeGoto(mergeBB, span));
 
         this.SwitchToBlock(mergeBB);
-        if (needsArc) {
-            this.TrackOwnedTemp(resLocal);
-        }
+        if (needsArc && resLocal >= 0) { this.TrackOwnedTemp(resLocal); }
         return resLocal;
+    }
+
+    private int LowerNullCondMemberRead(int nodeId, int exprType) {
+        AstNode n = this.Arena.GetNode(nodeId);
+        return this.LowerNullCondAccess(nodeId, n.A, exprType, false, n.Span);
     }
 
     private int EmitIsNonNullCheck(int valLocal, int valType, SourceSpan span) {
@@ -438,41 +448,7 @@ public partial class MirLowerer {
 
     private int LowerNullCondCall(int nodeId, int memberNodeId, int exprType) {
         AstNode n = this.Arena.GetNode(nodeId);
-        AstNode mem = this.Arena.GetNode(memberNodeId);
-        int recvLocal = this.LowerExpr(mem.A);
-        int recvType = this.RecvTypeSubst(mem.A);
-
-        bool isVoid = exprType == this.Sema.Types.TypeVoid;
-        int callRetType = isVoid ? this.Sema.Types.TypeVoid : this.Sema.Types.UnwrapNullable(exprType);
-        if (this.TryEnterNullChainKey(nodeId, recvLocal, recvType, n.Span)) {
-            return this.EmitNullCondCallBody(nodeId, recvLocal, recvType, callRetType);
-        }
-        int resLocal = -1;
-        bool needsArc = !isVoid && this.NeedsArcType(exprType);
-        if (!isVoid) {
-            resLocal = this.AllocTemp(exprType, n.Span);
-            this.EmitDefaultInitInto(resLocal, exprType, n.Span);
-        }
-
-        int isNonNull = this.EmitIsNonNullCheck(recvLocal, recvType, n.Span);
-        int nonNullBB = this.curFunc.AddBlock();
-        int mergeBB = this.curFunc.AddBlock();
-        this.Terminate(MirTerm.MakeBranch(isNonNull, nonNullBB, mergeBB, n.Span));
-
-        this.SwitchToBlock(nonNullBB);
-        List<int> savedTemps = this.SaveStmtTemps();
-        int callDst = this.EmitNullCondCallBody(nodeId, recvLocal, recvType, callRetType);
-        if (!isVoid && callDst >= 0) {
-            this.EmitWrapOrCopyResult(resLocal, exprType, callDst, callRetType, needsArc, n.Span);
-        }
-        this.RestoreStmtTemps(savedTemps, n.Span);
-        this.Terminate(MirTerm.MakeGoto(mergeBB, n.Span));
-
-        this.SwitchToBlock(mergeBB);
-        if (needsArc && resLocal >= 0) {
-            this.TrackOwnedTemp(resLocal);
-        }
-        return resLocal;
+        return this.LowerNullCondAccess(nodeId, this.Arena.GetNode(memberNodeId).A, exprType, true, n.Span);
     }
 
     // Arguments + the call itself on a receiver known non-null; returns the
@@ -1438,58 +1414,41 @@ public partial class MirLowerer {
 
     // ---- Mutable Closure Capture Heap Cells (`T[1]`) ----
 
+    internal int AllocClosureCellLocal(int symId, int nameId, int elemType, int initValLocal, bool bindSym, bool registerArc, SourceSpan span) {
+        int cellType = this.Sema.Types.MakeArray(elemType);
+        int lenOne = this.AllocTemp(this.Sema.Types.TypeI32, span);
+        this.Emit(MirInst.MakeConstInt(lenOne, this.Sema.Types.TypeI32, 1L, span));
+        int cellLocal = this.curFunc.AddLocal(nameId, cellType, false, false, false, true, true, span);
+        this.Emit(MirInst.MakeNewArray(cellLocal, cellType, elemType, lenOne, span));
+        if (registerArc) { this.RegisterArcLocal(cellLocal); }
+        if (bindSym && symId > 0) { this.symToLocal[symId] = cellLocal; }
+        if (symId > 0) { this.curCellElemTypes[symId] = elemType; }
+        this.curCellLocalElems[cellLocal] = elemType;
+        if (initValLocal >= 0) { this.WriteCellLocal(cellLocal, initValLocal, elemType, span); }
+        return cellLocal;
+    }
+
     private void LiftMutableCapturedParams(List<int> nonRefParamSyms, SourceSpan span) {
         HashSet<int>? mutCaps = this.curMutableCaptureSyms;
-        if (nonRefParamSyms == null || mutCaps == null) {
-            return;
-        }
+        if (nonRefParamSyms == null || mutCaps == null) { return; }
         for (int i = 0; i < nonRefParamSyms.Count; i = i + 1) {
             int pSym = nonRefParamSyms[i];
-            if (!mutCaps.Contains(pSym)) { continue; }
             int paramLocal = -1;
-            if (!this.symToLocal.TryGetValue(pSym, out paramLocal) || paramLocal < 0) { continue; }
+            if (!mutCaps.Contains(pSym) || !this.symToLocal.TryGetValue(pSym, out paramLocal) || paramLocal < 0) { continue; }
             MirLocal ploc = this.curFunc.Locals[paramLocal];
-            int elemType = ploc.TypeId;
-            int cellType = this.Sema.Types.MakeArray(elemType);
-            int lenOne = this.AllocTemp(this.Sema.Types.TypeI32, span);
-            this.Emit(MirInst.MakeConstInt(lenOne, this.Sema.Types.TypeI32, 1L, span));
-            int cellLocal = this.curFunc.AddLocal(ploc.NameId, cellType, false, false, false, true, true, span);
-            this.Emit(MirInst.MakeNewArray(cellLocal, cellType, elemType, lenOne, span));
-            this.RegisterArcLocal(cellLocal);
-            int zero = this.AllocTemp(this.Sema.Types.TypeI32, span);
-            this.Emit(MirInst.MakeConstInt(zero, this.Sema.Types.TypeI32, 0L, span));
-            // SetElem (EmitStoreArrayElemValue) retains paramLocal for the closure cell.
-            this.Emit(MirInst.MakeSetElem(cellLocal, zero, paramLocal, elemType, span));
-            this.symToLocal[pSym] = cellLocal;
-            this.curCellElemTypes[pSym] = elemType;
-            this.curCellLocalElems[cellLocal] = elemType;
+            this.AllocClosureCellLocal(pSym, ploc.NameId, ploc.TypeId, paramLocal, true, true, span);
         }
     }
 
     private int LowerCellVarDecl(int nodeId, int symId, int varType, int nameId, int initNodeId, SourceSpan span) {
-        int cellType = this.Sema.Types.MakeArray(varType);
-        int lenOne = this.AllocTemp(this.Sema.Types.TypeI32, span);
-        this.Emit(MirInst.MakeConstInt(lenOne, this.Sema.Types.TypeI32, 1L, span));
-        int cellLocal = this.curFunc.AddLocal(nameId, cellType, false, false, false, true, true, span);
-        this.Emit(MirInst.MakeNewArray(cellLocal, cellType, varType, lenOne, span));
-        this.RegisterArcLocal(cellLocal);
-        this.symToLocal[symId] = cellLocal;
-        this.curCellElemTypes[symId] = varType;
-        this.curCellLocalElems[cellLocal] = varType;
-
+        int cellLocal = this.AllocClosureCellLocal(symId, nameId, varType, -1, true, true, span);
         if (initNodeId >= 0) {
-            // Same initializer conversions as a plain local: `Binding<int> b = 0;` wraps the
-            // value in a Binding even when the variable lives in a closure cell.
             int bindElem = 0;
             int initVal = this.ShouldSynthesizeBinding(varType, initNodeId, out bindElem)
                 ? this.LowerBindingValue(varType, bindElem, initNodeId, span)
                 : this.LowerExpr(initNodeId);
             if (initVal >= 0) {
-                initVal = this.BoxIfNeeded(initVal, varType, span);
-                int zero = this.AllocTemp(this.Sema.Types.TypeI32, span);
-                this.Emit(MirInst.MakeConstInt(zero, this.Sema.Types.TypeI32, 0L, span));
-                // SetElem (EmitStoreArrayElemValue) retains initVal for the closure cell.
-                this.Emit(MirInst.MakeSetElem(cellLocal, zero, initVal, varType, span));
+                this.WriteCellLocal(cellLocal, this.BoxIfNeeded(initVal, varType, span), varType, span);
             }
             this.FlushStmtTemps(span);
         }

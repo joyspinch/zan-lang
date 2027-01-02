@@ -42,143 +42,58 @@ public partial class MirLowerer {
         return dst;
     }
 
-    private int ReadSpanLenNonNeg(int spanLocal, int spanType, SourceSpan span) {
+    private int ClampNonNegI32(int rawLocal, SourceSpan span) {
         int i32 = this.Sema.Types.TypeI32;
-        int rawLen = this.ReadSpanField(spanLocal, spanType, "len", i32, span);
         int c31 = this.AllocTemp(i32, span);
         this.Emit(MirInst.MakeConstInt(c31, i32, 31L, span));
         int signMask = this.AllocTemp(i32, span);
-        this.Emit(MirInst.MakeBinary(signMask, i32, TokenKind.GreaterGreater, rawLen, c31, MirInstFlags.None(), span));
+        this.Emit(MirInst.MakeBinary(signMask, i32, TokenKind.GreaterGreater, rawLocal, c31, MirInstFlags.None(), span));
         int invMask = this.AllocTemp(i32, span);
         this.Emit(MirInst.MakeUnary(invMask, i32, TokenKind.Tilde, signMask, span));
         int clamped = this.AllocTemp(i32, span);
-        this.Emit(MirInst.MakeBinary(clamped, i32, TokenKind.Amp, rawLen, invMask, MirInstFlags.None(), span));
+        this.Emit(MirInst.MakeBinary(clamped, i32, TokenKind.Amp, rawLocal, invMask, MirInstFlags.None(), span));
         return clamped;
     }
 
+    private int ReadSpanLenNonNeg(int spanLocal, int spanType, SourceSpan span) {
+        int rawLen = this.ReadSpanField(spanLocal, spanType, "len", this.Sema.Types.TypeI32, span);
+        return this.ClampNonNegI32(rawLen, span);
+    }
+
     private int TryLowerSpanIndexRead(int nodeId, int exprType) {
+        int resLocal = -1;
+        return this.LowerSpanIndexAccess(nodeId, false, exprType, -1, this.Arena.GetNode(nodeId).Span, out resLocal) ? resLocal : -1;
+    }
+
+    private bool TryLowerSpanIndexWrite(int targetNodeId, int valLocal, int valType, SourceSpan span) {
+        int unused = -1;
+        return this.LowerSpanIndexAccess(targetNodeId, true, valType, valLocal, span, out unused);
+    }
+
+    private bool LowerSpanIndexAccess(
+        int nodeId, bool isWrite, int fallbackElemType, int writeValLocal, SourceSpan span, out int readResLocal
+    ) {
+        readResLocal = -1;
         AstNode n = this.Arena.GetNode(nodeId);
         int recvType = this.RecvTypeSubst(n.A);
         int elemType = 0;
         bool isRo = false;
-        if (!this.IsSpanLikeType(recvType, out elemType, out isRo)) {
-            return -1;
-        }
-        if (elemType <= 0) { elemType = exprType; }
+        if (!this.IsSpanLikeType(recvType, out elemType, out isRo)) { return false; }
+        if (elemType <= 0) { elemType = fallbackElemType; }
         int spanLocal = this.LowerExpr(n.A);
         int idxLocal = n.ListLen > 0
             ? this.LowerExpr(this.Arena.GetChild(nodeId, 0))
-            : this.EmitDefaultValue(this.Sema.Types.TypeI32, n.Span);
-
-        int i32 = this.Sema.Types.TypeI32;
-        int u32 = this.Sema.Types.TypeU32;
-        int boolT = this.Sema.Types.TypeBool;
-        int resLocal = this.AllocTemp(elemType, n.Span);
-        this.EmitDefaultInitInto(resLocal, elemType, n.Span);
-        bool elemArc = this.NeedsArcType(elemType);
-        bool hasOpenTp = this.InGctxContext() && MirGenericBuilder.HasOpenTypeParam(this.Sema.Types, elemType);
-        HashSet<int>? noCheck = this.NoCheckFileIds;
-        bool doChecks = this.EnableBoundsChecks &&
-            (noCheck == null || !noCheck.Contains(n.Span.FileId));
-        int zrtSym = doChecks ? this.GetZanCoreRtSym() : 0;
-        int repSym = zrtSym > 0 ? this.FindMethodByNameAndArity(zrtSym, "ReportRangeFailure", 2) : 0;
-
-        int mergeBB = this.curFunc.AddBlock();
-        if (doChecks && repSym > 0) {
-            this.EmitSpanIndexBoundsCheck(spanLocal, recvType, idxLocal, repSym, mergeBB, n.Span);
-        }
-
-        int i64 = this.Sema.Types.TypeI64;
-        int arrType = this.Sema.Types.MakeArray(elemType, 1);
-        int arrLocal = this.ReadSpanField(spanLocal, recvType, "arr", arrType, n.Span);
-        int ptrLocal = this.ReadSpanField(spanLocal, recvType, "ptr", this.Sema.Types.TypeNInt, n.Span);
-        int offLocal = this.ReadSpanField(spanLocal, recvType, "offset", i32, n.Span);
-
-        int off64 = this.AllocTemp(i64, n.Span);
-        this.Emit(MirInst.MakeCast(off64, i64, offLocal, n.Span));
-        int idx64 = this.AllocTemp(i64, n.Span);
-        this.Emit(MirInst.MakeCast(idx64, i64, idxLocal, n.Span));
-        int effIdx64 = this.AllocTemp(i64, n.Span);
-        this.Emit(MirInst.MakeBinary(effIdx64, i64, TokenKind.Plus, off64, idx64, MirInstFlags.None(), n.Span));
-
-        int elemPtrTy = this.Sema.Types.MakePtr(elemType);
-        if (doChecks && repSym > 0 && !elemArc && !hasOpenTp) {
-            int fastElemAddr = this.EmitSpanFastElemAddr(arrLocal, ptrLocal, effIdx64, elemPtrTy, n.Span);
-            int fastVal = this.AllocTemp(elemType, n.Span);
-            this.Emit(MirInst.MakeLoad(fastVal, elemType, fastElemAddr, n.Span));
-            this.Emit(MirInst.MakeCopy(resLocal, elemType, fastVal, n.Span));
-            this.Terminate(MirTerm.MakeGoto(mergeBB, n.Span));
-            this.SwitchToBlock(mergeBB);
-            return resLocal;
-        }
-
-        int nullArr = this.AllocTemp(arrType, n.Span);
-        this.Emit(MirInst.MakeConstNull(nullArr, arrType, n.Span));
-        int hasArr = this.AllocTemp(boolT, n.Span);
-        this.Emit(MirInst.MakeCmp(hasArr, boolT, TokenKind.BangEq, arrLocal, nullArr, MirInstFlags.None(), n.Span));
-
-        int arrBB = this.curFunc.AddBlock();
-        int ptrCheckBB = this.curFunc.AddBlock();
-        int ptrBB = this.curFunc.AddBlock();
-        this.Terminate(MirTerm.MakeBranch(hasArr, arrBB, ptrCheckBB, n.Span));
-        this.SwitchToBlock(arrBB);
-        if (!elemArc && !hasOpenTp && (!doChecks || repSym > 0)) {
-            int aAddr = this.AllocTemp(elemPtrTy, n.Span);
-            this.Emit(MirInst.MakeIndexAddr(aAddr, elemPtrTy, arrLocal, effIdx64, n.Span));
-            int aValFast = this.AllocTemp(elemType, n.Span);
-            this.Emit(MirInst.MakeLoad(aValFast, elemType, aAddr, n.Span));
-            this.Emit(MirInst.MakeCopy(resLocal, elemType, aValFast, n.Span));
-        } else {
-            int effIdx32 = this.AllocTemp(i32, n.Span);
-            this.Emit(MirInst.MakeBinary(effIdx32, i32, TokenKind.Plus, offLocal, idxLocal, MirInstFlags.None(), n.Span));
-            int aVal = this.LowerSafe1DArrayRead(arrLocal, effIdx32, elemType, n.Span);
-            this.Emit(MirInst.MakeCopy(resLocal, elemType, aVal, n.Span));
-            if (elemArc) { this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, elemType, n.Span)); }
-        }
-        this.Terminate(MirTerm.MakeGoto(mergeBB, n.Span));
-
-        this.SwitchToBlock(ptrCheckBB);
-        int zeroNint = this.AllocTemp(this.Sema.Types.TypeNInt, n.Span);
-        this.Emit(MirInst.MakeConstInt(zeroNint, this.Sema.Types.TypeNInt, 0L, n.Span));
-        int hasPtr = this.AllocTemp(boolT, n.Span);
-        this.Emit(MirInst.MakeCmp(hasPtr, boolT, TokenKind.BangEq, ptrLocal, zeroNint, MirInstFlags.None(), n.Span));
-        this.Terminate(MirTerm.MakeBranch(hasPtr, ptrBB, mergeBB, n.Span));
-
-        this.SwitchToBlock(ptrBB);
-        int elemAddr = this.EmitSpanPtrElemAddr(ptrLocal, effIdx64, elemPtrTy, n.Span);
-        int pVal = this.AllocTemp(elemType, n.Span);
-        this.Emit(MirInst.MakeLoad(pVal, elemType, elemAddr, n.Span));
-        this.Emit(MirInst.MakeCopy(resLocal, elemType, pVal, n.Span));
-        if (elemArc) { this.Emit(MirInst.MakeArcOp(MirOp.Retain, resLocal, elemType, n.Span)); }
-        this.Terminate(MirTerm.MakeGoto(mergeBB, n.Span));
-
-        this.SwitchToBlock(mergeBB);
-        if (elemArc) { this.TrackOwnedTemp(resLocal); }
-        return resLocal;
-    }
-
-    private bool TryLowerSpanIndexWrite(int targetNodeId, int valLocal, int valType, SourceSpan span) {
-        AstNode target = this.Arena.GetNode(targetNodeId);
-        int recvType = this.RecvTypeSubst(target.A);
-        int elemType = 0;
-        bool isRo = false;
-        if (!this.IsSpanLikeType(recvType, out elemType, out isRo)) {
-            return false;
-        }
-        if (elemType <= 0) { elemType = valType; }
-        int spanLocal = this.LowerExpr(target.A);
-        int idxLocal = target.ListLen > 0
-            ? this.LowerExpr(this.Arena.GetChild(targetNodeId, 0))
             : this.EmitDefaultValue(this.Sema.Types.TypeI32, span);
 
         int i32 = this.Sema.Types.TypeI32;
-        int u32 = this.Sema.Types.TypeU32;
         int boolT = this.Sema.Types.TypeBool;
+        if (!isWrite) {
+            readResLocal = this.AllocTemp(elemType, span);
+            this.EmitDefaultInitInto(readResLocal, elemType, span);
+        }
         bool elemArc = this.NeedsArcType(elemType);
         bool hasOpenTp = this.InGctxContext() && MirGenericBuilder.HasOpenTypeParam(this.Sema.Types, elemType);
-        HashSet<int>? noCheck = this.NoCheckFileIds;
-        bool doChecks = this.EnableBoundsChecks &&
-            (noCheck == null || !noCheck.Contains(span.FileId));
+        bool doChecks = this.NeedsSoftBoundsCheck(span);
         int zrtSym = doChecks ? this.GetZanCoreRtSym() : 0;
         int repSym = zrtSym > 0 ? this.FindMethodByNameAndArity(zrtSym, "ReportRangeFailure", 2) : 0;
 
@@ -203,7 +118,13 @@ public partial class MirLowerer {
         int elemPtrTy = this.Sema.Types.MakePtr(elemType);
         if (doChecks && repSym > 0 && !elemArc && !hasOpenTp) {
             int fastElemAddr = this.EmitSpanFastElemAddr(arrLocal, ptrLocal, effIdx64, elemPtrTy, span);
-            this.Emit(MirInst.MakeStore(fastElemAddr, valLocal, elemType, span));
+            if (isWrite) {
+                this.Emit(MirInst.MakeStore(fastElemAddr, writeValLocal, elemType, span));
+            } else {
+                int fastVal = this.AllocTemp(elemType, span);
+                this.Emit(MirInst.MakeLoad(fastVal, elemType, fastElemAddr, span));
+                this.Emit(MirInst.MakeCopy(readResLocal, elemType, fastVal, span));
+            }
             this.Terminate(MirTerm.MakeGoto(mergeBB, span));
             this.SwitchToBlock(mergeBB);
             return true;
@@ -222,11 +143,23 @@ public partial class MirLowerer {
         if (!elemArc && !hasOpenTp && (!doChecks || repSym > 0)) {
             int aAddr = this.AllocTemp(elemPtrTy, span);
             this.Emit(MirInst.MakeIndexAddr(aAddr, elemPtrTy, arrLocal, effIdx64, span));
-            this.Emit(MirInst.MakeStore(aAddr, valLocal, elemType, span));
+            if (isWrite) {
+                this.Emit(MirInst.MakeStore(aAddr, writeValLocal, elemType, span));
+            } else {
+                int aValFast = this.AllocTemp(elemType, span);
+                this.Emit(MirInst.MakeLoad(aValFast, elemType, aAddr, span));
+                this.Emit(MirInst.MakeCopy(readResLocal, elemType, aValFast, span));
+            }
         } else {
             int effIdx32 = this.AllocTemp(i32, span);
             this.Emit(MirInst.MakeBinary(effIdx32, i32, TokenKind.Plus, offLocal, idxLocal, MirInstFlags.None(), span));
-            this.LowerSafe1DArrayWrite(arrLocal, effIdx32, valLocal, elemType, span);
+            if (isWrite) {
+                this.LowerSafe1DArrayWrite(arrLocal, effIdx32, writeValLocal, elemType, span);
+            } else {
+                int aVal = this.LowerSafe1DArrayRead(arrLocal, effIdx32, elemType, span);
+                this.Emit(MirInst.MakeCopy(readResLocal, elemType, aVal, span));
+                if (elemArc) { this.Emit(MirInst.MakeArcOp(MirOp.Retain, readResLocal, elemType, span)); }
+            }
         }
         this.Terminate(MirTerm.MakeGoto(mergeBB, span));
 
@@ -239,10 +172,18 @@ public partial class MirLowerer {
 
         this.SwitchToBlock(ptrBB);
         int elemAddr = this.EmitSpanPtrElemAddr(ptrLocal, effIdx64, elemPtrTy, span);
-        this.Emit(MirInst.MakeStore(elemAddr, valLocal, elemType, span));
+        if (isWrite) {
+            this.Emit(MirInst.MakeStore(elemAddr, writeValLocal, elemType, span));
+        } else {
+            int pVal = this.AllocTemp(elemType, span);
+            this.Emit(MirInst.MakeLoad(pVal, elemType, elemAddr, span));
+            this.Emit(MirInst.MakeCopy(readResLocal, elemType, pVal, span));
+            if (elemArc) { this.Emit(MirInst.MakeArcOp(MirOp.Retain, readResLocal, elemType, span)); }
+        }
         this.Terminate(MirTerm.MakeGoto(mergeBB, span));
 
         this.SwitchToBlock(mergeBB);
+        if (!isWrite && elemArc) { this.TrackOwnedTemp(readResLocal); }
         return true;
     }
 
@@ -558,20 +499,8 @@ public partial class MirLowerer {
                 this.Terminate(MirTerm.MakeGoto(done2BB, span));
             }
         } else {
-            int c31 = this.AllocTemp(i32, span);
-            this.Emit(MirInst.MakeConstInt(c31, i32, 31L, span));
-            int smS = this.AllocTemp(i32, span);
-            this.Emit(MirInst.MakeBinary(smS, i32, TokenKind.GreaterGreater, startLocal, c31, MirInstFlags.None(), span));
-            int imS = this.AllocTemp(i32, span);
-            this.Emit(MirInst.MakeUnary(imS, i32, TokenKind.Tilde, smS, span));
-            int clS = this.AllocTemp(i32, span);
-            this.Emit(MirInst.MakeBinary(clS, i32, TokenKind.Amp, startLocal, imS, MirInstFlags.None(), span));
-            int smL = this.AllocTemp(i32, span);
-            this.Emit(MirInst.MakeBinary(smL, i32, TokenKind.GreaterGreater, lenLocal, c31, MirInstFlags.None(), span));
-            int imL = this.AllocTemp(i32, span);
-            this.Emit(MirInst.MakeUnary(imL, i32, TokenKind.Tilde, smL, span));
-            int clL = this.AllocTemp(i32, span);
-            this.Emit(MirInst.MakeBinary(clL, i32, TokenKind.Amp, lenLocal, imL, MirInstFlags.None(), span));
+            int clS = this.ClampNonNegI32(startLocal, span);
+            int clL = this.ClampNonNegI32(lenLocal, span);
             int fbOff = this.AllocTemp(i32, span);
             this.Emit(MirInst.MakeBinary(fbOff, i32, TokenKind.Plus, offLocal, clS, MirInstFlags.None(), span));
             this.EmitSpanWriteAllFields(dst, unwrapped, arrSym, ptrSym, offSym, lenSym, arrLocal, arrType, ptrLocal, fbOff, clL, span);

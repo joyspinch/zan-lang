@@ -4,22 +4,10 @@ using Zan.Compiler.Base;
 
 namespace Zan.Compiler.Frontend;
 
-// Desugars `yield return` / `yield break` methods before Sema, matching Stage0 C
-// (parser_type_decl.c iter_desugar_method, parser_member.c desugar_yield_method):
-//
-//   * `static IEnumerable<T> F(args)` -> a synthesized `__Iter_F_N` class that
-//     implements IEnumerator<T> and IEnumerable<T>. Parameters and every body local
-//     become fields, `MoveNext` is the rewritten body behind a goto dispatch on
-//     `__state`, and F's body becomes `return new __Iter_F_N(args);`. Lazy: calling F
-//     runs nothing, each MoveNext runs to the next yield.
-//   * any other one-argument generic return (List<T>) -> the eager rewrite: the body
-//     fills a `List<T>` and returns it.
-//
-// Shapes the state machine cannot resume into are errors, never silently ignored:
-// instance iterators (E0060), non-generic returns (E0052), and yield inside
-// foreach / lock / try / catch / finally / using / fixed, `var` locals and duplicate
-// local names (E0059). Any yield this pass leaves behind is rejected by the
-// TypeChecker.
+// Desugars `yield return` / `yield break` methods before Sema, matching Stage0 C:
+//   * `static IEnumerable<T> F(args)` -> synthesized `__Iter_F_N` state machine implementing
+//     IEnumerator<T> and IEnumerable<T> (plus `IAsyncEnumerable<T>` / `await foreach`).
+//   * any other one-argument generic return (`List<T>`) -> eager `List<T>` accumulation rewrite.
 public class IteratorDesugarer {
     private AstArena arena;
     private StringInterner interner;
@@ -44,13 +32,10 @@ public class IteratorDesugarer {
     private int symDispose;
     private int symIAsyncEnumerator;
     private int symIAsyncEnumerable;
-    // True while synthesizing an async iterator (IAsyncEnumerable<T>): a finished or
-    // disposed state machine parks in state -1 so later MoveNextAsync calls return false.
     private bool asyncIter;
     private bool syncCurrentIsProperty;
     private int symShortIEnumerator;
 
-    // Per-method state of the lazy rewrite.
     private SourceSpan span;
     private List<int> classMembers;
     private HashSet<int> hoisted;
@@ -58,6 +43,7 @@ public class IteratorDesugarer {
     private int encNameId;
     private int nextState;
     private bool posError;
+    private List<int>? curEnclosingExtraMembers;
 
     public IteratorDesugarer(AstArena arena, StringInterner interner, DiagEngine diag) {
         this.arena = arena;
@@ -99,23 +85,12 @@ public class IteratorDesugarer {
         if (!arena.HasYieldStmt && !arena.HasAsyncForeach) { return; }
         IteratorDesugarer d = new IteratorDesugarer(arena, interner, diag);
         if (arena.HasYieldStmt) {
-            for (int u = 0; u < unitRoots.Count; u = u + 1) {
-                d.DetectEnumeratorShape(unitRoots[u]);
-            }
-            for (int u = 0; u < unitRoots.Count; u = u + 1) {
-                d.VisitContainer(unitRoots[u]);
-            }
+            for (int u = 0; u < unitRoots.Count; u = u + 1) { d.DetectEnumeratorShape(unitRoots[u]); }
+            for (int u = 0; u < unitRoots.Count; u = u + 1) { d.VisitContainer(unitRoots[u]); }
         }
-        if (arena.HasAsyncForeach) {
-            d.DesugarAwaitForeach();
-        }
+        if (arena.HasAsyncForeach) { d.DesugarAwaitForeach(); }
     }
 
-    // `await foreach (T x in e) body` ->
-    //   { var __aeN = e.GetAsyncEnumerator();
-    //     try { while (await __aeN.MoveNextAsync()) { T x = __aeN.Current(); body } }
-    //     finally { __aeN.Dispose(); } }
-    // Rewritten in place (same node id), so every parent keeps pointing at it.
     private void DesugarAwaitForeach() {
         int count = this.arena.NodeCount();
         for (int id = 0; id < count; id = id + 1) {
@@ -159,14 +134,9 @@ public class IteratorDesugarer {
             outer.Add(enDeclId);
             outer.Add(trId);
             AstNode blk = new AstNode(AstKind.Block, this.span);
-            ChildSlice slice = this.arena.AddChildList(outer);
-            blk.ListStart = slice.Start;
-            blk.ListLen = slice.Length;
-            this.arena.SetNode(id, blk);
+            DesugarAstHelper.SetChildren(this.arena, id, ref blk, outer);
         }
     }
-
-    // ---- Traversal: Unit / Namespace / type declarations ----
 
     private void DetectEnumeratorShape(int nodeId) {
         if (nodeId < 0) { return; }
@@ -184,19 +154,14 @@ public class IteratorDesugarer {
                     if (mid < 0) { continue; }
                     AstNode mn = this.arena.GetNode(mid);
                     if (mn.NameId == this.symCurrent) {
-                        if (mn.Kind == AstKind.PropertyDecl) {
-                            this.syncCurrentIsProperty = true;
-                        } else if (mn.Kind == AstKind.MethodDecl) {
-                            this.syncCurrentIsProperty = false;
-                        }
+                        if (mn.Kind == AstKind.PropertyDecl) { this.syncCurrentIsProperty = true; }
+                        else if (mn.Kind == AstKind.MethodDecl) { this.syncCurrentIsProperty = false; }
                     }
                 }
             }
         }
     }
 
-    // Unit and Namespace bodies: iterator classes synthesized for a top-level type are
-    // appended to the same list, so they share its namespace.
     private void VisitContainer(int nodeId) {
         if (nodeId < 0) { return; }
         AstNode n = this.arena.GetNode(nodeId);
@@ -206,18 +171,11 @@ public class IteratorDesugarer {
             int cid = this.arena.GetChild(nodeId, i);
             if (cid < 0) { continue; }
             AstKind ck = this.arena.GetNode(cid).Kind;
-            if (ck == AstKind.Namespace) {
-                this.VisitContainer(cid);
-            } else if (ck == AstKind.ClassDecl || ck == AstKind.StructDecl) {
-                this.VisitTypeDecl(cid, pending);
-            }
+            if (ck == AstKind.Namespace) { this.VisitContainer(cid); }
+            else if (ck == AstKind.ClassDecl || ck == AstKind.StructDecl) { this.VisitTypeDecl(cid, pending); }
         }
-        this.AppendChildren(nodeId, pending);
+        DesugarAstHelper.AppendChildren(this.arena, nodeId, pending);
     }
-
-    // A class/struct: its iterator methods add their classes to `siblings` (the list that
-    // holds this type); nested types add theirs to this type's member list.
-    private List<int>? curEnclosingExtraMembers;
 
     private void VisitTypeDecl(int typeId, List<int> siblings) {
         AstNode t = this.arena.GetNode(typeId);
@@ -236,37 +194,19 @@ public class IteratorDesugarer {
             }
         }
         this.curEnclosingExtraMembers = prevExtra;
-        this.AppendChildren(typeId, nested);
+        DesugarAstHelper.AppendChildren(this.arena, typeId, nested);
     }
 
-    private void AppendChildren(int nodeId, List<int> extra) {
-        if (extra.Count == 0) { return; }
-        AstNode n = this.arena.GetNode(nodeId);
-        List<int> all = new List<int>();
-        for (int i = 0; i < n.ListLen; i = i + 1) {
-            all.Add(this.arena.GetChild(nodeId, i));
-        }
-        for (int i = 0; i < extra.Count; i = i + 1) {
-            all.Add(extra[i]);
-        }
-        ChildSlice slice = this.arena.AddChildList(all);
-        n.ListStart = slice.Start;
-        n.ListLen = slice.Length;
-        this.arena.SetNode(nodeId, n);
-    }
-
-    // Returns the synthesized iterator class, or -1 (not an iterator / eager rewrite / error).
     private int DesugarMethod(int methodId, int encId) {
         AstNode m = this.arena.GetNode(methodId);
-        if (m.B < 0 || this.arena.GetNode(m.B).Kind != AstKind.Block) { return -1; }
-        if (!this.StmtContainsYield(m.B)) { return -1; }
+        if (m.B < 0 || this.arena.GetNode(m.B).Kind != AstKind.Block || !this.StmtContainsYield(m.B)) { return -1; }
         string mname = this.interner.Get(m.NameId);
         AstNode rt = m.A >= 0 ? this.arena.GetNode(m.A) : new AstNode(AstKind.ErrorNode, m.Span);
         if (rt.Kind != AstKind.TypeGeneric || rt.ListLen != 1) {
             this.diag.Error(DiagCodes.E0052, "iterator method '" + mname + "' must return IEnumerable<T> or List<T>", m.Span);
             return -1;
         }
-        string rtName = IteratorDesugarer.ShortName(this.interner.Get(rt.NameId));
+        string rtName = DesugarAstHelper.ShortName(this.interner.Get(rt.NameId));
         bool isAsyncIter = rtName == "IAsyncEnumerable";
         if (rtName != "IEnumerable" && !isAsyncIter) {
             this.DesugarEager(methodId);
@@ -282,39 +222,26 @@ public class IteratorDesugarer {
         return cls;
     }
 
-    private static string ShortName(string name) {
-        int dot = name.LastIndexOf('.');
-        return dot >= 0 ? name.Substring(dot + 1) : name;
-    }
-
-    // Statement walk that finds yields the way the rewrites below reach them (lambdas and
-    // local functions are not entered).
     private bool StmtContainsYield(int id) {
         if (id < 0) { return false; }
         AstNode n = this.arena.GetNode(id);
         switch (n.Kind) {
-            case AstKind.YieldStmt:
-                return true;
+            case AstKind.YieldStmt: return true;
             case AstKind.Block:
                 for (int i = 0; i < n.ListLen; i = i + 1) {
                     if (this.StmtContainsYield(this.arena.GetChild(id, i))) { return true; }
                 }
                 return false;
-            case AstKind.IfStmt:
-                return this.StmtContainsYield(n.B) || this.StmtContainsYield(n.C);
+            case AstKind.IfStmt: return this.StmtContainsYield(n.B) || this.StmtContainsYield(n.C);
             case AstKind.WhileStmt:
             case AstKind.LockStmt:
             case AstKind.UsingStmt:
-            case AstKind.FixedStmt:
-                return this.StmtContainsYield(n.B);
+            case AstKind.FixedStmt: return this.StmtContainsYield(n.B);
             case AstKind.DoWhileStmt:
             case AstKind.LabelStmt:
-            case AstKind.UnsafeStmt:
-                return this.StmtContainsYield(n.A);
-            case AstKind.ForStmt:
-                return this.StmtContainsYield(n.D);
-            case AstKind.ForeachStmt:
-                return this.StmtContainsYield(n.C);
+            case AstKind.UnsafeStmt: return this.StmtContainsYield(n.A);
+            case AstKind.ForStmt: return this.StmtContainsYield(n.D);
+            case AstKind.ForeachStmt: return this.StmtContainsYield(n.C);
             case AstKind.TryStmt:
                 if (this.StmtContainsYield(n.A) || this.StmtContainsYield(n.B)) { return true; }
                 for (int i = 0; i < n.ListLen; i = i + 1) {
@@ -332,15 +259,12 @@ public class IteratorDesugarer {
                     }
                 }
                 return false;
-            default:
-                return false;
+            default: return false;
         }
     }
 
     // ---- Eager List<T> rewrite ----
 
-    // `R<T> F() { ... yield return v; ... yield break; ... }` ->
-    // `List<T> F() { var __yield = new List<T>(); ... __yield.Add(v); ... return __yield; ... return __yield; }`
     private void DesugarEager(int methodId) {
         AstNode m = this.arena.GetNode(methodId);
         this.span = m.Span;
@@ -363,16 +287,11 @@ public class IteratorDesugarer {
 
         this.RewriteEager(m.B);
         AstNode body = this.arena.GetNode(m.B);
-        List<int> stmts = new List<int>();
+        List<int> stmts = new List<int>(body.ListLen + 2);
         stmts.Add(declId);
-        for (int i = 0; i < body.ListLen; i = i + 1) {
-            stmts.Add(this.arena.GetChild(m.B, i));
-        }
+        for (int i = 0; i < body.ListLen; i = i + 1) { stmts.Add(this.arena.GetChild(m.B, i)); }
         stmts.Add(this.MakeReturn(this.MakeIdent(this.symYieldList)));
-        ChildSlice slice = this.arena.AddChildList(stmts);
-        body.ListStart = slice.Start;
-        body.ListLen = slice.Length;
-        this.arena.SetNode(m.B, body);
+        DesugarAstHelper.SetChildren(this.arena, m.B, ref body, stmts);
     }
 
     private void RewriteEager(int id) {
@@ -383,11 +302,10 @@ public class IteratorDesugarer {
                 if (n.A >= 0) {
                     AstNode call = new AstNode(AstKind.Call, n.Span);
                     call.A = this.MakeMember(this.MakeIdent(this.symYieldList), this.symAdd);
-                    List<int> args = new List<int>();
+                    List<int> args = new List<int>(1);
                     args.Add(n.A);
-                    int callId = this.arena.AllocNodeWithChildren(call, args);
                     AstNode es = new AstNode(AstKind.ExprStmt, n.Span);
-                    es.A = callId;
+                    es.A = this.arena.AllocNodeWithChildren(call, args);
                     this.arena.SetNode(id, es);
                 } else {
                     AstNode ret = new AstNode(AstKind.ReturnStmt, n.Span);
@@ -396,31 +314,18 @@ public class IteratorDesugarer {
                 }
                 return;
             case AstKind.Block:
-                for (int i = 0; i < n.ListLen; i = i + 1) {
-                    this.RewriteEager(this.arena.GetChild(id, i));
-                }
+                for (int i = 0; i < n.ListLen; i = i + 1) { this.RewriteEager(this.arena.GetChild(id, i)); }
                 return;
-            case AstKind.IfStmt:
-                this.RewriteEager(n.B);
-                this.RewriteEager(n.C);
-                return;
+            case AstKind.IfStmt: this.RewriteEager(n.B); this.RewriteEager(n.C); return;
             case AstKind.WhileStmt:
             case AstKind.LockStmt:
             case AstKind.UsingStmt:
-            case AstKind.FixedStmt:
-                this.RewriteEager(n.B);
-                return;
+            case AstKind.FixedStmt: this.RewriteEager(n.B); return;
             case AstKind.DoWhileStmt:
             case AstKind.LabelStmt:
-            case AstKind.UnsafeStmt:
-                this.RewriteEager(n.A);
-                return;
-            case AstKind.ForStmt:
-                this.RewriteEager(n.D);
-                return;
-            case AstKind.ForeachStmt:
-                this.RewriteEager(n.C);
-                return;
+            case AstKind.UnsafeStmt: this.RewriteEager(n.A); return;
+            case AstKind.ForStmt: this.RewriteEager(n.D); return;
+            case AstKind.ForeachStmt: this.RewriteEager(n.C); return;
             case AstKind.TryStmt:
                 this.RewriteEager(n.A);
                 this.RewriteEager(n.B);
@@ -434,13 +339,10 @@ public class IteratorDesugarer {
                     int sc = this.arena.GetChild(id, i);
                     if (sc < 0) { continue; }
                     AstNode scn = this.arena.GetNode(sc);
-                    for (int j = 0; j < scn.ListLen; j = j + 1) {
-                        this.RewriteEager(this.arena.GetChild(sc, j));
-                    }
+                    for (int j = 0; j < scn.ListLen; j = j + 1) { this.RewriteEager(this.arena.GetChild(sc, j)); }
                 }
                 return;
-            default:
-                return;
+            default: return;
         }
     }
 
@@ -465,7 +367,6 @@ public class IteratorDesugarer {
             }
         }
 
-        // Positions a resume label cannot be jumped into: reject before rewriting anything.
         this.CheckYieldPos(m.B, "");
         if (this.posError) { return -1; }
 
@@ -477,7 +378,6 @@ public class IteratorDesugarer {
         this.AddField(this.symState, this.MakePrimType(this.symInt, TokenKind.KwInt));
         this.AddField(this.symCur, elemTy);
 
-        // Parameters -> fields, assigned by the constructor.
         List<int> ctorParams = new List<int>();
         List<int> ctorStmts = new List<int>();
         List<int> newArgs = new List<int>();
@@ -502,10 +402,8 @@ public class IteratorDesugarer {
         ctor.B = this.MakeBlock(ctorStmts);
         this.classMembers.Add(this.arena.AllocNodeWithChildren(ctor, ctorParams));
 
-        // Synthesize a direct-fusion template `__YieldInline_*` before `RewriteStmt` mutates `m.B`.
         this.TrySynthesizeYieldInlineTemplate(methodId, encId, m, enc, elemTy);
 
-        // MoveNext: `if (__state == k) goto __Rk;` dispatch + rewritten body + `return false;`.
         this.RewriteStmt(m.B);
         AstNode body = this.arena.GetNode(m.B);
         List<int> mnStmts = new List<int>();
@@ -514,7 +412,7 @@ public class IteratorDesugarer {
             doneCond.Op = TokenKind.EqEq;
             doneCond.A = this.MakeIdent(this.symState);
             doneCond.B = this.MakeMinusOne();
-            List<int> doneList = new List<int>();
+            List<int> doneList = new List<int>(1);
             doneList.Add(this.MakeReturn(this.MakeBoolLit(false)));
             AstNode doneIf = new AstNode(AstKind.IfStmt, this.span);
             doneIf.A = this.arena.AllocNode(doneCond);
@@ -523,14 +421,14 @@ public class IteratorDesugarer {
             mnStmts.Add(this.arena.AllocNode(doneIf));
         }
         if (this.nextState >= 3) {
-            List<int> cases = new List<int>();
+            List<int> cases = new List<int>(this.nextState);
             for (int st = 1; st <= this.nextState; st = st + 1) {
-                List<int> labels = new List<int>();
+                List<int> labels = new List<int>(1);
                 labels.Add(this.MakeIntLit(st));
                 int labelList = this.arena.AllocNodeWithChildren(new AstNode(AstKind.NodeList, this.span), labels);
                 AstNode gt = new AstNode(AstKind.GotoStmt, this.span);
                 gt.NameId = this.ResumeLabel(st);
-                List<int> bodyStmts = new List<int>();
+                List<int> bodyStmts = new List<int>(1);
                 bodyStmts.Add(this.arena.AllocNode(gt));
                 AstNode sc = new AstNode(AstKind.SwitchCase, this.span);
                 sc.B = labelList;
@@ -548,7 +446,7 @@ public class IteratorDesugarer {
                 cond.B = this.MakeIntLit(st);
                 AstNode gt = new AstNode(AstKind.GotoStmt, this.span);
                 gt.NameId = this.ResumeLabel(st);
-                List<int> gtList = new List<int>();
+                List<int> gtList = new List<int>(1);
                 gtList.Add(this.arena.AllocNode(gt));
                 AstNode ifs = new AstNode(AstKind.IfStmt, this.span);
                 ifs.A = this.arena.AllocNode(cond);
@@ -556,26 +454,19 @@ public class IteratorDesugarer {
                 mnStmts.Add(this.arena.AllocNode(ifs));
             }
         }
-        for (int i = 0; i < body.ListLen; i = i + 1) {
-            mnStmts.Add(this.arena.GetChild(m.B, i));
-        }
-        if (this.asyncIter) {
-            mnStmts.Add(this.MakeFinishStmt(this.span));
-        } else {
-            mnStmts.Add(this.MakeReturn(this.MakeBoolLit(false)));
-        }
+        for (int i = 0; i < body.ListLen; i = i + 1) { mnStmts.Add(this.arena.GetChild(m.B, i)); }
+        mnStmts.Add(this.asyncIter ? this.MakeFinishStmt(this.span) : this.MakeReturn(this.MakeBoolLit(false)));
         int mnRet = this.MakePrimType(this.symBool, TokenKind.KwBool);
         if (this.asyncIter) { mnRet = this.MakeGenericType(this.interner.Intern("Task"), mnRet); }
         this.AddMethod(this.asyncIter ? this.symMoveNextAsync : this.symMoveNext, mnRet, mnStmts);
         if (this.asyncIter) {
-            // `async Task<bool> MoveNextAsync()`; awaits in the body suspend it.
             int mnId = this.classMembers[this.classMembers.Count - 1];
             AstNode mn = this.arena.GetNode(mnId);
             mn.Flags = mn.Flags | AstFlags.Async();
             this.arena.SetNode(mnId, mn);
         }
 
-        List<int> curStmts = new List<int>();
+        List<int> curStmts = new List<int>(1);
         curStmts.Add(this.MakeReturn(this.MakeIdent(this.symCur)));
         if (this.asyncIter || !this.syncCurrentIsProperty) {
             this.AddMethod(this.symCurrent, elemTy, curStmts);
@@ -583,17 +474,16 @@ public class IteratorDesugarer {
             this.AddGetterProperty(this.symCurrent, elemTy, curStmts);
         }
 
-        List<int> geStmts = new List<int>();
+        List<int> geStmts = new List<int>(1);
         geStmts.Add(this.MakeReturn(this.arena.AllocNode(AstKind.ThisExpr, this.span)));
-        List<int> bases = new List<int>();
+        List<int> bases = new List<int>(2);
         if (this.asyncIter) {
             this.AddMethod(this.symGetAsyncEnumerator, this.MakeGenericType(this.symIAsyncEnumerator, elemTy), geStmts);
-            List<int> dispStmts = new List<int>();
+            List<int> dispStmts = new List<int>(1);
             dispStmts.Add(this.MakeExprStmt(this.MakeAssign(this.MakeIdent(this.symState), this.MakeMinusOne())));
             this.AddMethod(this.symDispose, this.MakePrimType(this.symVoid, TokenKind.KwVoid), dispStmts);
             bases.Add(this.MakeGenericType(this.symIAsyncEnumerator, elemTy));
             bases.Add(this.MakeGenericType(this.symIAsyncEnumerable, elemTy));
-            // The iterator method itself only builds the state machine.
             m.Flags = m.Flags & ~AstFlags.Async();
         } else {
             this.AddMethod(this.symGetEnumerator, this.MakeGenericType(this.symIEnumerator, elemTy), geStmts);
@@ -607,17 +497,15 @@ public class IteratorDesugarer {
         cls.B = this.arena.AllocNodeWithChildren(new AstNode(AstKind.NodeList, this.span), bases);
         int clsId = this.arena.AllocNodeWithChildren(cls, this.classMembers);
 
-        // F's body -> `return new __Iter_F_N[<T..>](params...);`
         AstNode nw = new AstNode(AstKind.NewObj, this.span);
         nw.A = this.MakeClassTypeRef(clsNameId, m.C);
-        List<int> retStmts = new List<int>();
+        List<int> retStmts = new List<int>(1);
         retStmts.Add(this.MakeReturn(this.arena.AllocNodeWithChildren(nw, newArgs)));
         m.B = this.MakeBlock(retStmts);
         this.arena.SetNode(methodId, m);
         return clsId;
     }
 
-    // `ctx` names the innermost enclosing construct a resume label cannot enter ("" = none).
     private void CheckYieldPos(int id, string ctx) {
         if (id < 0) { return; }
         AstNode n = this.arena.GetNode(id);
@@ -629,39 +517,19 @@ public class IteratorDesugarer {
                 }
                 return;
             case AstKind.Block:
-                for (int i = 0; i < n.ListLen; i = i + 1) {
-                    this.CheckYieldPos(this.arena.GetChild(id, i), ctx);
-                }
+                for (int i = 0; i < n.ListLen; i = i + 1) { this.CheckYieldPos(this.arena.GetChild(id, i), ctx); }
                 return;
-            case AstKind.IfStmt:
-                this.CheckYieldPos(n.B, ctx);
-                this.CheckYieldPos(n.C, ctx);
-                return;
-            case AstKind.WhileStmt:
-                this.CheckYieldPos(n.B, ctx);
-                return;
+            case AstKind.IfStmt: this.CheckYieldPos(n.B, ctx); this.CheckYieldPos(n.C, ctx); return;
+            case AstKind.WhileStmt: this.CheckYieldPos(n.B, ctx); return;
             case AstKind.DoWhileStmt:
             case AstKind.LabelStmt:
-            case AstKind.UnsafeStmt:
-                this.CheckYieldPos(n.A, ctx);
-                return;
-            case AstKind.ForStmt:
-                this.CheckYieldPos(n.D, ctx);
-                return;
-            case AstKind.ForeachStmt:
-                this.CheckYieldPos(n.C, "foreach");
-                return;
-            case AstKind.LockStmt:
-                this.CheckYieldPos(n.B, "lock");
-                return;
-            case AstKind.UsingStmt:
-                this.CheckYieldPos(n.B, "using");
-                return;
-            case AstKind.FixedStmt:
-                this.CheckYieldPos(n.B, "fixed");
-                return;
+            case AstKind.UnsafeStmt: this.CheckYieldPos(n.A, ctx); return;
+            case AstKind.ForStmt: this.CheckYieldPos(n.D, ctx); return;
+            case AstKind.ForeachStmt: this.CheckYieldPos(n.C, "foreach"); return;
+            case AstKind.LockStmt: this.CheckYieldPos(n.B, "lock"); return;
+            case AstKind.UsingStmt: this.CheckYieldPos(n.B, "using"); return;
+            case AstKind.FixedStmt: this.CheckYieldPos(n.B, "fixed"); return;
             case AstKind.TryStmt:
-                // Resuming would jump past TryEnter into the protected region.
                 this.CheckYieldPos(n.A, "try");
                 this.CheckYieldPos(n.B, "finally");
                 for (int i = 0; i < n.ListLen; i = i + 1) {
@@ -674,61 +542,31 @@ public class IteratorDesugarer {
                     int sc = this.arena.GetChild(id, i);
                     if (sc < 0) { continue; }
                     AstNode scn = this.arena.GetNode(sc);
-                    for (int j = 0; j < scn.ListLen; j = j + 1) {
-                        this.CheckYieldPos(this.arena.GetChild(sc, j), ctx);
-                    }
+                    for (int j = 0; j < scn.ListLen; j = j + 1) { this.CheckYieldPos(this.arena.GetChild(sc, j), ctx); }
                 }
                 return;
-            default:
-                return;
+            default: return;
         }
     }
 
-    // Rewrites the iterator body in place: locals are hoisted, enclosing-type members are
-    // qualified, and `yield return v;` becomes `{ __cur = v; __state = k; return true; __Rk: }`
-    // while `yield break;` becomes `return false;`.
     private void RewriteStmt(int id) {
         if (id < 0) { return; }
         AstNode n = this.arena.GetNode(id);
         switch (n.Kind) {
-            case AstKind.YieldStmt:
-                this.RewriteYield(id, n);
-                return;
+            case AstKind.YieldStmt: this.RewriteYield(id, n); return;
             case AstKind.Block:
-                for (int i = 0; i < n.ListLen; i = i + 1) {
-                    this.RewriteStmt(this.arena.GetChild(id, i));
-                }
+                for (int i = 0; i < n.ListLen; i = i + 1) { this.RewriteStmt(this.arena.GetChild(id, i)); }
                 return;
             case AstKind.ExprStmt:
             case AstKind.ReturnStmt:
             case AstKind.ThrowStmt:
-            case AstKind.DeferStmt:
-                this.FixExpr(n.A);
-                return;
-            case AstKind.IfStmt:
-                this.FixExpr(n.A);
-                this.RewriteStmt(n.B);
-                this.RewriteStmt(n.C);
-                return;
+            case AstKind.DeferStmt: this.FixExpr(n.A); return;
+            case AstKind.IfStmt: this.FixExpr(n.A); this.RewriteStmt(n.B); this.RewriteStmt(n.C); return;
             case AstKind.WhileStmt:
-            case AstKind.LockStmt:
-                this.FixExpr(n.A);
-                this.RewriteStmt(n.B);
-                return;
-            case AstKind.DoWhileStmt:
-                this.RewriteStmt(n.A);
-                this.FixExpr(n.B);
-                return;
-            case AstKind.ForStmt:
-                this.RewriteForInit(n.A);
-                this.FixExpr(n.B);
-                this.FixExpr(n.C);
-                this.RewriteStmt(n.D);
-                return;
-            case AstKind.ForeachStmt:
-                this.FixExpr(n.B);
-                this.RewriteStmt(n.C);
-                return;
+            case AstKind.LockStmt: this.FixExpr(n.A); this.RewriteStmt(n.B); return;
+            case AstKind.DoWhileStmt: this.RewriteStmt(n.A); this.FixExpr(n.B); return;
+            case AstKind.ForStmt: this.RewriteForInit(n.A); this.FixExpr(n.B); this.FixExpr(n.C); this.RewriteStmt(n.D); return;
+            case AstKind.ForeachStmt: this.FixExpr(n.B); this.RewriteStmt(n.C); return;
             case AstKind.SwitchStmt:
                 this.FixExpr(n.A);
                 for (int i = 0; i < n.ListLen; i = i + 1) {
@@ -737,15 +575,10 @@ public class IteratorDesugarer {
                     AstNode scn = this.arena.GetNode(sc);
                     this.FixExpr(scn.A);
                     this.FixExpr(scn.B);
-                    for (int j = 0; j < scn.ListLen; j = j + 1) {
-                        this.RewriteStmt(this.arena.GetChild(sc, j));
-                    }
+                    for (int j = 0; j < scn.ListLen; j = j + 1) { this.RewriteStmt(this.arena.GetChild(sc, j)); }
                 }
                 return;
-            case AstKind.VarDecl:
-                this.FixExpr(n.B);
-                this.HoistVarDecl(id, false);
-                return;
+            case AstKind.VarDecl: this.FixExpr(n.B); this.HoistVarDecl(id, false); return;
             case AstKind.TryStmt:
                 this.RewriteStmt(n.A);
                 this.RewriteStmt(n.B);
@@ -758,11 +591,8 @@ public class IteratorDesugarer {
                 }
                 return;
             case AstKind.LabelStmt:
-            case AstKind.UnsafeStmt:
-                this.RewriteStmt(n.A);
-                return;
-            default:
-                return;
+            case AstKind.UnsafeStmt: this.RewriteStmt(n.A); return;
+            default: return;
         }
     }
 
@@ -780,7 +610,7 @@ public class IteratorDesugarer {
         this.FixExpr(n.A);
         this.nextState = this.nextState + 1;
         int st = this.nextState;
-        List<int> stmts = new List<int>();
+        List<int> stmts = new List<int>(4);
         stmts.Add(this.MakeExprStmt(this.MakeAssign(this.MakeIdent(this.symCur), n.A)));
         stmts.Add(this.MakeExprStmt(this.MakeAssign(this.MakeIdent(this.symState), this.MakeIntLit(st))));
         stmts.Add(this.MakeReturn(this.MakeBoolLit(true)));
@@ -788,32 +618,20 @@ public class IteratorDesugarer {
         lbl.NameId = this.ResumeLabel(st);
         stmts.Add(this.arena.AllocNode(lbl));
         AstNode blk = new AstNode(AstKind.Block, n.Span);
-        ChildSlice slice = this.arena.AddChildList(stmts);
-        blk.ListStart = slice.Start;
-        blk.ListLen = slice.Length;
-        this.arena.SetNode(id, blk);
+        DesugarAstHelper.SetChildren(this.arena, id, ref blk, stmts);
     }
 
     private void RewriteForInit(int id) {
         if (id < 0) { return; }
         AstNode n = this.arena.GetNode(id);
-        if (n.Kind == AstKind.VarDecl) {
-            this.FixExpr(n.B);
-            this.HoistVarDecl(id, true);
-            return;
-        }
+        if (n.Kind == AstKind.VarDecl) { this.FixExpr(n.B); this.HoistVarDecl(id, true); return; }
         if (n.Kind == AstKind.NodeList) {
-            for (int i = 0; i < n.ListLen; i = i + 1) {
-                this.RewriteForInit(this.arena.GetChild(id, i));
-            }
+            for (int i = 0; i < n.ListLen; i = i + 1) { this.RewriteForInit(this.arena.GetChild(id, i)); }
             return;
         }
         this.FixExpr(id);
     }
 
-    // Every body local becomes a field so it survives across MoveNext calls; the
-    // declaration turns into its initializing assignment (a bare expression inside a
-    // for-initializer, an expression statement elsewhere).
     private void HoistVarDecl(int id, bool asExpr) {
         AstNode n = this.arena.GetNode(id);
         string name = this.interner.Get(n.NameId);
@@ -849,9 +667,6 @@ public class IteratorDesugarer {
         this.arena.SetNode(id, es);
     }
 
-    // The iterator class is a sibling of the enclosing type, so a bare name that means one
-    // of its members (and is not a parameter or hoisted local) becomes `Enclosing.name`.
-    // Lexical, like Stage0: object-initializer member names and declarations are skipped.
     private void FixExpr(int id) {
         if (id < 0) { return; }
         AstNode n = this.arena.GetNode(id);
@@ -871,16 +686,13 @@ public class IteratorDesugarer {
         if (n.Kind != AstKind.NewObj) { this.FixExpr(n.B); }
         this.FixExpr(n.C);
         this.FixExpr(n.D);
-        for (int i = 0; i < n.ListLen; i = i + 1) {
-            this.FixExpr(this.arena.GetChild(id, i));
-        }
+        for (int i = 0; i < n.ListLen; i = i + 1) { this.FixExpr(this.arena.GetChild(id, i)); }
     }
 
     // ---- AST builders ----
 
-    // `{ __state = -1; return false; }`: the async iterator finished.
     private int MakeFinishStmt(SourceSpan sp) {
-        List<int> stmts = new List<int>();
+        List<int> stmts = new List<int>(2);
         stmts.Add(this.MakeExprStmt(this.MakeAssign(this.MakeIdent(this.symState), this.MakeMinusOne())));
         AstNode r = new AstNode(AstKind.ReturnStmt, sp);
         r.A = this.MakeBoolLit(false);
@@ -888,7 +700,6 @@ public class IteratorDesugarer {
         return this.MakeBlock(stmts);
     }
 
-    // Integer literals are unsigned in the AST; a negative constant is `-(1)`.
     private int MakeMinusOne() {
         AstNode u = new AstNode(AstKind.Unary, this.span);
         u.Op = TokenKind.Minus;
@@ -903,9 +714,7 @@ public class IteratorDesugarer {
         return this.arena.AllocNodeWithChildren(c, new List<int>());
     }
 
-    private int ResumeLabel(int st) {
-        return this.interner.Intern("_" + "_R" + Convert.ToString(st));
-    }
+    private int ResumeLabel(int st) => this.interner.Intern("_" + "_R" + Convert.ToString(st));
 
     private void AddField(int nameId, int typeId) {
         AstNode f = new AstNode(AstKind.FieldDecl, this.span);
@@ -928,21 +737,17 @@ public class IteratorDesugarer {
         gm.NameId = this.interner.Intern("get");
         gm.A = propType;
         gm.B = this.MakeBlock(stmts);
-        int getter = this.arena.AllocNode(gm);
-
         AstNode prop = new AstNode(AstKind.PropertyDecl, this.span);
         prop.NameId = nameId;
         prop.Flags = AstFlags.Public();
         prop.A = propType;
-        prop.B = getter;
+        prop.B = this.arena.AllocNode(gm);
         prop.C = -1;
         prop.D = -1;
         this.classMembers.Add(this.arena.AllocNode(prop));
     }
 
-    private int MakeBlock(List<int> stmts) {
-        return this.arena.AllocNodeWithChildren(new AstNode(AstKind.Block, this.span), stmts);
-    }
+    private int MakeBlock(List<int> stmts) => this.arena.AllocNodeWithChildren(new AstNode(AstKind.Block, this.span), stmts);
 
     private int MakeIdent(int nameId) {
         AstNode id = new AstNode(AstKind.Ident, this.span);
@@ -1003,19 +808,18 @@ public class IteratorDesugarer {
         AstNode g = new AstNode(AstKind.TypeGeneric, this.span);
         g.A = this.arena.AllocNode(b);
         g.NameId = nameId;
-        List<int> args = new List<int>();
+        List<int> args = new List<int>(1);
         args.Add(argType);
         return this.arena.AllocNodeWithChildren(g, args);
     }
 
-    // `__Iter_F_N`, or `__Iter_F_N<T..>` when the iterator method is generic.
     private int MakeClassTypeRef(int clsNameId, int typeParams) {
         AstNode b = new AstNode(AstKind.TypeNamed, this.span);
         b.NameId = clsNameId;
         int baseId = this.arena.AllocNode(b);
         if (typeParams < 0 || this.arena.GetNode(typeParams).ListLen == 0) { return baseId; }
-        List<int> args = new List<int>();
         AstNode tps = this.arena.GetNode(typeParams);
+        List<int> args = new List<int>(tps.ListLen);
         for (int i = 0; i < tps.ListLen; i = i + 1) {
             AstNode tp = this.arena.GetNode(this.arena.GetChild(typeParams, i));
             AstNode ta = new AstNode(AstKind.TypeNamed, this.span);
@@ -1046,14 +850,14 @@ public class IteratorDesugarer {
             yieldCount = yieldCount + 1;
             if (yieldCount > 16) { return false; }
         }
-        if (n.A >= 0 && !this.CheckYieldTemplateClonable(n.A, seenLocals, ref yieldCount)) { return false; }
-        if (n.B >= 0 && !this.CheckYieldTemplateClonable(n.B, seenLocals, ref yieldCount)) { return false; }
-        if (n.C >= 0 && !this.CheckYieldTemplateClonable(n.C, seenLocals, ref yieldCount)) { return false; }
-        if (n.D >= 0 && !this.CheckYieldTemplateClonable(n.D, seenLocals, ref yieldCount)) { return false; }
+        if ((n.A >= 0 && !this.CheckYieldTemplateClonable(n.A, seenLocals, ref yieldCount)) ||
+            (n.B >= 0 && !this.CheckYieldTemplateClonable(n.B, seenLocals, ref yieldCount)) ||
+            (n.C >= 0 && !this.CheckYieldTemplateClonable(n.C, seenLocals, ref yieldCount)) ||
+            (n.D >= 0 && !this.CheckYieldTemplateClonable(n.D, seenLocals, ref yieldCount))) {
+            return false;
+        }
         for (int i = 0; i < n.ListLen; i = i + 1) {
-            if (!this.CheckYieldTemplateClonable(this.arena.GetChild(nodeId, i), seenLocals, ref yieldCount)) {
-                return false;
-            }
+            if (!this.CheckYieldTemplateClonable(this.arena.GetChild(nodeId, i), seenLocals, ref yieldCount)) { return false; }
         }
         return true;
     }
@@ -1068,14 +872,12 @@ public class IteratorDesugarer {
                 return this.arena.AllocNode(ret);
             }
             int clonedVal = this.CloneYieldTemplateAst(n.A, emitNameId);
-            int callee = this.MakeMember(this.MakeIdent(this.encNameId), emitNameId);
             AstNode call = new AstNode(AstKind.Call, n.Span);
-            call.A = callee;
-            List<int> cArgs = new List<int>();
+            call.A = this.MakeMember(this.MakeIdent(this.encNameId), emitNameId);
+            List<int> cArgs = new List<int>(1);
             cArgs.Add(clonedVal);
-            int callId = this.arena.AllocNodeWithChildren(call, cArgs);
             AstNode es = new AstNode(AstKind.ExprStmt, n.Span);
-            es.A = callId;
+            es.A = this.arena.AllocNodeWithChildren(call, cArgs);
             return this.arena.AllocNode(es);
         }
         AstNode copy = n;
@@ -1116,11 +918,10 @@ public class IteratorDesugarer {
         int emitNameId = this.interner.Intern("_" + "_YieldEmit_" + tag);
         int inlNameId = this.interner.Intern("_" + "_YieldInline_" + this.interner.Get(m.NameId) + "_" + tag);
 
-        // `private static void __YieldEmit_N(ElemTy __v) {}`
         AstNode emitParam = new AstNode(AstKind.ParamDecl, this.span);
         emitParam.NameId = this.interner.Intern("_" + "_v");
         emitParam.A = this.CloneYieldTemplateAst(elemTy, emitNameId);
-        List<int> emitParams = new List<int>();
+        List<int> emitParams = new List<int>(1);
         emitParams.Add(this.arena.AllocNode(emitParam));
         AstNode emitMd = new AstNode(AstKind.MethodDecl, this.span);
         emitMd.NameId = emitNameId;
@@ -1129,22 +930,19 @@ public class IteratorDesugarer {
         emitMd.B = this.MakeBlock(new List<int>());
         int emitMethodId = this.arena.AllocNodeWithChildren(emitMd, emitParams);
 
-        // `private static void __YieldInline_F_N(params...) { clonedBody }`
-        List<int> inlParams = new List<int>();
+        List<int> inlParams = new List<int>(m.ListLen);
         for (int i = 0; i < m.ListLen; i = i + 1) {
-            int pid = this.arena.GetChild(methodId, i);
-            AstNode p = this.arena.GetNode(pid);
+            AstNode p = this.arena.GetNode(this.arena.GetChild(methodId, i));
             AstNode np = new AstNode(AstKind.ParamDecl, p.Span);
             np.NameId = p.NameId;
             np.A = this.CloneYieldTemplateAst(p.A, emitNameId);
             inlParams.Add(this.arena.AllocNode(np));
         }
-        int clonedBody = this.CloneYieldTemplateAst(m.B, emitNameId);
         AstNode inlMd = new AstNode(AstKind.MethodDecl, this.span);
         inlMd.NameId = inlNameId;
         inlMd.Flags = AstFlags.Private() | AstFlags.Static();
         inlMd.A = this.MakePrimType(this.symVoid, TokenKind.KwVoid);
-        inlMd.B = clonedBody;
+        inlMd.B = this.CloneYieldTemplateAst(m.B, emitNameId);
         int inlMethodId = this.arena.AllocNodeWithChildren(inlMd, inlParams);
 
         extra.Add(emitMethodId);

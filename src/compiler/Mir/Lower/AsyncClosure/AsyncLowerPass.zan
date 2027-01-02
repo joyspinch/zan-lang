@@ -599,16 +599,17 @@ public partial class AsyncLowerPass {
         return sites;
     }
 
-    private static bool[] ComputeLiveAcrossAwait(MirFunc fn, List<AsyncAwaitSite> sites, bool hasEh) {
+    internal static bool[] ComputeBlockLiveIn(
+        MirFunc fn, bool includeAwaitEhUses, bool propagateUnwindUnion, out bool[] unwindUnion
+    ) {
         int nBlocks = fn.Blocks.Count;
         int nLocals = fn.Locals.Count;
-        int nSites = sites.Count;
-        bool[] liveAcross = new bool[nSites * nLocals];
-        if (nSites == 0 || nLocals == 0) { return liveAcross; }
+        unwindUnion = new bool[nLocals];
+        bool[] liveIn = new bool[nBlocks * nLocals];
+        if (nBlocks == 0 || nLocals == 0) { return liveIn; }
 
         bool[] use = new bool[nBlocks * nLocals];
         bool[] def = new bool[nBlocks * nLocals];
-        bool[] liveIn = new bool[nBlocks * nLocals];
         bool[] liveOut = new bool[nBlocks * nLocals];
 
         for (int b = 0; b < nBlocks; b = b + 1) {
@@ -617,6 +618,13 @@ public partial class AsyncLowerPass {
             for (int i = 0; i < blk.Insts.Count; i = i + 1) {
                 MirInst inst = blk.Insts[i];
                 AsyncLowerPass.RecordInstUses(fn, inst, use, def, row, nLocals);
+                if (includeAwaitEhUses && inst.Op == MirOp.Await) {
+                    int[] eh = AsyncLowerPass.EhCleanupItems(fn, inst);
+                    for (int e = 0; eh != null && e < eh.Length; e = e + 1) {
+                        int it = eh[e];
+                        AsyncLowerPass.RecordUse(use, def, row, nLocals, it >= 0 ? it : -(it + 1));
+                    }
+                }
                 if (inst.DstLocal >= 0 && inst.DstLocal < nLocals) {
                     def[row + inst.DstLocal] = true;
                 }
@@ -624,14 +632,13 @@ public partial class AsyncLowerPass {
             AsyncLowerPass.RecordTermUses(fn, blk.Term, use, def, row, nLocals);
         }
 
-        bool[] unwindUnion = new bool[nLocals];
         bool changed = true;
         int iter = 0;
         int maxIter = nBlocks * 4 + 16;
         while (changed && iter < maxIter) {
             iter = iter + 1;
             changed = false;
-            if (hasEh) {
+            if (propagateUnwindUnion) {
                 for (int l = 0; l < nLocals; l = l + 1) { unwindUnion[l] = false; }
                 for (int b = 0; b < nBlocks; b = b + 1) {
                     if (!fn.Blocks[b].IsUnwind) { continue; }
@@ -641,7 +648,6 @@ public partial class AsyncLowerPass {
                     }
                 }
             }
-
             for (int b = nBlocks - 1; b >= 0; b = b - 1) {
                 int row = b * nLocals;
                 MirTerm t = fn.Blocks[b].Term;
@@ -665,41 +671,38 @@ public partial class AsyncLowerPass {
                     default:
                         break;
                 }
-                if (hasEh) {
+                if (propagateUnwindUnion) {
                     for (int l = 0; l < nLocals; l = l + 1) {
-                        if (unwindUnion[l] && !liveOut[row + l]) {
-                            liveOut[row + l] = true;
-                            changed = true;
-                        }
+                        if (unwindUnion[l] && !liveOut[row + l]) { liveOut[row + l] = true; changed = true; }
                     }
                 }
-
                 for (int l = 0; l < nLocals; l = l + 1) {
                     bool nextIn = use[row + l] || (liveOut[row + l] && !def[row + l]);
-                    if (nextIn && !liveIn[row + l]) {
-                        liveIn[row + l] = true;
-                        changed = true;
-                    }
+                    if (nextIn && !liveIn[row + l]) { liveIn[row + l] = true; changed = true; }
                 }
             }
         }
+        return liveIn;
+    }
 
+    private static bool[] ComputeLiveAcrossAwait(MirFunc fn, List<AsyncAwaitSite> sites, bool hasEh) {
+        int nLocals = fn.Locals.Count;
+        int nSites = sites.Count;
+        bool[] liveAcross = new bool[nSites * nLocals];
+        if (nSites == 0 || nLocals == 0) { return liveAcross; }
+
+        bool[] unwindUnion;
+        bool[] liveIn = AsyncLowerPass.ComputeBlockLiveIn(fn, false, hasEh, out unwindUnion);
         for (int k = 0; k < nSites; k = k + 1) {
             AsyncAwaitSite site = sites[k];
             int cRow = site.ContBlock * nLocals;
             int kRow = k * nLocals;
             int awaitDst = site.AwaitInst.DstLocal;
             for (int l = 0; l < nLocals; l = l + 1) {
-                if (l == awaitDst) { continue; }
-                // A faulted await resumes directly into unwinding, before any
-                // assignment in the success continuation. Preserve the old value
-                // even if that assignment kills it on the normal path. The
-                // cancellation ownership pass (hasEh=false) keeps its own set.
-                if (liveIn[cRow + l] || (hasEh && unwindUnion[l])) {
+                if (l != awaitDst && (liveIn[cRow + l] || (hasEh && unwindUnion[l]))) {
                     liveAcross[kRow + l] = true;
                 }
             }
-            // The await's fault path releases its exceptional-exit list after resumption.
             int[] eh = AsyncLowerPass.EhCleanupItems(fn, site.AwaitInst);
             for (int e = 0; eh != null && e < eh.Length; e = e + 1) {
                 int l = eh[e] >= 0 ? eh[e] : -(eh[e] + 1);
@@ -1037,32 +1040,18 @@ public partial class AsyncLowerPass {
                 int targetOrigBb = syncPrefix.SlowTargets[k];
                 int slowLoadBb = resumeFn.AddBlock();
                 MirBlock sBlk = resumeFn.Blocks[slowLoadBb];
-                int tRow = targetOrigBb * nLocals;
-                for (int l = 0; l < nLocals; l = l + 1) {
-                    if (syncPrefix.LiveIn[tRow + l] && !addrTaken[l] && layout.SlotOffsets[l] >= 0) {
-                        MirLocal orig = fn.Locals[l];
-                        sBlk.Insts.Add(MirInst.MakeGetField(
-                            l + 1, orig.TypeId, frameLocal, 0, layout.SlotOffsets[l], MirInstFlags.RawByteOffset(), orig.Span
-                        ));
-                    }
-                }
-                sBlk.Term = MirTerm.MakeGoto(blockMap[targetOrigBb], fnSpan);
-                sBlk.HasTerminator = true;
+                AsyncLowerPass.EmitReloadFrameLocals(fn, sBlk, syncPrefix.LiveIn, targetOrigBb * nLocals, addrTaken, layout, frameLocal, true, fnSpan);
+                sBlk.SetTerm(MirTerm.MakeGoto(blockMap[targetOrigBb], fnSpan));
                 dispCases.Add(new MirSwitchCase((long)(sites.Count + 1 + k), slowLoadBb));
             }
         }
         int dispStart = resumeFn.AppendSwitchCases(dispCases);
-        dBlk.Term = MirTerm.MakeSwitch(stateLocal, alreadyDoneBb, dispStart, dispCases.Count, fnSpan);
-        dBlk.HasTerminator = true;
+        dBlk.SetTerm(MirTerm.MakeSwitch(stateLocal, alreadyDoneBb, dispStart, dispCases.Count, fnSpan));
 
-        // Populate alreadyDoneBb.
         MirBlock doneBlk = resumeFn.Blocks[alreadyDoneBb];
         doneBlk.Insts.Add(MirInst.MakeEhPop(0, fnSpan));
-        doneBlk.Term = MirTerm.MakeReturn(-1, fnSpan);
-        doneBlk.HasTerminator = true;
+        doneBlk.SetTerm(MirTerm.MakeReturn(-1, fnSpan));
 
-        // Populate startBb: check pre-start cancellation (for deferred Task.Spawn + Cancel),
-        // then load non-pinned parameters from frame into shifted locals 1..P.
         int startCancelBb = resumeFn.AddBlock();
         MirBlock scBlk = resumeFn.Blocks[startCancelBb];
         for (int l = 0; l < nLocals; l = l + 1) {
@@ -1078,16 +1067,10 @@ public partial class AsyncLowerPass {
         }
         scBlk.Insts.Add(MirInst.MakeEhPop(0, fnSpan));
         scBlk.Insts.Add(MirInst.MakeAsyncComplete(frameLocal, 1, -1, mod.Types.TypeVoid, fnSpan));
-        scBlk.Term = MirTerm.MakeReturn(-1, fnSpan);
-        scBlk.HasTerminator = true;
+        scBlk.SetTerm(MirTerm.MakeReturn(-1, fnSpan));
 
         int startLoadBb = resumeFn.AddBlock();
-        MirBlock stBlk = resumeFn.Blocks[startBb];
-        stBlk.Insts.Add(MirInst.MakeGetField(tmpI32, mod.Types.TypeI32, frameLocal, 0, OffCancelFlag, MirInstFlags.RawByteOffset(), fnSpan));
-        stBlk.Insts.Add(MirInst.MakeConstInt(zeroI32, mod.Types.TypeI32, 0L, fnSpan));
-        stBlk.Insts.Add(MirInst.MakeCmp(condLocal, mod.Types.TypeBool, TokenKind.BangEq, tmpI32, zeroI32, MirInstFlags.None(), fnSpan));
-        stBlk.Term = MirTerm.MakeBranch(condLocal, startCancelBb, startLoadBb, fnSpan);
-        stBlk.HasTerminator = true;
+        AsyncLowerPass.EmitCancelFlagBranch(mod, resumeFn.Blocks[startBb], frameLocal, tmpI32, zeroI32, condLocal, startCancelBb, startLoadBb, fnSpan);
 
         MirBlock slBlk = resumeFn.Blocks[startLoadBb];
         for (int l = 0; l < nLocals; l = l + 1) {
@@ -1098,8 +1081,7 @@ public partial class AsyncLowerPass {
                 ));
             }
         }
-        slBlk.Term = MirTerm.MakeGoto(blockMap[0], fnSpan);
-        slBlk.HasTerminator = true;
+        slBlk.SetTerm(MirTerm.MakeGoto(blockMap[0], fnSpan));
 
         // Remap all body blocks and collect inner TryEnter handlers.
         List<AsyncEhHandlerEntry> ehHandlers = new List<AsyncEhHandlerEntry>();
@@ -1145,7 +1127,7 @@ public partial class AsyncLowerPass {
         return resumeFuncId;
     }
 
-    private static bool EntryBlockHasPred(MirFunc fn) {
+    internal static bool EntryBlockHasPred(MirFunc fn) {
         int nb = fn.Blocks.Count;
         for (int b = 0; b < nb; b = b + 1) {
             MirTerm t = fn.Blocks[b].Term;
