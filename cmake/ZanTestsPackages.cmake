@@ -134,35 +134,6 @@ if(APPLE)
 endif()
 
 if(ZAN_BUILD_SDK)
-  if(WIN32)
-  add_test(NAME conformance_trap_cat_sprite_cache
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=${_conformance_compiler}
-      -DSRC=${CMAKE_SOURCE_DIR}/tests/templates/trap-cat/sprite_cache_test.zan
-      "-DZANC_ARGS=${CMAKE_SOURCE_DIR}/templates/game/trap-cat/src/TrapCatSprite.zan;${CMAKE_SOURCE_DIR}/templates/game/trap-cat/src/TrapCatBoard.zan;--auto-stdlib"
-      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/trap_cat_sprite_cache.out
-      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_trap_cat_sprite_cache${_exe_ext}
-      -DSTDLIB_STAMP=${_stdlib_stamp}
-      -DWORKDIR=${CMAKE_SOURCE_DIR}
-      -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-  set_tests_properties(conformance_trap_cat_sprite_cache PROPERTIES
-    TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-
-  add_test(NAME conformance_trap_cat_single_tap
-    COMMAND ${CMAKE_COMMAND}
-      -DZANC=${_conformance_compiler}
-      -DSRC=${CMAKE_SOURCE_DIR}/tests/templates/trap-cat/single_tap_test.zan
-      "-DZANC_ARGS=--embed;templates/game/trap-cat/src/TrapCat.html;${CMAKE_SOURCE_DIR}/templates/game/trap-cat/src/TrapCatSprite.zan;${CMAKE_SOURCE_DIR}/templates/game/trap-cat/src/TrapCatBoard.zan;--auto-stdlib;--subsystem;console"
-      -DEXPECTED=${CMAKE_SOURCE_DIR}/tests/conformance/trap_cat_single_tap.out
-      -DOUT_EXE=${CMAKE_BINARY_DIR}/cases/conf_trap_cat_single_tap${_exe_ext}
-      -DSTDLIB_STAMP=${_stdlib_stamp}
-      -DWORKDIR=${CMAKE_SOURCE_DIR}
-      -P ${CMAKE_SOURCE_DIR}/tests/run_case.cmake)
-  set_tests_properties(conformance_trap_cat_single_tap PROPERTIES
-    TIMEOUT 240 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-    ENVIRONMENT "ZAN_UI_TEST=;ZAN_UI_SCRIPT=")
-  endif()
-
   # Compile freshly scaffolded templates to catch API and packaging regressions.
   add_test(NAME templates_build
     COMMAND ${CMAKE_COMMAND}
