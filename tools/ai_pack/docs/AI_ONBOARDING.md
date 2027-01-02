@@ -121,9 +121,9 @@ regenerated separately when it is missing.
    endpoints directly from the MCP host (enabled with `--sandbox process` or
    `--allow-network`).
 9. **`zan_gui_snapshot` / `zan_gui_preview`** — compile and launch a real GUI
-   window on the host desktop (outside headless client sandboxes), returning
-   layout tree, lint, logs, and on macOS a captured `image/png` window
-   screenshot (`capture_screenshot: true`, `wait_ms: 1200`, `keep_open: false`).
+   window on the host desktop (Windows / macOS / Linux, outside headless client
+   sandboxes), returning layout tree, lint, logs, and a captured `image/png`
+   window screenshot (`capture_screenshot: true`, `wait_ms: 1200`, `keep_open: false`).
 
 Use `zan_find_refs {file: "src/App.zan", line: 12, col: 9}` to find reads and
 writes bound to a local variable or parameter. For files under a `zan.proj`

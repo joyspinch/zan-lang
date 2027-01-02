@@ -57,18 +57,33 @@ partial class McpServer {
         return "";
     }
 
+    static string HostRuntimeRid() {
+        string os = "linux";
+        #if WINDOWS
+        os = "win";
+        #elif MACOS
+        os = "macos";
+        #endif
+        string arch = "x64";
+        #if ARM64
+        arch = "arm64";
+        #elif ARCH_ARM64
+        arch = "arm64";
+        #endif
+        return os + "-" + arch;
+    }
+
     static string DetectRuntimeDirForHost() {
-        #if MACOS
+        string rid = McpServer.HostRuntimeRid();
         string[] cands = new string[4] {
-            McpServer.sdkRoot + "/build/pure-zan-rt/macos-arm64",
-            McpServer.sdkRoot + "/runtime/macos-arm64",
-            McpServer.root + "/build/pure-zan-rt/macos-arm64",
-            McpServer.ParentOf(McpServer.zancPath) + "/pure-zan-rt/macos-arm64"
+            McpServer.sdkRoot + "/build/pure-zan-rt/" + rid,
+            McpServer.sdkRoot + "/runtime/" + rid,
+            McpServer.root + "/build/pure-zan-rt/" + rid,
+            McpServer.ParentOf(McpServer.zancPath) + "/pure-zan-rt/" + rid
         };
         for (int i = 0; i < cands.Length; i = i + 1) {
             if (cands[i] != "" && Directory.Exists(cands[i])) { return cands[i]; }
         }
-        #endif
         return "";
     }
 
@@ -137,26 +152,106 @@ partial class McpServer {
         }
         McpServer.WriteFileText(scriptPath, actionScript);
 
-        // 3. 跨平台执行（macOS 支持真实窗口弹出、CoreGraphics 窗口精准截屏与保活调试）
+        // 3. 跨平台执行（Windows / macOS / Linux 均支持真实窗口弹出、窗口截屏与保活调试）
         PendingJob run;
-        #if WINDOWS
-        string batPath = outDir + "/run.bat";
-        StringBuilder batSb = new StringBuilder();
-        batSb.Append("@echo off\r\n");
-        batSb.Append("set ZAN_UI_SCRIPT=" + scriptPath.Replace("/", "\\") + "\r\n");
-        batSb.Append("set ZAN_UI_OUT=" + outDir.Replace("/", "\\") + "\r\n");
-        batSb.Append("set ZAN_GUI_LAYOUTLINT=1\r\n");
-        batSb.Append("set ZAN_GUI_OVERLAP_LOG=" + lintLogPath.Replace("/", "\\") + "\r\n");
-        batSb.Append("\"" + exePath.Replace("/", "\\") + "\"\r\n");
-        McpServer.WriteFileText(batPath, batSb.ToString());
-
-        List<string> runArgs = new List<string>();
-        runArgs.Add("\"" + batPath.Replace("/", "\\") + "\"");
-        run = await McpServer.RunProcessAsync("cmd.exe", runArgs, "", requestKey);
-        #elif MACOS
-        string shPath = outDir + "/run.sh";
         int waitTenths = waitMs / 100;
         if (waitTenths < 1) { waitTenths = 1; }
+        #if WINDOWS
+        string ps1Path = outDir + "/run.ps1";
+        string winExe = exePath.Replace("/", "\\");
+        string winOut = outDir.Replace("/", "\\");
+        string winScript = scriptPath.Replace("/", "\\");
+        string winLint = lintLogPath.Replace("/", "\\");
+        string winShot = shotPath.Replace("/", "\\");
+        string winLog = (outDir + "/app.log").Replace("/", "\\");
+        string winErr = (outDir + "/app.err.log").Replace("/", "\\");
+        StringBuilder psSb = new StringBuilder();
+        psSb.Append("$ErrorActionPreference = 'SilentlyContinue'\r\n");
+        psSb.Append("$env:ZAN_UI_SCRIPT = '" + winScript + "'\r\n");
+        psSb.Append("$env:ZAN_UI_OUT = '" + winOut + "'\r\n");
+        psSb.Append("$env:ZAN_GUI_LAYOUTLINT = '1'\r\n");
+        psSb.Append("$env:ZAN_GUI_OVERLAP_LOG = '" + winLint + "'\r\n");
+        psSb.Append("$p = Start-Process -FilePath '" + winExe + "' -PassThru -RedirectStandardOutput '" + winLog + "' -RedirectStandardError '" + winErr + "'\r\n");
+        psSb.Append("if (-not $p) { exit 1 }\r\n");
+        psSb.Append("for ($i = 0; $i -lt " + Convert.ToString(waitTenths) + "; $i++) {\r\n");
+        psSb.Append("  if ($p.HasExited) { break }\r\n");
+        psSb.Append("  Start-Sleep -Milliseconds 100\r\n");
+        psSb.Append("}\r\n");
+        if (captureScreenshot) {
+            psSb.Append("if ((-not (Test-Path '" + winShot + "')) -and (-not $p.HasExited)) {\r\n");
+            psSb.Append("  try {\r\n");
+            psSb.Append("    Add-Type -AssemblyName System.Drawing\r\n");
+            psSb.Append("    Add-Type -TypeDefinition @'\r\n");
+            psSb.Append("using System;\r\n");
+            psSb.Append("using System.Drawing;\r\n");
+            psSb.Append("using System.Drawing.Imaging;\r\n");
+            psSb.Append("using System.Runtime.InteropServices;\r\n");
+            psSb.Append("public static class ZanWinCap {\r\n");
+            psSb.Append("  public delegate bool EnumProc(IntPtr h, IntPtr l);\r\n");
+            psSb.Append("  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }\r\n");
+            psSb.Append("  [DllImport(\"user32.dll\")] public static extern bool EnumWindows(EnumProc p, IntPtr l);\r\n");
+            psSb.Append("  [DllImport(\"user32.dll\")] public static extern bool IsWindowVisible(IntPtr h);\r\n");
+            psSb.Append("  [DllImport(\"user32.dll\")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);\r\n");
+            psSb.Append("  [DllImport(\"user32.dll\")] public static extern bool GetWindowRect(IntPtr h, out RECT r);\r\n");
+            psSb.Append("  [DllImport(\"user32.dll\")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);\r\n");
+            psSb.Append("  public static IntPtr FindWindow(uint targetPid) {\r\n");
+            psSb.Append("    IntPtr found = IntPtr.Zero;\r\n");
+            psSb.Append("    EnumWindows((h, l) => {\r\n");
+            psSb.Append("      if (!IsWindowVisible(h)) return true;\r\n");
+            psSb.Append("      uint pid = 0; GetWindowThreadProcessId(h, out pid);\r\n");
+            psSb.Append("      if (pid != targetPid) return true;\r\n");
+            psSb.Append("      RECT r; if (GetWindowRect(h, out r) && (r.R - r.L) > 10 && (r.B - r.T) > 10) { found = h; return false; }\r\n");
+            psSb.Append("      return true;\r\n");
+            psSb.Append("    }, IntPtr.Zero);\r\n");
+            psSb.Append("    return found;\r\n");
+            psSb.Append("  }\r\n");
+            psSb.Append("  public static bool Capture(uint targetPid, string outPath) {\r\n");
+            psSb.Append("    IntPtr h = FindWindow(targetPid);\r\n");
+            psSb.Append("    if (h == IntPtr.Zero) return false;\r\n");
+            psSb.Append("    RECT r; if (!GetWindowRect(h, out r)) return false;\r\n");
+            psSb.Append("    int w = r.R - r.L, ht = r.B - r.T;\r\n");
+            psSb.Append("    if (w <= 10 || ht <= 10) return false;\r\n");
+            psSb.Append("    using (var bmp = new Bitmap(w, ht, PixelFormat.Format32bppArgb)) {\r\n");
+            psSb.Append("      using (var g = Graphics.FromImage(bmp)) {\r\n");
+            psSb.Append("        IntPtr hdc = g.GetHdc();\r\n");
+            psSb.Append("        bool ok = PrintWindow(h, hdc, 2);\r\n");
+            psSb.Append("        g.ReleaseHdc(hdc);\r\n");
+            psSb.Append("        if (!ok) g.CopyFromScreen(r.L, r.T, 0, 0, new Size(w, ht));\r\n");
+            psSb.Append("      }\r\n");
+            psSb.Append("      bmp.Save(outPath, ImageFormat.Png);\r\n");
+            psSb.Append("      return true;\r\n");
+            psSb.Append("    }\r\n");
+            psSb.Append("  }\r\n");
+            psSb.Append("}\r\n");
+            psSb.Append("'@ -ReferencedAssemblies System.Drawing\r\n");
+            psSb.Append("    [void][ZanWinCap]::Capture([uint32]$p.Id, '" + winShot + "')\r\n");
+            psSb.Append("  } catch {}\r\n");
+            psSb.Append("}\r\n");
+        }
+        if (keepOpen) {
+            psSb.Append("Write-Output ('GUI_KEEP_OPEN_PID=' + $p.Id)\r\n");
+            psSb.Append("exit 0\r\n");
+        } else {
+            psSb.Append("if (-not $p.HasExited) {\r\n");
+            psSb.Append("  [void]$p.CloseMainWindow()\r\n");
+            psSb.Append("  $p.WaitForExit(300) | Out-Null\r\n");
+            psSb.Append("  if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }\r\n");
+            psSb.Append("  $p.WaitForExit(1000) | Out-Null\r\n");
+            psSb.Append("}\r\n");
+            psSb.Append("if (Test-Path '" + winErr + "') { Get-Content '" + winErr + "' | Add-Content '" + winLog + "' }\r\n");
+            psSb.Append("if ($p.HasExited) { exit $p.ExitCode } else { exit 0 }\r\n");
+        }
+        McpServer.WriteFileText(ps1Path, psSb.ToString());
+        List<string> runArgs = new List<string>();
+        runArgs.Add("-NoProfile");
+        runArgs.Add("-NonInteractive");
+        runArgs.Add("-ExecutionPolicy");
+        runArgs.Add("Bypass");
+        runArgs.Add("-File");
+        runArgs.Add(ps1Path.Replace("/", "\\"));
+        run = await McpServer.RunProcessAsync("powershell", runArgs, "", requestKey);
+        #elif MACOS
+        string shPath = outDir + "/run.sh";
         StringBuilder shSb = new StringBuilder();
         shSb.Append("#!/bin/sh\n");
         shSb.Append("export ZAN_UI_SCRIPT='" + scriptPath + "'\n");
@@ -209,7 +304,56 @@ partial class McpServer {
         shSb.Append("export ZAN_UI_OUT='" + outDir + "'\n");
         shSb.Append("export ZAN_GUI_LAYOUTLINT=1\n");
         shSb.Append("export ZAN_GUI_OVERLAP_LOG='" + lintLogPath + "'\n");
-        shSb.Append("exec '" + exePath + "'\n");
+        if (keepOpen) {
+            shSb.Append("nohup '" + exePath + "' > '" + outDir + "/app.log' 2>&1 < /dev/null &\n");
+        } else {
+            shSb.Append("'" + exePath + "' > '" + outDir + "/app.log' 2>&1 &\n");
+        }
+        shSb.Append("APP_PID=$!\n");
+        shSb.Append("i=0\n");
+        shSb.Append("while [ $i -lt " + Convert.ToString(waitTenths) + " ]; do\n");
+        shSb.Append("  kill -0 $APP_PID 2>/dev/null || break\n");
+        shSb.Append("  sleep 0.1\n");
+        shSb.Append("  i=$((i + 1))\n");
+        shSb.Append("done\n");
+        if (captureScreenshot) {
+            shSb.Append("if [ ! -s '" + shotPath + "' ] && kill -0 $APP_PID 2>/dev/null; then\n");
+            shSb.Append("  if [ -n \"$DISPLAY\" ]; then\n");
+            shSb.Append("    WID=\"\"\n");
+            shSb.Append("    if command -v xdotool >/dev/null 2>&1; then\n");
+            shSb.Append("      WID=$(xdotool search --onlyvisible --pid \"$APP_PID\" 2>/dev/null | head -n 1)\n");
+            shSb.Append("    fi\n");
+            shSb.Append("    if [ -z \"$WID\" ] && command -v wmctrl >/dev/null 2>&1; then\n");
+            shSb.Append("      WID=$(wmctrl -lp 2>/dev/null | awk -v p=\"$APP_PID\" '$3 == p {print $1; exit}')\n");
+            shSb.Append("    fi\n");
+            shSb.Append("    if [ -n \"$WID\" ] && command -v import >/dev/null 2>&1; then\n");
+            shSb.Append("      import -window \"$WID\" '" + shotPath + "' 2>/dev/null || true\n");
+            shSb.Append("    elif command -v scrot >/dev/null 2>&1; then\n");
+            shSb.Append("      scrot -u '" + shotPath + "' 2>/dev/null || scrot '" + shotPath + "' 2>/dev/null || true\n");
+            shSb.Append("    elif command -v gnome-screenshot >/dev/null 2>&1; then\n");
+            shSb.Append("      gnome-screenshot -w -f '" + shotPath + "' 2>/dev/null || true\n");
+            shSb.Append("    elif command -v import >/dev/null 2>&1; then\n");
+            shSb.Append("      import -window root '" + shotPath + "' 2>/dev/null || true\n");
+            shSb.Append("    fi\n");
+            shSb.Append("  elif [ -n \"$WAYLAND_DISPLAY\" ] && command -v grim >/dev/null 2>&1; then\n");
+            shSb.Append("    grim '" + shotPath + "' 2>/dev/null || true\n");
+            shSb.Append("  fi\n");
+            shSb.Append("fi\n");
+        }
+        if (keepOpen) {
+            shSb.Append("echo GUI_KEEP_OPEN_PID=$APP_PID\n");
+            shSb.Append("exit 0\n");
+        } else {
+            shSb.Append("if kill -0 $APP_PID 2>/dev/null; then\n");
+            shSb.Append("  kill -TERM $APP_PID 2>/dev/null || true\n");
+            shSb.Append("  sleep 0.2\n");
+            shSb.Append("  kill -KILL $APP_PID 2>/dev/null || true\n");
+            shSb.Append("  wait $APP_PID 2>/dev/null || true\n");
+            shSb.Append("  exit 0\n");
+            shSb.Append("fi\n");
+            shSb.Append("wait $APP_PID\n");
+            shSb.Append("exit $?\n");
+        }
         McpServer.WriteFileText(shPath, shSb.ToString());
         List<string> runArgs = new List<string>();
         runArgs.Add(shPath);
@@ -236,7 +380,7 @@ partial class McpServer {
                 }
             }
         } else if (captureScreenshot) {
-            sb.Append("Screenshot: not captured (if on macOS, ensure the host app has Screen Recording permission and the window stayed open during wait_ms="
+            sb.Append("Screenshot: not captured (ensure an active desktop session — Windows desktop, macOS Screen Recording permission, or Linux DISPLAY/WAYLAND_DISPLAY with xdotool+import/scrot/grim — and that the window stayed open during wait_ms="
                 + Convert.ToString(waitMs) + ")\n");
         }
         sb.Append("\n");

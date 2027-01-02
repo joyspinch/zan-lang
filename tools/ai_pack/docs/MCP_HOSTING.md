@@ -84,12 +84,15 @@ use stateless HTTP and rely on the process timeout.
 
 Compile and project-build calls use separate temporary directories and return
 compiler diagnostics. A GUI snapshot retains its own output directory under
-`_scratch/gui_snapshot`, auto-detects `--stdlib-path` and `packages/` (or
-sibling `../zan-packages-split`), launches the real window on the host desktop,
-and on macOS captures the window via `CGWindowListCopyWindowInfo` +
-`screencapture` into an MCP `image/png` block (`capture_screenshot`, `wait_ms`,
-`keep_open`). An index refresh holds a workspace lock while rebuilding
-`.zanmap`; a second refresh can retry if the lock is busy.
+`_scratch/gui_snapshot`, auto-detects `--stdlib-path`, the host runtime RID
+(`win-x64`, `macos-arm64`, `macos-x64`, `linux-x64`, `linux-arm64`), and
+`packages/` (or sibling `../zan-packages-split`), launches the real window on
+the host desktop, and captures the window into an MCP `image/png` block across
+Windows (`PrintWindow`/`CopyFromScreen`), macOS (`CGWindowListCopyWindowInfo` +
+`screencapture`), and Linux (X11 `xdotool`/`wmctrl` + `import`/`scrot` or
+Wayland `grim`) with `capture_screenshot`, `wait_ms`, and `keep_open`. An index
+refresh holds a workspace lock while rebuilding `.zanmap`; a second refresh can
+retry if the lock is busy.
 
 The built-in `McpClient` forwards session headers automatically. Use
 `await client.CloseAsync()` to send `DELETE`, release local connections, and
