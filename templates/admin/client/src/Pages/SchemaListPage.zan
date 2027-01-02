@@ -1,190 +1,749 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using Zan.Gui.Core;
+using Zan.Gui.DataTable.Adapters;
+using Zan.Gui.DataTable.Engine;
+using Zan.Gui.DataTable.View;
 using ZanAdmin.Core;
 
 namespace ZanAdmin.Pages;
 
-// 通用配置驱动列表页：根据接口下发的 ListSchema 自动渲染
-//   - 顶部筛选栏
-//   - 工具栏动作按钮
-//   - 高性能 NodeKind.Table 数据表格（排序、虚拟滚动、行选择）
-//   - 底部行操作栏 + 选中状态 + 分页提示
+// 企业级列表页：直接复用官方 Zan.Gui.DataTable (DataGrid) 对接 Zan.Mvc AdminUI v1.2 JSON 协议
+// 统一工作区容器（筛选卡 -> 工具栏/选中态反馈/数据表/分页底栏一体化卡片），全程使用 Zan.Gui 原生 Theme 令牌
 public class SchemaListPage {
-    public Node Root = new Node(NodeKind.Column);
-    private Node titleNode = new Node(NodeKind.Heading);
-    private Node filterRow = new Node(NodeKind.Row);
-    private Node toolbarRow = new Node(NodeKind.Row);
-    private Node table = new Node(NodeKind.Table);
-    private Node footerRow = new Node(NodeKind.Row);
-    private Node rowActRow = new Node(NodeKind.Row);
-    private Node summaryNode = new Node(NodeKind.Muted);
+    public Node Root;
+    private ListSchema schema;
+    private DataGrid grid;
+    private GridModel model;
+    private Node contextMenu;
+    private Node summaryRow;
+    private Node statusText;
+    private Node paginationNode;
+    private Node pageSizeSelect;
 
-    private ListSchema currentSchema = new ListSchema();
-    private Dictionary<string, string> filterVals = new Dictionary<string, string>();
-    private int selectedIdx = -1;
+    // 选中态实时反馈与行级按钮联动
+    private Node selectionBar;
+    private Node selectionTag;
+    private Node quickDetailBtn;
+    private List<Node> rowScopedButtons = new List<Node>();
+    private Node filterToggleBtn;
+    private Node densityDropdown;
 
-    public Action<SchemaAction, string>? OnAction;
-    public Action<string>? OnQuery;
+    private List<SchemaField> filterFields = new List<SchemaField>();
+    private List<Node> filterControls = new List<Node>();
+    private List<List<string>> filterOptionValues = new List<List<string>>();
+    private List<string> columnHeaders = new List<string>();
+    private List<Dictionary<string, string>> rawRows = new List<Dictionary<string, string>>();
 
-    public SchemaListPage() {
+    private int currentPage = 1;
+    private int pageSize = 20;
+    private int totalRows = 0;
+
+    public Action<string, string, Action<int, string>>? OnFetchList;
+    public Action<SchemaAction, string, Action>? OnOpenMvcForm;
+    public Action<string, string, string, Action>? OnOpenConfirm;
+    public Action<string, string, string, List<string>, List<string>, Action?, Action?>? OnOpenDetail;
+    public Action<string, string, Action>? OnPostAction;
+    public Action<string>? OnNavigate;
+    public Action<string>? OnToast;
+
+    public SchemaListPage(ListSchema sc, Node sharedContextMenu) {
+        this.schema = sc;
+        this.contextMenu = sharedContextMenu;
+        this.pageSize = sc.DefaultPageSize > 0 ? sc.DefaultPageSize : 20;
+
+        this.Root = new Node(NodeKind.Column);
         this.Root.Flex = 1;
-        this.Root.Gap = 10;
+        this.Root.Gap = 12;
 
-        Node hdrCard = new Node(NodeKind.Card);
-        hdrCard.Padding = 12;
-        hdrCard.Gap = 8;
-        Node topLine = new Node(NodeKind.Row);
-        topLine.Gap = 10;
-        this.titleNode.Text = "列表页";
-        this.titleNode.Flex = 1;
-        topLine.Add(this.titleNode);
+        this.summaryRow = new Node(NodeKind.Row);
+        this.statusText = new Node(NodeKind.Muted);
+        this.paginationNode = new Node(NodeKind.Pagination);
+        this.pageSizeSelect = new Node(NodeKind.Select);
+        this.selectionBar = new Node(NodeKind.Row);
+        this.selectionTag = new Node(NodeKind.Tag);
+        this.quickDetailBtn = new Node(NodeKind.Button);
+        this.filterToggleBtn = new Node(NodeKind.Button);
+        this.densityDropdown = new Node(NodeKind.Dropdown);
 
-        this.toolbarRow.Gap = 8;
-        topLine.Add(this.toolbarRow);
-        hdrCard.Add(topLine);
+        // 1. 构建官方 GridModel 列定义
+        this.model = new GridModel();
+        this.model.ShowSummaryFooter = true;
+        List<string> headers = sc.Columns.Split('|');
+        for (int i = 0; i < headers.Count && i < sc.ColumnKeys.Count; i = i + 1) {
+            string title = headers[i].Trim();
+            string key = sc.ColumnKeys[i];
+            this.columnHeaders.Add(title);
 
-        this.filterRow.Gap = 8;
-        hdrCard.Add(this.filterRow);
-        this.Root.Add(hdrCard);
+            string typeStr = i < sc.ColumnTypes.Count ? sc.ColumnTypes[i] : "text";
+            int width = i < sc.ColumnWidths.Count ? sc.ColumnWidths[i] : 120;
+            string aggStr = i < sc.ColumnAggs.Count ? sc.ColumnAggs[i] : "none";
 
-        this.table.Flex = 1;
-        this.table.OnSelect = (int idx) => {
-            this.selectedIdx = idx;
-            this.UpdateSummary();
+            GridColumn col = new GridColumn(key, title, this.MapColumnType(typeStr), width);
+            col.Sortable = true;
+            col.Filterable = true;
+            col.Editable = false;
+            if (aggStr == "sum") { col.SummaryAgg = AggKind.Sum; }
+            else if (aggStr == "avg") { col.SummaryAgg = AggKind.Avg; }
+            else if (aggStr == "count") { col.SummaryAgg = AggKind.Count; }
+            if (i == 0) { col.Pinned = PinMode.Left; }
+            this.model.AddColumn(col);
+        }
+
+        this.grid = new DataGrid(this.model);
+        this.grid.Flex = 1;
+        this.grid.View.ShowFilterRow = true;
+        this.grid.View.ShowRowNumbers = false;
+        this.grid.View.ShowStatusBar = false;
+        this.grid.View.RowHeight = 36;
+        this.grid.View.OnSelectionChanged = () => { this.UpdateSelectionUi(); };
+        this.grid.View.OnCellDoubleClick = (int rowIdx, string colKey) => {
+            this.OpenDetailForRowIndex(rowIdx);
         };
-        this.Root.Add(this.table);
+        this.grid.View.OnRowContextMenu = (int rowIdx, string colKey, int localX, int localY) => {
+            if (rowIdx >= 0 && rowIdx < this.model.Rows.Count) {
+                this.ShowRowContextMenu(rowIdx, this.grid.X + localX, this.grid.Y + localY);
+                return true;
+            }
+            return false;
+        };
 
-        this.footerRow.Gap = 10;
-        NodeStyle fs = new NodeStyle();
-        fs.AlignItems = 2;
-        this.footerRow.Style = fs;
+        // 2. 顶部标题与汇总徽章
+        Node headerRow = new Node(NodeKind.Row);
+        headerRow.Gap = 12;
+        headerRow.Style = new NodeStyle();
+        headerRow.Style!.AlignItems = 2;
 
-        this.rowActRow.Gap = 6;
-        this.footerRow.Add(this.rowActRow);
+        Node titleCol = new Node(NodeKind.Column);
+        titleCol.Gap = 2;
+        titleCol.Flex = 1;
+        Node titleNode = new Node(NodeKind.Heading);
+        titleNode.Text = sc.Title;
+        titleNode.Style = new NodeStyle();
+        titleNode.Style!.FontSize = 18;
+        titleNode.Style!.Bold = 1;
+        titleCol.Add(titleNode);
+        if (sc.Subtitle.Length > 0) {
+            Node subNode = new Node(NodeKind.Muted);
+            subNode.Text = sc.Subtitle;
+            subNode.Style = new NodeStyle();
+            subNode.Style!.FontSize = 12;
+            titleCol.Add(subNode);
+        }
+        headerRow.Add(titleCol);
+        this.summaryRow.Gap = 6;
+        this.summaryRow.Style = new NodeStyle();
+        this.summaryRow.Style!.AlignItems = 2;
+        headerRow.Add(this.summaryRow);
+        this.Root.Add(headerRow);
+
+        // 3. 筛选栏（独立紧凑卡片，支持一键清空）
+        if (sc.Filters.Count > 0) {
+            this.Root.Add(this.BuildFilterBar());
+        }
+
+        // 4. 一体化数据工作区卡片（工具栏 + 选中态反馈条 + DataGrid + 分页底栏）
+        Node tableCard = new Node(NodeKind.Card);
+        tableCard.Flex = 1;
+        tableCard.Padding = 12;
+        tableCard.Gap = 10;
+        tableCard.Add(this.BuildToolbar());
+        tableCard.Add(this.grid);
+        tableCard.Add(this.BuildFooterBar());
+        this.Root.Add(tableCard);
+
+        this.UpdateSelectionUi();
+    }
+
+    private ColumnType MapColumnType(string t) {
+        if (t == "number") { return ColumnType.Number; }
+        if (t == "currency") { return ColumnType.Currency; }
+        if (t == "date") { return ColumnType.Date; }
+        if (t == "badge") { return ColumnType.Badge; }
+        if (t == "select") { return ColumnType.Select; }
+        if (t == "bool") { return ColumnType.Bool; }
+        if (t == "progress") { return ColumnType.Progress; }
+        return ColumnType.Text;
+    }
+
+    private Node BuildFilterBar() {
+        Node card = new Node(NodeKind.Card);
+        card.Padding = 12;
+        card.Gap = 8;
+
+        Node row = new Node(NodeKind.Row);
+        row.Gap = 8;
+        row.Style = new NodeStyle();
+        row.Style!.AlignItems = 2;
+
+        for (int i = 0; i < this.schema.Filters.Count; i = i + 1) {
+            if (i > 0 && i % 4 == 0) {
+                card.Add(row);
+                row = new Node(NodeKind.Row);
+                row.Gap = 8;
+                row.Style = new NodeStyle();
+                row.Style!.AlignItems = 2;
+            }
+            SchemaField f = this.schema.Filters[i];
+            this.filterFields.Add(f);
+            List<string> optVals = new List<string>();
+            if (f.Kind == "select") {
+                Node sel = new Node(NodeKind.Select);
+                sel.Size = "sm";
+                sel.Placeholder = f.Placeholder.Length > 0 ? f.Placeholder : f.Label;
+                sel.Items.Add("全部" + f.Label);
+                optVals.Add("");
+                List<string> opts = f.Options.Split(',');
+                for (int k = 0; k < opts.Count; k = k + 1) {
+                    string raw = opts[k].Trim();
+                    if (raw.Length == 0) { continue; }
+                    string val = raw;
+                    string lbl = raw;
+                    int eq = raw.IndexOf('=');
+                    if (eq > 0) {
+                        val = raw.Substring(0, eq).Trim();
+                        lbl = raw.Substring(eq + 1).Trim();
+                    }
+                    sel.Items.Add(lbl);
+                    optVals.Add(val);
+                }
+                sel.SelectedIndex = 0;
+                sel.Style = new NodeStyle();
+                sel.Style!.WidthPx = 152;
+                sel.OnSelect = (int idx) => {
+                    this.currentPage = 1;
+                    this.Reload();
+                };
+                this.filterControls.Add(sel);
+                this.filterOptionValues.Add(optVals);
+                row.Add(sel);
+            } else {
+                Node inp = new Node(NodeKind.Input);
+                inp.Size = "sm";
+                inp.Clearable = true;
+                inp.Placeholder = f.Placeholder.Length > 0 ? f.Placeholder : ("搜索" + f.Label);
+                inp.Flex = 1;
+                inp.Style = new NodeStyle();
+                inp.Style!.MinWidthPx = 160;
+                inp.Style!.MaxWidthPx = 248;
+                inp.OnSubmit = () => {
+                    this.currentPage = 1;
+                    this.Reload();
+                };
+                this.filterControls.Add(inp);
+                this.filterOptionValues.Add(optVals);
+                row.Add(inp);
+            }
+        }
 
         Node sp = new Node(NodeKind.Spacer);
         sp.Flex = 1;
-        this.footerRow.Add(sp);
+        row.Add(sp);
 
-        this.summaryNode.Text = "共 0 条";
-        this.footerRow.Add(this.summaryNode);
-        this.Root.Add(this.footerRow);
+        Node searchBtn = new Node(NodeKind.PrimaryButton);
+        searchBtn.Text = "查询";
+        searchBtn.Icon = "search";
+        searchBtn.Size = "sm";
+        searchBtn.OnClick = () => {
+            this.currentPage = 1;
+            this.Reload();
+        };
+        row.Add(searchBtn);
+
+        Node resetBtn = new Node(NodeKind.Button);
+        resetBtn.Text = "重置";
+        resetBtn.Icon = "refresh";
+        resetBtn.Size = "sm";
+        resetBtn.OnClick = () => {
+            for (int i = 0; i < this.filterFields.Count; i = i + 1) {
+                if (this.filterFields[i].Kind == "select") {
+                    this.filterControls[i].SelectedIndex = 0;
+                } else {
+                    this.filterControls[i].Text = "";
+                }
+            }
+            this.currentPage = 1;
+            this.Reload();
+        };
+        row.Add(resetBtn);
+
+        card.Add(row);
+        return card;
     }
 
-    public ListSchema Schema { get { return this.currentSchema; } }
+    private Node BuildToolbar() {
+        Node bar = new Node(NodeKind.Row);
+        bar.Gap = 8;
+        bar.Style = new NodeStyle();
+        bar.Style!.AlignItems = 2;
 
-    public void ApplySchema(ListSchema schema) {
-        this.currentSchema = schema;
-        this.filterVals = new Dictionary<string, string>();
-        this.selectedIdx = -1;
-        this.titleNode.Text = schema.Title;
-        this.table.Columns = schema.Columns;
-        if (schema.ColumnWidths.Count > 0) {
-            this.table.ColumnWidths = schema.ColumnWidths;
-        }
-        this.table.Items = new List<string>();
+        int rendered = 0;
+        for (int i = 0; i < this.schema.Toolbar.Count && rendered < 6; i = i + 1) {
+            SchemaAction act = this.schema.Toolbar[i];
+            if (act.Kind == "iframe" || act.Kind == "download") { continue; }
 
-        // 动态渲染筛选栏
-        this.filterRow.Children.Clear();
-        if (schema.Filters.Count > 0) {
-            for (int i = 0; i < schema.Filters.Count; i = i + 1) {
-                SchemaField f = schema.Filters[i];
-                string fk = f.Key;
-                this.filterVals[fk] = "";
-                Node inp = new Node(NodeKind.Input);
-                inp.Placeholder = f.Placeholder.Length > 0 ? f.Placeholder : f.Label;
-                NodeStyle isty = new NodeStyle();
-                isty.WidthPx = 180;
-                inp.Style = isty;
-                inp.OnChange = (string v) => { this.filterVals[fk] = v; };
-                inp.OnSubmit = () => { this.EmitQuery(); };
-                this.filterRow.Add(inp);
-            }
-            Node qBtn = new Node(NodeKind.PrimaryButton);
-            qBtn.Text = "查询";
-            qBtn.OnClick = () => { this.EmitQuery(); };
-            this.filterRow.Add(qBtn);
-
-            Node rBtn = new Node(NodeKind.Button);
-            rBtn.Text = "重置";
-            rBtn.OnClick = () => {
-                this.filterVals = new Dictionary<string, string>();
-                this.EmitQuery();
-            };
-            this.filterRow.Add(rBtn);
-        }
-
-        // 动态渲染工具栏按钮
-        this.toolbarRow.Children.Clear();
-        for (int i = 0; i < schema.Toolbar.Count; i = i + 1) {
-            SchemaAction act = schema.Toolbar[i];
-            Node btn = new Node(act.Kind == "primary" ? NodeKind.PrimaryButton : NodeKind.Button);
+            Node btn = new Node(act.Variant == "primary" ? NodeKind.PrimaryButton : NodeKind.Button);
             btn.Text = act.Label;
-            btn.OnClick = () => {
-                Action<SchemaAction, string>? cb = this.OnAction;
-                if (cb != null) { cb(act, this.SelectedRow()); }
-            };
-            this.toolbarRow.Add(btn);
+            btn.Size = "sm";
+            if (act.Variant == "danger") { btn.Variant = "danger"; btn.Icon = "trash"; }
+            else if (act.Variant == "warning") { btn.Variant = "warning"; btn.Icon = "shield-check"; }
+            else if (act.Variant == "primary") { btn.Icon = "plus"; }
+            else if (act.Id == "Edit") { btn.Icon = "edit"; }
+            else if (act.Id == "Grant" || act.Id == "Roles" || act.Id == "Scopes") { btn.Icon = "shield-check"; }
+            else if (act.Id == "Password") { btn.Icon = "lock"; }
+
+            if (act.NeedRow) {
+                this.rowScopedButtons.Add(btn);
+            }
+
+            SchemaAction captured = act;
+            btn.OnClick = () => { this.ExecuteToolbarAction(captured); };
+            bar.Add(btn);
+            rendered = rendered + 1;
         }
 
-        // 动态渲染行操作按钮
-        this.rowActRow.Children.Clear();
-        for (int i = 0; i < schema.RowActions.Count; i = i + 1) {
-            SchemaAction act = schema.RowActions[i];
-            Node btn = new Node(act.Kind == "primary" ? NodeKind.PrimaryButton : NodeKind.Button);
-            btn.Text = act.Label;
-            btn.OnClick = () => {
-                Action<SchemaAction, string>? cb = this.OnAction;
-                if (cb != null) { cb(act, this.SelectedRow()); }
-            };
-            this.rowActRow.Add(btn);
-        }
-        this.UpdateSummary();
+        // 实时选中态内联反馈簇（仅勾选行时展示）
+        this.selectionBar.Gap = 6;
+        this.selectionBar.Visible = false;
+        this.selectionBar.Style = new NodeStyle();
+        this.selectionBar.Style!.AlignItems = 2;
+        this.selectionBar.Style!.PadLeft = 4;
+
+        this.selectionTag.Size = "sm";
+        this.selectionTag.Variant = "primary";
+        this.selectionTag.Text = "";
+        this.selectionBar.Add(this.selectionTag);
+
+        this.quickDetailBtn.Text = "详情";
+        this.quickDetailBtn.Icon = "eye";
+        this.quickDetailBtn.Size = "xs";
+        this.quickDetailBtn.Variant = "ghost";
+        this.quickDetailBtn.Tooltip = "查看选中记录详情";
+        this.quickDetailBtn.OnClick = () => {
+            int idx = this.FindFirstSelectedRowIndex();
+            if (idx >= 0) { this.OpenDetailForRowIndex(idx); }
+        };
+        this.selectionBar.Add(this.quickDetailBtn);
+
+        Node clearSelBtn = new Node(NodeKind.Button);
+        clearSelBtn.Text = "取消选择";
+        clearSelBtn.Size = "xs";
+        clearSelBtn.Variant = "ghost";
+        clearSelBtn.OnClick = () => {
+            this.model.ClearRowSelection();
+            this.UpdateSelectionUi();
+        };
+        this.selectionBar.Add(clearSelBtn);
+        bar.Add(this.selectionBar);
+
+        Node spacer = new Node(NodeKind.Spacer);
+        spacer.Flex = 1;
+        bar.Add(spacer);
+
+        // 右侧表格视图控制图标簇
+        Node refreshBtn = new Node(NodeKind.Button);
+        refreshBtn.Text = "";
+        refreshBtn.Icon = "refresh";
+        refreshBtn.Size = "sm";
+        refreshBtn.Variant = "ghost";
+        refreshBtn.Tooltip = "刷新列表";
+        refreshBtn.OnClick = () => { this.Reload(); };
+        bar.Add(refreshBtn);
+
+        this.filterToggleBtn.Text = "列筛选";
+        this.filterToggleBtn.Icon = "filter";
+        this.filterToggleBtn.Size = "sm";
+        this.filterToggleBtn.Variant = "ghost";
+        this.filterToggleBtn.Tooltip = "切换表头列内筛选行显示";
+        this.filterToggleBtn.OnClick = () => {
+            this.grid.View.ShowFilterRow = !this.grid.View.ShowFilterRow;
+            this.filterToggleBtn.Text = this.grid.View.ShowFilterRow ? "列筛选" : "开启筛选";
+        };
+        bar.Add(this.filterToggleBtn);
+
+        Node advFilterBtn = new Node(NodeKind.Button);
+        advFilterBtn.Text = "组合条件";
+        advFilterBtn.Icon = "search";
+        advFilterBtn.Size = "sm";
+        advFilterBtn.Variant = "ghost";
+        advFilterBtn.Tooltip = "打开多条件高级筛选器";
+        advFilterBtn.OnClick = () => { this.grid.View.OpenFilterBuilder(); };
+        bar.Add(advFilterBtn);
+
+        this.densityDropdown.Text = "密度";
+        this.densityDropdown.Size = "sm";
+        this.densityDropdown.Items.Add("紧凑 (28px)");
+        this.densityDropdown.Items.Add("标准 (36px)");
+        this.densityDropdown.Items.Add("宽松 (46px)");
+        this.densityDropdown.OnSelect = (int idx) => {
+            this.ApplyDensity(idx == 0 ? "sm" : (idx == 2 ? "lg" : "md"));
+        };
+        bar.Add(this.densityDropdown);
+
+        Node colBtn = new Node(NodeKind.Button);
+        colBtn.Text = "列配置";
+        colBtn.Icon = "columns";
+        colBtn.Size = "sm";
+        colBtn.Variant = "ghost";
+        colBtn.Tooltip = "自定义显示列与列宽";
+        colBtn.OnClick = () => { this.grid.View.OpenColumnChooser(); };
+        bar.Add(colBtn);
+
+        Node exportBtn = new Node(NodeKind.Button);
+        exportBtn.Text = "导出";
+        exportBtn.Icon = "download";
+        exportBtn.Size = "sm";
+        exportBtn.Variant = "ghost";
+        exportBtn.Tooltip = "导出当前表格数据为 CSV";
+        exportBtn.OnClick = () => { this.ExportCsv(); };
+        bar.Add(exportBtn);
+
+        return bar;
     }
 
-    public void SetRows(string rawLines) {
-        List<string> rows = new List<string>();
-        if (rawLines != null && rawLines.Length > 0) {
-            List<string> lines = rawLines.Split('\n');
-            for (int i = 0; i < lines.Count; i = i + 1) {
-                string line = lines[i].Trim();
-                if (line.Length > 0) { rows.Add(line); }
+    private Node BuildFooterBar() {
+        Node foot = new Node(NodeKind.Row);
+        foot.Gap = 10;
+        foot.FixedHeight = 32;
+        foot.Style = new NodeStyle();
+        foot.Style!.AlignItems = 2;
+
+        this.statusText.Text = "加载中...";
+        this.statusText.Style = new NodeStyle();
+        this.statusText.Style!.FontSize = 12;
+        foot.Add(this.statusText);
+
+        Node sp = new Node(NodeKind.Spacer);
+        sp.Flex = 1;
+        foot.Add(sp);
+
+        this.pageSizeSelect.Size = "sm";
+        this.pageSizeSelect.Items.Add("10 条/页");
+        this.pageSizeSelect.Items.Add("20 条/页");
+        this.pageSizeSelect.Items.Add("50 条/页");
+        this.pageSizeSelect.Items.Add("100 条/页");
+        this.pageSizeSelect.SelectedIndex = this.pageSize == 10 ? 0 : (this.pageSize == 50 ? 2 : (this.pageSize == 100 ? 3 : 1));
+        this.pageSizeSelect.Style = new NodeStyle();
+        this.pageSizeSelect.Style!.WidthPx = 104;
+        this.pageSizeSelect.OnSelect = (int idx) => {
+            this.pageSize = idx == 0 ? 10 : (idx == 2 ? 50 : (idx == 3 ? 100 : 20));
+            this.currentPage = 1;
+            this.Reload();
+        };
+        foot.Add(this.pageSizeSelect);
+
+        this.paginationNode.Size = "sm";
+        this.paginationNode.Value = 1;
+        this.paginationNode.MaxValue = 1;
+        this.paginationNode.OnSelect = (int p) => {
+            this.currentPage = p < 1 ? 1 : p;
+            this.Reload();
+        };
+        foot.Add(this.paginationNode);
+        return foot;
+    }
+
+    public void ApplyDensity(string density) {
+        if (density == "sm") { this.grid.View.RowHeight = 28; }
+        else if (density == "lg") { this.grid.View.RowHeight = 46; }
+        else { this.grid.View.RowHeight = 36; }
+    }
+
+    public void ApplyPageSize(int ps) {
+        int next = ps == 10 ? 10 : (ps == 50 ? 50 : (ps == 100 ? 100 : 20));
+        this.pageSizeSelect.SelectedIndex = next == 10 ? 0 : (next == 50 ? 2 : (next == 100 ? 3 : 1));
+        if (this.pageSize != next) {
+            this.pageSize = next;
+            this.currentPage = 1;
+            this.Reload();
+        }
+    }
+
+    private List<string> CollectSelectedIds() {
+        List<string> ids = new List<string>();
+        List<GridRow> sel = this.model.GetSelectedRows();
+        for (int i = 0; i < sel.Count; i = i + 1) {
+            if (sel[i].Id.Length > 0) { ids.Add(sel[i].Id); }
+        }
+        return ids;
+    }
+
+    private int FindFirstSelectedRowIndex() {
+        List<GridRow> sel = this.model.GetSelectedRows();
+        if (sel.Count == 0) { return -1; }
+        string targetId = sel[0].Id;
+        for (int i = 0; i < this.model.Rows.Count; i = i + 1) {
+            if (this.model.Rows[i].Id == targetId) { return i; }
+        }
+        return -1;
+    }
+
+    private void UpdateSelectionUi() {
+        int selCount = this.model.SelectedRowCount();
+        this.selectionBar.Visible = selCount > 0;
+        this.selectionTag.Text = "已选 " + selCount.ToString() + " 项";
+        this.quickDetailBtn.Visible = selCount == 1;
+        for (int i = 0; i < this.rowScopedButtons.Count; i = i + 1) {
+            this.rowScopedButtons[i].Disabled = (selCount == 0);
+        }
+        this.UpdateStatusBar();
+    }
+
+    private void ExecuteToolbarAction(SchemaAction act) {
+        if (act.Kind == "picker") {
+            if (this.OnToast != null) { this.OnToast!("「" + act.Label + "」请在 Web 管理端或行详情中操作"); }
+            return;
+        }
+        if (act.Kind == "form") {
+            if (!act.NeedRow) {
+                if (this.OnOpenMvcForm != null) {
+                    this.OnOpenMvcForm!(act, "", () => { this.Reload(); });
+                }
+                return;
+            }
+            List<string> ids = this.CollectSelectedIds();
+            if (ids.Count == 0) {
+                if (this.OnToast != null) { this.OnToast!("请先在表格中选中一行记录"); }
+                return;
+            }
+            if (this.OnOpenMvcForm != null) {
+                this.OnOpenMvcForm!(act, ids[0], () => { this.Reload(); });
+            }
+            return;
+        }
+        if (act.Kind == "confirm") {
+            List<string> ids = this.CollectSelectedIds();
+            if (act.NeedRow && ids.Count == 0) {
+                if (this.OnToast != null) { this.OnToast!("请先在表格中选中至少一条记录"); }
+                return;
+            }
+            string idsCsv = "";
+            for (int i = 0; i < ids.Count; i = i + 1) {
+                idsCsv = idsCsv.Length == 0 ? ids[i] : (idsCsv + "," + ids[i]);
+            }
+            string msg = act.ConfirmText.Length > 0 ? act.ConfirmText : ("确认执行「" + act.Label + "」操作吗？");
+            string payload = act.Url.EndsWith("/batch")
+                ? MvcJson.BuildBatchJson(idsCsv, act.PayloadJson)
+                : MvcJson.BuildIdJson(ids.Count > 0 ? ids[0] : "");
+            if (this.OnOpenConfirm != null) {
+                this.OnOpenConfirm!(act.Label, msg, act.Variant, () => {
+                    if (this.OnPostAction != null) {
+                        this.OnPostAction!(act.Url, payload, () => { this.Reload(); });
+                    }
+                });
+            }
+            return;
+        }
+        if (act.Kind == "navigate" && act.Url.Length > 0 && this.OnNavigate != null) {
+            this.OnNavigate!(act.Url);
+        }
+    }
+
+    private void ExecuteRowAction(SchemaAction act, int rowIdx) {
+        if (rowIdx < 0 || rowIdx >= this.model.Rows.Count) { return; }
+        GridRow gr = this.model.Rows[rowIdx];
+        string id = gr.Id;
+
+        if (act.Kind == "picker") {
+            if (this.OnToast != null) { this.OnToast!("「" + act.Label + "」请在 Web 管理端或行详情中操作"); }
+            return;
+        }
+        if (act.Kind == "detail") {
+            this.OpenDetailForRowIndex(rowIdx);
+            return;
+        }
+        if (act.Kind == "form") {
+            if (this.OnOpenMvcForm != null) {
+                this.OnOpenMvcForm!(act, id, () => { this.Reload(); });
+            }
+            return;
+        }
+        if (act.Kind == "confirm") {
+            string msg = act.ConfirmText.Length > 0 ? act.ConfirmText : ("确认对 #" + id + " 执行「" + act.Label + "」吗？");
+            string payload = act.Url.EndsWith("/batch")
+                ? MvcJson.BuildBatchJson(id, act.PayloadJson)
+                : MvcJson.BuildIdJson(id);
+            if (this.OnOpenConfirm != null) {
+                this.OnOpenConfirm!(act.Label, msg, act.Variant, () => {
+                    if (this.OnPostAction != null) {
+                        this.OnPostAction!(act.Url, payload, () => { this.Reload(); });
+                    }
+                });
+            }
+            return;
+        }
+        if (act.Kind == "navigate" && act.Url.Length > 0 && this.OnNavigate != null) {
+            this.OnNavigate!(act.Url);
+        }
+    }
+
+    private void ShowRowContextMenu(int rowIdx, int mx, int my) {
+        this.contextMenu.Items.Clear();
+        List<SchemaAction> acts = this.schema.RowActions;
+        if (acts.Count == 0) {
+            this.OpenDetailForRowIndex(rowIdx);
+            return;
+        }
+        for (int i = 0; i < acts.Count; i = i + 1) {
+            this.contextMenu.Items.Add(acts[i].Label);
+        }
+        this.contextMenu.PopupX = mx;
+        this.contextMenu.PopupY = my;
+        this.contextMenu.OnSelect = (int idx) => {
+            this.contextMenu.Visible = false;
+            if (idx >= 0 && idx < acts.Count) {
+                this.ExecuteRowAction(acts[idx], rowIdx);
+            }
+        };
+        this.contextMenu.Visible = true;
+    }
+
+    private void OpenDetailForRowIndex(int rowIdx) {
+        if (rowIdx < 0 || rowIdx >= this.model.Rows.Count) { return; }
+        GridRow gr = this.model.Rows[rowIdx];
+        List<string> labels = new List<string>();
+        List<string> vals = new List<string>();
+        string detectedStatus = "";
+        for (int i = 0; i < this.schema.ColumnKeys.Count && i < this.columnHeaders.Count; i = i + 1) {
+            string colKey = this.schema.ColumnKeys[i];
+            string colVal = gr.Get(colKey);
+            labels.Add(this.columnHeaders[i]);
+            vals.Add(colVal);
+            if (detectedStatus.Length == 0 && colVal.Length > 0) {
+                string cType = i < this.schema.ColumnTypes.Count ? this.schema.ColumnTypes[i] : "";
+                string lowKey = colKey.ToLower();
+                if (cType == "badge" || lowKey.Contains("status") || lowKey.Contains("state")) {
+                    detectedStatus = colVal;
+                }
             }
         }
-        this.table.Items = rows;
-        this.selectedIdx = rows.Count > 0 ? 0 : -1;
-        this.UpdateSummary();
-    }
-
-    public string SelectedRow() {
-        List<string> items = this.table.Items;
-        if (this.selectedIdx >= 0 && this.selectedIdx < items.Count) {
-            return items[this.selectedIdx];
-        }
-        return "";
-    }
-
-    private void EmitQuery() {
-        string qs = "";
-        for (int i = 0; i < this.currentSchema.Filters.Count; i = i + 1) {
-            string k = this.currentSchema.Filters[i].Key;
-            string v = this.filterVals.ContainsKey(k) ? this.filterVals[k].Trim() : "";
-            if (v.Length > 0) {
-                if (qs.Length > 0) { qs = qs + "&"; }
-                qs = qs + k + "=" + v;
+        Action? onEdit = null;
+        Action? onDel = null;
+        for (int i = 0; i < this.schema.RowActions.Count; i = i + 1) {
+            SchemaAction a = this.schema.RowActions[i];
+            if (a.Kind == "form" && a.Id == "Edit" && onEdit == null) {
+                SchemaAction ea = a;
+                onEdit = () => { this.ExecuteRowAction(ea, rowIdx); };
+            }
+            if (a.Kind == "confirm" && a.Variant == "danger" && onDel == null) {
+                SchemaAction da = a;
+                onDel = () => { this.ExecuteRowAction(da, rowIdx); };
             }
         }
-        Action<string>? cb = this.OnQuery;
-        if (cb != null) { cb(qs); }
+        string title = this.schema.Title + " · #" + gr.Id;
+        string subtitle = vals.Count > 1 ? vals[1] : "";
+        if (this.OnOpenDetail != null) {
+            this.OnOpenDetail!(title, subtitle, detectedStatus, labels, vals, onEdit, onDel);
+        }
     }
 
-    private void UpdateSummary() {
-        int total = this.table.Items.Count;
-        if (this.selectedIdx >= 0 && this.selectedIdx < total) {
-            this.summaryNode.Text = "共 " + total.ToString() + " 条 | 当前选中第 " + (this.selectedIdx + 1).ToString() + " 行";
-        } else {
-            this.summaryNode.Text = "共 " + total.ToString() + " 条";
+    private void ExportCsv() {
+        try {
+            string csv = GridExport.ToCsv(this.model);
+            string filePath = Path.Combine(Path.GetTempPath(), "zan_admin_" + this.schema.Title + ".csv");
+            File.WriteAllText(filePath, csv);
+            if (this.OnToast != null) { this.OnToast!("已导出 CSV：" + filePath); }
+        } catch (Exception _ex) {
+            if (this.OnToast != null) { this.OnToast!("CSV 已生成（当前环境不支持本地落盘）"); }
         }
+    }
+
+    public void Reload() {
+        if (this.OnFetchList == null) { return; }
+        Dictionary<string, string> filters = new Dictionary<string, string>();
+        for (int i = 0; i < this.filterFields.Count; i = i + 1) {
+            SchemaField f = this.filterFields[i];
+            Node ctrl = this.filterControls[i];
+            string val = "";
+            if (f.Kind == "select") {
+                List<string> optVals = this.filterOptionValues[i];
+                if (ctrl.SelectedIndex >= 0 && ctrl.SelectedIndex < optVals.Count) {
+                    val = optVals[ctrl.SelectedIndex];
+                }
+            } else {
+                val = ctrl.Text != null ? ctrl.Text.Trim() : "";
+            }
+            if (val.Length > 0) { filters[f.Key] = val; }
+        }
+
+        string reqJson = MvcJson.BuildListQueryJson(this.currentPage, this.pageSize, filters);
+        this.statusText.Text = "正在加载数据...";
+        this.OnFetchList!(this.schema.DataUrl, reqJson, (int code, string body) => {
+            if (code != 200) {
+                this.statusText.Text = "加载失败 (HTTP " + code.ToString() + ")";
+                return;
+            }
+            this.ApplyListResponse(body);
+        });
+    }
+
+    private void ApplyListResponse(string body) {
+        int total = 0;
+        string summaryRaw = "";
+        this.rawRows = MvcJson.ParseListRows(body, out total, out summaryRaw);
+        this.totalRows = total;
+
+        this.model.Rows.Clear();
+        this.model.ClearRowSelection();
+        for (int i = 0; i < this.rawRows.Count; i = i + 1) {
+            Dictionary<string, string> rowMap = this.rawRows[i];
+            string rowId = "";
+            if (!rowMap.TryGetValue(this.schema.InnerKey, out rowId) || rowId.Length == 0) {
+                if (!rowMap.TryGetValue("id", out rowId)) { rowId = i.ToString(); }
+            }
+            GridRow gr = new GridRow(rowId);
+            for (int c = 0; c < this.schema.ColumnKeys.Count; c = c + 1) {
+                string key = this.schema.ColumnKeys[c];
+                string val = "";
+                rowMap.TryGetValue(key, out val);
+                if (val == null) { val = ""; }
+
+                Dictionary<string, string> optMap;
+                if (this.schema.ColOptions.TryGetValue(key, out optMap)) {
+                    string mapped = "";
+                    if (optMap.TryGetValue(val, out mapped) && mapped.Length > 0) {
+                        val = mapped;
+                    }
+                }
+                gr.Set(key, val);
+            }
+            this.model.AddRow(gr);
+        }
+        this.model.Refresh();
+        this.grid.View.ScrollY = 0;
+
+        int totalPages = this.pageSize > 0 ? ((this.totalRows + this.pageSize - 1) / this.pageSize) : 1;
+        if (totalPages < 1) { totalPages = 1; }
+        this.paginationNode.MaxValue = totalPages;
+        this.paginationNode.Value = this.currentPage;
+
+        this.RenderSummaryTags(summaryRaw);
+        this.UpdateSelectionUi();
+    }
+
+    private void RenderSummaryTags(string summaryRaw) {
+        this.summaryRow.Children.Clear();
+        if (summaryRaw == null || summaryRaw.Length == 0) { return; }
+        List<string> items = summaryRaw.Split(';');
+        for (int i = 0; i < items.Count; i = i + 1) {
+            List<string> p = items[i].Split(':');
+            if (p.Count < 2) { continue; }
+            Node tag = new Node(NodeKind.Tag);
+            tag.Size = "sm";
+            tag.Text = p[0] + " " + p[1];
+            if (p.Count > 2 && (p[2] == "success" || p[2] == "warning" || p[2] == "danger")) {
+                tag.Variant = p[2];
+            }
+            this.summaryRow.Add(tag);
+        }
+    }
+
+    private void UpdateStatusBar() {
+        int selCount = this.model.SelectedRowCount();
+        string s = "共 " + this.totalRows.ToString() + " 条记录 · 当前页 " + this.rawRows.Count.ToString() + " 条";
+        if (selCount > 0) { s = s + " · 已选 " + selCount.ToString() + " 项"; }
+        s = s + "（双击看详情 / 右键操作）";
+        this.statusText.Text = s;
     }
 }

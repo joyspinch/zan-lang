@@ -1,54 +1,189 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
+using Zan.Gui;
+using Zan.Gui.Native;
+#if !WASM32
 using Zan.Net.Http;
 using Zan.Net.Http.Client;
+using Zan.Net.Sockets;
+#endif
 
 namespace ZanAdmin.Core;
 
-// 统一 HTTP API 客户端（单轨直调 Zan.Net.Http.Client.HttpClient）。
-// 业务层零 #if WASM32，零桌面/网页双轨封装。
+// 跨平台异步 HTTP 传输层（业务页面零 #if WASM32）：
+// - WASM32：Zan.Gui.Native.HostHttp 自动经浏览器 fetch() 发送同源请求并异步回调
+// - Desktop：通过 HostHttp.CustomSender 在后台线程调用 Zan.Net.Http.Client.HttpClient，
+//            每次请求独立实例并释放，完成后通过 Window.Dispatch 回到 UI 线程
+// - 统一拦截 HTTP 401：自动清空过期令牌并触发 OnUnauthorized 返回登录页
 public static class ApiClient {
     public static string Host = "127.0.0.1";
     public static int Port = 8088;
     public static string Token = "";
-    public static int TimeoutMs = 8000;
+    public static int TimeoutMs = 10000;
+    public static Action? OnUnauthorized;
 
-    private static HttpClient? sharedClient;
+    private static Window? uiWindow;
+    private static bool initialized;
+#if !WASM32
+    private static bool socketReady;
+    private static Dictionary<int, Action<int, string>> desktopPending = new Dictionary<int, Action<int, string>>();
+#endif
 
-    private static HttpClient Client() {
-        HttpClient? c = ApiClient.sharedClient;
-        if (c == null) {
-            c = new HttpClient(ApiClient.Host, ApiClient.Port);
-            ApiClient.sharedClient = c;
+    public static void Init(Window win) {
+        ApiClient.uiWindow = win;
+        if (ApiClient.initialized) { return; }
+        ApiClient.initialized = true;
+
+#if !WASM32
+        if (!ApiClient.socketReady) {
+            Socket.Initialize();
+            ApiClient.socketReady = true;
         }
-        c.ClearHeaders();
-        c.SetTimeout(ApiClient.TimeoutMs);
-        if (ApiClient.Token.Length > 0) {
-            c.SetBearerToken(ApiClient.Token);
+        HostHttp.CustomSender = (
+            int reqId,
+            string method,
+            string url,
+            string headers,
+            string body,
+            int timeoutMs,
+            Action<int, string> onDone
+        ) => {
+            ApiClient.desktopPending[reqId] = onDone;
+            string h = ApiClient.Host;
+            int p = ApiClient.Port;
+            int t = timeoutMs > 0 ? timeoutMs : ApiClient.TimeoutMs;
+            Thread.Start(() => {
+                ApiClient.SendDesktop(reqId, h, p, method, url, headers, body, t);
+            });
+        };
+#endif
+    }
+
+#if !WASM32
+    private static bool IsContentTypeHeader(string key) {
+        return key.ToLower() == "content-type";
+    }
+
+    private static bool IsJsonMediaType(string val) {
+        return val.ToLower().Contains("application/json");
+    }
+
+    private static void SendDesktop(
+        int reqId,
+        string host,
+        int port,
+        string method,
+        string url,
+        string headers,
+        string body,
+        int timeoutMs
+    ) {
+        int status = 0;
+        string respBody = "";
+        HttpClient c = new HttpClient(host, port);
+        try {
+            c.SetTimeout(timeoutMs);
+            bool isJson = false;
+            if (headers != null && headers.Length > 0) {
+                List<string> lines = headers.Replace("\r\n", "\n").Split('\n');
+                for (int i = 0; i < lines.Count; i = i + 1) {
+                    string ln = lines[i].Trim();
+                    if (ln.Length == 0) { continue; }
+                    int sep = ln.IndexOf(':');
+                    if (sep <= 0) { continue; }
+                    string k = ln.Substring(0, sep).Trim();
+                    string v = ln.Substring(sep + 1).Trim();
+                    if (ApiClient.IsContentTypeHeader(k)) {
+                        if (ApiClient.IsJsonMediaType(v)) { isJson = true; }
+                    } else {
+                        c.SetHeader(k, v);
+                    }
+                }
+            }
+            string verb = method != null && method.Length > 0 ? method : "GET";
+            string path = url != null && url.Length > 0 ? url : "/";
+            string payload = body != null ? body : "";
+            HttpResponse resp = await c.SendAsync(verb, path, payload, isJson);
+            status = resp.statusCode;
+            respBody = resp.body != null ? resp.body : "";
+            resp.Dispose();
+        } catch (Exception ex) {
+            status = 0;
+            respBody = ex.Message != null ? ex.Message : "network error";
         }
-        return c;
+        c.Dispose();
+        ApiClient.CompleteDesktop(reqId, status, respBody);
     }
 
-    public static HttpResponse Send(string method, string path, string body, bool json) {
-        HttpClient c = ApiClient.Client();
-        string verb = method != null && method.Length > 0 ? method : "GET";
-        string payload = body != null ? body : "";
-        return await c.SendAsync(verb, path, payload, json);
+    private static void CompleteDesktop(int reqId, int status, string respBody) {
+        Window? w = ApiClient.uiWindow;
+        if (w != null) {
+            w.Dispatch(() => {
+                ApiClient.InvokeDesktopCallback(reqId, status, respBody);
+            });
+        } else {
+            ApiClient.InvokeDesktopCallback(reqId, status, respBody);
+        }
     }
 
-    public static HttpResponse Get(string path) {
-        return ApiClient.Send("GET", path, "", false);
+    private static void InvokeDesktopCallback(int reqId, int status, string respBody) {
+        Action<int, string> cb;
+        if (ApiClient.desktopPending.TryGetValue(reqId, out cb)) {
+            ApiClient.desktopPending.Remove(reqId);
+            cb(status, respBody);
+        }
+    }
+#endif
+
+    private static string BuildHeaders(bool json) {
+        string h = "";
+        if (ApiClient.Token != null && ApiClient.Token.Length > 0) {
+            h = "Authorization: Bearer " + ApiClient.Token;
+        }
+        if (json) {
+            h = h.Length > 0 ? (h + "\nContent-Type: application/json") : "Content-Type: application/json";
+        }
+        return h;
     }
 
-    public static HttpResponse PostForm(string path, string body) {
-        return ApiClient.Send("POST", path, body, false);
+    public static void Send(string method, string path, string body, bool json, Action<int, string> onDone) {
+        string hdrs = ApiClient.BuildHeaders(json);
+        bool hadToken = ApiClient.Token != null && ApiClient.Token.Length > 0;
+        bool isLogin = path == "/api/shell/login" || path == "/api/shell/logout";
+        HostHttp.Send(method, path, hdrs, body != null ? body : "", ApiClient.TimeoutMs, (int status, string respBody) => {
+#if WASM32
+            Window? w = ApiClient.uiWindow;
+            if (w != null) {
+                w.Dispatch(() => {
+                    if (status == 401 && hadToken && !isLogin) {
+                        ApiClient.Token = "";
+                        Action? unauth = ApiClient.OnUnauthorized;
+                        if (unauth != null) { unauth(); }
+                    }
+                    onDone(status, respBody);
+                });
+                return;
+            }
+#endif
+            if (status == 401 && hadToken && !isLogin) {
+                ApiClient.Token = "";
+                Action? unauth = ApiClient.OnUnauthorized;
+                if (unauth != null) { unauth(); }
+            }
+            onDone(status, respBody);
+        });
     }
 
-    public static HttpResponse PostJson(string path, string json) {
-        return ApiClient.Send("POST", path, json, true);
+    public static void Get(string path, Action<int, string> onDone) {
+        ApiClient.Send("GET", path, "", false, onDone);
     }
 
-    public static HttpResponse Delete(string path) {
-        return ApiClient.Send("DELETE", path, "", false);
+    public static void Put(string path, string jsonBody, Action<int, string> onDone) {
+        ApiClient.Send("PUT", path, jsonBody != null ? jsonBody : "{}", true, onDone);
+    }
+
+    public static void PostJson(string path, string jsonBody, Action<int, string> onDone) {
+        ApiClient.Send("POST", path, jsonBody != null ? jsonBody : "{}", true, onDone);
     }
 }

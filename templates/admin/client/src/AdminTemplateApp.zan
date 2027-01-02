@@ -3,568 +3,1280 @@ using System.Collections.Generic;
 using Zan.Gui;
 using Zan.Gui.Core;
 using Zan.Gui.Native;
-using Zan.Net.Http;
+using Zan.Gui.Render;
+using Zan.Gui.Themes;
 using ZanAdmin.Core;
 using ZanAdmin.Layouts;
 using ZanAdmin.Overlays;
 using ZanAdmin.Pages;
 using ZanAdmin.Pages.Builtin;
 
-// 标准配置驱动管理后台模板（桌面端 & Wasm 单轨同源，零 #if WASM32，零 DesktopHttp.zan）。
-// 架构：
-//   - BlankLayout : LoginPage / ErrorPage (403/404/500)
-//   - BaseLayout  : 可折叠侧栏菜单 + 顶栏/面包屑 + 多标签栏 + 内容区 + 右侧主题抽屉
-//   - 2 个通用页  : SchemaListPage（通用列表页） + SchemaFeaturePage（通用功能页）
-//   - 弹窗反馈层  : FormModal + DetailDrawer + ConfirmDialog + ToastBar
-class AdminTemplateApp : Window {
-    private const string TokenKey = "zan.admin.token";
-    private const string UserKey = "zan.admin.user";
+namespace ZanAdmin.Client;
 
-    private bool loggedIn = false;
-    private bool siderCollapsed = false;
-    private string currentUser = "admin";
-    private string currentRoute = "#/dashboard";
-    private string activePageType = "feature";
-    private string activeSchemaId = "dashboard";
-    private string lastLoadedKey = "";
+// 企业级 Admin 管理后台主壳（Desktop / Wasm 单轨源码）：
+// - 单标题栏深度融合：导航控制、面包屑、命令搜索(Ctrl+K)、刷新、布局配置与用户菜单直接嵌入 Zan.Gui 原生 TitleBarNode，
+//   与右侧原生动态背景/皮肤抽屉胶囊同排零冗余，最大化纵向工作区视野
+// - 100% 跟随 Zan.Gui 原生 Theme 令牌（零硬编码外部配色），标题栏原生皮肤切换即全站协同
+// - 4 种经典布局模式（左侧菜单 / 顶部菜单 / 混合双栏 / 双列窄轨）+ 3 种原生派生侧栏风格（跟随主题 / 深色反色 / 柔和强调）
+public class AdminTemplateApp : Window {
+    private const string StorageTokenKey = "zan_admin_token";
+    private const string StorageUserKey = "zan_admin_user";
+    private const string StorageLayoutKey = "zan_admin_layout_cfg";
+
+    private Node root;
+    private Node loginHost;
+    private Node shellHost;
+
+    // 导航区：双列主轨（column 模式）+ 侧边栏（classic/mix/column 模式）
+    private Node primaryRail;
+    private Node primaryRailItems;
+    private Node sidebar;
+    private Node sidebarGroupHeader;
+    private Node navCol;
+    private Node sidebarFooterDiv;
+    private Node sidebarFooterText;
+
+    // 融合进原生 TitleBar 的单行顶栏槽位
+    private Node topbar;
+    private Node collapseBtn;
+    private Node topNavHost;
+    private Node breadcrumb;
+    private Node userAvatar;
+    private Node userMenu;
+
+    private Node tabsBar;
+    private Node tabsNode;
+    private Node contentHost;
+    private Node sharedContextMenu;
+    private Node commandPalette;
+
+    private LoginPage loginPage;
+    private FormModal formModal;
+    private ConfirmDialog confirmDialog;
+    private DetailDrawer detailDrawer;
+    private ThemeDrawer layoutDrawer;
+    private ToastBar toastBar;
+
+    private AdminLayoutConfig layoutCfg = new AdminLayoutConfig();
+    private Theme darkPalette = new Theme();
     private List<ZanAdmin.Core.MenuItem> menus = new List<ZanAdmin.Core.MenuItem>();
+    private List<string> groupNames = new List<string>();
+    private List<string> paletteRoutes = new List<string>();
+    private Dictionary<string, bool> expandedGroups = new Dictionary<string, bool>();
     private List<ZanAdmin.Core.MenuItem> openTabs = new List<ZanAdmin.Core.MenuItem>();
-    private Dictionary<string, bool> collapsedGroups = new Dictionary<string, bool>();
 
-    // 壳层节点
-    private Node root = new Node(NodeKind.Column);
-    private Node shellRow = new Node(NodeKind.Row);
-    private Node siderCard = new Node(NodeKind.Card);
-    private Node siderMenuCol = new Node(NodeKind.Column);
-    private Node brandNode = new Node(NodeKind.Heading);
-    private Node mainCol = new Node(NodeKind.Column);
-    private Node breadcrumbNode = new Node(NodeKind.Muted);
-    private Node userBadge = new Node(NodeKind.Badge);
-    private Node tabBarRow = new Node(NodeKind.Row);
-    private Node contentHost = new Node(NodeKind.Column);
-    private Node overlayRow = new Node(NodeKind.Row);
-
-    // 页面与组件
-    private LoginPage loginPage = new LoginPage();
-    private ErrorPage errorPage = new ErrorPage();
-    private SchemaListPage listPage = new SchemaListPage();
-    private SchemaFeaturePage featurePage = new SchemaFeaturePage();
-    private ThemeDrawer themeDrawer = new ThemeDrawer();
-    private FormModal formModal = new FormModal();
-    private DetailDrawer detailDrawer = new DetailDrawer();
-    private ConfirmDialog confirmDialog = new ConfirmDialog();
-    private ToastBar toast = new ToastBar();
+    private string activeRoute = "";
+    private string activeGroup = "";
+    private bool sidebarCollapsed = false;
+    private SchemaListPage? activeListPage = null;
 
     public AdminTemplateApp() {
-        this.Title = "Zan Admin 标准管理后台模板";
-        this.Width = 1220;
-        this.Height = 760;
-        this.MinWidth = 820;
-        this.MinHeight = 560;
-        this.CustomTitleBar = true;
-        this.AnimatedBackdrop = false;
+        IconCatalog.RegisterAll();
+        Theme? obs = BuiltinThemes.Resolve("obsidian");
+        if (obs != null) { this.darkPalette = obs; }
 
-        this.BuildUi();
+        ApiClient.Init(this);
+        ApiClient.OnUnauthorized = () => { this.HandleUnauthorized(); };
+
+        this.Title = "ZanAdmin";
+        this.Width = 1380;
+        this.Height = 860;
+        this.SetTheme("porcelain");
+
+        this.root = new Node(NodeKind.Column);
+        this.root.Flex = 1;
+        this.root.Gap = 0;
+
+        this.loginHost = new Node(NodeKind.Column);
+        this.loginHost.Flex = 1;
+        this.loginPage = new LoginPage((string u, string p) => { this.DoLogin(u, p); });
+        this.loginHost.Add(this.loginPage.Root);
+
+        this.shellHost = new Node(NodeKind.Row);
+        this.shellHost.Flex = 1;
+        this.shellHost.Gap = 0;
+        this.shellHost.Visible = false;
+
+        this.primaryRail = new Node(NodeKind.Column);
+        this.primaryRailItems = new Node(NodeKind.Column);
+        this.sidebar = new Node(NodeKind.Column);
+        this.sidebarGroupHeader = new Node(NodeKind.Text);
+        this.navCol = new Node(NodeKind.Column);
+        this.sidebarFooterDiv = new Node(NodeKind.Divider);
+        this.sidebarFooterText = new Node(NodeKind.Text);
+
+        this.topbar = new Node(NodeKind.Row);
+        this.collapseBtn = new Node(NodeKind.Button);
+        this.topNavHost = new Node(NodeKind.Row);
+        this.breadcrumb = new Node(NodeKind.Breadcrumb);
+        this.userAvatar = new Node(NodeKind.Avatar);
+        this.userMenu = new Node(NodeKind.Dropdown);
+
+        this.tabsBar = new Node(NodeKind.Row);
+        this.tabsNode = new Node(NodeKind.Tabs);
+        this.contentHost = new Node(NodeKind.Column);
+
+        this.sharedContextMenu = new Node(NodeKind.ContextMenu);
+        this.sharedContextMenu.Visible = false;
+
+        this.commandPalette = new Node(NodeKind.CommandPalette);
+        this.commandPalette.Placeholder = "搜索模块、页面或快捷命令...";
+        this.commandPalette.Expanded = false;
+        this.commandPalette.OnSelect = (int idx) => {
+            this.commandPalette.Expanded = false;
+            this.commandPalette.FilterText = "";
+            this.HandleCommandPaletteSelect(idx);
+        };
+
+        this.formModal = new FormModal();
+        this.confirmDialog = new ConfirmDialog();
+        this.detailDrawer = new DetailDrawer();
+        this.toastBar = new ToastBar();
+        this.layoutDrawer = new ThemeDrawer(this.layoutCfg, (AdminLayoutConfig cfg) => {
+            this.ApplyLayoutConfig(true);
+        });
+
+        this.BuildUnifiedTitleBar();
+        this.BuildShell();
+
+        this.root.Add(this.loginHost);
+        this.root.Add(this.shellHost);
+
+        this.root.Add(this.formModal.Root);
+        this.root.Add(this.confirmDialog.Root);
+        this.root.Add(this.detailDrawer.Root);
+        this.root.Add(this.layoutDrawer.Root);
+        this.root.Add(this.commandPalette);
+        this.root.Add(this.sharedContextMenu);
+        this.root.Add(this.toastBar.Root);
+        this.root.Add(this.toastBar.TimerNode);
+
+        this.BindShortcut("ctrl+k", () => { this.OpenCommandPalette(); });
+        this.BindShortcut("ctrl+b", () => {
+            if (this.shellHost.Visible && this.layoutCfg.LayoutMode != "top") {
+                this.sidebarCollapsed = !this.sidebarCollapsed;
+                this.ApplyLayoutConfig(false);
+            }
+        });
+        this.BindShortcut("escape", () => { this.CloseTopOverlay(); });
         this.SetRoot(this.root);
     }
 
-    private void BuildUi() {
-        this.root.Padding = 12;
-        this.root.Gap = 8;
-        this.root.Flex = 1;
-
-        this.root.Add(this.toast.Root);
-
-        // BlankLayout: 登录 & 异常页
-        this.loginPage.OnLogin = (string u, string p) => { this.HandleLoginAsync(u, p); };
-        this.root.Add(this.loginPage.Root);
-
-        this.errorPage.Root.Visible = false;
-        this.errorPage.OnBackHome = () => { this.NavigateByRoute("#/dashboard"); };
-        this.root.Add(this.errorPage.Root);
-
-        // BaseLayout: 侧栏 + 主内容区 + 主题抽屉
-        this.shellRow.Flex = 1;
-        this.shellRow.Gap = 10;
-        this.shellRow.Visible = false;
-
-        // 侧栏
-        this.siderCard.Padding = 12;
-        this.siderCard.Gap = 10;
-        NodeStyle ss = new NodeStyle();
-        ss.WidthPx = 210;
-        ss.MinWidthPx = 210;
-        ss.MaxWidthPx = 210;
-        this.siderCard.Style = ss;
-
-        this.brandNode.Text = "Zan Admin";
-        this.siderCard.Add(this.brandNode);
-        this.siderCard.Add(new Node(NodeKind.Divider));
-
-        this.siderMenuCol.Gap = 6;
-        this.siderMenuCol.Flex = 1;
-        this.siderCard.Add(this.siderMenuCol);
-        this.shellRow.Add(this.siderCard);
-
-        // 主列
-        this.mainCol.Flex = 1;
-        this.mainCol.Gap = 8;
-
-        // 顶栏
-        Node headerCard = new Node(NodeKind.Card);
-        headerCard.Padding = 10;
-        Node headerRow = new Node(NodeKind.Row);
-        headerRow.Gap = 10;
-        NodeStyle hrs = new NodeStyle();
-        hrs.AlignItems = 2;
-        headerRow.Style = hrs;
-
-        Node collapseBtn = new Node(NodeKind.Button);
-        collapseBtn.Text = "菜单";
-        collapseBtn.OnClick = () => {
-            this.siderCollapsed = !this.siderCollapsed;
-            this.siderCard.Visible = !this.siderCollapsed;
-        };
-        headerRow.Add(collapseBtn);
-
-        this.breadcrumbNode.Text = "首页 / 概览";
-        headerRow.Add(this.breadcrumbNode);
-
-        Node sp = new Node(NodeKind.Spacer);
-        sp.Flex = 1;
-        headerRow.Add(sp);
-
-        Node themeBtn = new Node(NodeKind.Button);
-        themeBtn.Text = "主题";
-        themeBtn.OnClick = () => { this.themeDrawer.Toggle(); };
-        headerRow.Add(themeBtn);
-
-        this.userBadge.Text = "admin";
-        headerRow.Add(this.userBadge);
-
-        Node logoutBtn = new Node(NodeKind.Button);
-        logoutBtn.Text = "退出";
-        logoutBtn.OnClick = () => { this.DoLogout(); };
-        headerRow.Add(logoutBtn);
-
-        headerCard.Add(headerRow);
-        this.mainCol.Add(headerCard);
-
-        // 多标签页栏
-        this.tabBarRow.Gap = 6;
-        this.tabBarRow.Visible = false;
-        this.mainCol.Add(this.tabBarRow);
-
-        // 内容区：只挂载 2 个配置驱动通用页
-        this.contentHost.Flex = 1;
-        this.listPage.Root.Visible = false;
-        this.listPage.OnAction = (SchemaAction act, string row) => { this.HandleListAction(act, row); };
-        this.listPage.OnQuery = (string qs) => { this.ReloadListDataAsync(qs); };
-        this.contentHost.Add(this.listPage.Root);
-
-        this.featurePage.Root.Visible = false;
-        this.featurePage.OnAction = (SchemaAction act, Dictionary<string, string> vals) => { this.HandleFeatureAction(act, vals); };
-        this.contentHost.Add(this.featurePage.Root);
-        this.mainCol.Add(this.contentHost);
-
-        // 统一弹窗 / 抽屉浮层挂载区
-        this.overlayRow.Gap = 10;
-        this.overlayRow.Visible = false;
-        this.overlayRow.Add(this.formModal.Root);
-        this.overlayRow.Add(this.detailDrawer.Root);
-        this.overlayRow.Add(this.confirmDialog.Root);
-        this.mainCol.Add(this.overlayRow);
-
-        this.shellRow.Add(this.mainCol);
-
-        this.themeDrawer.OnChanged = () => {
-            this.SetTheme(this.themeDrawer.DarkMode ? "obsidian" : "porcelain");
-            this.root.Padding = this.themeDrawer.Compact ? 6 : 12;
-            this.toast.Show("已更新主题偏好（" + (this.themeDrawer.DarkMode ? "深色" : "浅色") + " / " + (this.themeDrawer.Compact ? "紧凑" : "标准") + "）", false);
-        };
-        this.shellRow.Add(this.themeDrawer.Root);
-        this.root.Add(this.shellRow);
+    private void CloseTopOverlay() {
+        if (this.commandPalette.Expanded) { this.commandPalette.Expanded = false; return; }
+        if (this.sharedContextMenu.Visible) { this.sharedContextMenu.Visible = false; return; }
+        if (this.confirmDialog.Root.Visible) { this.confirmDialog.Close(); return; }
+        if (this.formModal.Root.Visible) { this.formModal.Close(); return; }
+        if (this.detailDrawer.Root.Visible) { this.detailDrawer.Close(); return; }
+        if (this.layoutDrawer.Root.Visible) { this.layoutDrawer.Close(); return; }
     }
 
     protected override void OnLoad() {
-        HostRouter.OnChange = (string h) => {
-            this.Dispatch(() => {
-                if (this.loggedIn && h.Length > 0 && h != this.currentRoute) {
-                    this.NavigateByRoute(h, true);
-                }
-            });
+        this.LoadSavedLayoutConfig();
+        this.TryRestoreSession();
+    }
+
+    // ---- 纯原生 Theme 令牌导航配色解析（零硬编码外部色值） ----
+
+    private Theme ActiveNavTheme(Theme th) {
+        if (this.layoutCfg.NavSkin == "inverted" && !th.IsDark()) {
+            return this.darkPalette;
+        }
+        return th;
+    }
+
+    private int NavBg(Theme th) {
+        if (this.layoutCfg.NavSkin == "accent") { return th.BadgeBg; }
+        return this.ActiveNavTheme(th).Surface;
+    }
+
+    private int NavRailBg(Theme th) {
+        if (this.layoutCfg.NavSkin == "accent") { return th.RowHover; }
+        return this.ActiveNavTheme(th).Bg;
+    }
+
+    private int NavBorder(Theme th) {
+        return this.ActiveNavTheme(th).ContainerBorder();
+    }
+
+    private int NavText(Theme th) {
+        return this.ActiveNavTheme(th).Text;
+    }
+
+    private int NavMuted(Theme th) {
+        return this.ActiveNavTheme(th).Muted;
+    }
+
+    private int NavHoverBg(Theme th) {
+        return this.ActiveNavTheme(th).RowHover;
+    }
+
+    private int NavActiveBg(Theme th) {
+        if (this.layoutCfg.NavSkin == "accent") { return th.Accent; }
+        if (this.layoutCfg.NavSkin == "inverted" && !th.IsDark()) { return th.Accent; }
+        return th.RowSelected;
+    }
+
+    private int NavActiveText(Theme th) {
+        if (this.layoutCfg.NavSkin == "accent") { return th.AccentText; }
+        if (this.layoutCfg.NavSkin == "inverted" && !th.IsDark()) { return th.AccentText; }
+        return th.Accent;
+    }
+
+    // ---- 单标题栏融合：所有顶栏操作直接嵌入 Zan.Gui 原生 TitleBarNode ----
+
+    private void BuildUnifiedTitleBar() {
+        this.topbar = new Node(NodeKind.Row);
+        this.topbar.Gap = 6;
+        this.topbar.Visible = false;
+        this.topbar.Style = new NodeStyle();
+        this.topbar.Style!.AlignItems = 2;
+
+        this.collapseBtn = new Node(NodeKind.Button);
+        this.collapseBtn.Icon = "menu-2";
+        this.collapseBtn.Text = "";
+        this.collapseBtn.Size = "xs";
+        this.collapseBtn.Variant = "ghost";
+        this.collapseBtn.Tooltip = "折叠/展开侧边栏 (Ctrl+B)";
+        this.collapseBtn.OnClick = () => {
+            this.sidebarCollapsed = !this.sidebarCollapsed;
+            this.ApplyLayoutConfig(false);
         };
-        HostStorage.Get(HostStorage.ScopeLocal, AdminTemplateApp.TokenKey, (int st, string saved) => {
-            this.Dispatch(() => {
-                if (st == 200 && saved.Length > 0) {
-                    ApiClient.Token = saved;
-                    this.loggedIn = true;
-                    this.userBadge.Text = this.currentUser;
-                    this.ApplyShellVisibility();
-                    this.BootstrapMenusAsync();
-                } else {
-                    this.loggedIn = false;
-                    this.ApplyShellVisibility();
-                }
-            });
-        });
+        this.topbar.Add(this.collapseBtn);
+
+        this.topNavHost = new Node(NodeKind.Row);
+        this.topNavHost.Gap = 4;
+        this.topNavHost.Visible = false;
+        this.topNavHost.Style = new NodeStyle();
+        this.topNavHost.Style!.AlignItems = 2;
+        this.topbar.Add(this.topNavHost);
+
+        this.breadcrumb = new Node(NodeKind.Breadcrumb);
+        this.breadcrumb.Size = "xs";
+        this.breadcrumb.Items.Add("首页");
+        this.breadcrumb.SelectedIndex = 0;
+        this.breadcrumb.OnSelect = (int idx) => {
+            if (idx == 0) {
+                string firstRoute = this.FindFirstVisibleRoute();
+                if (firstRoute.Length > 0) { this.Navigate(firstRoute); }
+            }
+        };
+        this.topbar.Add(this.breadcrumb);
+
+        Node topSpacer = new Node(NodeKind.Spacer);
+        topSpacer.Flex = 1;
+        this.topbar.Add(topSpacer);
+
+        // 右侧清爽工具簇：紧邻原生标题栏动效/皮肤胶囊，零冗余双标题栏
+        Node searchCmdBtn = new Node(NodeKind.Button);
+        searchCmdBtn.Icon = "search";
+        searchCmdBtn.Text = "搜索模块  Ctrl+K";
+        searchCmdBtn.Size = "xs";
+        searchCmdBtn.Tooltip = "打开快捷命令与菜单搜索 (Ctrl+K)";
+        searchCmdBtn.Style = new NodeStyle();
+        searchCmdBtn.Style!.Radius = 6;
+        searchCmdBtn.Style!.PadLeft = 8;
+        searchCmdBtn.Style!.PadRight = 8;
+        searchCmdBtn.Style!.ApplyPalette = (NodeStyle s, Theme th) => {
+            s.Bg = th.Bg;
+            s.HoverBg = th.RowHover;
+            s.BorderColor = th.ContainerBorder();
+            s.Color = th.Muted;
+        };
+        searchCmdBtn.OnClick = () => { this.OpenCommandPalette(); };
+        this.topbar.Add(searchCmdBtn);
+
+        Node refreshPageBtn = new Node(NodeKind.Button);
+        refreshPageBtn.Icon = "refresh";
+        refreshPageBtn.Text = "";
+        refreshPageBtn.Size = "xs";
+        refreshPageBtn.Variant = "ghost";
+        refreshPageBtn.Tooltip = "刷新当前页面";
+        refreshPageBtn.OnClick = () => { this.RefreshActivePage(); };
+        this.topbar.Add(refreshPageBtn);
+
+        Node layoutBtn = new Node(NodeKind.Button);
+        layoutBtn.Icon = "settings";
+        layoutBtn.Text = "";
+        layoutBtn.Size = "xs";
+        layoutBtn.Variant = "ghost";
+        layoutBtn.Tooltip = "布局与控制台配置";
+        layoutBtn.OnClick = () => { this.layoutDrawer.Open(); };
+        this.topbar.Add(layoutBtn);
+
+        this.userAvatar = new Node(NodeKind.Avatar);
+        this.userAvatar.Size = "xs";
+        this.userAvatar.Text = "管";
+        this.topbar.Add(this.userAvatar);
+
+        this.userMenu = new Node(NodeKind.Dropdown);
+        this.userMenu.Size = "xs";
+        this.userMenu.Text = "管理员";
+        this.userMenu.Items.Add("个人资料");
+        this.userMenu.Items.Add("布局与偏好配置");
+        this.userMenu.Items.Add("退出登录");
+        this.userMenu.OnSelect = (int idx) => {
+            if (idx == 0) { this.Navigate("/admin/profile"); }
+            else if (idx == 1) { this.layoutDrawer.Open(); }
+            else if (idx == 2) { this.DoLogout(); }
+        };
+        this.topbar.Add(this.userMenu);
+
+        this.TitleBarNode = this.topbar;
     }
 
-    private void ApplyShellVisibility() {
-        this.loginPage.Root.Visible = !this.loggedIn;
-        this.shellRow.Visible = this.loggedIn;
-        this.errorPage.Root.Visible = false;
+    private void BuildShell() {
+        // 1. 双列窄轨主轨（仅 column 模式显示，64px 宽，直连单标题栏下方）
+        this.primaryRail = new Node(NodeKind.Column);
+        this.primaryRail.Visible = false;
+        this.primaryRail.Padding = 0;
+        this.primaryRail.Gap = 0;
+        this.primaryRail.Style = new NodeStyle();
+        this.primaryRail.Style!.WidthPx = 64;
+        this.primaryRail.Style!.ApplyPalette = (NodeStyle s, Theme th) => {
+            s.Bg = this.NavRailBg(th);
+            s.BorderRightColor = this.NavBorder(th);
+        };
+
+        Node railScroll = new Node(NodeKind.Scroll);
+        railScroll.Flex = 1;
+        this.primaryRailItems = new Node(NodeKind.Column);
+        this.primaryRailItems.Padding = 10;
+        this.primaryRailItems.Gap = 6;
+        this.primaryRailItems.Style = new NodeStyle();
+        this.primaryRailItems.Style!.AlignItems = 2;
+        railScroll.Add(this.primaryRailItems);
+        this.primaryRail.Add(railScroll);
+        this.shellHost.Add(this.primaryRail);
+
+        // 2. 左侧导航栏（直连单标题栏下方，去除重复品牌栏）
+        this.sidebar = new Node(NodeKind.Column);
+        this.sidebar.Padding = 0;
+        this.sidebar.Gap = 0;
+        this.sidebar.Style = new NodeStyle();
+        this.sidebar.Style!.WidthPx = this.layoutCfg.SidebarWidth;
+        this.sidebar.Style!.ApplyPalette = (NodeStyle s, Theme th) => {
+            s.Bg = this.NavBg(th);
+            s.BorderRightColor = this.NavBorder(th);
+        };
+
+        // 混合/双列模式下的当前分组标题条
+        this.sidebarGroupHeader = new Node(NodeKind.Text);
+        this.sidebarGroupHeader.Text = "";
+        this.sidebarGroupHeader.Visible = false;
+        this.sidebarGroupHeader.FixedHeight = 36;
+        this.sidebarGroupHeader.Style = new NodeStyle();
+        this.sidebarGroupHeader.Style!.FontSize = 12;
+        this.sidebarGroupHeader.Style!.Bold = 1;
+        this.sidebarGroupHeader.Style!.PadLeft = 16;
+        this.sidebarGroupHeader.Style!.PadTop = 10;
+        this.sidebarGroupHeader.Style!.ApplyPalette = (NodeStyle s, Theme th) => {
+            s.Color = this.NavMuted(th);
+        };
+        this.sidebar.Add(this.sidebarGroupHeader);
+
+        Node navScroll = new Node(NodeKind.Scroll);
+        navScroll.Flex = 1;
+        this.navCol = new Node(NodeKind.Column);
+        this.navCol.Padding = 10;
+        this.navCol.Gap = 3;
+        navScroll.Add(this.navCol);
+        this.sidebar.Add(navScroll);
+
+        this.sidebarFooterDiv = new Node(NodeKind.Divider);
+        this.sidebar.Add(this.sidebarFooterDiv);
+
+        this.sidebarFooterText = new Node(NodeKind.Text);
+        this.sidebarFooterText.Text = "Zan.Mvc · DataTable 2.0";
+        this.sidebarFooterText.FixedHeight = 34;
+        this.sidebarFooterText.Style = new NodeStyle();
+        this.sidebarFooterText.Style!.FontSize = 11;
+        this.sidebarFooterText.Style!.PadLeft = 16;
+        this.sidebarFooterText.Style!.PadTop = 10;
+        this.sidebarFooterText.Style!.ApplyPalette = (NodeStyle s, Theme th) => {
+            s.Color = this.NavMuted(th);
+        };
+        this.sidebar.Add(this.sidebarFooterText);
+        this.shellHost.Add(this.sidebar);
+
+        // 3. 右侧主列（直连单标题栏下方：多标签条 + 画布内容区）
+        Node mainCol = new Node(NodeKind.Column);
+        mainCol.Flex = 1;
+        mainCol.Gap = 0;
+
+        // 3.1 多标签页栏（支持卡片/线条风格切换 + 右侧批量标签管理）
+        this.tabsBar = new Node(NodeKind.Row);
+        this.tabsBar.Gap = 8;
+        this.tabsBar.FixedHeight = 36;
+        this.tabsBar.Visible = false;
+        this.tabsBar.Style = new NodeStyle();
+        this.tabsBar.Style!.AlignItems = 2;
+        this.tabsBar.Style!.PadLeft = 14;
+        this.tabsBar.Style!.PadRight = 14;
+        this.tabsBar.Style!.ApplyPalette = (NodeStyle s, Theme th) => {
+            s.Bg = th.Surface;
+            s.BorderBottomColor = th.ContainerBorder();
+        };
+
+        this.tabsNode = new Node(NodeKind.Tabs);
+        this.tabsNode.Closable = true;
+        this.tabsNode.Variant = "card";
+        this.tabsNode.Size = "sm";
+        this.tabsNode.Flex = 1;
+        this.tabsNode.OnSelect = (int idx) => {
+            if (idx >= 0 && idx < this.openTabs.Count) {
+                this.Navigate(this.openTabs[idx].Route);
+            }
+        };
+        this.tabsNode.OnTabClose = (int idx) => {
+            this.HandleTabClosed(idx);
+        };
+        this.tabsBar.Add(this.tabsNode);
+
+        Node tabOps = new Node(NodeKind.Dropdown);
+        tabOps.Size = "xs";
+        tabOps.Text = "操作";
+        tabOps.Items.Add("刷新当前页");
+        tabOps.Items.Add("关闭当前标签");
+        tabOps.Items.Add("关闭其他标签");
+        tabOps.Items.Add("关闭右侧标签");
+        tabOps.Items.Add("关闭全部标签");
+        tabOps.OnSelect = (int idx) => {
+            this.HandleTabBulkAction(idx);
+        };
+        this.tabsBar.Add(tabOps);
+        mainCol.Add(this.tabsBar);
+
+        // 3.2 主工作区画布
+        this.contentHost = new Node(NodeKind.Column);
+        this.contentHost.Flex = 1;
+        this.contentHost.Padding = 16;
+        this.contentHost.Gap = 12;
+        this.contentHost.Style = new NodeStyle();
+        this.contentHost.Style!.ApplyPalette = (NodeStyle s, Theme th) => {
+            s.Bg = th.Bg;
+        };
+        mainCol.Add(this.contentHost);
+
+        this.shellHost.Add(mainCol);
     }
 
-    private void HandleLoginAsync(string u, string p) {
-        if (u.Length == 0 || p.Length == 0) {
-            this.loginPage.SetStatus("请输入账号和密码", true);
+    // ---- 命令搜索面板 ----
+
+    private void OpenCommandPalette() {
+        if (!this.shellHost.Visible) { return; }
+        this.commandPalette.FilterText = "";
+        this.commandPalette.SelectedIndex = 0;
+        this.commandPalette.Expanded = true;
+    }
+
+    private void RebuildCommandPalette() {
+        this.commandPalette.Items.Clear();
+        this.paletteRoutes.Clear();
+        for (int i = 0; i < this.menus.Count; i = i + 1) {
+            ZanAdmin.Core.MenuItem m = this.menus[i];
+            if (m.Group == "系统内置") { continue; }
+            string g = m.Group.Length > 0 ? m.Group : "概览";
+            this.commandPalette.Items.Add(g + " / " + m.Label);
+            this.paletteRoutes.Add(m.Route);
+        }
+        this.commandPalette.Items.Add("命令 / 打开布局与控制台配置");
+        this.paletteRoutes.Add("__cmd:layout");
+        this.commandPalette.Items.Add("命令 / 刷新当前页面");
+        this.paletteRoutes.Add("__cmd:refresh");
+        this.commandPalette.Items.Add("命令 / 切换侧边栏折叠");
+        this.paletteRoutes.Add("__cmd:collapse");
+        this.commandPalette.Items.Add("命令 / 退出登录");
+        this.paletteRoutes.Add("__cmd:logout");
+    }
+
+    private void HandleCommandPaletteSelect(int idx) {
+        if (idx < 0 || idx >= this.paletteRoutes.Count) { return; }
+        string target = this.paletteRoutes[idx];
+        if (target == "__cmd:layout") { this.layoutDrawer.Open(); return; }
+        if (target == "__cmd:refresh") { this.RefreshActivePage(); return; }
+        if (target == "__cmd:collapse") {
+            this.sidebarCollapsed = !this.sidebarCollapsed;
+            this.ApplyLayoutConfig(false);
             return;
         }
-        this.loginPage.SetBusy(true);
-        this.RunAsync(() => {
-            try {
-                string body = "username=" + u + "&password=" + p;
-                HttpResponse resp = ApiClient.PostForm("/api/login", body);
-                int code = resp.statusCode;
-                string text = resp.body != null ? resp.body : "";
-                resp.Dispose();
+        if (target == "__cmd:logout") { this.DoLogout(); return; }
+        this.Navigate(target);
+    }
+
+    // ---- 配置持久化与实时生效 ----
+
+    private void LoadSavedLayoutConfig() {
+        HostStorage.Get(HostStorage.ScopeLocal, AdminTemplateApp.StorageLayoutKey, (int code, string raw) => {
+            if (code == 200 && raw != null && raw.Length > 0) {
                 this.Dispatch(() => {
-                    this.loginPage.SetBusy(false);
-                    if (code == 200 && text.Length > 0) {
-                        int sep = text.IndexOf('|');
-                        string tok = sep > 0 ? text.Substring(0, sep) : text;
-                        string disp = sep > 0 ? text.Substring(sep + 1, text.Length - sep - 1) : u;
-                        ApiClient.Token = tok;
-                        this.currentUser = disp;
-                        this.userBadge.Text = disp;
-                        this.loggedIn = true;
-                        HostStorage.Set(HostStorage.ScopeLocal, AdminTemplateApp.TokenKey, tok, (int s1, string v1) => { });
-                        HostStorage.Set(HostStorage.ScopeLocal, AdminTemplateApp.UserKey, disp, (int s2, string v2) => { });
-                        this.ApplyShellVisibility();
-                        this.toast.Show("欢迎回来，" + disp, false);
-                        this.BootstrapMenusAsync();
-                    } else {
-                        this.loginPage.SetStatus("登录失败（HTTP " + code.ToString() + "），请使用 admin / zan123", true);
-                    }
-                });
-            } catch (Exception ex) {
-                this.Dispatch(() => {
-                    this.loginPage.SetBusy(false);
-                    this.loginPage.SetStatus("网络异常：" + ex.Message, true);
+                    this.layoutCfg.Deserialize(raw);
+                    this.layoutDrawer.SyncControlsFromConfig();
+                    this.ApplyLayoutConfig(false);
                 });
             }
         });
     }
 
-    private void BootstrapMenusAsync() {
-        this.RunAsync(() => {
-            try {
-                HttpResponse resp = ApiClient.Get("/api/menu");
-                int code = resp.statusCode;
-                string text = resp.body != null ? resp.body : "";
-                resp.Dispose();
-                if (code == 200) {
-                    this.Dispatch(() => {
-                        this.menus = SchemaParser.ParseMenus(text);
-                        this.lastLoadedKey = "";
-                        this.RebuildMenuUi();
-                        if (this.menus.Count > 0) {
-                            this.OpenMenu(this.menus[0], false);
-                        }
-                    });
-                }
-            } catch (Exception ex) {
-                this.Dispatch(() => {
-                    this.toast.Show("菜单加载失败：" + ex.Message, true);
-                });
-            }
-        });
+    private void SaveLayoutConfig() {
+        HostStorage.Set(HostStorage.ScopeLocal, AdminTemplateApp.StorageLayoutKey, this.layoutCfg.Serialize(), (int _c, string _v) => { });
     }
 
-    private void RebuildMenuUi() {
-        this.siderMenuCol.Children.Clear();
-        List<string> groupOrder = new List<string>();
-        Dictionary<string, List<ZanAdmin.Core.MenuItem>> grouped = new Dictionary<string, List<ZanAdmin.Core.MenuItem>>();
+    private void ApplyLayoutConfig(bool persist) {
+        if (persist) { this.SaveLayoutConfig(); }
 
-        for (int i = 0; i < this.menus.Count; i = i + 1) {
-            ZanAdmin.Core.MenuItem item = this.menus[i];
-            string g = item.Group;
-            if (!grouped.ContainsKey(g)) {
-                groupOrder.Add(g);
-                grouped[g] = new List<ZanAdmin.Core.MenuItem>();
-            }
-            grouped[g].Add(item);
+        string mode = this.layoutCfg.LayoutMode;
+        bool isTop = mode == "top";
+        bool isMix = mode == "mix";
+        bool isCol = mode == "column";
+
+        this.primaryRail.Visible = isCol;
+        this.sidebar.Visible = !isTop;
+        this.topNavHost.Visible = isTop || isMix;
+        this.collapseBtn.Visible = !isTop;
+        this.breadcrumb.Visible = this.layoutCfg.ShowBreadcrumb && !isTop && !isMix;
+
+        int sideW = this.sidebarCollapsed ? 64 : (isCol ? 196 : this.layoutCfg.SidebarWidth);
+        if (this.sidebar.Style != null) {
+            this.sidebar.Style!.WidthPx = sideW;
+        }
+        this.sidebarGroupHeader.Visible = (isMix || isCol) && !this.sidebarCollapsed && this.activeGroup.Length > 0;
+        this.sidebarGroupHeader.Text = this.activeGroup;
+        this.sidebarFooterDiv.Visible = this.layoutCfg.ShowSidebarFooter && !this.sidebarCollapsed;
+        this.sidebarFooterText.Visible = this.layoutCfg.ShowSidebarFooter && !this.sidebarCollapsed;
+
+        this.tabsNode.Variant = this.layoutCfg.TabStyle == "line" ? "line" : "card";
+        this.tabsBar.Visible = this.layoutCfg.ShowTabs && this.openTabs.Count > 0;
+
+        if (this.activeListPage != null) {
+            this.activeListPage!.ApplyDensity(this.layoutCfg.TableDensity);
+            this.activeListPage!.ApplyPageSize(this.layoutCfg.DefaultPageSize);
         }
 
-        for (int gi = 0; gi < groupOrder.Count; gi = gi + 1) {
-            string g = groupOrder[gi];
-            List<ZanAdmin.Core.MenuItem> items = grouped[g];
-            if (g.Length == 0) {
+        this.RenderNavigation();
+    }
+
+    // ---- 会话持久化 ----
+
+    private void TryRestoreSession() {
+        HostStorage.Get(HostStorage.ScopeLocal, AdminTemplateApp.StorageTokenKey, (int code, string savedToken) => {
+            if (code != 200 || savedToken == null || savedToken.Length == 0) { return; }
+            ApiClient.Token = savedToken;
+            HostStorage.Get(HostStorage.ScopeLocal, AdminTemplateApp.StorageUserKey, (int ucode, string savedUser) => {
+                string displayName = (ucode == 200 && savedUser != null && savedUser.Length > 0) ? savedUser : "管理员";
+                this.Dispatch(() => {
+                    this.UpdateUserProfileDisplay(displayName);
+                });
+                ApiClient.Get("/api/shell/menu", (int mcode, string mbody) => {
+                    if (mcode != 200) {
+                        ApiClient.Token = "";
+                        this.ClearSavedSession();
+                        return;
+                    }
+                    this.OnMenuLoaded(mbody);
+                    this.loginHost.Visible = false;
+                    this.shellHost.Visible = true;
+                    this.topbar.Visible = true;
+                    this.ApplyLayoutConfig(false);
+                    string firstRoute = this.FindFirstVisibleRoute();
+                    if (firstRoute.Length > 0) { this.Navigate(firstRoute); }
+                });
+            });
+        });
+    }
+
+    private void SaveSession(string token, string displayName) {
+        HostStorage.Set(HostStorage.ScopeLocal, AdminTemplateApp.StorageTokenKey, token, (int _c, string _v) => { });
+        HostStorage.Set(HostStorage.ScopeLocal, AdminTemplateApp.StorageUserKey, displayName, (int _c, string _v) => { });
+    }
+
+    private void ClearSavedSession() {
+        HostStorage.Remove(HostStorage.ScopeLocal, AdminTemplateApp.StorageTokenKey, (int _c, string _v) => { });
+        HostStorage.Remove(HostStorage.ScopeLocal, AdminTemplateApp.StorageUserKey, (int _c, string _v) => { });
+    }
+
+    private void UpdateUserProfileDisplay(string displayName) {
+        string name = displayName.Length > 0 ? displayName : "管理员";
+        this.userAvatar.Text = name.Substring(0, 1);
+        this.userMenu.Text = name;
+    }
+
+    private void ShowToast(string msg) {
+        this.toastBar.Show(msg);
+    }
+
+    private void DoLogin(string username, string password) {
+        this.loginPage.SetLoading(true);
+        string reqJson = MvcJson.BuildLoginJson(username, password);
+        ApiClient.PostJson("/api/shell/login", reqJson, (int code, string body) => {
+            this.loginPage.SetLoading(false);
+            string tok = "";
+            string nick = "";
+            string uname = "";
+            string err = "";
+            if (code == 200 && MvcJson.ParseLogin(body, out tok, out nick, out uname, out err)) {
+                ApiClient.Token = tok;
+                string displayName = nick.Length > 0 ? nick : (uname.Length > 0 ? uname : username);
+                this.UpdateUserProfileDisplay(displayName);
+                this.SaveSession(tok, displayName);
+                this.loginHost.Visible = false;
+                this.shellHost.Visible = true;
+                this.topbar.Visible = true;
+                this.LoadMenuAndEnter();
+            } else {
+                if (err.Length == 0) {
+                    err = code == 0 ? "无法连接服务端（请确认 AdminServer 运行中）" : ("登录失败 (HTTP " + code.ToString() + ")");
+                }
+                this.loginPage.SetError(err);
+            }
+        });
+    }
+
+    private void HandleUnauthorized() {
+        this.ResetToLogin();
+        this.ShowToast("登录状态已过期，请重新登录");
+    }
+
+    private void DoLogout() {
+        ApiClient.PostJson("/api/shell/logout", "{}", (int _code, string _body) => { });
+        this.ResetToLogin();
+        this.ShowToast("已退出登录");
+    }
+
+    private void ResetToLogin() {
+        ApiClient.Token = "";
+        this.ClearSavedSession();
+        this.menus.Clear();
+        this.groupNames.Clear();
+        this.paletteRoutes.Clear();
+        this.commandPalette.Items.Clear();
+        this.commandPalette.Expanded = false;
+        this.openTabs.Clear();
+        this.activeRoute = "";
+        this.activeGroup = "";
+        this.activeListPage = null;
+        this.tabsNode.Items.Clear();
+        this.tabsBar.Visible = false;
+        this.contentHost.Children.Clear();
+        this.formModal.Close();
+        this.confirmDialog.Close();
+        this.detailDrawer.Close();
+        this.layoutDrawer.Close();
+        this.topbar.Visible = false;
+        this.shellHost.Visible = false;
+        this.loginHost.Visible = true;
+    }
+
+    private void LoadMenuAndEnter() {
+        ApiClient.Get("/api/shell/menu", (int code, string body) => {
+            if (code != 200) {
+                this.ShowToast("加载菜单失败 (HTTP " + code.ToString() + ")");
+                return;
+            }
+            this.OnMenuLoaded(body);
+            this.ApplyLayoutConfig(false);
+            string firstRoute = this.FindFirstVisibleRoute();
+            if (firstRoute.Length > 0) {
+                this.Navigate(firstRoute);
+            } else {
+                this.ShowToast("当前账号暂无可访问菜单");
+            }
+        });
+    }
+
+    private void OnMenuLoaded(string body) {
+        this.menus = MvcJson.ParseMenu(body);
+        this.groupNames.Clear();
+        this.expandedGroups.Clear();
+
+        for (int i = 0; i < this.menus.Count; i = i + 1) {
+            ZanAdmin.Core.MenuItem m = this.menus[i];
+            if (m.Group == "系统内置") { continue; }
+            string g = m.Group.Length > 0 ? m.Group : "概览";
+            bool seen = false;
+            for (int k = 0; k < this.groupNames.Count; k = k + 1) {
+                if (this.groupNames[k] == g) { seen = true; break; }
+            }
+            if (!seen) {
+                this.groupNames.Add(g);
+                this.expandedGroups[g] = (this.groupNames.Count <= 2);
+            }
+        }
+        if (this.groupNames.Count > 0 && this.activeGroup.Length == 0) {
+            this.activeGroup = this.groupNames[0];
+        }
+        this.RebuildCommandPalette();
+    }
+
+    private string GroupIcon(string g) {
+        if (g.Contains("业务")) { return "shopping-cart"; }
+        if (g.Contains("系统")) { return "settings"; }
+        if (g.Contains("监控") || g.Contains("运维")) { return "chart-bar"; }
+        if (g.Contains("内容") || g.Contains("研发")) { return "code"; }
+        return "layout-dashboard";
+    }
+
+    private List<ZanAdmin.Core.MenuItem> ItemsInGroup(string g) {
+        List<ZanAdmin.Core.MenuItem> list = new List<ZanAdmin.Core.MenuItem>();
+        for (int i = 0; i < this.menus.Count; i = i + 1) {
+            ZanAdmin.Core.MenuItem m = this.menus[i];
+            if (m.Group == "系统内置") { continue; }
+            string mg = m.Group.Length > 0 ? m.Group : "概览";
+            if (mg == g) { list.Add(m); }
+        }
+        return list;
+    }
+
+    // ---- 4 种布局模式的统一导航渲染 ----
+
+    private void RenderNavigation() {
+        string mode = this.layoutCfg.LayoutMode;
+        if (mode == "top") {
+            this.RenderTopNavDropdowns();
+            return;
+        }
+        if (mode == "mix") {
+            this.RenderTopGroupTabs();
+            this.RenderSidebarGroupItems(this.activeGroup);
+            return;
+        }
+        if (mode == "column") {
+            this.RenderPrimaryRail();
+            this.RenderSidebarGroupItems(this.activeGroup);
+            return;
+        }
+        this.RenderClassicAccordionSidebar();
+    }
+
+    private Node CreateNavItemButton(ZanAdmin.Core.MenuItem m, bool iconOnly) {
+        bool isActive = (m.Route == this.activeRoute);
+        Node btn = new Node(NodeKind.Button);
+        btn.Text = iconOnly ? "" : m.Label;
+        btn.Icon = m.Icon.Length > 0 ? m.Icon : "table";
+        btn.Size = "sm";
+        btn.Tooltip = m.Label;
+        btn.Style = new NodeStyle();
+        btn.FixedHeight = 36;
+        btn.Style!.Radius = 8;
+        btn.Style!.TextAlign = iconOnly ? 1 : 0;
+        btn.Style!.JustifyContent = iconOnly ? 1 : 0;
+        if (!iconOnly) { btn.Style!.PadLeft = 12; }
+        btn.Style!.Bold = isActive ? 1 : 0;
+        bool activeCopy = isActive;
+        btn.Style!.ApplyPalette = (NodeStyle s, Theme th) => {
+            s.BorderColor = 0;
+            if (activeCopy) {
+                s.Bg = this.NavActiveBg(th);
+                s.HoverBg = this.NavActiveBg(th);
+                s.Color = this.NavActiveText(th);
+            } else {
+                s.Bg = 0;
+                s.HoverBg = this.NavHoverBg(th);
+                s.Color = this.NavText(th);
+            }
+        };
+        string route = m.Route;
+        btn.OnClick = () => { this.Navigate(route); };
+        return btn;
+    }
+
+    private void RenderClassicAccordionSidebar() {
+        this.navCol.Children.Clear();
+        bool iconOnly = this.sidebarCollapsed;
+        for (int gIdx = 0; gIdx < this.groupNames.Count; gIdx = gIdx + 1) {
+            string g = this.groupNames[gIdx];
+            List<ZanAdmin.Core.MenuItem> items = this.ItemsInGroup(g);
+            if (items.Count == 0) { continue; }
+
+            if (iconOnly) {
                 for (int j = 0; j < items.Count; j = j + 1) {
-                    ZanAdmin.Core.MenuItem item = items[j];
-                    Node btn = new Node(item.Route == this.currentRoute ? NodeKind.PrimaryButton : NodeKind.Button);
-                    btn.Text = item.Label;
-                    btn.OnClick = () => { this.OpenMenu(item); };
-                    this.siderMenuCol.Add(btn);
+                    this.navCol.Add(this.CreateNavItemButton(items[j], true));
                 }
                 continue;
             }
 
-            bool collapsed = this.collapsedGroups.ContainsKey(g) && this.collapsedGroups[g];
-            string grpName = g;
+            if (items.Count == 1 && g == "概览") {
+                this.navCol.Add(this.CreateNavItemButton(items[0], false));
+                continue;
+            }
+
+            bool isOpen = true;
+            this.expandedGroups.TryGetValue(g, out isOpen);
+
             Node grpBtn = new Node(NodeKind.Button);
-            grpBtn.Text = (collapsed ? "▸ " : "▾ ") + g;
-            grpBtn.OnClick = () => {
-                bool cur = this.collapsedGroups.ContainsKey(grpName) && this.collapsedGroups[grpName];
-                this.collapsedGroups[grpName] = !cur;
-                this.RebuildMenuUi();
+            grpBtn.Text = g;
+            grpBtn.Icon = isOpen ? "chevron-down" : "chevron-right";
+            grpBtn.Size = "xs";
+            grpBtn.Style = new NodeStyle();
+            grpBtn.FixedHeight = 28;
+            grpBtn.Style!.MarginTop = gIdx == 0 ? 4 : 10;
+            grpBtn.Style!.PadLeft = 10;
+            grpBtn.Style!.TextAlign = 0;
+            grpBtn.Style!.JustifyContent = 0;
+            grpBtn.Style!.FontSize = 11;
+            grpBtn.Style!.Bold = 1;
+            grpBtn.Style!.ApplyPalette = (NodeStyle s, Theme th) => {
+                s.Bg = 0;
+                s.HoverBg = this.NavHoverBg(th);
+                s.Color = this.NavMuted(th);
+                s.BorderColor = 0;
             };
-            this.siderMenuCol.Add(grpBtn);
+            string capturedGroup = g;
+            grpBtn.OnClick = () => { this.ToggleGroup(capturedGroup); };
+            this.navCol.Add(grpBtn);
 
-            if (!collapsed) {
-                Node childCol = new Node(NodeKind.Column);
-                childCol.Gap = 4;
-                childCol.Padding = 6;
+            if (isOpen) {
                 for (int j = 0; j < items.Count; j = j + 1) {
-                    ZanAdmin.Core.MenuItem item = items[j];
-                    Node btn = new Node(item.Route == this.currentRoute ? NodeKind.PrimaryButton : NodeKind.Button);
-                    btn.Text = "  " + item.Label;
-                    btn.OnClick = () => { this.OpenMenu(item); };
-                    childCol.Add(btn);
+                    this.navCol.Add(this.CreateNavItemButton(items[j], false));
                 }
-                this.siderMenuCol.Add(childCol);
             }
         }
     }
 
-    private void RebuildTabsUi() {
-        this.tabBarRow.Children.Clear();
-        this.tabBarRow.Visible = this.openTabs.Count > 0;
-        for (int i = 0; i < this.openTabs.Count; i = i + 1) {
-            ZanAdmin.Core.MenuItem tab = this.openTabs[i];
-            Node btn = new Node(tab.Route == this.currentRoute ? NodeKind.PrimaryButton : NodeKind.Button);
-            btn.Text = tab.Label;
-            btn.OnClick = () => { this.OpenMenu(tab, false); };
-            this.tabBarRow.Add(btn);
+    private void ToggleGroup(string g) {
+        bool wasOpen = false;
+        this.expandedGroups.TryGetValue(g, out wasOpen);
+        if (this.layoutCfg.AccordionMenu && !wasOpen) {
+            for (int i = 0; i < this.groupNames.Count; i = i + 1) {
+                this.expandedGroups[this.groupNames[i]] = false;
+            }
+        }
+        this.expandedGroups[g] = !wasOpen;
+        this.RenderClassicAccordionSidebar();
+    }
+
+    private void RenderSidebarGroupItems(string g) {
+        this.navCol.Children.Clear();
+        this.sidebarGroupHeader.Text = g;
+        List<ZanAdmin.Core.MenuItem> items = this.ItemsInGroup(g);
+        bool iconOnly = this.sidebarCollapsed;
+        for (int i = 0; i < items.Count; i = i + 1) {
+            this.navCol.Add(this.CreateNavItemButton(items[i], iconOnly));
         }
     }
 
-    private void EnsureTab(ZanAdmin.Core.MenuItem item) {
-        for (int i = 0; i < this.openTabs.Count; i = i + 1) {
-            if (this.openTabs[i].Id == item.Id) { return; }
+    private void RenderPrimaryRail() {
+        this.primaryRailItems.Children.Clear();
+        for (int i = 0; i < this.groupNames.Count; i = i + 1) {
+            string g = this.groupNames[i];
+            bool isAct = (g == this.activeGroup);
+            Node btn = new Node(NodeKind.Button);
+            btn.Icon = this.GroupIcon(g);
+            btn.Text = "";
+            btn.Size = "md";
+            btn.Tooltip = g;
+            btn.Style = new NodeStyle();
+            btn.Style!.WidthPx = 42;
+            btn.FixedHeight = 38;
+            btn.Style!.Radius = 8;
+            bool actCopy = isAct;
+            btn.Style!.ApplyPalette = (NodeStyle s, Theme th) => {
+                s.BorderColor = 0;
+                if (actCopy) {
+                    s.Bg = this.NavActiveBg(th);
+                    s.HoverBg = this.NavActiveBg(th);
+                    s.Color = this.NavActiveText(th);
+                } else {
+                    s.Bg = 0;
+                    s.HoverBg = this.NavHoverBg(th);
+                    s.Color = this.NavMuted(th);
+                }
+            };
+            string cg = g;
+            btn.OnClick = () => { this.SelectGroupAndEnter(cg); };
+            this.primaryRailItems.Add(btn);
         }
-        this.openTabs.Add(item);
     }
 
-    private void NavigateByRoute(string route, bool fromRouter = false) {
+    private void RenderTopGroupTabs() {
+        this.topNavHost.Children.Clear();
+        for (int i = 0; i < this.groupNames.Count; i = i + 1) {
+            string g = this.groupNames[i];
+            bool isAct = (g == this.activeGroup);
+            Node btn = new Node(NodeKind.Button);
+            btn.Text = g;
+            btn.Icon = this.GroupIcon(g);
+            btn.Size = "xs";
+            btn.Style = new NodeStyle();
+            btn.Style!.Radius = 6;
+            btn.Style!.Bold = isAct ? 1 : 0;
+            bool actCopy = isAct;
+            btn.Style!.ApplyPalette = (NodeStyle s, Theme th) => {
+                s.BorderColor = 0;
+                s.Bg = actCopy ? th.RowSelected : 0;
+                s.HoverBg = th.RowHover;
+                s.Color = actCopy ? th.Accent : th.Text;
+            };
+            string cg = g;
+            btn.OnClick = () => { this.SelectGroupAndEnter(cg); };
+            this.topNavHost.Add(btn);
+        }
+    }
+
+    private void RenderTopNavDropdowns() {
+        this.topNavHost.Children.Clear();
+        for (int i = 0; i < this.groupNames.Count; i = i + 1) {
+            string g = this.groupNames[i];
+            List<ZanAdmin.Core.MenuItem> items = this.ItemsInGroup(g);
+            if (items.Count == 0) { continue; }
+            bool isAct = (g == this.activeGroup);
+
+            if (items.Count == 1) {
+                Node btn = new Node(NodeKind.Button);
+                btn.Text = items[0].Label;
+                btn.Icon = items[0].Icon;
+                btn.Size = "xs";
+                btn.Style = new NodeStyle();
+                btn.Style!.Radius = 6;
+                btn.Style!.Bold = isAct ? 1 : 0;
+                bool actCopy = isAct;
+                btn.Style!.ApplyPalette = (NodeStyle s, Theme th) => {
+                    s.BorderColor = 0;
+                    s.Bg = actCopy ? th.RowSelected : 0;
+                    s.HoverBg = th.RowHover;
+                    s.Color = actCopy ? th.Accent : th.Text;
+                };
+                string r = items[0].Route;
+                btn.OnClick = () => { this.Navigate(r); };
+                this.topNavHost.Add(btn);
+                continue;
+            }
+
+            Node dd = new Node(NodeKind.Dropdown);
+            dd.Text = g;
+            dd.Icon = this.GroupIcon(g);
+            dd.Size = "xs";
+            dd.Style = new NodeStyle();
+            dd.Style!.Radius = 6;
+            bool actCopy2 = isAct;
+            dd.Style!.ApplyPalette = (NodeStyle s, Theme th) => {
+                s.BorderColor = 0;
+                s.Bg = actCopy2 ? th.RowSelected : 0;
+                s.HoverBg = th.RowHover;
+                s.Color = actCopy2 ? th.Accent : th.Text;
+            };
+            for (int k = 0; k < items.Count; k = k + 1) {
+                dd.Items.Add(items[k].Label);
+            }
+            List<ZanAdmin.Core.MenuItem> capturedItems = items;
+            dd.OnSelect = (int idx) => {
+                if (idx >= 0 && idx < capturedItems.Count) {
+                    this.Navigate(capturedItems[idx].Route);
+                }
+            };
+            this.topNavHost.Add(dd);
+        }
+    }
+
+    private void SelectGroupAndEnter(string g) {
+        this.activeGroup = g;
+        List<ZanAdmin.Core.MenuItem> items = this.ItemsInGroup(g);
+        bool currentInGroup = false;
+        for (int i = 0; i < items.Count; i = i + 1) {
+            if (items[i].Route == this.activeRoute) { currentInGroup = true; break; }
+        }
+        this.RenderNavigation();
+        if (!currentInGroup && items.Count > 0) {
+            this.Navigate(items[0].Route);
+        }
+    }
+
+    // ---- 多标签页管理 ----
+
+    private void SyncTabsUi() {
+        this.tabsNode.Items.Clear();
+        int selIdx = 0;
+        for (int i = 0; i < this.openTabs.Count; i = i + 1) {
+            ZanAdmin.Core.MenuItem t = this.openTabs[i];
+            this.tabsNode.Items.Add(t.Label);
+            if (t.Route == this.activeRoute) { selIdx = i; }
+        }
+        this.tabsNode.SelectedIndex = selIdx;
+        this.tabsBar.Visible = this.layoutCfg.ShowTabs && this.openTabs.Count > 0;
+    }
+
+    private int FindActiveTabIndex() {
+        for (int i = 0; i < this.openTabs.Count; i = i + 1) {
+            if (this.openTabs[i].Route == this.activeRoute) { return i; }
+        }
+        return -1;
+    }
+
+    private void HandleTabClosed(int idx) {
+        if (idx < 0 || idx >= this.openTabs.Count) {
+            this.SyncTabsUi();
+            return;
+        }
+        if (this.openTabs.Count == 1) {
+            this.ShowToast("至少保留一个打开的标签页");
+            this.SyncTabsUi();
+            return;
+        }
+        bool closingActive = (this.openTabs[idx].Route == this.activeRoute);
+        this.openTabs.RemoveAt(idx);
+        if (closingActive) {
+            int nextIdx = idx < this.openTabs.Count ? idx : (this.openTabs.Count - 1);
+            this.Navigate(this.openTabs[nextIdx].Route);
+        } else {
+            this.SyncTabsUi();
+        }
+    }
+
+    private void HandleTabBulkAction(int op) {
+        int cur = this.FindActiveTabIndex();
+        if (op == 0) {
+            this.RefreshActivePage();
+            return;
+        }
+        if (op == 1) {
+            if (cur >= 0) { this.HandleTabClosed(cur); }
+            return;
+        }
+        if (op == 2 && cur >= 0) {
+            ZanAdmin.Core.MenuItem keep = this.openTabs[cur];
+            this.openTabs.Clear();
+            this.openTabs.Add(keep);
+            this.SyncTabsUi();
+            return;
+        }
+        if (op == 3 && cur >= 0) {
+            while (this.openTabs.Count > cur + 1) {
+                this.openTabs.RemoveAt(this.openTabs.Count - 1);
+            }
+            this.SyncTabsUi();
+            return;
+        }
+        if (op == 4) {
+            this.openTabs.Clear();
+            string firstRoute = this.FindFirstVisibleRoute();
+            if (firstRoute.Length > 0) { this.Navigate(firstRoute); }
+        }
+    }
+
+    private void RefreshActivePage() {
+        if (this.activeListPage != null) {
+            this.activeListPage!.Reload();
+            this.ShowToast("列表数据已刷新");
+            return;
+        }
+        if (this.activeRoute.Length > 0) {
+            this.Navigate(this.activeRoute);
+            this.ShowToast("页面已重新加载");
+        }
+    }
+
+    private string FindFirstVisibleRoute() {
         for (int i = 0; i < this.menus.Count; i = i + 1) {
-            if (this.menus[i].Route == route) {
-                this.OpenMenu(this.menus[i], fromRouter);
-                return;
+            if (this.menus[i].Group != "系统内置") {
+                return this.menus[i].Route;
             }
         }
-        this.shellRow.Visible = false;
-        this.errorPage.SetError("404", "未找到路由：" + route);
-        this.errorPage.Root.Visible = true;
+        return this.menus.Count > 0 ? this.menus[0].Route : "";
     }
 
-    private void OpenMenu(ZanAdmin.Core.MenuItem item, bool fromRouter = false) {
-        string key = item.PageType + ":" + item.SchemaId;
-        bool routeChanged = this.currentRoute != item.Route;
-        this.currentRoute = item.Route;
-        this.activePageType = item.PageType;
-        this.activeSchemaId = item.SchemaId;
-        this.breadcrumbNode.Text = item.Group.Length > 0 ? "首页 / " + item.Group + " / " + item.Label : "首页 / " + item.Label;
-        if (!fromRouter && routeChanged) {
-            HostRouter.Navigate(item.Route);
+    private ZanAdmin.Core.MenuItem? FindMenuByRoute(string route) {
+        for (int i = 0; i < this.menus.Count; i = i + 1) {
+            if (this.menus[i].Route == route) { return this.menus[i]; }
         }
-        this.EnsureTab(item);
-        this.RebuildMenuUi();
-        this.RebuildTabsUi();
-        this.formModal.Close();
-        this.detailDrawer.Close();
-        this.confirmDialog.Close();
-        this.overlayRow.Visible = false;
-
-        if (item.PageType == "list") {
-            this.listPage.Root.Visible = true;
-            this.featurePage.Root.Visible = false;
-            if (this.lastLoadedKey != key) {
-                this.lastLoadedKey = key;
-                this.LoadListPageAsync(item.SchemaId);
-            }
-        } else {
-            this.listPage.Root.Visible = false;
-            this.featurePage.Root.Visible = true;
-            if (this.lastLoadedKey != key) {
-                this.lastLoadedKey = key;
-                this.LoadFeaturePageAsync(item.SchemaId);
-            }
-        }
+        return null;
     }
 
-    private void LoadListPageAsync(string schemaId) {
-        this.RunAsync(() => {
-            try {
-                HttpResponse resp = ApiClient.Get("/api/schema/list?id=" + schemaId);
-                int code = resp.statusCode;
-                string raw = resp.body != null ? resp.body : "";
-                resp.Dispose();
-                if (code == 200) {
-                    ListSchema schema = SchemaParser.ParseListSchema(schemaId, raw);
-                    this.Dispatch(() => {
-                        this.listPage.ApplySchema(schema);
-                        this.ReloadListDataAsync("");
-                    });
-                }
-            } catch (Exception ex) {
-                this.Dispatch(() => { this.toast.Show("列表配置加载失败：" + ex.Message, true); });
-            }
-        });
+    private void UpdateBreadcrumb(ZanAdmin.Core.MenuItem m) {
+        this.breadcrumb.Items.Clear();
+        this.breadcrumb.Items.Add("首页");
+        if (m.Group.Length > 0 && m.Group != "系统内置") { this.breadcrumb.Items.Add(m.Group); }
+        this.breadcrumb.Items.Add(m.Label);
+        this.breadcrumb.SelectedIndex = this.breadcrumb.Items.Count - 1;
     }
 
-    private void ReloadListDataAsync(string queryString) {
-        string url = this.listPage.Schema.DataUrl;
-        if (url.Length == 0) { return; }
-        if (queryString.Length > 0) {
-            url = url + (url.Contains("?") ? "&" : "?") + queryString;
-        }
-        this.RunAsync(() => {
-            try {
-                HttpResponse resp = ApiClient.Get(url);
-                int code = resp.statusCode;
-                string raw = resp.body != null ? resp.body : "";
-                resp.Dispose();
-                if (code == 200) {
-                    this.Dispatch(() => { this.listPage.SetRows(raw); });
-                }
-            } catch (Exception ex) {
-                this.Dispatch(() => { this.toast.Show("数据拉取失败：" + ex.Message, true); });
-            }
-        });
-    }
+    // ---- 路由导航与页面挂载 ----
 
-    private void LoadFeaturePageAsync(string schemaId) {
-        this.RunAsync(() => {
-            try {
-                HttpResponse resp = ApiClient.Get("/api/schema/page?id=" + schemaId);
-                int code = resp.statusCode;
-                string raw = resp.body != null ? resp.body : "";
-                resp.Dispose();
-                if (code == 200) {
-                    FeatureSchema schema = SchemaParser.ParseFeatureSchema(schemaId, raw);
-                    this.Dispatch(() => { this.featurePage.ApplySchema(schema); });
-                }
-            } catch (Exception ex) {
-                this.Dispatch(() => { this.toast.Show("功能页配置加载失败：" + ex.Message, true); });
-            }
-        });
-    }
-
-    private void HandleListAction(SchemaAction act, string selectedRow) {
-        if (act.Type == "refresh") {
-            this.ReloadListDataAsync("");
-            return;
-        }
-        if (act.Type == "navigate") {
-            this.NavigateByRoute(act.Target);
-            return;
-        }
-        if (act.Type == "open_form") {
-            ListSchema s = this.listPage.Schema;
-            this.overlayRow.Visible = true;
-            this.formModal.Open(act.Label + " - " + s.Title, s.FormFields, null, (Dictionary<string, string> vals) => {
-                this.overlayRow.Visible = false;
-                this.SubmitKvAsync(act.Method, act.Target.Length > 0 ? act.Target : s.SubmitUrl, vals, true);
-            });
-            return;
-        }
-        if (act.Type == "open_detail") {
-            if (selectedRow.Length == 0) {
-                this.toast.Show("请先在表格中选择一行记录", true);
-                return;
-            }
-            List<string> labels = this.listPage.Schema.Columns.Split('|');
-            List<string> values = selectedRow.Split('|');
-            this.overlayRow.Visible = true;
-            this.detailDrawer.Open("记录详情", labels, values);
-            return;
-        }
-        if (act.Type == "confirm_post") {
-            if (selectedRow.Length == 0) {
-                this.toast.Show("请先在表格中选择一行记录", true);
-                return;
-            }
-            List<string> cols = selectedRow.Split('|');
-            string rowId = cols.Count > 0 ? cols[0] : "";
-            this.overlayRow.Visible = true;
-            this.confirmDialog.Open("确认" + act.Label, "确定对记录「" + rowId + "」执行该操作吗？", () => {
-                this.overlayRow.Visible = false;
-                Dictionary<string, string> p = new Dictionary<string, string>();
-                p["id"] = rowId;
-                this.SubmitKvAsync(act.Method, act.Target, p, true);
-            });
-        }
-    }
-
-    private void HandleFeatureAction(SchemaAction act, Dictionary<string, string> formVals) {
-        if (act.Type == "refresh") {
-            this.LoadFeaturePageAsync(this.activeSchemaId);
-        } else if (act.Type == "navigate") {
-            this.NavigateByRoute(act.Target);
-        } else if (act.Type == "confirm_post") {
-            this.overlayRow.Visible = true;
-            this.confirmDialog.Open("确认" + act.Label, "确定提交当前操作吗？", () => {
-                this.overlayRow.Visible = false;
-                this.SubmitKvAsync(act.Method, act.Target, formVals, false);
-            });
-        } else {
-            this.SubmitKvAsync(act.Method, act.Target, formVals, false);
-        }
-    }
-
-    private void SubmitKvAsync(string method, string url, Dictionary<string, string> vals, bool refreshList) {
-        if (url.Length == 0) { return; }
-        string body = "";
-        foreach (string k in vals.Keys) {
-            if (body.Length > 0) { body = body + "&"; }
-            body = body + k + "=" + vals[k];
-        }
-        this.RunAsync(() => {
-            try {
-                HttpResponse resp = ApiClient.Send(method, url, body, false);
-                int code = resp.statusCode;
-                resp.Dispose();
-                this.Dispatch(() => {
-                    if (code >= 200 && code < 300) {
-                        this.toast.Show("操作成功（HTTP " + code.ToString() + "）", false);
-                        if (refreshList) { this.ReloadListDataAsync(""); }
-                        else { this.LoadFeaturePageAsync(this.activeSchemaId); }
-                    } else {
-                        this.toast.Show("操作失败（HTTP " + code.ToString() + "）", true);
+    public void Navigate(string route) {
+        ZanAdmin.Core.MenuItem? item = this.FindMenuByRoute(route);
+        string title = item != null ? item.Label : route;
+        if (item != null) {
+            this.activeRoute = item.Route;
+            if (item.Group != "系统内置") {
+                string g = item.Group.Length > 0 ? item.Group : "概览";
+                this.activeGroup = g;
+                if (this.layoutCfg.AccordionMenu) {
+                    for (int i = 0; i < this.groupNames.Count; i = i + 1) {
+                        this.expandedGroups[this.groupNames[i]] = (this.groupNames[i] == g);
                     }
+                } else {
+                    this.expandedGroups[g] = true;
+                }
+            }
+            this.UpdateBreadcrumb(item);
+            bool exists = false;
+            for (int i = 0; i < this.openTabs.Count; i = i + 1) {
+                if (this.openTabs[i].Route == item.Route) { exists = true; break; }
+            }
+            if (!exists) { this.openTabs.Add(item); }
+            this.RenderNavigation();
+            this.SyncTabsUi();
+        } else {
+            this.activeRoute = route;
+            this.breadcrumb.Items.Clear();
+            this.breadcrumb.Items.Add("首页");
+            this.breadcrumb.Items.Add(route == "/admin/profile" ? "个人资料" : route);
+            this.breadcrumb.SelectedIndex = 1;
+            this.RenderNavigation();
+        }
+
+        string confUrl = MvcJson.ResolveSubUrl(route, "conf");
+        ApiClient.Put(confUrl, "{}", (int code, string body) => {
+            if (code != 200) {
+                this.activeListPage = null;
+                this.contentHost.Children.Clear();
+                ErrorPage ep = new ErrorPage(code.ToString(), "页面加载失败", "请求 " + confUrl + " 返回 HTTP " + code.ToString(), () => {
+                    string firstRoute = this.FindFirstVisibleRoute();
+                    if (firstRoute.Length > 0) { this.Navigate(firstRoute); }
                 });
-            } catch (Exception ex) {
-                this.Dispatch(() => { this.toast.Show("提交异常：" + ex.Message, true); });
+                this.contentHost.Add(ep.Root);
+                return;
+            }
+            string pt = MvcJson.ReadPageType(body);
+            if (pt == "table" || pt == "apidocs") {
+                this.MountTablePage(route, title, body);
+            } else if (pt == "dashboard") {
+                this.MountDashboardPage(route, title);
+            } else if (pt == "form") {
+                this.MountFormPage(route, title, body);
+            } else {
+                this.MountModuleNoticePage(route, title, pt.Length > 0 ? pt : "custom");
             }
         });
     }
 
-    private void DoLogout() {
-        ApiClient.Token = "";
-        this.loggedIn = false;
-        this.lastLoadedKey = "";
-        this.menus = new List<ZanAdmin.Core.MenuItem>();
-        this.openTabs = new List<ZanAdmin.Core.MenuItem>();
-        this.overlayRow.Visible = false;
-        this.tabBarRow.Visible = false;
-        HostStorage.Remove(HostStorage.ScopeLocal, AdminTemplateApp.TokenKey, (int s, string v) => { });
-        this.ApplyShellVisibility();
-        this.toast.Show("已安全退出", false);
+    private void MountTablePage(string route, string title, string confBody) {
+        ListSchema sc = MvcJson.ParseTableConf(route, title, confBody);
+        if (this.layoutCfg.DefaultPageSize > 0) {
+            sc.DefaultPageSize = this.layoutCfg.DefaultPageSize;
+        }
+        SchemaListPage page = new SchemaListPage(sc, this.sharedContextMenu);
+        page.ApplyDensity(this.layoutCfg.TableDensity);
+        page.OnFetchList = (string url, string reqJson, Action<int, string> done) => {
+            ApiClient.PostJson(url, reqJson, done);
+        };
+        page.OnOpenMvcForm = (SchemaAction act, string rowId, Action onSaved) => {
+            this.OpenMvcFormModal(act, rowId, onSaved);
+        };
+        page.OnOpenConfirm = (string ttl, string msg, string variant, Action onOk) => {
+            this.confirmDialog.Open(ttl, msg, variant, onOk);
+        };
+        page.OnOpenDetail = (string ttl, string sub, string st, List<string> labels, List<string> vals, Action? onEdit, Action? onDel) => {
+            this.detailDrawer.Open(ttl, sub, st, labels, vals, onEdit, onDel);
+        };
+        page.OnPostAction = (string url, string jsonBody, Action onDone) => {
+            this.ExecutePostJson(url, jsonBody, onDone);
+        };
+        page.OnNavigate = (string r) => { this.Navigate(r); };
+        page.OnToast = (string msg) => { this.ShowToast(msg); };
+
+        this.activeListPage = page;
+        this.contentHost.Children.Clear();
+        this.contentHost.Add(page.Root);
+        page.Reload();
     }
 
-    static void Main() {
-        WindowRuntime.Run(new AdminTemplateApp());
+    private void MountDashboardPage(string route, string title) {
+        this.activeListPage = null;
+        string sumUrl = route == "/admin/dashboard" ? "/admin/dashboard/summary" : "/api/admin/summary";
+        ApiClient.Get(sumUrl, (int _code, string body) => {
+            FeatureSchema sc = MvcJson.ParseDashboardSummary(title, body);
+            SchemaFeaturePage page = new SchemaFeaturePage(sc);
+            page.OnNavigate = (string r) => { this.Navigate(r); };
+            page.OnPostAction = (string url, string jsonBody, Action onDone) => {
+                this.ExecutePostJson(url, jsonBody, onDone);
+            };
+            page.OnToast = (string msg) => { this.ShowToast(msg); };
+            this.contentHost.Children.Clear();
+            this.contentHost.Add(page.Root);
+        });
+    }
+
+    private void MountFormPage(string route, string title, string confBody) {
+        this.activeListPage = null;
+        FeatureSchema sc = MvcJson.ParseFormPageConf(route, title, confBody);
+        SchemaFeaturePage page = new SchemaFeaturePage(sc);
+        page.OnNavigate = (string r) => { this.Navigate(r); };
+        page.OnPostAction = (string url, string jsonBody, Action onDone) => {
+            this.ExecutePostJson(url, jsonBody, onDone);
+        };
+        page.OnToast = (string msg) => { this.ShowToast(msg); };
+        this.contentHost.Children.Clear();
+        this.contentHost.Add(page.Root);
+    }
+
+    private void MountModuleNoticePage(string route, string title, string pageType) {
+        this.activeListPage = null;
+        FeatureSchema sc = MvcJson.BuildModuleNotice(route, title, pageType);
+        SchemaFeaturePage page = new SchemaFeaturePage(sc);
+        page.OnNavigate = (string r) => { this.Navigate(r); };
+        page.OnPostAction = (string url, string jsonBody, Action onDone) => {
+            this.ExecutePostJson(url, jsonBody, onDone);
+        };
+        page.OnToast = (string msg) => { this.ShowToast(msg); };
+        this.contentHost.Children.Clear();
+        this.contentHost.Add(page.Root);
+    }
+
+    private void OpenMvcFormModal(SchemaAction act, string rowId, Action onSaved) {
+        string confUrl = act.ConfUrl;
+        string saveUrl = act.SaveUrl;
+        string editUrl = act.EditUrl;
+        string reqJson = rowId.Length > 0 ? MvcJson.BuildIdJson(rowId) : "{}";
+
+        ApiClient.Put(confUrl, reqJson, (int code, string confBody) => {
+            if (code != 200) {
+                this.ShowToast("加载表单配置失败 (HTTP " + code.ToString() + ")");
+                return;
+            }
+            string formTitle = act.Label;
+            List<SchemaField> fields = MvcJson.ParseFormConf(confBody, out formTitle);
+            if (fields.Count == 0) {
+                this.ShowToast("当前表单暂无可编辑字段");
+                return;
+            }
+            if (rowId.Length > 0 && editUrl.Length > 0) {
+                ApiClient.PostJson(editUrl, MvcJson.BuildIdJson(rowId), (int ecode, string ebody) => {
+                    Dictionary<string, string> initVals = ecode == 200 ? MvcJson.ParseEditData(ebody) : new Dictionary<string, string>();
+                    this.formModal.OpenEdit(formTitle, saveUrl, rowId, fields, initVals, (string url, string jsonBody) => {
+                        this.ExecutePostJson(url, jsonBody, onSaved);
+                    });
+                });
+            } else if (rowId.Length > 0) {
+                Dictionary<string, string> emptyVals = new Dictionary<string, string>();
+                this.formModal.OpenEdit(formTitle, saveUrl, rowId, fields, emptyVals, (string url, string jsonBody) => {
+                    this.ExecutePostJson(url, jsonBody, onSaved);
+                });
+            } else {
+                this.formModal.OpenCreate(formTitle, saveUrl, fields, (string url, string jsonBody) => {
+                    this.ExecutePostJson(url, jsonBody, onSaved);
+                });
+            }
+        });
+    }
+
+    private void ExecutePostJson(string url, string jsonBody, Action onDone) {
+        ApiClient.PostJson(url, jsonBody, (int code, string body) => {
+            string msg = "";
+            if (code == 200 && MvcJson.ParseEnvelope(body, out msg)) {
+                this.ShowToast(msg.Length > 0 && msg != "ok" ? msg : "操作成功");
+                onDone();
+            } else {
+                if (msg.Length == 0) { msg = "操作失败 (HTTP " + code.ToString() + ")"; }
+                this.ShowToast(msg);
+            }
+        });
+    }
+}
+
+public static class Program {
+    public static int Main() {
+        AdminTemplateApp app = new AdminTemplateApp();
+        WindowRuntime.Run(app);
+        return 0;
     }
 }

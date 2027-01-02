@@ -1,120 +1,71 @@
-# Zan Admin 标准配置驱动后台解决方案
+# Zan 全栈企业级 Admin 后台模板（Zan.Mvc + Zan.Gui 2.0 + DataTable）
 
-单项目包含 **端云共享协议 (`shared/`) + 纯 Zan 服务端 (`server/`) + 单轨同源客户端 (`client/`)**，零 `#if WASM32`、零 `DesktopHttp.zan`，客户端直调 `Zan.Net.Http.Client.HttpClient`，服务端基于 `Zan.Web` 下发 2 级分组菜单、通用列表页与通用功能页 Schema。
+基于 **`Zan.Mvc`**（统一企业后端）+ **`Zan.Gui` 2.0** + **`Zan.Gui.DataTable`** + **`Zan.Json`** + **`Zan.Gui.Native.HostHttp`** 构建的通用企业管理后台模板。
 
-## 目录结构
+## 架构特点：后端通用，前端可自由切换
 
-```text
-templates/admin/
-├── shared/
-│   └── *.zan（MenuItem/ListSchema/FeatureSchema/SchemaParser 等）              # 端云共享协议（2 级菜单、列表/功能页 Schema 与解析器）
-├── server/                     # 纯 Zan HTTP 服务端（Zan.Web）
-│   ├── zan.proj
-│   ├── zan.pkg
-│   └── src/
-│       └── main.zan            # /api/login、/api/menu、/api/schema/*、CRUD 示例接口
-└── client/                     # Zan.Gui 客户端（桌面端 & Wasm 单轨同源）
-    ├── zan.proj
-    ├── zan.pkg
-    └── src/
-        ├── AdminTemplateApp.zan # 壳层（BlankLayout + BaseLayout + 可折叠 2 级菜单 + 多标签）
-        ├── Core/
-        │   └── ApiClient.zan    # 单轨直调 Zan.Net.Http.Client.HttpClient
-        ├── Layouts/
-        │   └── ThemeDrawer.zan  # 主题抽屉（浅色/深色、紧凑密度、主色预设）
-        ├── Overlays/
-        │   ├── ConfirmDialog.zan
-        │   ├── DetailDrawer.zan
-        │   ├── FormModal.zan
-        │   └── ToastBar.zan
-        └── Pages/
-            ├── SchemaListPage.zan    # 通用列表页（筛选 + 工具栏 + 表格 + 行操作）
-            ├── SchemaFeaturePage.zan # 通用功能页（KPI + KV + 表单 + 动作栏）
-            └── Builtin/
-                ├── LoginPage.zan
-                └── ErrorPage.zan     # 403/404/500 占位
-```
+- **统一 `Zan.Mvc` 后端（AdminUI v1.2 JSON 协议）**：内置 SQLite/ORM 自动迁移、RBAC 权限与菜单树、会话认证、用户/角色/部门/字典/定时任务/操作与登录日志/系统设置/运行监控/接口文档，并附带 `BizOrder` 示例业务模块（`CrudScreenController` 自动生成筛选、分页、动态表单、保存与批量操作接口）。
+- **前端可随时切换**：`server/config/app.json` 通过 `spaUrl: "/"` 与 `spaDir: "../client/dist"` 同源托管前端静态目录。同一套后端接口可直接对接：
+  - **Zan.Gui 桌面客户端**（原生窗口 `AdminClient`）
+  - **Zan.Gui Wasm 网页版**（默认托管 `client/dist/app.wasm`）
+  - **标准 Web 前端（AdminUI / Vue / React）**——只需把 `spaDir` 指向对应 Web 构建目录，后端零改动。
+- **跨平台异步网络（`HostHttp`）**：`ApiClient.zan` 在 Wasm 下通过 `Zan.Gui.Native.HostHttp` 桥接浏览器 `fetch()` 发送同源请求，在桌面端通过 `HostHttp.CustomSender` 在后台线程独立发起 `HttpClient` 请求并由 `Window.Dispatch` 回到 UI 线程；所有业务页面零 `#if WASM32`。
+- **直接复用 `Zan.Gui.DataTable` (`DataGrid`) 与原生浮层**：多列排序、勾选批量操作、行内筛选、高级筛选构建器 (`OpenFilterBuilder`)、列配置 (`OpenColumnChooser`)、底部汇总行、右键菜单、双击详情抽屉 (`Drawer` + `Descriptions`)、动态弹窗表单 (`Modal`) 与 CSV 导出 (`GridExport.ToCsv`)。
 
-## 2 级菜单协议
+## 编译与运行（在 `zan-lang` 仓库根目录执行）
 
-`GET /api/menu` 每行返回 6 列（兼容旧 5 列无 `group` 格式）：
-
-```text
-id|group|label|route|pageType|schemaId
-```
-
-示例：
-
-```text
-dashboard|工作台|概览仪表盘|#/dashboard|feature|dashboard
-orders|业务中心|订单列表|#/orders|list|orders
-users|业务中心|用户管理|#/users|list|users
-settings|系统管理|系统设置|#/settings|feature|settings
-```
-
-测试账号：`admin` / `zan123`
-
-## 编译与运行
-
-### 1. 编译并启动服务端（纯 Zan）
-
+macOS（Homebrew LLVM/LLD）需先确保环境变量包含 LLVM/LLD：
 ```bash
-./build/zanc templates/admin/server/src/main.zan \
-  templates/admin/shared/*.zan \
-  -I ../zan-packages-split/zan-web/src \
-  -I ../zan-packages-split/zan-json/src \
-  -I ../zan-packages-split/zan-net/src \
-  -I ../zan-packages-split/zan-security/src \
-  -I ../zan-packages-split/zan-io/src \
-  -I ../zan-packages-split/zan-diagnostics/src \
-  -I ../zan-packages-split/zan-text/src \
-  --no-strict-null --no-strict-tasks --strictness learn --auto-stdlib --stdlib-path stdlib \
-  --runtime-dir build/pure-zan-rt/macos-arm64 \
+export PATH="/Users/qq/.homebrew/opt/llvm/bin:/Users/qq/.homebrew/opt/lld/bin:$PATH"
+export DYLD_LIBRARY_PATH="/Users/qq/.homebrew/opt/llvm/lib"
+```
+
+### 1. 编译并启动服务端（默认端口 `8088`，同时托管 Wasm 前端）
+```bash
+ZAN_NO_PULLIN_FILTER=1 ./build/zanc \
+  templates/admin/server/src/main.zan \
+  templates/admin/server/src/Model/BizOrder.zan \
+  templates/admin/server/src/Controller/OrdersController.zan \
+  --pkg-dir /Users/qq/Desktop/zan-packages-split \
   -o templates/admin/server/AdminServer
 
-./templates/admin/server/AdminServer
+cd templates/admin/server && ./AdminServer
 ```
 
-默认监听 `127.0.0.1:8088`（支持 `HOST` / `PORT` 环境变量）。
-
-### 2. 编译客户端（桌面端）
-
+### 2. 编译并启动桌面客户端
 ```bash
-./build/zanc templates/admin/client/src/AdminTemplateApp.zan \
+ZAN_NO_PULLIN_FILTER=1 ./build/zanc \
   templates/admin/shared/*.zan \
+  templates/admin/client/src/*.zan \
   templates/admin/client/src/Core/*.zan \
   templates/admin/client/src/Layouts/*.zan \
   templates/admin/client/src/Overlays/*.zan \
   templates/admin/client/src/Pages/*.zan \
   templates/admin/client/src/Pages/Builtin/*.zan \
-  -I ../zan-packages-split/zan-gui/src \
-  -I ../zan-packages-split/zan-drawing/src \
-  -I ../zan-packages-split/zan-textlayout/src \
-  -I ../zan-packages-split/zan-net/src \
-  -I ../zan-packages-split/zan-security/src \
-  -I ../zan-packages-split/zan-io/src \
-  --no-strict-null --no-strict-tasks --auto-stdlib --stdlib-path stdlib \
-  --runtime-dir build/pure-zan-rt/macos-arm64 \
+  --pkg-dir /Users/qq/Desktop/zan-packages-split \
   -o templates/admin/client/AdminClient
+
+./templates/admin/client/AdminClient
 ```
 
-### 3. 编译客户端（Wasm 网页版）
-
+### 3. 编译并浏览 Wasm 网页版
 ```bash
-./build/zanc templates/admin/client/src/AdminTemplateApp.zan \
+ZAN_NO_PULLIN_FILTER=1 ./build/zanc \
+  --target wasm32 --wasm-platform=web \
   templates/admin/shared/*.zan \
+  templates/admin/client/src/*.zan \
   templates/admin/client/src/Core/*.zan \
   templates/admin/client/src/Layouts/*.zan \
   templates/admin/client/src/Overlays/*.zan \
   templates/admin/client/src/Pages/*.zan \
   templates/admin/client/src/Pages/Builtin/*.zan \
-  -I ../zan-packages-split/zan-gui/src \
-  -I ../zan-packages-split/zan-drawing/src \
-  -I ../zan-packages-split/zan-textlayout/src \
-  -I ../zan-packages-split/zan-net/src \
-  -I ../zan-packages-split/zan-security/src \
-  -I ../zan-packages-split/zan-io/src \
-  --target wasm32 --wasm-platform web --publish \
-  --no-strict-null --no-strict-tasks --auto-stdlib --stdlib-path stdlib \
+  --pkg-dir /Users/qq/Desktop/zan-packages-split \
   -o templates/admin/client/dist/app.wasm
+
+gzip -kf templates/admin/client/dist/app.wasm
 ```
+
+启动 `AdminServer` 后，在浏览器直接访问 `127.0.0.1:8088/` 即可同源使用 Wasm 版后台。
+
+- **默认演示账号**：`admin`
+- **默认演示密码**：`admin-demo-2027`（可在 `server/config/app.json` 的 `auth.bootstrapPassword` 中修改，空库初始化要求不少于 12 位）

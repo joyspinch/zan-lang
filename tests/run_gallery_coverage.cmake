@@ -27,6 +27,7 @@ if(last_entry GREATER_EQUAL 0)
 endif()
 
 file(GLOB_RECURSE manifests LIST_DIRECTORIES false
+  "${ROOT}/templates/*/template.manifest"
   "${ROOT}/templates/*/*/template.manifest")
 foreach(manifest IN LISTS manifests)
   file(READ "${manifest}" text)
@@ -45,6 +46,10 @@ endforeach()
 file(GLOB template_dirs LIST_DIRECTORIES true "${ROOT}/templates/*/*")
 foreach(dir IN LISTS template_dirs)
   if(NOT IS_DIRECTORY "${dir}")
+    continue()
+  endif()
+  get_filename_component(parent_dir "${dir}" DIRECTORY)
+  if(EXISTS "${parent_dir}/template.manifest")
     continue()
   endif()
   if(NOT EXISTS "${dir}/template.manifest")
