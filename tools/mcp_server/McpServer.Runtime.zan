@@ -1,0 +1,574 @@
+using System;
+using System.IO;
+using System.Text;
+using System.Diagnostics;
+using System.Threading;
+using Zan.Json;
+
+partial class McpServer {
+    // ---- zan_run (compile + execute + optional ARC leak check) --------------
+
+    static JsonValue ParseLeakReport(List<string> lines, bool enabled) {
+        JsonValue rep = JsonValue.NewObject();
+        rep.Put("enabled", JsonValue.NewBool(enabled));
+        if (!enabled) { return rep; }
+
+        JsonValue leakLines = JsonValue.NewArray();
+        int leakedObjects = 0;
+        int cycleGroups = 0;
+        bool sawClean = false;
+        bool sawLeak = false;
+
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string l = McpServer.StripAnsi(lines[i]);
+            string low = l.ToLower();
+            if (McpServer.Find(low, "leak") >= 0
+                || McpServer.Find(low, "cycle") >= 0
+                || McpServer.Find(low, "arc ") >= 0
+                || McpServer.Find(low, "zan_rt") >= 0
+                || McpServer.Find(low, "retained") >= 0) {
+                if (leakLines.Count() < 40) {
+                    leakLines.Append(JsonValue.NewStr(l));
+                }
+                if (McpServer.Find(low, "0 leaked") >= 0
+                    || McpServer.Find(low, "no leaks") >= 0
+                    || McpServer.Find(low, "leaks: 0") >= 0) {
+                    sawClean = true;
+                } else if (McpServer.Find(low, "leaked") >= 0
+                           || McpServer.Find(low, "leak detected") >= 0
+                           || McpServer.Find(low, "reference cycle") >= 0) {
+                    sawLeak = true;
+                    leakedObjects = leakedObjects + 1;
+                    if (McpServer.Find(low, "cycle") >= 0) {
+                        cycleGroups = cycleGroups + 1;
+                    }
+                }
+            }
+        }
+        rep.Put("clean", JsonValue.NewBool(!sawLeak && (sawClean || leakedObjects == 0)));
+        rep.Put("leakedSignals", JsonValue.NewNum(Convert.ToString(leakedObjects)));
+        rep.Put("cycleSignals", JsonValue.NewNum(Convert.ToString(cycleGroups)));
+        rep.Put("lines", leakLines);
+        return rep;
+    }
+
+    static async string ZanRunAsync(JsonValue args, string requestKey) {
+        if (!McpServer.CanExec() || McpServer.readOnly) {
+            return "error: command execution is disabled on this server";
+        }
+        if (!McpServer.ZanToolsAvailable()) { return McpServer.NoZancMsg(); }
+
+        string entry = args.Str("entry", "");
+        if (entry == "") { entry = args.Str("file", ""); }
+        string content = args.Str("content", "");
+        bool checkLeaks = args.Bool("check_leaks", false);
+        int timeoutMs = args.Int("timeout_ms", 30000);
+        if (timeoutMs < 100) { timeoutMs = 100; }
+        if (timeoutMs > 300000) { timeoutMs = 300000; }
+
+        string cwd = McpServer.root;
+        string cwdRel = args.Str("cwd", "");
+        if (cwdRel != "") {
+            cwd = McpServer.Resolve(cwdRel);
+            if (cwd == "" || !McpServer.PathInsideRoot(cwd)) { return McpServer.OutsideMsg(cwdRel); }
+            if (!Directory.Exists(cwd)) { return "error: working directory not found: " + cwdRel; }
+        }
+
+        string dir = McpServer.CreateToolOutputDir("mcp_run");
+        try {
+            string sourcePath = "";
+            if (content != "") {
+                string fname = args.Str("filename", "run_snippet.zan");
+                if (!McpServer.IsBareName(fname)) {
+                    return "error: filename must be a bare file name";
+                }
+                sourcePath = dir + "/" + fname;
+                McpServer.WriteFileText(sourcePath, content);
+            } else {
+                if (entry == "") { entry = McpServer.DetectEntry(); }
+                if (entry == "") { return "error: provide 'entry'/'file' or inline 'content'"; }
+                sourcePath = McpServer.Resolve(entry);
+                if (sourcePath == "") { return McpServer.OutsideMsg(entry); }
+                if (!File.Exists(sourcePath)) { return "error: entry not found: " + entry; }
+            }
+
+            JsonValue compileOpts = JsonValue.NewObject();
+            if (args.Has("extra_files")) { compileOpts.Put("extra_files", args.Get("extra_files")); }
+            if (args.Has("defines")) { compileOpts.Put("defines", args.Get("defines")); }
+            if (args.Has("optimize")) { compileOpts.Put("optimize", args.Get("optimize")); }
+            if (args.Has("strictness")) { compileOpts.Put("strictness", args.Get("strictness")); }
+            if (args.Bool("debug", false) || checkLeaks) {
+                compileOpts.Put("debug", JsonValue.NewBool(true));
+            }
+            if (checkLeaks) {
+                compileOpts.Put("arc_guard", JsonValue.NewBool(true));
+                compileOpts.Put("check_leaks", JsonValue.NewBool(true));
+            }
+
+            string exePath = dir + "/app" + McpServer.ExeSuffix();
+            string compJson = await McpServer.CompileSource(sourcePath, exePath, compileOpts, requestKey, false);
+            if (compJson.StartsWith("error:")) { return compJson; }
+            JsonValue? compDoc = McpServer.ParseBody(compJson);
+            if (compDoc == null || !compDoc.Bool("ok", false) || !File.Exists(exePath)) {
+                JsonValue fail = JsonValue.NewObject();
+                fail.Put("ok", JsonValue.NewBool(false));
+                fail.Put("phase", JsonValue.NewStr("compile"));
+                if (compDoc != null) { fail.Put("compiler", compDoc); }
+                else { fail.Put("raw", JsonValue.NewStr(compJson)); }
+                return fail.ToJson();
+            }
+
+            List<string> progArgs = McpServer.ParseStringListArg(args, "args");
+            PendingJob runJob;
+            if (checkLeaks) {
+                #if WINDOWS
+                StringBuilder cmdSb = new StringBuilder();
+                cmdSb.Append("set ZAN_RT_HARD=1&& \"" + exePath.Replace("/", "\\") + "\"");
+                for (int i = 0; i < progArgs.Count; i = i + 1) {
+                    cmdSb.Append(" \"" + progArgs[i] + "\"");
+                }
+                List<string> wArgs = new List<string>();
+                wArgs.Add(cmdSb.ToString());
+                runJob = await McpServer.RunProcessAsync("cmd.exe", wArgs, cwd, requestKey,
+                    timeoutMs, McpServer.DEFAULT_PROCESS_OUTPUT_BYTES);
+                #else
+                List<string> envArgs = new List<string>();
+                envArgs.Add("ZAN_RT_HARD=1");
+                envArgs.Add(exePath);
+                for (int i = 0; i < progArgs.Count; i = i + 1) {
+                    envArgs.Add(progArgs[i]);
+                }
+                runJob = await McpServer.RunProcessAsync("/usr/bin/env", envArgs, cwd, requestKey,
+                    timeoutMs, McpServer.DEFAULT_PROCESS_OUTPUT_BYTES);
+                #endif
+            } else {
+                runJob = await McpServer.RunProcessAsync(exePath, progArgs, cwd, requestKey,
+                    timeoutMs, McpServer.DEFAULT_PROCESS_OUTPUT_BYTES);
+            }
+
+            ProcessResult res = runJob.result;
+            StringBuilder outSb = new StringBuilder();
+            for (int i = 0; i < res.lines.Count; i = i + 1) {
+                outSb.Append(McpServer.StripAnsi(res.lines[i]));
+                outSb.Append("\n");
+            }
+            JsonValue leakRep = McpServer.ParseLeakReport(res.lines, checkLeaks);
+            bool runOk = runJob.status == "completed" && res.exitCode == 0
+                && (!checkLeaks || leakRep.Bool("clean", true));
+
+            JsonValue o = JsonValue.NewObject();
+            o.Put("ok", JsonValue.NewBool(runOk));
+            o.Put("phase", JsonValue.NewStr("run"));
+            o.Put("exitCode", JsonValue.NewNum(Convert.ToString(res.exitCode)));
+            o.Put("status", JsonValue.NewStr(runJob.status));
+            o.Put("timedOut", JsonValue.NewBool(runJob.status == "timeout"));
+            o.Put("outputTruncated", JsonValue.NewBool(runJob.outputTruncated));
+            o.Put("stdout", JsonValue.NewStr(outSb.ToString()));
+            o.Put("leaks", leakRep);
+            return o.ToJson();
+        } finally {
+            Directory.DeleteRecursive(dir);
+        }
+    }
+
+    // ---- zan_test (single .zan test or ctest suite) -------------------------
+
+    static async string ZanTestAsync(JsonValue args, string requestKey) {
+        if (!McpServer.CanExec() || McpServer.readOnly) {
+            return "error: command execution is disabled on this server";
+        }
+        string file = args.Str("file", "");
+        if (file != "") {
+            JsonValue runArgs = JsonValue.NewObject();
+            runArgs.Put("file", JsonValue.NewStr(file));
+            runArgs.Put("check_leaks", JsonValue.NewBool(args.Bool("check_leaks", true)));
+            runArgs.Put("timeout_ms", JsonValue.NewNum(Convert.ToString(args.Int("timeout_ms", 60000))));
+            if (args.Has("args")) { runArgs.Put("args", args.Get("args")); }
+            if (args.Has("extra_files")) { runArgs.Put("extra_files", args.Get("extra_files")); }
+            return await McpServer.ZanRunAsync(runArgs, requestKey);
+        }
+
+        string buildDirRel = args.Str("build_dir", "build");
+        string buildDir = McpServer.Resolve(buildDirRel);
+        if (buildDir == "" || !McpServer.PathInsideRoot(buildDir)) {
+            return McpServer.OutsideMsg(buildDirRel);
+        }
+        if (!Directory.Exists(buildDir)) {
+            return "error: build directory not found: " + buildDirRel
+                + "; pass 'file' to run a single .zan test or 'build_dir' for ctest";
+        }
+
+        int timeoutMs = args.Int("timeout_ms", 120000);
+        if (timeoutMs < 1000) { timeoutMs = 1000; }
+        if (timeoutMs > 600000) { timeoutMs = 600000; }
+        int jobs = args.Int("jobs", 4);
+        if (jobs < 1) { jobs = 1; }
+        if (jobs > 16) { jobs = 16; }
+
+        List<string> argv = new List<string>();
+        argv.Add("--test-dir");
+        argv.Add(buildDir);
+        argv.Add("--output-on-failure");
+        argv.Add("-j");
+        argv.Add(Convert.ToString(jobs));
+        string filter = McpServer.Trim(args.Str("filter", ""));
+        if (filter == "") { filter = McpServer.Trim(args.Str("pattern", "")); }
+        if (filter != "") {
+            argv.Add("-R");
+            argv.Add(filter);
+        }
+
+        PendingJob job = await McpServer.RunProcessAsync("ctest", argv, McpServer.root,
+            requestKey, timeoutMs, McpServer.DEFAULT_PROCESS_OUTPUT_BYTES);
+        ProcessResult res = job.result;
+        StringBuilder outSb = new StringBuilder();
+        JsonValue failedTests = JsonValue.NewArray();
+        string summaryLine = "";
+        int passedCount = 0;
+        int failedCount = 0;
+
+        for (int i = 0; i < res.lines.Count; i = i + 1) {
+            string line = McpServer.StripAnsi(res.lines[i]);
+            outSb.Append(line + "\n");
+            if (McpServer.Find(line, "tests passed,") >= 0) {
+                summaryLine = McpServer.Trim(line);
+            }
+            if (McpServer.Find(line, "   Passed") >= 0) {
+                passedCount = passedCount + 1;
+            } else if (McpServer.Find(line, "***Failed") >= 0
+                       || McpServer.Find(line, "***Timeout") >= 0
+                       || McpServer.Find(line, "***Exception") >= 0) {
+                failedCount = failedCount + 1;
+                if (failedTests.Count() < 50) {
+                    failedTests.Append(JsonValue.NewStr(McpServer.Trim(line)));
+                }
+            }
+        }
+
+        JsonValue o = JsonValue.NewObject();
+        o.Put("ok", JsonValue.NewBool(job.status == "completed" && res.exitCode == 0));
+        o.Put("runner", JsonValue.NewStr("ctest"));
+        o.Put("buildDir", JsonValue.NewStr(buildDirRel));
+        if (filter != "") { o.Put("filter", JsonValue.NewStr(filter)); }
+        o.Put("exitCode", JsonValue.NewNum(Convert.ToString(res.exitCode)));
+        o.Put("status", JsonValue.NewStr(job.status));
+        o.Put("passed", JsonValue.NewNum(Convert.ToString(passedCount)));
+        o.Put("failed", JsonValue.NewNum(Convert.ToString(failedCount)));
+        o.Put("summary", JsonValue.NewStr(summaryLine));
+        o.Put("failedTests", failedTests);
+        o.Put("output", JsonValue.NewStr(outSb.ToString()));
+        return o.ToJson();
+    }
+
+    // ---- zan_format (zanfmt wrapper) ----------------------------------------
+
+    static async string ZanFormatAsync(JsonValue args, string requestKey) {
+        if (!McpServer.CanExec()) {
+            return "error: command execution is disabled on this server";
+        }
+        string zanfmt = McpServer.FindSiblingTool("zanfmt");
+        if (zanfmt == "") {
+            return "error: zanfmt binary not found next to zanc or in build/";
+        }
+        string file = args.Str("file", "");
+        string content = args.Str("content", "");
+        bool checkOnly = args.Bool("check", false);
+
+        if (content != "") {
+            string dir = McpServer.CreateToolOutputDir("mcp_fmt");
+            try {
+                string tmp = dir + "/input.zan";
+                McpServer.WriteFileText(tmp, content);
+                List<string> argv = new List<string>();
+                argv.Add(checkOnly ? "--check" : "--stdout");
+                argv.Add(tmp);
+                PendingJob job = await McpServer.RunProcessAsync(zanfmt, argv, McpServer.root, requestKey, 30000, 1048576);
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < job.result.lines.Count; i = i + 1) {
+                    sb.Append(job.result.lines[i] + "\n");
+                }
+                JsonValue o = JsonValue.NewObject();
+                o.Put("ok", JsonValue.NewBool(job.status == "completed" && job.result.exitCode == 0));
+                o.Put("exitCode", JsonValue.NewNum(Convert.ToString(job.result.exitCode)));
+                o.Put("check", JsonValue.NewBool(checkOnly));
+                if (!checkOnly) { o.Put("formatted", JsonValue.NewStr(sb.ToString())); }
+                else { o.Put("needsFormat", JsonValue.NewBool(job.result.exitCode != 0)); }
+                return o.ToJson();
+            } finally {
+                Directory.DeleteRecursive(dir);
+            }
+        }
+
+        if (file == "") { return "error: provide 'file' or inline 'content'"; }
+        if (!checkOnly && !McpServer.Mutable()) { return McpServer.ReadOnlyMsg(); }
+        string full = McpServer.Resolve(file);
+        if (full == "" || !McpServer.PathInsideRoot(full)) { return McpServer.OutsideMsg(file); }
+        if (!File.Exists(full)) { return "error: file not found: " + file; }
+
+        List<string> argv2 = new List<string>();
+        if (checkOnly) { argv2.Add("--check"); }
+        argv2.Add(full);
+        PendingJob job2 = await McpServer.RunProcessAsync(zanfmt, argv2, McpServer.root, requestKey, 30000, 262144);
+        StringBuilder out2 = new StringBuilder();
+        for (int i = 0; i < job2.result.lines.Count; i = i + 1) {
+            out2.Append(job2.result.lines[i] + "\n");
+        }
+        JsonValue r = JsonValue.NewObject();
+        r.Put("ok", JsonValue.NewBool(job2.status == "completed" && job2.result.exitCode == 0));
+        r.Put("file", JsonValue.NewStr(file));
+        r.Put("check", JsonValue.NewBool(checkOnly));
+        r.Put("exitCode", JsonValue.NewNum(Convert.ToString(job2.result.exitCode)));
+        if (checkOnly) { r.Put("needsFormat", JsonValue.NewBool(job2.result.exitCode != 0)); }
+        r.Put("output", JsonValue.NewStr(out2.ToString()));
+        return r.ToJson();
+    }
+
+    // ---- zan_debug (lightweight zan-dap stdio bridge) -----------------------
+
+    static bool SendDapFrame(ProcessSpawn dap, int seq, string command, JsonValue? arguments) {
+        JsonValue req = JsonValue.NewObject();
+        req.Put("seq", JsonValue.NewNum(Convert.ToString(seq)));
+        req.Put("type", JsonValue.NewStr("request"));
+        req.Put("command", JsonValue.NewStr(command));
+        if (arguments != null) { req.Put("arguments", arguments); }
+        string body = req.ToJson();
+        byte[] bodyBytes = body.ToBytes();
+        string header = "Content-Length: " + Convert.ToString(bodyBytes.Length) + "\r\n\r\n";
+        return dap.Write(header + body);
+    }
+
+    static List<JsonValue> DrainDapFrames(ProcessSpawn dap, ref string buf, int waitMs) {
+        List<JsonValue> frames = new List<JsonValue>();
+        long deadline = Stopwatch.GetMilliseconds() + waitMs;
+        while (true) {
+            string chunk = dap.ReadAvailable(8192);
+            if (chunk.Length > 0) {
+                buf = buf + chunk;
+            }
+            while (true) {
+                int hdrEnd = McpServer.Find(buf, "\r\n\r\n");
+                if (hdrEnd < 0) { break; }
+                string hdr = buf.Substring(0, hdrEnd);
+                int clPos = McpServer.Find(hdr.ToLower(), "content-length:");
+                if (clPos < 0) {
+                    buf = buf.Substring(hdrEnd + 4, buf.Length - hdrEnd - 4);
+                    continue;
+                }
+                int numStart = clPos + 15;
+                int numEnd = numStart;
+                while (numEnd < hdr.Length && (hdr[numEnd] & 255) != 13 && (hdr[numEnd] & 255) != 10) {
+                    numEnd = numEnd + 1;
+                }
+                int len = McpServer.ParseInt(McpServer.Trim(hdr.Substring(numStart, numEnd - numStart)), 0);
+                int bodyStart = hdrEnd + 4;
+                if (len <= 0 || buf.Length < bodyStart + len) { break; }
+                string payload = buf.Substring(bodyStart, len);
+                buf = buf.Substring(bodyStart + len, buf.Length - bodyStart - len);
+                JsonValue? msg = McpServer.ParseBody(payload);
+                if (msg != null && msg.IsObject()) { frames.Add(msg); }
+            }
+            if (frames.Count > 0 || Stopwatch.GetMilliseconds() >= deadline || dap.HasExitCode()) {
+                break;
+            }
+            Thread.Sleep(15);
+        }
+        return frames;
+    }
+
+    static string RunDapSessionSync(string zanDap, string program, string bpFile, int bpLine,
+                                    string evalExpr, int timeoutMs) {
+        List<string> dapArgs = new List<string>();
+        ProcessSpawn? dap = ProcessSpawn.SpawnManaged(zanDap, dapArgs, McpServer.root);
+        if (dap == null) { return "error: failed to launch zan-dap at " + zanDap; }
+
+        JsonValue report = JsonValue.NewObject();
+        JsonValue events = JsonValue.NewArray();
+        string buf = "";
+        int seq = 1;
+        int threadId = 1;
+        bool stopped = false;
+        string stopReason = "";
+        bool terminated = false;
+
+        try {
+            JsonValue initArgs = JsonValue.NewObject();
+            initArgs.Put("adapterID", JsonValue.NewStr("zan-mcp"));
+            initArgs.Put("linesStartAt1", JsonValue.NewBool(true));
+            initArgs.Put("columnsStartAt1", JsonValue.NewBool(true));
+            McpServer.SendDapFrame(dap, seq, "initialize", initArgs);
+            seq = seq + 1;
+            McpServer.DrainDapFrames(dap, ref buf, 2000);
+
+            JsonValue launchArgs = JsonValue.NewObject();
+            launchArgs.Put("program", JsonValue.NewStr(program));
+            launchArgs.Put("cwd", JsonValue.NewStr(McpServer.root));
+            launchArgs.Put("stopOnEntry", JsonValue.NewBool(false));
+            McpServer.SendDapFrame(dap, seq, "launch", launchArgs);
+            seq = seq + 1;
+            McpServer.DrainDapFrames(dap, ref buf, 2000);
+
+            if (bpFile != "" && bpLine > 0) {
+                JsonValue bpArgs = JsonValue.NewObject();
+                JsonValue srcObj = JsonValue.NewObject();
+                srcObj.Put("path", JsonValue.NewStr(bpFile));
+                bpArgs.Put("source", srcObj);
+                JsonValue bps = JsonValue.NewArray();
+                JsonValue bp = JsonValue.NewObject();
+                bp.Put("line", JsonValue.NewNum(Convert.ToString(bpLine)));
+                bps.Append(bp);
+                bpArgs.Put("breakpoints", bps);
+                McpServer.SendDapFrame(dap, seq, "setBreakpoints", bpArgs);
+                seq = seq + 1;
+                McpServer.DrainDapFrames(dap, ref buf, 1500);
+            }
+
+            McpServer.SendDapFrame(dap, seq, "configurationDone", JsonValue.NewObject());
+            seq = seq + 1;
+
+            long deadline = Stopwatch.GetMilliseconds() + timeoutMs;
+            while (Stopwatch.GetMilliseconds() < deadline && !stopped && !terminated) {
+                List<JsonValue> fs = McpServer.DrainDapFrames(dap, ref buf, 250);
+                for (int i = 0; i < fs.Count; i = i + 1) {
+                    JsonValue f = fs[i];
+                    if (f.Str("type", "") != "event") { continue; }
+                    string ev = f.Str("event", "");
+                    if (ev == "stopped") {
+                        stopped = true;
+                        JsonValue b = f.Get("body");
+                        if (b != null) {
+                            stopReason = b.Str("reason", "stopped");
+                            threadId = b.Int("threadId", 1);
+                        }
+                        events.Append(f);
+                    } else if (ev == "terminated" || ev == "exited") {
+                        terminated = true;
+                        events.Append(f);
+                    } else if (ev == "output" && events.Count() < 40) {
+                        events.Append(f);
+                    }
+                }
+            }
+
+            if (stopped) {
+                JsonValue stArgs = JsonValue.NewObject();
+                stArgs.Put("threadId", JsonValue.NewNum(Convert.ToString(threadId)));
+                stArgs.Put("startFrame", JsonValue.NewNum("0"));
+                stArgs.Put("levels", JsonValue.NewNum("20"));
+                int stSeq = seq;
+                McpServer.SendDapFrame(dap, seq, "stackTrace", stArgs);
+                seq = seq + 1;
+
+                int topFrameId = 0;
+                List<JsonValue> stFrames = McpServer.DrainDapFrames(dap, ref buf, 2000);
+                for (int i = 0; i < stFrames.Count; i = i + 1) {
+                    JsonValue f = stFrames[i];
+                    if (f.Str("type", "") == "response" && f.Int("request_seq", 0) == stSeq) {
+                        JsonValue body = f.Get("body");
+                        if (body != null) {
+                            report.Put("stackTrace", body.Get("stackFrames"));
+                            JsonValue sf = body.Get("stackFrames");
+                            if (sf != null && sf.IsArray() && sf.Count() > 0) {
+                                topFrameId = sf.At(0).Int("id", 0);
+                            }
+                        }
+                    }
+                }
+
+                if (evalExpr != "" && topFrameId >= 0) {
+                    JsonValue evArgs = JsonValue.NewObject();
+                    evArgs.Put("expression", JsonValue.NewStr(evalExpr));
+                    evArgs.Put("frameId", JsonValue.NewNum(Convert.ToString(topFrameId)));
+                    evArgs.Put("context", JsonValue.NewStr("watch"));
+                    int evSeq = seq;
+                    McpServer.SendDapFrame(dap, seq, "evaluate", evArgs);
+                    seq = seq + 1;
+                    List<JsonValue> evFrames = McpServer.DrainDapFrames(dap, ref buf, 2000);
+                    for (int i = 0; i < evFrames.Count; i = i + 1) {
+                        JsonValue f = evFrames[i];
+                        if (f.Str("type", "") == "response" && f.Int("request_seq", 0) == evSeq) {
+                            report.Put("evaluate", f.Get("body"));
+                        }
+                    }
+                }
+            }
+
+            JsonValue discArgs = JsonValue.NewObject();
+            discArgs.Put("terminateDebuggee", JsonValue.NewBool(true));
+            McpServer.SendDapFrame(dap, seq, "disconnect", discArgs);
+            McpServer.DrainDapFrames(dap, ref buf, 500);
+        } finally {
+            if (!dap.HasExitCode()) {
+                dap.Kill();
+                dap.WaitExitCode(2000);
+            }
+            dap.Close();
+        }
+
+        report.Put("ok", JsonValue.NewBool(stopped || terminated));
+        report.Put("stopped", JsonValue.NewBool(stopped));
+        report.Put("stopReason", JsonValue.NewStr(stopReason));
+        report.Put("terminated", JsonValue.NewBool(terminated));
+        report.Put("events", events);
+        return report.ToJson();
+    }
+
+    static async string ZanDebugAsync(JsonValue args, string requestKey) {
+        if (!McpServer.CanExec() || McpServer.readOnly) {
+            return "error: command execution is disabled on this server";
+        }
+        string zanDap = McpServer.FindSiblingTool("zan-dap");
+        if (zanDap == "") {
+            return "error: zan-dap binary not found next to zanc or in build/";
+        }
+
+        string programRel = args.Str("program", "");
+        string fileRel = args.Str("file", "");
+        if (fileRel == "") { fileRel = args.Str("entry", ""); }
+        int bpLine = args.Int("breakpoint_line", 0);
+        string bpFileRel = args.Str("breakpoint_file", fileRel);
+        string evalExpr = args.Str("eval", "");
+        int timeoutMs = args.Int("timeout_ms", 15000);
+        if (timeoutMs < 1000) { timeoutMs = 1000; }
+        if (timeoutMs > 60000) { timeoutMs = 60000; }
+
+        string bpFileFull = "";
+        if (bpFileRel != "") {
+            bpFileFull = McpServer.Resolve(bpFileRel);
+            if (bpFileFull == "") { return McpServer.OutsideMsg(bpFileRel); }
+        }
+
+        if (programRel != "") {
+            string progFull = McpServer.Resolve(programRel);
+            if (progFull == "" || !File.Exists(progFull)) {
+                return "error: program binary not found: " + programRel;
+            }
+            return McpServer.RunDapSessionSync(zanDap, progFull, bpFileFull, bpLine, evalExpr, timeoutMs);
+        }
+
+        if (fileRel == "") { return "error: provide 'file' (.zan source) or 'program' (compiled -g binary)"; }
+        if (!McpServer.ZanToolsAvailable()) { return McpServer.NoZancMsg(); }
+        string srcFull = McpServer.Resolve(fileRel);
+        if (srcFull == "" || !File.Exists(srcFull)) { return "error: source file not found: " + fileRel; }
+
+        string dir = McpServer.CreateToolOutputDir("mcp_debug");
+        try {
+            JsonValue opts = JsonValue.NewObject();
+            opts.Put("debug", JsonValue.NewBool(true));
+            if (args.Has("extra_files")) { opts.Put("extra_files", args.Get("extra_files")); }
+            string exePath = dir + "/debug_app" + McpServer.ExeSuffix();
+            string compJson = await McpServer.CompileSource(srcFull, exePath, opts, requestKey, false);
+            if (compJson.StartsWith("error:")) { return compJson; }
+            JsonValue? compDoc = McpServer.ParseBody(compJson);
+            if (compDoc == null || !compDoc.Bool("ok", false) || !File.Exists(exePath)) {
+                JsonValue fail = JsonValue.NewObject();
+                fail.Put("ok", JsonValue.NewBool(false));
+                fail.Put("phase", JsonValue.NewStr("compile"));
+                if (compDoc != null) { fail.Put("compiler", compDoc); }
+                return fail.ToJson();
+            }
+            return McpServer.RunDapSessionSync(zanDap, exePath, bpFileFull, bpLine, evalExpr, timeoutMs);
+        } finally {
+            Directory.DeleteRecursive(dir);
+        }
+    }
+}

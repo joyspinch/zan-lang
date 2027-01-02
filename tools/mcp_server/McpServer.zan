@@ -22,8 +22,12 @@ partial class McpServer {
     static string serverName;
     static bool readOnly;
     static bool allowExec;
+    static bool allowNetwork;
+    static bool noNetwork;
     static string sandboxMode;
     static string sandboxCgroup;
+    static bool sandboxExplicit;
+    static bool sandboxFallback;
     static int maxRead;
     static int workers;
     static bool stdio;
@@ -90,7 +94,12 @@ partial class McpServer {
         McpServer.serverName = "zan-mcp";
         McpServer.readOnly = false;
         McpServer.allowExec = true;
-        McpServer.sandboxMode = McpServer.Env("MCP_SANDBOX", "required");
+        McpServer.allowNetwork = McpServer.Env("MCP_ALLOW_NETWORK", "") == "1";
+        McpServer.noNetwork = McpServer.Env("MCP_NO_NETWORK", "") == "1";
+        string envSandbox = Environment.GetEnvironmentVariable("MCP_SANDBOX");
+        McpServer.sandboxExplicit = envSandbox != "";
+        McpServer.sandboxFallback = false;
+        McpServer.sandboxMode = envSandbox != "" ? envSandbox : "required";
         McpServer.sandboxCgroup = McpServer.Env("MCP_SANDBOX_CGROUP", "");
         McpServer.maxRead = 8388608;
         McpServer.workers = 1;
@@ -204,8 +213,15 @@ partial class McpServer {
             if (a == "--no-exec") {
                 McpServer.allowExec = false; i = i + 1; continue;
             }
+            if (a == "--allow-network") {
+                McpServer.allowNetwork = true; McpServer.noNetwork = false; i = i + 1; continue;
+            }
+            if (a == "--no-network") {
+                McpServer.noNetwork = true; McpServer.allowNetwork = false; i = i + 1; continue;
+            }
             if (a == "--sandbox") {
                 McpServer.sandboxMode = hasNext ? Environment.ArgAt(i + 1) : "invalid";
+                McpServer.sandboxExplicit = true;
                 i = i + 2; continue;
             }
             if (a.Length >= 2 && a.Substring(0, 2) == "--") { i = i + 1; continue; }
@@ -353,12 +369,17 @@ partial class McpServer {
             Console.WriteLine(McpServer.BlastRadius("CallNode.Create", 3));
             Console.WriteLine("----------------------------------------");
             Console.WriteLine("4. Testing ArchCheck():");
-            Console.WriteLine(McpServer.ArchCheck());
+            Console.WriteLine(await McpServer.ArchCheckAsync(JsonValue.NewObject(), ""));
             Console.WriteLine("========================================");
             return;
         }
 
         if (McpServer.stdio) {
+            if (!McpServer.sandboxExplicit && McpServer.sandboxMode == "required"
+                && !McpServer.SandboxAvailable()) {
+                McpServer.sandboxMode = "process";
+                McpServer.sandboxFallback = true;
+            }
             int stdioRc = await McpServer.RunStdio();
             return;
         }
@@ -414,6 +435,8 @@ partial class McpServer {
         config.PutStr("name", McpServer.serverName);
         config.PutBool("readOnly", McpServer.readOnly);
         config.PutBool("allowExec", McpServer.allowExec);
+        config.PutBool("allowNetwork", McpServer.allowNetwork);
+        config.PutBool("noNetwork", McpServer.noNetwork);
         config.PutStr("sandbox", McpServer.sandboxMode);
         config.PutStr("cgroup", McpServer.sandboxCgroup);
         config.PutInt("maxRead", McpServer.maxRead);
@@ -444,6 +467,8 @@ partial class McpServer {
         McpServer.serverName = config.Str("name", "");
         McpServer.readOnly = config.Bool("readOnly", true);
         McpServer.allowExec = config.Bool("allowExec", false);
+        McpServer.allowNetwork = config.Bool("allowNetwork", false);
+        McpServer.noNetwork = config.Bool("noNetwork", false);
         McpServer.sandboxMode = config.Str("sandbox", "required");
         McpServer.sandboxCgroup = config.Str("cgroup", "");
         McpServer.maxRead = config.Int("maxRead", 8388608);
@@ -479,6 +504,11 @@ partial class McpServer {
 
     static bool CanExec() {
         return McpServer.allowExec && !McpServer.readOnly && McpServer.SandboxError() == "";
+    }
+
+    static bool CanNetwork() {
+        if (McpServer.noNetwork) { return false; }
+        return McpServer.allowNetwork || McpServer.sandboxMode == "process";
     }
 
     static string SandboxError() {
@@ -735,6 +765,7 @@ partial class McpServer {
             input.Complete();
         });
         if (!readerStarted) {
+            McpServer.StopAllManagedProcs();
             WorkspaceFreshness.StopWatcher();
             input.Dispose();
             NativeMemory.Free(McpServer.inBuf);
@@ -789,6 +820,7 @@ partial class McpServer {
             }
             if (!worked) { await Task.Delay(1); }
         }
+        McpServer.StopAllManagedProcs();
         WorkspaceFreshness.StopWatcher();
         input.Dispose();
         NativeMemory.Free(McpServer.inBuf);

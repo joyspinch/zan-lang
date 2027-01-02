@@ -37,6 +37,7 @@ partial class McpServer {
             server.OnRequest(McpServer.Handle);
             await server.Start();
         } finally {
+            McpServer.StopAllManagedProcs();
             WorkspaceFreshness.StopWatcher();
             server.Dispose();
             McpServer.httpSessions.Dispose();
@@ -283,8 +284,10 @@ partial class McpServer {
         o.Put("workspace", JsonValue.NewStr(McpServer.root));
         o.Put("readOnly", JsonValue.NewBool(McpServer.readOnly));
         o.Put("exec", JsonValue.NewBool(McpServer.CanExec()));
+        o.Put("network", JsonValue.NewBool(McpServer.CanNetwork()));
         o.Put("sandbox", JsonValue.NewStr(McpServer.sandboxMode));
         o.Put("sandboxAvailable", JsonValue.NewBool(McpServer.SandboxAvailable()));
+        o.Put("sandboxFallback", JsonValue.NewBool(McpServer.sandboxFallback));
         o.PutInt("worker", ProcessHost.WorkerId());
         o.Put("maxReadBytes", JsonValue.NewNum(Convert.ToString(McpServer.maxRead)));
         o.Put("zanTools", JsonValue.NewBool(McpServer.ZanToolsAvailable()));
@@ -570,6 +573,10 @@ partial class McpServer {
                 } else if (name == "zan_model_diff") {
                     image = JsonValue.NewObject();
                     text = McpServer.ModelDiffTool(targs, image);
+                } else if (name == "zan_gui_snapshot" || name == "gui_snapshot"
+                           || name == "zan_gui_preview" || name == "gui_preview") {
+                    image = JsonValue.NewObject();
+                    text = await McpServer.GuiSnapshotAsync(targs, requestKey, image);
                 } else {
                     text = await McpServer.CallTool(name, targs, requestKey);
                 }
@@ -586,7 +593,7 @@ partial class McpServer {
             item.Put("type", JsonValue.NewStr("text"));
             item.Put("text", JsonValue.NewStr(text));
             content.Append(item);
-            if (!bad && image != null) { content.Append(image); }
+            if (!bad && image != null && image.Has("data")) { content.Append(image); }
             r.Put("content", content);
             r.Put("isError", JsonValue.NewBool(bad));
             return McpServer.RpcResultDoc(id, r);
@@ -722,6 +729,11 @@ partial class McpServer {
         }
         if (name == "health_check") { return McpServer.HealthDoc().ToJson(); }
         if (name == "run_command") { return await McpServer.RunCommand(args, requestKey); }
+        if (name == "proc_start") { return await McpServer.ProcStartAsync(args); }
+        if (name == "proc_logs") { return McpServer.ProcLogs(args); }
+        if (name == "proc_stop") { return McpServer.ProcStop(args); }
+        if (name == "proc_list") { return McpServer.ProcList(); }
+        if (name == "http_request") { return await McpServer.HttpRequestTool(args); }
         if (name == "skills_list") { return McpServer.SkillsList(); }
         if (name == "skill_read" || name == "skill_get") {
             return McpServer.SkillRead(args);
@@ -761,12 +773,17 @@ partial class McpServer {
             return McpServer.BlastRadius(args.Str("symbol", ""), d);
         }
         if (name == "zan_arch_check" || name == "arch_check" || name == "check_architecture") {
-            return McpServer.ArchCheck();
+            return await McpServer.ArchCheckAsync(args, requestKey);
         }
         if (name == "zan_gui_snapshot" || name == "gui_snapshot"
             || name == "zan_gui_preview" || name == "gui_preview") {
-            return await McpServer.GuiSnapshotAsync(args.Str("file", ""),
-                                                    args.Str("action_script", ""), requestKey);
+            return await McpServer.GuiSnapshotAsync(args, requestKey, null);
+        }
+        if (name == "zan_game_simulate_trajectory" || name == "game_simulate_trajectory") {
+            return McpServer.GameSimulateTrajectory(args);
+        }
+        if (name == "zan_game_frame_budget_check" || name == "game_frame_budget_check") {
+            return McpServer.GameFrameBudgetCheck(args.Str("file", ""));
         }
         if (name == "zan_project_overview" || name == "project_overview") {
             return McpServer.ProjectOverview(args.Int("limit", 40));
@@ -803,19 +820,34 @@ partial class McpServer {
         if (name == "zan_compile") {
             if (!McpServer.Mutable()) { return McpServer.ReadOnlyMsg(); }
             if (!McpServer.ZanToolsAvailable()) { return McpServer.NoZancMsg(); }
-            return await McpServer.Compile(args.Str("filename", ""),
-                args.Str("content", ""), requestKey);
+            return await McpServer.Compile(args, requestKey);
         }
         if (name == "zan_build_project" || name == "build") {
             if (!McpServer.Mutable()) { return McpServer.ReadOnlyMsg(); }
             if (!McpServer.ZanToolsAvailable()) { return McpServer.NoZancMsg(); }
-            return await McpServer.BuildProject(args.Str("entry", ""), requestKey);
+            return await McpServer.BuildProject(args, requestKey);
+        }
+        if (name == "zan_run" || name == "run") {
+            if (!McpServer.Mutable()) { return McpServer.ReadOnlyMsg(); }
+            if (!McpServer.ZanToolsAvailable()) { return McpServer.NoZancMsg(); }
+            return await McpServer.ZanRunAsync(args, requestKey);
+        }
+        if (name == "zan_test" || name == "test") {
+            if (!McpServer.Mutable()) { return McpServer.ReadOnlyMsg(); }
+            return await McpServer.ZanTestAsync(args, requestKey);
+        }
+        if (name == "zan_format" || name == "format") {
+            return await McpServer.ZanFormatAsync(args, requestKey);
+        }
+        if (name == "zan_debug" || name == "debug") {
+            if (!McpServer.Mutable()) { return McpServer.ReadOnlyMsg(); }
+            return await McpServer.ZanDebugAsync(args, requestKey);
         }
         if (name == "pkg_list_installed") { return McpServer.PkgListInstalled(); }
         if (name == "pkg_search") { return McpServer.PkgSearch(args.Str("query", "")); }
         if (name == "pkg_install") {
             if (!McpServer.Mutable()) { return McpServer.ReadOnlyMsg(); }
-            return McpServer.PkgInstall(args.Str("name", ""), args.Str("scope", "project"));
+            return await McpServer.PkgInstallAsync(args.Str("name", ""), args.Str("scope", "project"), requestKey);
         }
         if (name == "pkg_info") { return McpServer.PkgInfo(args.Str("name", "")); }
         string text = McpServer.FileTool(name, args);
@@ -944,6 +976,7 @@ partial class McpServer {
         McpToolCatalog catalog = new McpToolCatalog();
         bool frozen = McpServer.frozenTools;
         catalog.RunCommands = frozen || McpServer.CanExec();
+        catalog.NetworkRequests = frozen || McpServer.CanNetwork();
         catalog.Compile = frozen || (McpServer.Mutable() && McpServer.ZanToolsAvailable());
         catalog.References = frozen || File.Exists(McpServer.refsPath);
         catalog.Project = frozen || File.Exists(McpServer.indexManifestPath);
@@ -1123,6 +1156,8 @@ partial class McpServer {
             + " {ok, exitCode, diagnostics[], raw}."));
         how.Append(JsonValue.NewStr(
             "run_command(command) - anything else (tests, git, generators)."));
+        how.Append(JsonValue.NewStr(
+            "http_request(url, method, headers, body) - call local loopback or remote HTTP/HTTPS endpoints."));
         o.Put("toolGuide", how);
 
         JsonValue avail = JsonValue.NewArray();
@@ -1150,6 +1185,7 @@ partial class McpServer {
             JsonValue.NewBool(McpServer.Mutable() && McpServer.KnowledgeInputs()));
         st.Put("compiler", JsonValue.NewBool(McpServer.ZanToolsAvailable()));
         st.Put("exec", JsonValue.NewBool(McpServer.CanExec()));
+        st.Put("network", JsonValue.NewBool(McpServer.CanNetwork()));
         st.Put("writable", JsonValue.NewBool(McpServer.Mutable()));
         o.Put("available", st);
         o.Put("indexStatus", McpServer.KnowledgeIndexStatusDoc());

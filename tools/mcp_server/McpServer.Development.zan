@@ -7,10 +7,18 @@ using System.Threading;
 using Zan.Tools.SemanticIndex;
 
 partial class McpServer {
-    static async string GuiSnapshotAsync(string srcPath, string actionScript, string requestKey) {
+    static async string GuiSnapshotAsync(JsonValue args, string requestKey, JsonValue? image) {
         if (!McpServer.CanExec()) {
-            return "error: command execution is disabled on this server";
+            return "error: command execution is disabled on this server; pass --sandbox process";
         }
+        string srcPath = args.Str("file", "");
+        string actionScript = args.Str("action_script", "");
+        bool captureScreenshot = args.Bool("capture_screenshot", true);
+        bool keepOpen = args.Bool("keep_open", false);
+        int waitMs = args.Int("wait_ms", 1200);
+        if (waitMs < 100) { waitMs = 100; }
+        if (waitMs > 30000) { waitMs = 30000; }
+
         if (srcPath == "") { return "error: 'file' is required (e.g. 'examples/gui_gallery/App.zan')"; }
         string fullSrc = srcPath;
         if (!File.Exists(fullSrc) && File.Exists(McpServer.root + "/" + srcPath)) {
@@ -21,7 +29,7 @@ partial class McpServer {
         }
 
         string zanc = McpServer.zancPath;
-        if (!File.Exists(zanc)) { zanc = "build/zanc.exe"; }
+        if (!File.Exists(zanc)) { zanc = "build/zanc" + McpServer.ExeSuffix(); }
         if (!File.Exists(zanc)) {
             return "error: zanc compiler not found at " + zanc;
         }
@@ -29,7 +37,7 @@ partial class McpServer {
         bool keepOutput = false;
         try {
             string result = await McpServer.RunGuiSnapshot(srcPath, fullSrc, actionScript,
-                zanc, outDir, requestKey);
+                captureScreenshot, keepOpen, waitMs, zanc, outDir, requestKey, image);
             keepOutput = !result.StartsWith("error:");
             return result;
         } finally {
@@ -37,13 +45,43 @@ partial class McpServer {
         }
     }
 
+    static string DetectPkgDirForGui() {
+        string localPkgs = McpServer.root + "/packages";
+        if (Directory.Exists(localPkgs)) { return localPkgs; }
+        string sdkPkgs = McpServer.sdkRoot + "/packages";
+        if (Directory.Exists(sdkPkgs)) { return sdkPkgs; }
+        string splitPkgs = McpServer.ParentOf(McpServer.sdkRoot) + "/zan-packages-split";
+        if (Directory.Exists(splitPkgs)) { return splitPkgs; }
+        string rootSplit = McpServer.ParentOf(McpServer.root) + "/zan-packages-split";
+        if (Directory.Exists(rootSplit)) { return rootSplit; }
+        return "";
+    }
+
+    static string DetectRuntimeDirForHost() {
+        #if MACOS
+        string[] cands = new string[4] {
+            McpServer.sdkRoot + "/build/pure-zan-rt/macos-arm64",
+            McpServer.sdkRoot + "/runtime/macos-arm64",
+            McpServer.root + "/build/pure-zan-rt/macos-arm64",
+            McpServer.ParentOf(McpServer.zancPath) + "/pure-zan-rt/macos-arm64"
+        };
+        for (int i = 0; i < cands.Length; i = i + 1) {
+            if (cands[i] != "" && Directory.Exists(cands[i])) { return cands[i]; }
+        }
+        #endif
+        return "";
+    }
+
     static async string RunGuiSnapshot(string srcPath, string fullSrc, string actionScript,
-                                       string zanc, string outDir, string requestKey) {
-        string exePath = outDir + "/app.exe";
+                                       bool captureScreenshot, bool keepOpen, int waitMs,
+                                       string zanc, string outDir, string requestKey,
+                                       JsonValue? image) {
+        string exePath = outDir + "/app" + McpServer.ExeSuffix();
         string scriptPath = outDir + "/script.txt";
         string lintLogPath = outDir + "/lint.log";
         string treeJsonPath = outDir + "/tree.json";
         string regionsJsonPath = outDir + "/regions.json";
+        string shotPath = outDir + "/shot.png";
 
         // 1. 快速构建目标 GUI 程序
         // 若目标为 .html，需作为首参，并自动关联同目录下所有 .zan code-behind 文件
@@ -63,6 +101,20 @@ partial class McpServer {
             }
         }
         buildArgs.Add("--auto-stdlib");
+        if (McpServer.stdlibPath != "" && Directory.Exists(McpServer.stdlibPath)) {
+            buildArgs.Add("--stdlib-path");
+            buildArgs.Add(McpServer.stdlibPath);
+        }
+        string pkgDir = McpServer.DetectPkgDirForGui();
+        if (pkgDir != "") {
+            buildArgs.Add("--pkg-dir");
+            buildArgs.Add(pkgDir);
+        }
+        string rtDir = McpServer.DetectRuntimeDirForHost();
+        if (rtDir != "") {
+            buildArgs.Add("--runtime-dir");
+            buildArgs.Add(rtDir);
+        }
         buildArgs.Add("-o");
         buildArgs.Add(exePath);
         PendingJob build = await McpServer.RunProcessAsync(zanc, buildArgs, "", requestKey);
@@ -85,7 +137,9 @@ partial class McpServer {
         }
         McpServer.WriteFileText(scriptPath, actionScript);
 
-        // 3. 在 UiDriver 和 LayoutLint 环境下无头执行
+        // 3. 跨平台执行（macOS 支持真实窗口弹出、CoreGraphics 窗口精准截屏与保活调试）
+        PendingJob run;
+        #if WINDOWS
         string batPath = outDir + "/run.bat";
         StringBuilder batSb = new StringBuilder();
         batSb.Append("@echo off\r\n");
@@ -98,15 +152,102 @@ partial class McpServer {
 
         List<string> runArgs = new List<string>();
         runArgs.Add("\"" + batPath.Replace("/", "\\") + "\"");
-        PendingJob run = await McpServer.RunProcessAsync("cmd.exe", runArgs, "", requestKey);
+        run = await McpServer.RunProcessAsync("cmd.exe", runArgs, "", requestKey);
+        #elif MACOS
+        string shPath = outDir + "/run.sh";
+        int waitTenths = waitMs / 100;
+        if (waitTenths < 1) { waitTenths = 1; }
+        StringBuilder shSb = new StringBuilder();
+        shSb.Append("#!/bin/sh\n");
+        shSb.Append("export ZAN_UI_SCRIPT='" + scriptPath + "'\n");
+        shSb.Append("export ZAN_UI_OUT='" + outDir + "'\n");
+        shSb.Append("export ZAN_GUI_LAYOUTLINT=1\n");
+        shSb.Append("export ZAN_GUI_OVERLAP_LOG='" + lintLogPath + "'\n");
+        if (keepOpen) {
+            shSb.Append("nohup '" + exePath + "' > '" + outDir + "/app.log' 2>&1 < /dev/null &\n");
+        } else {
+            shSb.Append("'" + exePath + "' > '" + outDir + "/app.log' 2>&1 &\n");
+        }
+        shSb.Append("APP_PID=$!\n");
+        shSb.Append("i=0\n");
+        shSb.Append("while [ $i -lt " + Convert.ToString(waitTenths) + " ]; do\n");
+        shSb.Append("  kill -0 $APP_PID 2>/dev/null || break\n");
+        shSb.Append("  sleep 0.1\n");
+        shSb.Append("  i=$((i + 1))\n");
+        shSb.Append("done\n");
+        if (captureScreenshot) {
+            shSb.Append("if [ ! -s '" + shotPath + "' ] && kill -0 $APP_PID 2>/dev/null; then\n");
+            shSb.Append("  WID=$(swift -e 'import CoreGraphics; let pid = Int32(CommandLine.arguments[1]) ?? -1; let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []; for w in list { if let o = w[kCGWindowOwnerPID as String] as? Int32, o == pid, let layer = w[kCGWindowLayer as String] as? Int, layer == 0, let b = w[kCGWindowBounds as String] as? [String: Any], let bw = b[\"Width\"] as? Double, let bh = b[\"Height\"] as? Double, bw > 10 && bh > 10, let n = w[kCGWindowNumber as String] as? Int { print(n); break } }' \"$APP_PID\" 2>/dev/null)\n");
+            shSb.Append("  if [ -n \"$WID\" ]; then\n");
+            shSb.Append("    /usr/sbin/screencapture -l \"$WID\" -o -x '" + shotPath + "' 2>/dev/null || true\n");
+            shSb.Append("  fi\n");
+            shSb.Append("fi\n");
+        }
+        if (keepOpen) {
+            shSb.Append("echo GUI_KEEP_OPEN_PID=$APP_PID\n");
+            shSb.Append("exit 0\n");
+        } else {
+            shSb.Append("if kill -0 $APP_PID 2>/dev/null; then\n");
+            shSb.Append("  kill -TERM $APP_PID 2>/dev/null || true\n");
+            shSb.Append("  sleep 0.2\n");
+            shSb.Append("  kill -KILL $APP_PID 2>/dev/null || true\n");
+            shSb.Append("  wait $APP_PID 2>/dev/null || true\n");
+            shSb.Append("  exit 0\n");
+            shSb.Append("fi\n");
+            shSb.Append("wait $APP_PID\n");
+            shSb.Append("exit $?\n");
+        }
+        McpServer.WriteFileText(shPath, shSb.ToString());
+        List<string> runArgs = new List<string>();
+        runArgs.Add(shPath);
+        run = await McpServer.RunProcessAsync("sh", runArgs, "", requestKey);
+        #else
+        string shPath = outDir + "/run.sh";
+        StringBuilder shSb = new StringBuilder();
+        shSb.Append("#!/bin/sh\n");
+        shSb.Append("export ZAN_UI_SCRIPT='" + scriptPath + "'\n");
+        shSb.Append("export ZAN_UI_OUT='" + outDir + "'\n");
+        shSb.Append("export ZAN_GUI_LAYOUTLINT=1\n");
+        shSb.Append("export ZAN_GUI_OVERLAP_LOG='" + lintLogPath + "'\n");
+        shSb.Append("exec '" + exePath + "'\n");
+        McpServer.WriteFileText(shPath, shSb.ToString());
+        List<string> runArgs = new List<string>();
+        runArgs.Add(shPath);
+        run = await McpServer.RunProcessAsync("sh", runArgs, "", requestKey);
+        #endif
         ProcessResult rres = run.result;
         if (run.status != "completed") { return "error: snapshot execution " + run.status; }
 
-        // 4. 回收产物与组装诊断
+        // 4. 回收产物与组装诊断（如有截图则通过 MCP image/png 直接返回给 AI）
         StringBuilder sb = new StringBuilder();
         sb.Append("=== [Zan GUI Snapshot & Layout Inspection] ===\n");
         sb.Append("Target: " + srcPath + "\n");
-        sb.Append("Output Dir: " + outDir.Substring(McpServer.root.Length + 1) + "\n\n");
+        sb.Append("Output Dir: " + outDir.Substring(McpServer.root.Length + 1) + "\n");
+
+        if (File.Exists(shotPath)) {
+            byte[] png = McpServer.ReadFileBytes(shotPath);
+            if (png != null && png.Length > 0) {
+                sb.Append("Screenshot: " + shotPath.Substring(McpServer.root.Length + 1)
+                    + " (" + Convert.ToString(png.Length) + " bytes, attached as image/png)\n");
+                if (image != null) {
+                    image.PutStr("type", "image");
+                    image.PutStr("mimeType", "image/png");
+                    image.PutStr("data", Encoding.Base64EncodeBytes(png, png.Length));
+                }
+            }
+        } else if (captureScreenshot) {
+            sb.Append("Screenshot: not captured (if on macOS, ensure the host app has Screen Recording permission and the window stayed open during wait_ms="
+                + Convert.ToString(waitMs) + ")\n");
+        }
+        sb.Append("\n");
+
+        if (rres.lines.Count > 0) {
+            for (int li = 0; li < rres.lines.Count; li = li + 1) {
+                if (rres.lines[li].StartsWith("GUI_KEEP_OPEN_PID=")) {
+                    sb.Append("Live Window: " + rres.lines[li] + " (kept open on desktop)\n\n");
+                }
+            }
+        }
 
         if (File.Exists(lintLogPath)) {
             string lintText = McpServer.ReadFileText(lintLogPath);
@@ -133,6 +274,19 @@ partial class McpServer {
                 sb.Append(regionsJson.Substring(0, 1024) + "\n... (truncated)\n\n");
             } else {
                 sb.Append(regionsJson + "\n\n");
+            }
+        }
+
+        string appLogPath = outDir + "/app.log";
+        if (File.Exists(appLogPath)) {
+            string appLog = McpServer.ReadFileText(appLogPath).Trim();
+            if (appLog.Length > 0) {
+                sb.Append("--- [App Output] ---\n");
+                if (appLog.Length > 2048) {
+                    sb.Append(appLog.Substring(0, 2048) + "\n... (truncated)\n\n");
+                } else {
+                    sb.Append(appLog + "\n\n");
+                }
             }
         }
 
@@ -367,7 +521,58 @@ partial class McpServer {
         return File.ReadAllText(path);
     }
 
-    static async string Compile(string filename, string content, string requestKey) {
+    static byte[] ReadFileBytes(string path) {
+        return File.ReadAllBytes(path);
+    }
+
+    static string FindSiblingTool(string toolName) {
+        string suffix = McpServer.ExeSuffix();
+        string exeDir = McpServer.TrimTrailingSep(Environment.ExeDir());
+        string[] cands = new string[6] {
+            exeDir + "/" + toolName + suffix,
+            McpServer.ParentOf(McpServer.zancPath) + "/" + toolName + suffix,
+            McpServer.root + "/build/" + toolName + suffix,
+            McpServer.sdkRoot + "/build/" + toolName + suffix,
+            McpServer.sdkRoot + "/toolchain/" + toolName + suffix,
+            McpServer.sdkRoot + "/tools/" + toolName + suffix
+        };
+        for (int i = 0; i < cands.Length; i = i + 1) {
+            if (cands[i] != "" && File.Exists(cands[i])) { return cands[i]; }
+        }
+        return "";
+    }
+
+    static List<string> ParseStringListArg(JsonValue? args, string key) {
+        List<string> items = new List<string>();
+        if (args == null || !args.Has(key)) { return items; }
+        JsonValue v = args.Get(key);
+        if (v == null) { return items; }
+        if (v.IsArray()) {
+            for (int i = 0; i < v.Count(); i = i + 1) {
+                string s = McpServer.Trim(v.At(i).AsString(""));
+                if (s != "") { items.Add(s); }
+            }
+            return items;
+        }
+        string raw = v.AsString("");
+        int start = 0;
+        for (int i = 0; i <= raw.Length; i = i + 1) {
+            bool end = i == raw.Length;
+            bool sep = !end && ((raw[i] & 255) == 44 || (raw[i] & 255) == 59);
+            if (end || sep) {
+                if (i > start) {
+                    string part = McpServer.Trim(raw.Substring(start, i - start));
+                    if (part != "") { items.Add(part); }
+                }
+                start = i + 1;
+            }
+        }
+        return items;
+    }
+
+    static async string Compile(JsonValue args, string requestKey) {
+        string filename = args.Str("filename", "");
+        string content = args.Str("content", "");
         if (filename == "") { filename = "snippet.zan"; }
         if (!McpServer.IsBareName(filename)) {
             return "error: filename must be a bare file name with no path separators";
@@ -377,13 +582,14 @@ partial class McpServer {
             string source = dir + "/" + filename;
             McpServer.WriteFileText(source, content);
             return await McpServer.CompileSource(source, dir + "/out" + McpServer.ExeSuffix(),
-                requestKey);
+                args, requestKey, false);
         } finally {
             Directory.DeleteRecursive(dir);
         }
     }
 
-    static async string BuildProject(string entry, string requestKey) {
+    static async string BuildProject(JsonValue args, string requestKey) {
+        string entry = args.Str("entry", "");
         if (entry == "") {
             entry = McpServer.DetectEntry();
             if (entry == "") {
@@ -394,10 +600,18 @@ partial class McpServer {
         string full = McpServer.Resolve(entry);
         if (full == "") { return McpServer.OutsideMsg(entry); }
         if (!File.Exists(full)) { return "error: entry not found: " + entry; }
+        string outRel = args.Str("output", "");
+        bool keepOutput = outRel != "" && !args.Bool("check_only", false);
+        if (keepOutput) {
+            string outFull = McpServer.Resolve(outRel);
+            if (outFull == "") { return McpServer.OutsideMsg(outRel); }
+            McpServer.EnsureParent(outFull);
+            return await McpServer.CompileSource(full, outFull, args, requestKey, true);
+        }
         string dir = McpServer.CreateToolOutputDir("mcp_build");
         try {
             return await McpServer.CompileSource(full, dir + "/out" + McpServer.ExeSuffix(),
-                requestKey);
+                args, requestKey, false);
         } finally {
             Directory.DeleteRecursive(dir);
         }
@@ -445,19 +659,107 @@ partial class McpServer {
         return capabilities;
     }
 
-    static async string CompileSource(string source, string output, string requestKey) {
+    static string AppendCompileFlags(List<string> argv, JsonValue? opts, out bool checkOnly) {
+        checkOnly = false;
+        if (opts == null) { return ""; }
+        List<string> extras = McpServer.ParseStringListArg(opts, "extra_files");
+        for (int i = 0; i < extras.Count; i = i + 1) {
+            string full = McpServer.Resolve(extras[i]);
+            if (full == "") { return McpServer.OutsideMsg(extras[i]); }
+            if (!File.Exists(full)) { return "error: extra file not found: " + extras[i]; }
+            argv.Add(full);
+        }
+        checkOnly = opts.Bool("check_only", false);
+        if (checkOnly) { argv.Add("--check-only"); }
+        if (opts.Bool("debug", false)) { argv.Add("-g"); }
+        if (opts.Bool("strict_ai", false)) { argv.Add("--strict-ai"); }
+        if (opts.Bool("arc_guard", false)) { argv.Add("--arc-guard"); }
+        if (opts.Bool("check_leaks", false)) { argv.Add("--check-leaks"); }
+
+        string opt = McpServer.Trim(opts.Str("optimize", ""));
+        if (opt != "") {
+            if (opt == "publish" || opt == "--publish") { argv.Add("--publish"); }
+            else if (opt == "release" || opt == "--release") { argv.Add("--release"); }
+            else if (opt == "O0" || opt == "-O0") { argv.Add("-O0"); }
+            else if (opt == "O1" || opt == "-O1") { argv.Add("-O1"); }
+            else if (opt == "O2" || opt == "-O2") { argv.Add("-O2"); }
+            else if (opt == "O3" || opt == "-O3") { argv.Add("-O3"); }
+            else if (opt == "Os" || opt == "-Os") { argv.Add("-Os"); }
+            else if (opt == "Oz" || opt == "-Oz") { argv.Add("-Oz"); }
+            else { return "error: unsupported optimize mode '" + opt + "' (use O0..O3, Os, Oz, release, or publish)"; }
+        }
+        string strictness = McpServer.Trim(opts.Str("strictness", ""));
+        if (strictness != "") {
+            argv.Add("--strictness");
+            argv.Add(strictness);
+        }
+        string target = McpServer.Trim(opts.Str("target", ""));
+        if (target != "") {
+            argv.Add("--target");
+            argv.Add(target);
+        }
+        string emit = McpServer.Trim(opts.Str("emit", ""));
+        if (emit != "") {
+            argv.Add("--emit");
+            argv.Add(emit);
+        }
+        List<string> defs = McpServer.ParseStringListArg(opts, "defines");
+        for (int i = 0; i < defs.Count; i = i + 1) {
+            argv.Add("-D");
+            argv.Add(defs[i]);
+        }
+        return "";
+    }
+
+    static async string CompileSource(string source, string output, JsonValue? opts,
+                                      string requestKey, bool reportOutput) {
         int capabilities = await McpServer.CompilerCapabilities(requestKey);
         List<string> argv = new List<string>();
         argv.Add(source);
-        argv.Add("--stdlib-path");
-        argv.Add(McpServer.stdlibPath);
+        bool checkOnly = false;
+        string flagErr = McpServer.AppendCompileFlags(argv, opts, out checkOnly);
+        if (flagErr != "") { return flagErr; }
+        argv.Add("--auto-stdlib");
+        if (McpServer.stdlibPath != "" && Directory.Exists(McpServer.stdlibPath)) {
+            argv.Add("--stdlib-path");
+            argv.Add(McpServer.stdlibPath);
+        }
+        string pkgDir = McpServer.DetectPkgDirForGui();
+        if (pkgDir != "") {
+            argv.Add("--pkg-dir");
+            argv.Add(pkgDir);
+        } else if (File.Exists(McpServer.root + "/zan.lock") || Directory.Exists(McpServer.root + "/.zan-packages")) {
+            argv.Add("--package-project");
+            argv.Add(McpServer.root);
+        }
+        if (!checkOnly && (opts == null || McpServer.Trim(opts.Str("target", "")) == "")) {
+            string rtDir = McpServer.DetectRuntimeDirForHost();
+            if (rtDir != "") {
+                argv.Add("--runtime-dir");
+                argv.Add(rtDir);
+            }
+        }
         if ((capabilities & McpServer.COMPILER_JSON_DIAGNOSTICS) != 0) {
             argv.Add(McpServer.JSON_DIAGNOSTICS_OPTION);
         }
-        argv.Add("-o");
-        argv.Add(output);
-        PendingJob job = await McpServer.RunProcessAsync(McpServer.zancPath, argv, "", requestKey);
-        return McpServer.DiagResult(job);
+        if (!checkOnly && output != "") {
+            argv.Add("-o");
+            argv.Add(output);
+        }
+        PendingJob job = await McpServer.RunProcessAsync(McpServer.zancPath, argv, McpServer.root, requestKey);
+        string json = McpServer.DiagResult(job);
+        if (reportOutput && !checkOnly && job.result.exitCode == 0 && File.Exists(output)) {
+            JsonValue? parsed = McpServer.ParseBody(json);
+            if (parsed != null && parsed.IsObject()) {
+                string relOut = output;
+                if (output.StartsWith(McpServer.root + "/")) {
+                    relOut = output.Substring(McpServer.root.Length + 1);
+                }
+                parsed.Put("output", JsonValue.NewStr(relOut));
+                return parsed.ToJson();
+            }
+        }
+        return json;
     }
 
     static string DiagResult(PendingJob job) {
@@ -674,14 +976,52 @@ partial class McpServer {
         return o.ToJson();
     }
 
-    static string PkgInstall(string pkgName, string scope) {
+    static async string PkgInstallAsync(string pkgName, string scope, string requestKey) {
         if (pkgName == "") { return "error: 'name' is required (e.g. 'Zan.Gui.Charts')"; }
+        string zanPm = McpServer.FindSiblingTool("zan-pm");
+        bool hasManifest = File.Exists(McpServer.root + "/zan.pkg") || File.Exists(McpServer.root + "/zan.json");
+        if (zanPm != "" && hasManifest && McpServer.CanExec()) {
+            List<string> addArgs = new List<string>();
+            addArgs.Add("add");
+            addArgs.Add(pkgName);
+            addArgs.Add("--project");
+            addArgs.Add(McpServer.root);
+            string localPkg = McpServer.DetectPkgDirForGui();
+            if (localPkg != "" && Directory.Exists(localPkg + "/" + pkgName)) {
+                addArgs.Add("--path");
+                addArgs.Add(localPkg + "/" + pkgName);
+            }
+            PendingJob addJob = await McpServer.RunProcessAsync(zanPm, addArgs, McpServer.root, requestKey, 60000, 262144);
+            if (addJob.status == "completed" && addJob.result.exitCode == 0) {
+                List<string> instArgs = new List<string>();
+                instArgs.Add("install");
+                instArgs.Add("--project");
+                instArgs.Add(McpServer.root);
+                PendingJob instJob = await McpServer.RunProcessAsync(zanPm, instArgs, McpServer.root, requestKey, 120000, 262144);
+                JsonValue pmOut = JsonValue.NewObject();
+                pmOut.Put("ok", JsonValue.NewBool(instJob.status == "completed" && instJob.result.exitCode == 0));
+                pmOut.Put("installer", JsonValue.NewStr("zan-pm"));
+                pmOut.Put("package", JsonValue.NewStr(pkgName));
+                pmOut.Put("exitCode", JsonValue.NewNum(Convert.ToString(instJob.result.exitCode)));
+                StringBuilder logSb = new StringBuilder();
+                for (int li = 0; li < instJob.result.lines.Count; li = li + 1) {
+                    logSb.Append(instJob.result.lines[li] + "\n");
+                }
+                pmOut.Put("output", JsonValue.NewStr(logSb.ToString()));
+                return pmOut.ToJson();
+            }
+        }
+
         string srcPkgDir = McpServer.sdkRoot + "/packages/" + pkgName;
         if (!Directory.Exists(srcPkgDir)) {
             srcPkgDir = McpServer.sdkRoot + "/packages_cache/" + pkgName;
         }
         if (!Directory.Exists(srcPkgDir)) {
             srcPkgDir = McpServer.root + "/packages/" + pkgName;
+        }
+        string splitDir = McpServer.DetectPkgDirForGui();
+        if (!Directory.Exists(srcPkgDir) && splitDir != "" && Directory.Exists(splitDir + "/" + pkgName)) {
+            srcPkgDir = splitDir + "/" + pkgName;
         }
 
         string destPkgDir = McpServer.root + "/.zan-packages/" + pkgName;
@@ -690,6 +1030,7 @@ partial class McpServer {
             try {
                 McpServer.CopyPackageDir(srcPkgDir, destPkgDir);
                 o.Put("ok", JsonValue.NewBool(true));
+                o.Put("installer", JsonValue.NewStr("local-copy"));
                 o.Put("package", JsonValue.NewStr(pkgName));
                 o.Put("path", JsonValue.NewStr(".zan-packages/" + pkgName));
                 o.Put("message", JsonValue.NewStr("Package installed into project successfully."));
@@ -723,6 +1064,192 @@ partial class McpServer {
                 o.Put("manifest", parsed);
             }
         }
+        return o.ToJson();
+    }
+
+    static string GameSimulateTrajectory(JsonValue args) {
+        double gravity = args.Double("gravity", 980.0);
+        double jumpVel = args.Double("jump_velocity", 450.0);
+        double drag = args.Double("air_friction", 0.0);
+        int frames = args.Int("frames", 60);
+        if (gravity <= 0.0) { return "error: 'gravity' must be > 0"; }
+        if (jumpVel <= 0.0) { return "error: 'jump_velocity' must be > 0"; }
+        if (drag < 0.0) { drag = 0.0; }
+        if (frames < 1) { frames = 1; }
+        if (frames > 600) { frames = 600; }
+
+        double dt = 1.0 / 60.0;
+        double y = 0.0;
+        double vy = jumpVel;
+        double apexHeight = 0.0;
+        int apexFrame = 0;
+        int landingFrame = 0 - 1;
+        JsonValue samples = JsonValue.NewArray();
+
+        for (int f = 1; f <= frames; f = f + 1) {
+            vy = vy - gravity * dt;
+            if (drag > 0.0) {
+                vy = vy * (1.0 - drag * dt);
+            }
+            y = y + vy * dt;
+            if (y > apexHeight) {
+                apexHeight = y;
+                apexFrame = f;
+            }
+            if (f <= 20 || f == apexFrame || (f % 5 == 0)) {
+                JsonValue pt = JsonValue.NewObject();
+                pt.Put("frame", JsonValue.NewNum(Convert.ToString(f)));
+                pt.Put("y", JsonValue.NewNum(Convert.ToString(y)));
+                pt.Put("vy", JsonValue.NewNum(Convert.ToString(vy)));
+                samples.Append(pt);
+            }
+            if (y <= 0.0) {
+                landingFrame = f;
+                break;
+            }
+        }
+
+        double apexTime = (double)apexFrame * dt;
+        double airTime = landingFrame > 0 ? (double)landingFrame * dt : (double)frames * dt;
+        string feel = "balanced";
+        if (apexTime < 0.25) { feel = "snappy/short-hop"; }
+        else if (apexTime < 0.42) { feel = "tight/arcade"; }
+        else if (apexTime < 0.62) { feel = "balanced/platformer"; }
+        else { feel = "floaty/low-gravity"; }
+
+        JsonValue o = JsonValue.NewObject();
+        o.Put("ok", JsonValue.NewBool(true));
+        o.Put("gravity", JsonValue.NewNum(Convert.ToString(gravity)));
+        o.Put("jumpVelocity", JsonValue.NewNum(Convert.ToString(jumpVel)));
+        o.Put("airFriction", JsonValue.NewNum(Convert.ToString(drag)));
+        o.Put("fps", JsonValue.NewNum("60"));
+        o.Put("apexHeightPx", JsonValue.NewNum(Convert.ToString(apexHeight)));
+        o.Put("framesToApex", JsonValue.NewNum(Convert.ToString(apexFrame)));
+        o.Put("timeToApexSec", JsonValue.NewNum(Convert.ToString(apexTime)));
+        o.Put("landingFrame", JsonValue.NewNum(Convert.ToString(landingFrame)));
+        o.Put("airTimeSec", JsonValue.NewNum(Convert.ToString(airTime)));
+        o.Put("landedWithinWindow", JsonValue.NewBool(landingFrame > 0));
+        o.Put("feel", JsonValue.NewStr(feel));
+        o.Put("samples", samples);
+        return o.ToJson();
+    }
+
+    static bool IsGameHotMethodHeader(string trimmed) {
+        if (McpServer.Find(trimmed, "(") < 0) { return false; }
+        if (trimmed.StartsWith("//") || trimmed.StartsWith("if ") || trimmed.StartsWith("for ")
+            || trimmed.StartsWith("while ") || trimmed.StartsWith("return ")) {
+            return false;
+        }
+        return McpServer.Find(trimmed, "Update(") >= 0
+            || McpServer.Find(trimmed, "OnUpdate(") >= 0
+            || McpServer.Find(trimmed, "FixedUpdate(") >= 0
+            || McpServer.Find(trimmed, "Tick(") >= 0
+            || McpServer.Find(trimmed, "OnTick(") >= 0
+            || McpServer.Find(trimmed, "Render(") >= 0
+            || McpServer.Find(trimmed, "OnRender(") >= 0
+            || McpServer.Find(trimmed, "Draw(") >= 0
+            || McpServer.Find(trimmed, "OnPaint(") >= 0
+            || McpServer.Find(trimmed, "OnFrame(") >= 0;
+    }
+
+    static int CountChar(string s, int ch) {
+        int n = 0;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            if ((s[i] & 255) == ch) { n = n + 1; }
+        }
+        return n;
+    }
+
+    static string GameFrameBudgetCheck(string relPath) {
+        if (relPath == "") { return "error: 'file' is required (e.g. 'src/main.zan')"; }
+        string full = McpServer.Resolve(relPath);
+        if (full == "") { return McpServer.OutsideMsg(relPath); }
+        if (!File.Exists(full)) { return "error: file not found: " + relPath; }
+
+        List<string> lines = File.ReadAllLines(full);
+        JsonValue issues = JsonValue.NewArray();
+        JsonValue hotMethods = JsonValue.NewArray();
+
+        bool inHot = false;
+        string currentMethod = "";
+        int braceDepth = 0;
+        bool seenOpenBrace = false;
+
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string rawLine = lines[i];
+            string t = McpServer.Trim(rawLine);
+            if (!inHot) {
+                if (McpServer.IsGameHotMethodHeader(t)) {
+                    inHot = true;
+                    currentMethod = McpServer.Clip(t, 80);
+                    hotMethods.Append(JsonValue.NewStr(currentMethod + " @ line " + Convert.ToString(i + 1)));
+                    int opens = McpServer.CountChar(rawLine, 123);
+                    int closes = McpServer.CountChar(rawLine, 125);
+                    braceDepth = opens - closes;
+                    seenOpenBrace = opens > 0;
+                    if (seenOpenBrace && braceDepth <= 0) { inHot = false; }
+                }
+                continue;
+            }
+
+            if (!t.StartsWith("//")) {
+                string kind = "";
+                string hint = "";
+                if (McpServer.Find(t, "new List<") >= 0
+                    || McpServer.Find(t, "new Dictionary<") >= 0
+                    || McpServer.Find(t, "new HashSet<") >= 0
+                    || McpServer.Find(t, "new StringBuilder(") >= 0) {
+                    kind = "heap-collection-alloc";
+                    hint = "Pre-allocate collection as a field and call Clear() per frame";
+                } else if (McpServer.Find(t, "new ") >= 0
+                           && McpServer.Find(t, "new Vector") < 0
+                           && McpServer.Find(t, "new Color") < 0
+                           && McpServer.Find(t, "new Rect") < 0
+                           && McpServer.Find(t, "new Point") < 0) {
+                    kind = "heap-object-alloc";
+                    hint = "Avoid per-frame object allocation; use object pooling or value-type structs";
+                } else if (McpServer.Find(t, "File.Read") >= 0
+                           || McpServer.Find(t, "File.Write") >= 0
+                           || McpServer.Find(t, "Console.WriteLine") >= 0
+                           || McpServer.Find(t, "Thread.Sleep") >= 0) {
+                    kind = "blocking-io-in-frame";
+                    hint = "Never run blocking I/O, stdout logging, or Sleep inside the 16.6ms frame loop";
+                } else if (McpServer.Find(t, "Convert.ToString(") >= 0
+                           || McpServer.Find(t, ".ToString(") >= 0) {
+                    kind = "per-frame-string-alloc";
+                    hint = "Cache formatted HUD strings and update only when values change";
+                }
+
+                if (kind != "") {
+                    JsonValue item = JsonValue.NewObject();
+                    item.Put("line", JsonValue.NewNum(Convert.ToString(i + 1)));
+                    item.Put("method", JsonValue.NewStr(currentMethod));
+                    item.Put("kind", JsonValue.NewStr(kind));
+                    item.Put("code", JsonValue.NewStr(McpServer.Clip(t, 120)));
+                    item.Put("hint", JsonValue.NewStr(hint));
+                    issues.Append(item);
+                }
+            }
+
+            int o2 = McpServer.CountChar(rawLine, 123);
+            int c2 = McpServer.CountChar(rawLine, 125);
+            if (o2 > 0) { seenOpenBrace = true; }
+            braceDepth = braceDepth + o2 - c2;
+            if (seenOpenBrace && braceDepth <= 0) {
+                inHot = false;
+                currentMethod = "";
+                braceDepth = 0;
+                seenOpenBrace = false;
+            }
+        }
+
+        JsonValue o = JsonValue.NewObject();
+        o.Put("ok", JsonValue.NewBool(issues.Count() == 0));
+        o.Put("file", JsonValue.NewStr(relPath));
+        o.Put("budgetMs", JsonValue.NewNum("16.6"));
+        o.Put("hotMethodsScanned", hotMethods);
+        o.Put("issueCount", JsonValue.NewNum(Convert.ToString(issues.Count())));
+        o.Put("issues", issues);
         return o.ToJson();
     }
 }

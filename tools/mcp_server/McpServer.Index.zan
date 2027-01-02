@@ -1690,11 +1690,10 @@ partial class McpServer {
         return sb.ToString();
     }
 
-    static string ArchCheck() {
-        StringBuilder sb = new StringBuilder();
-        sb.Append("=== [Zan Architecture & Rules Check (Rules as Code)] ===\n");
+    static int ArchCheckStatic(StringBuilder sb) {
         int violations = 0;
 
+        // ArchRule-02: Web Controllers must not invoke DllImport directly
         string ctrlDir = McpServer.root + "/src/Controller";
         if (Directory.Exists(ctrlDir)) {
             List<string> ctrlFiles = new List<string>();
@@ -1708,6 +1707,75 @@ partial class McpServer {
                     sb.Append("[FAIL - ArchRule-02: Controller Native Leak]\n");
                     sb.Append("  File: " + rel + "\n");
                     sb.Append("  Constraint: Web Controllers must delegate through Service layer and never invoke Native DllImport directly.\n");
+                }
+            }
+        }
+
+        // ArchRule-03: stdlib must not reverse-depend on optional packages (using Zan.*)
+        string stdlibDir = McpServer.root + "/stdlib";
+        if (Directory.Exists(stdlibDir)) {
+            List<string> stdFiles = new List<string>();
+            McpServer.Walk("stdlib", stdlibDir, "*.zan", "", 2000, stdFiles, 0);
+            for (int i = 0; i < stdFiles.Count; i = i + 1) {
+                string rel = stdFiles[i];
+                string abs = McpServer.root + "/" + rel;
+                List<string> lines = File.ReadAllLines(abs);
+                for (int li = 0; li < lines.Count; li = li + 1) {
+                    string t = McpServer.Trim(lines[li]);
+                    if (t.StartsWith("using Zan.")) {
+                        violations = violations + 1;
+                        sb.Append("[FAIL - ArchRule-03: Stdlib Reverse Package Dependency]\n");
+                        sb.Append("  File: " + rel + ":" + Convert.ToString(li + 1) + "\n");
+                        sb.Append("  Line: " + t + "\n");
+                        sb.Append("  Constraint: stdlib must never import optional packages/ namespaces.\n");
+                    }
+                }
+            }
+        }
+        return violations;
+    }
+
+    static async string ArchCheckAsync(JsonValue args, string requestKey) {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("=== [Zan Architecture & Rules Check (Rules as Code)] ===\n");
+        int violations = McpServer.ArchCheckStatic(sb);
+
+        // ArchRule-04: Compiler built-in --check-only --strict-ai gate (A9001-A9012)
+        string entry = args != null ? args.Str("entry", "") : "";
+        if (entry == "") { entry = McpServer.DetectEntry(); }
+        if (entry != "" && McpServer.ZanToolsAvailable() && McpServer.CanExec()) {
+            string fullEntry = McpServer.Resolve(entry);
+            if (fullEntry != "" && File.Exists(fullEntry)) {
+                int capabilities = await McpServer.CompilerCapabilities(requestKey);
+                List<string> argv = new List<string>();
+                argv.Add(fullEntry);
+                argv.Add("--auto-stdlib");
+                argv.Add("--stdlib-path");
+                argv.Add(McpServer.stdlibPath);
+                argv.Add("--package-project");
+                argv.Add(McpServer.root);
+                argv.Add("--check-only");
+                argv.Add("--strict-ai");
+                if ((capabilities & McpServer.COMPILER_JSON_DIAGNOSTICS) != 0) {
+                    argv.Add(McpServer.JSON_DIAGNOSTICS_OPTION);
+                }
+                PendingJob job = await McpServer.RunProcessAsync(McpServer.zancPath, argv, McpServer.root, requestKey);
+                string diagJson = McpServer.DiagResult(job);
+                JsonValue? parsed = McpServer.ParseBody(diagJson);
+                if (parsed != null) {
+                    JsonValue diags = parsed.Get("diagnostics");
+                    if (diags != null && diags.IsArray()) {
+                        for (int di = 0; di < diags.Count(); di = di + 1) {
+                            JsonValue d = diags.At(di);
+                            if (d == null) { continue; }
+                            string sev = d.Str("severity", "");
+                            if (sev != "error" && sev != "warning") { continue; }
+                            violations = violations + 1;
+                            sb.Append("[FAIL - ArchRule-04: Compiler Strict-AI Gate (" + d.Str("code", sev) + ")]\n");
+                            sb.Append("  Location: " + d.Str("location", entry) + "\n");
+                            sb.Append("  Message: " + d.Str("message", "") + "\n");
+                        }
+                    }
                 }
             }
         }

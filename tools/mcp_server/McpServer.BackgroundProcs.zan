@@ -1,0 +1,322 @@
+using System;
+using System.IO;
+using System.Text;
+using System.Diagnostics;
+using System.Threading;
+using Zan.Json;
+
+partial class McpServer {
+    const int MAX_BG_PROCESSES = 8;
+    const int MAX_BG_LOG_BYTES = 262144;
+    static List<ManagedProc>? bgProcs;
+    static int bgProcSeq;
+
+    static List<ManagedProc> GetBgProcsLocked() {
+        List<ManagedProc>? list = McpServer.bgProcs;
+        if (list == null) {
+            list = new List<ManagedProc>();
+            McpServer.bgProcs = list;
+            McpServer.bgProcSeq = 0;
+        }
+        return list;
+    }
+
+    static void DrainBgProcLocked(ManagedProc p) {
+        ProcessSpawn? ch = p.child;
+        if (ch == null) { return; }
+        for (int iter = 0; iter < 64; iter = iter + 1) {
+            string chunk = ch.ReadAvailable(4096);
+            if (chunk.Length == 0) { break; }
+            if (p.outputBytes + chunk.Length > McpServer.MAX_BG_LOG_BYTES) {
+                p.truncated = true;
+                int keep = McpServer.MAX_BG_LOG_BYTES / 2;
+                string cur = p.output.ToString();
+                p.output = new StringBuilder();
+                if (cur.Length > keep) {
+                    p.output.Append(cur.Substring(cur.Length - keep, keep));
+                } else {
+                    p.output.Append(cur);
+                }
+                p.outputBytes = p.output.Length;
+            }
+            p.output.Append(chunk);
+            p.outputBytes = p.outputBytes + chunk.Length;
+        }
+        if (!p.exited) {
+            if (ch.HasExitCode()) {
+                p.exited = true;
+                p.exitCode = ch.WaitExitCode(1);
+            } else {
+                int code = ch.WaitExitCode(1);
+                if (ch.HasExitCode()) {
+                    p.exited = true;
+                    p.exitCode = code;
+                }
+            }
+        }
+    }
+
+    static int ActiveBgProcCountLocked() {
+        List<ManagedProc> list = McpServer.GetBgProcsLocked();
+        int alive = 0;
+        for (int i = 0; i < list.Count; i = i + 1) {
+            ManagedProc p = list[i];
+            McpServer.DrainBgProcLocked(p);
+            if (!p.exited && p.child != null) { alive = alive + 1; }
+        }
+        return alive;
+    }
+
+    static ManagedProc? FindBgProcLocked(string id) {
+        List<ManagedProc> list = McpServer.GetBgProcsLocked();
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (list[i].id == id || list[i].name == id) {
+                return list[i];
+            }
+        }
+        return null;
+    }
+
+    static string TailLinesText(string text, int tailLines) {
+        if (tailLines <= 0) { return text; }
+        List<string> lines = Process.SplitLines(text);
+        int start = lines.Count - tailLines;
+        if (start < 0) { start = 0; }
+        StringBuilder sb = new StringBuilder();
+        for (int i = start; i < lines.Count; i = i + 1) {
+            sb.Append(McpServer.StripAnsi(lines[i]));
+            sb.Append("\n");
+        }
+        return sb.ToString();
+    }
+
+    static async string ProcStartAsync(JsonValue args) {
+        if (!McpServer.CanExec() || McpServer.readOnly) {
+            return "error: command execution is disabled on this server";
+        }
+        string sandboxErr = McpServer.SandboxError();
+        if (sandboxErr != "") { return sandboxErr; }
+
+        string cmd = args.Str("command", "");
+        if (cmd == "") { return "error: 'command' is required"; }
+        string name = McpServer.Trim(args.Str("name", ""));
+        int waitMs = args.Int("wait_ms", 300);
+        if (waitMs < 0) { waitMs = 0; }
+        if (waitMs > 10000) { waitMs = 10000; }
+
+        string cwd = McpServer.root;
+        string cwdRel = args.Str("cwd", "");
+        if (cwdRel != "") {
+            cwd = McpServer.Resolve(cwdRel);
+            if (cwd == "" || !McpServer.PathInsideRoot(cwd)) { return McpServer.OutsideMsg(cwdRel); }
+            if (!Directory.Exists(cwd)) { return "error: working directory not found: " + cwdRel; }
+        }
+
+        string exe = "";
+        List<string> argv;
+        if (!McpServer.ShellCommand(args.Str("shell", ""), cmd, out exe, out argv)) {
+            return "error: unsupported shell; use cmd/powershell/pwsh on Windows or sh/bash/zsh elsewhere";
+        }
+
+        Mutex.Lock(McpServer.jobLock);
+        int active = McpServer.ActiveBgProcCountLocked();
+        Mutex.Unlock(McpServer.jobLock);
+        if (active >= McpServer.MAX_BG_PROCESSES) {
+            return "error: maximum concurrent background processes ("
+                + Convert.ToString(McpServer.MAX_BG_PROCESSES) + ") reached; stop one with proc_stop first";
+        }
+
+        ProcessSpawn? child = null;
+        if (McpServer.SandboxRequired()) {
+            string workspace = Path.GetFullPath(McpServer.root);
+            child = ProcessSpawn.SpawnSandboxed(exe, argv, Path.GetFullPath(cwd),
+                McpServer.SandboxReadRoots(""), workspace, McpServer.sandboxCgroup);
+        } else {
+            #if WINDOWS
+            if (exe == "cmd.exe") {
+                child = ProcessSpawn.SpawnCommandProcessor(argv[0], cwd, true);
+            } else
+            #endif
+            {
+                child = ProcessSpawn.SpawnManaged(exe, argv, cwd);
+            }
+        }
+        if (child == null) {
+            return "error: failed to start background process: " + cmd;
+        }
+
+        ManagedProc proc = new ManagedProc();
+        Mutex.Lock(McpServer.jobLock);
+        List<ManagedProc> list = McpServer.GetBgProcsLocked();
+        McpServer.bgProcSeq = McpServer.bgProcSeq + 1;
+        proc.id = "proc-" + Convert.ToString(McpServer.bgProcSeq);
+        proc.name = name != "" ? name : proc.id;
+        proc.command = cmd;
+        proc.cwd = cwd;
+        proc.child = child;
+        proc.output = new StringBuilder();
+        proc.outputBytes = 0;
+        proc.truncated = false;
+        proc.startedMs = Stopwatch.GetMilliseconds();
+        proc.exited = false;
+        proc.exitCode = 0;
+        list.Add(proc);
+        Mutex.Unlock(McpServer.jobLock);
+
+        if (waitMs > 0) {
+            await Task.Delay(waitMs);
+        }
+
+        Mutex.Lock(McpServer.jobLock);
+        McpServer.DrainBgProcLocked(proc);
+        bool running = !proc.exited;
+        int exitCode = proc.exitCode;
+        ProcessSpawn? ch = proc.child;
+        int pid = ch != null ? ch.Pid() : 0;
+        string startupLogs = McpServer.TailLinesText(proc.output.ToString(), 80);
+        Mutex.Unlock(McpServer.jobLock);
+
+        JsonValue o = JsonValue.NewObject();
+        o.Put("ok", JsonValue.NewBool(running || exitCode == 0));
+        o.Put("id", JsonValue.NewStr(proc.id));
+        o.Put("name", JsonValue.NewStr(proc.name));
+        o.Put("pid", JsonValue.NewNum(Convert.ToString(pid)));
+        o.Put("running", JsonValue.NewBool(running));
+        if (!running) { o.Put("exitCode", JsonValue.NewNum(Convert.ToString(exitCode))); }
+        o.Put("command", JsonValue.NewStr(cmd));
+        o.Put("cwd", JsonValue.NewStr(cwd));
+        o.Put("startupLogs", JsonValue.NewStr(startupLogs));
+        return o.ToJson();
+    }
+
+    static string ProcLogs(JsonValue args) {
+        string id = McpServer.Trim(args.Str("id", ""));
+        if (id == "") { return "error: 'id' is required (from proc_start or proc_list)"; }
+        int tailLines = args.Int("tail_lines", 120);
+        bool clear = args.Bool("clear", false);
+
+        Mutex.Lock(McpServer.jobLock);
+        ManagedProc? proc = McpServer.FindBgProcLocked(id);
+        if (proc == null) {
+            Mutex.Unlock(McpServer.jobLock);
+            return "error: unknown background process '" + id + "'";
+        }
+        McpServer.DrainBgProcLocked(proc);
+        bool running = !proc.exited;
+        int exitCode = proc.exitCode;
+        int totalBytes = proc.outputBytes;
+        bool trunc = proc.truncated;
+        long uptimeMs = Stopwatch.GetMilliseconds() - proc.startedMs;
+        string raw = proc.output.ToString();
+        if (clear) {
+            proc.output = new StringBuilder();
+            proc.outputBytes = 0;
+            proc.truncated = false;
+        }
+        Mutex.Unlock(McpServer.jobLock);
+
+        JsonValue o = JsonValue.NewObject();
+        o.Put("ok", JsonValue.NewBool(true));
+        o.Put("id", JsonValue.NewStr(proc.id));
+        o.Put("name", JsonValue.NewStr(proc.name));
+        o.Put("running", JsonValue.NewBool(running));
+        if (!running) { o.Put("exitCode", JsonValue.NewNum(Convert.ToString(exitCode))); }
+        o.Put("uptimeMs", JsonValue.NewNum(Convert.ToString(uptimeMs)));
+        o.Put("outputBytes", JsonValue.NewNum(Convert.ToString(totalBytes)));
+        o.Put("truncated", JsonValue.NewBool(trunc));
+        o.Put("logs", JsonValue.NewStr(McpServer.TailLinesText(raw, tailLines)));
+        return o.ToJson();
+    }
+
+    static string ProcStop(JsonValue args) {
+        string id = McpServer.Trim(args.Str("id", ""));
+        if (id == "") { return "error: 'id' is required (from proc_start or proc_list)"; }
+
+        Mutex.Lock(McpServer.jobLock);
+        ManagedProc? proc = McpServer.FindBgProcLocked(id);
+        if (proc == null) {
+            Mutex.Unlock(McpServer.jobLock);
+            return "error: unknown background process '" + id + "'";
+        }
+        McpServer.DrainBgProcLocked(proc);
+        ProcessSpawn? ch = proc.child;
+        if (ch != null) {
+            if (!proc.exited && !ch.HasExitCode()) {
+                ch.Kill();
+                proc.exitCode = ch.WaitExitCode(5000);
+                proc.exited = true;
+            }
+            McpServer.DrainBgProcLocked(proc);
+            ch.Close();
+            proc.child = null;
+        }
+        int exitCode = proc.exitCode;
+        string finalLogs = McpServer.TailLinesText(proc.output.ToString(), 80);
+        List<ManagedProc> list = McpServer.GetBgProcsLocked();
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (list[i].id == proc.id) {
+                list.RemoveAt(i);
+                break;
+            }
+        }
+        Mutex.Unlock(McpServer.jobLock);
+
+        JsonValue o = JsonValue.NewObject();
+        o.Put("ok", JsonValue.NewBool(true));
+        o.Put("id", JsonValue.NewStr(proc.id));
+        o.Put("name", JsonValue.NewStr(proc.name));
+        o.Put("stopped", JsonValue.NewBool(true));
+        o.Put("exitCode", JsonValue.NewNum(Convert.ToString(exitCode)));
+        o.Put("finalLogs", JsonValue.NewStr(finalLogs));
+        return o.ToJson();
+    }
+
+    static string ProcList() {
+        JsonValue arr = JsonValue.NewArray();
+        Mutex.Lock(McpServer.jobLock);
+        List<ManagedProc> list = McpServer.GetBgProcsLocked();
+        long now = Stopwatch.GetMilliseconds();
+        for (int i = 0; i < list.Count; i = i + 1) {
+            ManagedProc p = list[i];
+            McpServer.DrainBgProcLocked(p);
+            JsonValue row = JsonValue.NewObject();
+            row.Put("id", JsonValue.NewStr(p.id));
+            row.Put("name", JsonValue.NewStr(p.name));
+            row.Put("command", JsonValue.NewStr(p.command));
+            row.Put("running", JsonValue.NewBool(!p.exited));
+            if (p.exited) { row.Put("exitCode", JsonValue.NewNum(Convert.ToString(p.exitCode))); }
+            row.Put("uptimeMs", JsonValue.NewNum(Convert.ToString(now - p.startedMs)));
+            row.Put("outputBytes", JsonValue.NewNum(Convert.ToString(p.outputBytes)));
+            arr.Append(row);
+        }
+        Mutex.Unlock(McpServer.jobLock);
+
+        JsonValue o = JsonValue.NewObject();
+        o.Put("ok", JsonValue.NewBool(true));
+        o.Put("count", JsonValue.NewNum(Convert.ToString(arr.Count())));
+        o.Put("processes", arr);
+        return o.ToJson();
+    }
+
+    static void StopAllManagedProcs() {
+        if (McpServer.jobLock == 0) { return; }
+        Mutex.Lock(McpServer.jobLock);
+        List<ManagedProc>? list = McpServer.bgProcs;
+        if (list != null) {
+            for (int i = 0; i < list.Count; i = i + 1) {
+                ManagedProc p = list[i];
+                ProcessSpawn? ch = p.child;
+                if (ch != null) {
+                    if (!ch.HasExitCode()) {
+                        ch.Kill();
+                        ch.WaitExitCode(2000);
+                    }
+                    ch.Close();
+                    p.child = null;
+                }
+            }
+            list.Clear();
+        }
+        Mutex.Unlock(McpServer.jobLock);
+    }
+}

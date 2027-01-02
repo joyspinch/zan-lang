@@ -1,0 +1,139 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Json;
+using Zan.Net.External;
+using Zan.Net.Http;
+using Zan.Net.Http.Client;
+using Zan.Net.Sockets;
+
+partial class McpServer {
+    // ---- http_request -------------------------------------------------------
+
+    const int DEFAULT_HTTP_TIMEOUT_MS = 15000;
+    const int MAX_HTTP_TIMEOUT_MS = 120000;
+    const int DEFAULT_HTTP_RESPONSE_BYTES = 262144;
+    const int MAX_HTTP_RESPONSE_BYTES = 4194304;
+
+    static bool IsAllowedHttpMethod(string method) {
+        return method == "GET" || method == "POST" || method == "PUT"
+            || method == "PATCH" || method == "DELETE"
+            || method == "HEAD" || method == "OPTIONS";
+    }
+
+    static async string HttpRequestTool(JsonValue args) {
+        if (!McpServer.CanNetwork()) {
+            return "error: network requests are disabled on this server; pass --sandbox process or --allow-network";
+        }
+        string url = McpServer.Trim(args.Str("url", ""));
+        if (url == "") { return "error: 'url' is required"; }
+
+        string method = McpServer.Trim(args.Str("method", "GET")).ToUpper();
+        if (method == "") { method = "GET"; }
+        if (!McpServer.IsAllowedHttpMethod(method)) {
+            return "error: unsupported HTTP method '" + method + "'; use GET, POST, PUT, PATCH, DELETE, HEAD, or OPTIONS";
+        }
+
+        int timeoutMs = args.Int("timeoutMs", McpServer.DEFAULT_HTTP_TIMEOUT_MS);
+        if (timeoutMs < 100 || timeoutMs > McpServer.MAX_HTTP_TIMEOUT_MS) {
+            return "error: timeoutMs must be 100..120000";
+        }
+        int maxResponseBytes = args.Int("maxResponseBytes", McpServer.DEFAULT_HTTP_RESPONSE_BYTES);
+        if (maxResponseBytes < 1 || maxResponseBytes > McpServer.MAX_HTTP_RESPONSE_BYTES) {
+            return "error: maxResponseBytes must be 1..4194304";
+        }
+        bool followRedirects = args.Bool("followRedirects", true);
+        string body = args.Str("body", "");
+
+        ExternalTarget? target = ExternalTarget.Parse(url);
+        if (target == null) {
+            return "error: invalid URL '" + url + "'; expected an absolute http:// or https:// URL";
+        }
+
+        JsonValue? headersObj = null;
+        JsonValue? rawHeaders = args.Get("headers");
+        if (rawHeaders != null && !rawHeaders.IsNull()) {
+            if (rawHeaders.IsObject()) {
+                headersObj = rawHeaders;
+            } else if (rawHeaders.IsString()) {
+                string hs = McpServer.Trim(rawHeaders.AsString(""));
+                if (hs != "") {
+                    headersObj = McpServer.ParseBody(hs);
+                    if (headersObj == null || !headersObj.IsObject()) {
+                        return "error: 'headers' string must be a JSON object";
+                    }
+                }
+            } else {
+                return "error: 'headers' must be a JSON object";
+            }
+        }
+
+        try {
+            Socket.Initialize();
+            ExternalCallPolicy policy = ExternalCallPolicy.Default()
+                .AllowLocalHttp()
+                .AllowLoopback()
+                .AllowPrivate()
+                .ConnectTimeout(timeoutMs)
+                .WriteTimeout(timeoutMs)
+                .ReadTimeout(timeoutMs)
+                .TotalTimeout(timeoutMs)
+                .Redirects(followRedirects ? 5 : 0);
+
+            using (HttpClient client = target.IsTls()
+                    ? HttpClient.CreateHttps(target.Host(), target.Port())
+                    : new HttpClient(target.Host(), target.Port())) {
+                client.SetCallPolicy(policy);
+                client.SetTimeout(timeoutMs);
+
+                if (headersObj != null) {
+                    for (int i = 0; i < headersObj.Count(); i = i + 1) {
+                        string k = headersObj.KeyAt(i);
+                        string v = headersObj.Str(k, "");
+                        if (k == "") { continue; }
+                        if (!HttpResponse.IsValidHeader(k, v)) {
+                            return "error: invalid HTTP header '" + k + "'";
+                        }
+                        client.SetHeader(k, v);
+                    }
+                }
+
+                using (HttpResponse resp = await client.SendAsync(method, target.RequestPath(), body)) {
+                    string respBody = resp.body ?? "";
+                    int totalBytes = respBody.Length;
+                    bool truncated = false;
+                    if (totalBytes > maxResponseBytes) {
+                        respBody = respBody.Substring(0, maxResponseBytes);
+                        truncated = true;
+                    }
+
+                    JsonValue hdrs = JsonValue.NewArray();
+                    if (resp.headers != null) {
+                        for (int i = 0; i < resp.headers.Count; i = i + 1) {
+                            hdrs.Append(JsonValue.NewStr(resp.headers[i]));
+                        }
+                    }
+
+                    JsonValue o = JsonValue.NewObject();
+                    o.Put("ok", JsonValue.NewBool(resp.statusCode >= 200 && resp.statusCode < 400));
+                    o.Put("statusCode", JsonValue.NewNum(Convert.ToString(resp.statusCode)));
+                    o.Put("method", JsonValue.NewStr(method));
+                    o.Put("url", JsonValue.NewStr(url));
+                    o.Put("headers", hdrs);
+                    o.Put("bodyBytes", JsonValue.NewNum(Convert.ToString(totalBytes)));
+                    o.Put("truncated", JsonValue.NewBool(truncated));
+                    o.Put("body", JsonValue.NewStr(respBody));
+                    return o.ToJson();
+                }
+            }
+        } catch (Exception e) {
+            JsonValue err = JsonValue.NewObject();
+            err.Put("ok", JsonValue.NewBool(false));
+            err.Put("statusCode", JsonValue.NewNum("0"));
+            err.Put("method", JsonValue.NewStr(method));
+            err.Put("url", JsonValue.NewStr(url));
+            err.Put("error", JsonValue.NewStr(e.Message));
+            return err.ToJson();
+        }
+    }
+}
