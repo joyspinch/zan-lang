@@ -28,15 +28,17 @@ export function capRecordPayload(payload) {
   return payload.subarray(0, cut);
 }
 const REC = { FRAME: 1001, DPI: 1002, FOCUS: 1003, VISIBILITY: 1004, CLIPBOARD: 1005, COMPOSITION: 1006,
-  MOUSE_DELTA: 1007, POINTER_LOCK: 1008, SAFE_AREA: 1009, THEME: 1010, TEXT: 1011, FILE_DIALOG: 1020 };
+  MOUSE_DELTA: 1007, POINTER_LOCK: 1008, SAFE_AREA: 1009, THEME: 1010, TEXT: 1011, FILE_DIALOG: 1020, HASH_CHANGE: 1022 };
 const EV = { MOVE: 1, DOWN: 2, UP: 3, KEY_DOWN: 4, KEY_UP: 5, CHAR: 6, RESIZE: 7, CLOSE: 8, BLUR: 9, WHEEL: 13, LAYOUT: 14 };
 const POINTER_OUTSIDE = -10000;
 const CURSORS = ['default', 'pointer', 'text', 'ew-resize', 'ns-resize', 'crosshair', 'grabbing', 'grab', 'not-allowed'];
+const IME_MODES = ['text', 'numeric', 'decimal', 'tel', 'email', 'text', 'url'];
 // KeyboardEvent.code -> Windows virtual key, for keys whose legacy keyCode is missing or ambiguous.
 const CODE_VK = { Backspace: 8, Tab: 9, Enter: 13, NumpadEnter: 13, ShiftLeft: 16, ShiftRight: 16, ControlLeft: 17,
   ControlRight: 17, AltLeft: 18, AltRight: 18, Pause: 19, CapsLock: 20, Escape: 27, Space: 32, PageUp: 33,
   PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Insert: 45,
-  Delete: 46, MetaLeft: 91, MetaRight: 92, ContextMenu: 93, Semicolon: 186, Equal: 187, Comma: 188, Minus: 189,
+  Delete: 46, MetaLeft: 91, MetaRight: 92, ContextMenu: 93, NumpadMultiply: 106, NumpadAdd: 107, NumpadSubtract: 109,
+  NumpadDecimal: 110, NumpadDivide: 111, Semicolon: 186, Equal: 187, Comma: 188, Minus: 189,
   Period: 190, Slash: 191, Backquote: 192, BracketLeft: 219, Backslash: 220, BracketRight: 221, Quote: 222 };
 
 // Display refresh rate (hundredths of Hz) from a median of rAF intervals. 0 = not enough samples.
@@ -131,6 +133,12 @@ export class ZanGuiHost {
     this.exited = false;
     this.deviceW = 0;
     this.deviceH = 0;
+    this.wheelRemX = 0;
+    this.wheelRemY = 0;
+    this.wheelDirX = 0;
+    this.wheelDirY = 0;
+    this.lastPointerTouch = false;
+    this.imeWanted = false;
   }
 
   // ---- records into the program ----
@@ -330,9 +338,18 @@ export class ZanGuiHost {
     };
     const SVG_NS = 'http://www.w3.org/2000/svg';
     const frag = document.createDocumentFragment();
+    const clipStack = [];
     let parent = frag;
     let offX = 0;
     let offY = 0;
+    const openClipDiv = (x0, y0, x1, y1) => {
+      const clip = document.createElement('div');
+      clip.style.cssText = `position:absolute;left:${px(x0)};top:${px(y0)};width:${px(Math.max(0, x1 - x0))};height:${px(Math.max(0, y1 - y0))};overflow:hidden;`;
+      frag.appendChild(clip);
+      parent = clip;
+      offX = x0;
+      offY = y0;
+    };
     let pos = 0;
     let gradSeq = 0;
     let lineBatch = null;
@@ -384,19 +401,41 @@ export class ZanGuiHost {
       const cmd = bytes[pos++];
       if (cmd !== 17 && lineBatch) flushLines();
       if (cmd === 1) { // Clear
-        root.style.background = rgba(i32());
-      } else if (cmd === 2) { // SetClip
-        const x = i32(), y = i32(), w = i32(), h = i32();
-        const clip = document.createElement('div');
-        clip.style.cssText = `position:absolute;left:${px(x)};top:${px(y)};width:${px(Math.max(0, w))};height:${px(Math.max(0, h))};overflow:hidden;`;
-        frag.appendChild(clip);
-        parent = clip;
-        offX = x;
-        offY = y;
-      } else if (cmd === 3) { // ResetClip
+        clipStack.length = 0;
         parent = frag;
         offX = 0;
         offY = 0;
+        root.style.background = rgba(i32());
+      } else if (cmd === 2) { // SetClip
+        const x = i32(), y = i32(), w = i32(), h = i32();
+        let nx0 = x, ny0 = y, nx1 = x + Math.max(0, w), ny1 = y + Math.max(0, h);
+        if (msg.width > 0 && msg.height > 0) {
+          if (nx0 < 0) nx0 = 0;
+          if (ny0 < 0) ny0 = 0;
+          if (nx1 > msg.width) nx1 = msg.width;
+          if (ny1 > msg.height) ny1 = msg.height;
+        }
+        if (clipStack.length > 0) {
+          const top = clipStack[clipStack.length - 1];
+          if (nx0 < top.x0) nx0 = top.x0;
+          if (ny0 < top.y0) ny0 = top.y0;
+          if (nx1 > top.x1) nx1 = top.x1;
+          if (ny1 > top.y1) ny1 = top.y1;
+        }
+        if (nx1 < nx0) nx1 = nx0;
+        if (ny1 < ny0) ny1 = ny0;
+        clipStack.push({ x0: nx0, y0: ny0, x1: nx1, y1: ny1 });
+        openClipDiv(nx0, ny0, nx1, ny1);
+      } else if (cmd === 3) { // ResetClip
+        if (clipStack.length > 0) clipStack.pop();
+        if (clipStack.length > 0) {
+          const top = clipStack[clipStack.length - 1];
+          openClipDiv(top.x0, top.y0, top.x1, top.y1);
+        } else {
+          parent = frag;
+          offX = 0;
+          offY = 0;
+        }
       } else if (cmd === 4) { // FillRect
         const x = i32(), y = i32(), w = i32(), h = i32(), argb = i32();
         if (w <= 0 || h <= 0) continue;
@@ -534,9 +573,10 @@ export class ZanGuiHost {
         const centered = (flags & 2) !== 0;
         const el = document.createElement('span');
         el.textContent = text;
-        const wCss = maxW > 0 ? `width:${px(maxW)};` : '';
         const hCss = maxH > 0 ? `height:${px(maxH)};` : '';
-        el.style.cssText = `position:absolute;left:${px(x - offX)};top:${px(y - offY)};${wCss}${hCss}display:flex;align-items:center;justify-content:${centered ? 'center' : 'flex-start'};color:${rgba(argb)};font-size:${px(fontSize)};font-weight:${bold ? 600 : 400};line-height:1;white-space:pre;overflow:hidden;text-overflow:ellipsis;`;
+        const lhCss = maxH > 0 ? px(maxH) : '1';
+        const clipCss = maxW > 0 ? `width:${px(maxW)};text-align:${centered ? 'center' : 'left'};overflow:hidden;text-overflow:ellipsis;` : '';
+        el.style.cssText = `position:absolute;left:${px(x - offX)};top:${px(y - offY)};display:block;${hCss}${clipCss}color:${rgba(argb)};font-size:${px(fontSize)};font-weight:${bold ? 600 : 400};line-height:${lhCss};white-space:pre;`;
         parent.appendChild(el);
       } else if (cmd === 16) { // DrawImage
         const x = i32(), y = i32(), w = i32(), h = i32(), iw = i32(), ih = i32();
@@ -673,7 +713,14 @@ export class ZanGuiHost {
         if (m.a && this.canvas.requestPointerLock) this.canvas.requestPointerLock();
         else if (!m.a && typeof document !== 'undefined' && document.exitPointerLock) document.exitPointerLock();
         break;
-      case 'ime_open': if (this.ime) { if (m.a) this.ime.focus({ preventScroll: true }); else this.ime.blur(); } break;
+      case 'ime_open':
+        this.imeWanted = Boolean(m.a);
+        if (this.ime) {
+          this.ime.inputMode = IME_MODES[m.b] || 'text';
+          if (this.imeWanted) this.ime.focus({ preventScroll: true });
+          else if (this.lastPointerTouch) this.ime.blur();
+        }
+        break;
       case 'file_dialog': this.fileDialog(m); break;
       case 'ime_caret':
         if (this.ime) { this.ime.style.left = (m.a / this.dpr) + 'px'; this.ime.style.top = (m.b / this.dpr) + 'px'; }
@@ -776,39 +823,71 @@ export class ZanGuiHost {
       return [Math.round((e.clientX - r.left) * this.dpr), Math.round((e.clientY - r.top) * this.dpr)];
     };
     const btn = (b) => (b === 2 ? 1 : b === 1 ? 2 : b);
-    const touch = (e) => (e.pointerType === 'touch' || e.pointerType === 'pen' ? 1 : 0);
+    const isTouch = (e) => (e.pointerType === 'touch' ? 1 : 0);
     c.addEventListener('pointerdown', (e) => {
       c.setPointerCapture(e.pointerId);
-      ime.focus({ preventScroll: true });
+      const t = isTouch(e);
+      this.lastPointerTouch = t === 1;
+      if (!this.lastPointerTouch) ime.focus({ preventScroll: true });
       const [x, y] = pos(e);
-      this.push(EV.DOWN, x, y, btn(e.button), 0, this.mods(e), touch(e));
+      this.push(EV.DOWN, x, y, btn(e.button), t ? (e.pointerId | 0) : 0, this.mods(e), t);
       e.preventDefault();
     });
     c.addEventListener('pointermove', (e) => {
       if (document.pointerLockElement === c) {
         this.push(REC.MOUSE_DELTA, Math.round(e.movementX * this.dpr), Math.round(e.movementY * this.dpr));
       }
+      const t = isTouch(e);
       const [x, y] = pos(e);
-      this.push(EV.MOVE, x, y, 0, 0, this.mods(e), touch(e));
+      this.push(EV.MOVE, x, y, 0, t ? (e.pointerId | 0) : 0, this.mods(e), t);
     });
     c.addEventListener('pointerup', (e) => {
+      const t = isTouch(e);
       const [x, y] = pos(e);
-      this.push(EV.UP, x, y, btn(e.button), 0, this.mods(e), touch(e));
+      this.push(EV.UP, x, y, btn(e.button), t ? (e.pointerId | 0) : 0, this.mods(e), t);
+      if (t && this.imeWanted) ime.focus({ preventScroll: true });
     });
     c.addEventListener('pointercancel', (e) => {
+      const t = isTouch(e);
       const [x, y] = pos(e);
-      this.push(EV.UP, x, y, 0, 0, 0, touch(e));
+      this.push(EV.UP, x, y, 0, t ? (e.pointerId | 0) : 0, 0, t ? 2 : 0);
     });
     c.addEventListener('pointerleave', (e) => {
-      if (e.buttons === 0) this.push(EV.MOVE, POINTER_OUTSIDE, POINTER_OUTSIDE, 0, 0, this.mods(e), touch(e));
+      this.wheelRemX = 0; this.wheelRemY = 0; this.wheelDirX = 0; this.wheelDirY = 0;
+      if (e.pointerType !== 'touch' && e.buttons === 0) {
+        this.push(EV.MOVE, POINTER_OUTSIDE, POINTER_OUTSIDE, 0, 0, this.mods(e), 0);
+      }
     });
     c.addEventListener('contextmenu', (e) => e.preventDefault());
     c.addEventListener('wheel', (e) => {
       const [x, y] = pos(e);
-      const scale = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 800 : 1.2;
+      const unit = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 800 : 1.2;
+      const scale = unit * this.dpr;
       const m = this.mods(e);
-      if (e.deltaY) this.push(EV.WHEEL, x, y, 0, Math.round(-e.deltaY * scale), m);
-      if (e.deltaX) this.push(EV.WHEEL, x, y, 0, Math.round(-e.deltaX * scale), m | 2);
+      if (e.deltaY) {
+        const rawY = -e.deltaY * scale;
+        const dirY = rawY > 0 ? 1 : -1;
+        if (this.wheelDirY !== 0 && this.wheelDirY !== dirY) this.wheelRemY = 0;
+        this.wheelDirY = dirY;
+        this.wheelRemY += rawY;
+        const dy = Math.round(this.wheelRemY) | 0;
+        if (dy !== 0) {
+          this.wheelRemY -= dy;
+          this.push(EV.WHEEL, x, y, 0, dy, m);
+        }
+      }
+      if (e.deltaX) {
+        const rawX = -e.deltaX * scale;
+        const dirX = rawX > 0 ? 1 : -1;
+        if (this.wheelDirX !== 0 && this.wheelDirX !== dirX) this.wheelRemX = 0;
+        this.wheelDirX = dirX;
+        this.wheelRemX += rawX;
+        const dx = Math.round(this.wheelRemX) | 0;
+        if (dx !== 0) {
+          this.wheelRemX -= dx;
+          this.push(EV.WHEEL, x, y, 1, dx, m);
+        }
+      }
       e.preventDefault();
     }, { passive: false });
     ime.addEventListener('keydown', (e) => this.onKeyDown(e));
@@ -839,7 +918,10 @@ export class ZanGuiHost {
       e.preventDefault();
     });
     window.addEventListener('focus', () => { this.push(REC.FOCUS, 0, 0, 0, 1); this.syncClipboard(); });
-    window.addEventListener('blur', () => this.push(REC.FOCUS, 0, 0, 0, 0));
+    window.addEventListener('blur', () => { this.wheelRemX = 0; this.wheelRemY = 0; this.wheelDirX = 0; this.wheelDirY = 0; this.push(REC.FOCUS, 0, 0, 0, 0); });
+    if (!this.pushSink && typeof location !== 'undefined') {
+      window.addEventListener('hashchange', () => this.push(REC.HASH_CHANGE, 0, 0, 0, 0, 0, 0, location.hash || ''));
+    }
     document.addEventListener('visibilitychange', () => {
       this.push(REC.VISIBILITY, 0, 0, 0, document.hidden ? 0 : 1);
       if (!document.hidden) this.refresh.start();
@@ -885,7 +967,7 @@ export class ZanGuiHost {
     }
     this.sendKey(vk, m);
     const named = e.key && e.key.length > 1;
-    if (named || ctrl || (this.isMac && e.metaKey)) {
+    if (named || ctrl || (this.isMac && e.metaKey) || (vk === 32 && !alt && !this.imeWanted)) {
       if (!(ctrl && (vk === 67 || vk === 88))) e.preventDefault();
     }
   }
@@ -920,11 +1002,15 @@ export class ZanGuiHost {
 
   start(worker, wasm, opts = {}) {
     this.worker = worker;
-    // Seed before _start: DPI, size, layout attach. Without a size the first poll sees 0x0.
+    // Seed before _start: DPI, size, layout attach, initial hash. Without a size the first poll sees 0x0.
     this.push(REC.DPI, 0, 0, 0, Math.round(this.dpr * 100));
     if (opts.width && opts.height) this.setDeviceSize(opts.width, opts.height);
     else this.measureCanvas();
     this.push(EV.LAYOUT);
+    const initHash = typeof opts.initialHash === 'string'
+      ? opts.initialHash
+      : (typeof location !== 'undefined' && location.hash ? location.hash : '');
+    if (initHash) this.push(REC.HASH_CHANGE, 0, 0, 0, 0, 0, 0, initHash);
     this.refresh.start(); // startup sampling window (no-op restart if the size seed already began one)
     const msg = { t: 'start', args: opts.args || ['app.wasm'], env: opts.env || {}, files: opts.files || {}, fonts: (opts.fonts || []).map((u) => String(new URL(u, typeof location !== 'undefined' ? location.href : undefined))) };
     msg.webgl = opts.webgl !== false; // zan-webgl: false forces the CPU backend (putImageData)

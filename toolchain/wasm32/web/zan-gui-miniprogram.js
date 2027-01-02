@@ -358,11 +358,16 @@ export async function startZanMiniProgram(opts) {
     scheduleStep(0);
   };
 
-  const touchXY = (e) => {
-    const t = (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]) || e;
+  const touchPoint = (t) => {
     const x = t.x !== undefined ? t.x : (t.clientX !== undefined ? t.clientX : 0);
     const y = t.y !== undefined ? t.y : (t.clientY !== undefined ? t.clientY : 0);
-    return [Math.round(x * dpr), Math.round(y * dpr)];
+    const id = t.identifier !== undefined ? (t.identifier | 0) : (t.pointerId !== undefined ? (t.pointerId | 0) : 0);
+    return [Math.round(x * dpr), Math.round(y * dpr), id];
+  };
+  const changedTouchesOf = (e) => {
+    if (e && e.changedTouches && e.changedTouches.length > 0) return e.changedTouches;
+    if (e && e.touches && e.touches.length > 0) return e.touches;
+    return e ? [e] : [];
   };
 
   const onBrowserHashChange = () => {
@@ -427,8 +432,14 @@ export async function startZanMiniProgram(opts) {
             } else if (typeof navigator !== 'undefined' && navigator.clipboard) {
               navigator.clipboard.writeText(msg.text).catch(() => {});
             }
-          } else if (msg.op === 'ime_open' && hostApi && typeof hostApi.showKeyboard === 'function') {
-            hostApi.showKeyboard({ defaultValue: '', maxLength: 4096, multiple: false, confirmHold: false, confirmType: 'done' });
+          } else if (msg.op === 'ime_open' && hostApi) {
+            if (msg.a) {
+              if (typeof hostApi.showKeyboard === 'function') {
+                hostApi.showKeyboard({ defaultValue: '', maxLength: 4096, multiple: false, confirmHold: false, confirmType: 'done' });
+              }
+            } else if (typeof hostApi.hideKeyboard === 'function') {
+              hostApi.hideKeyboard();
+            }
           } else if (msg.op === 'close') {
             destroy();
             if (opts.onExit) opts.onExit(0);
@@ -499,26 +510,42 @@ export async function startZanMiniProgram(opts) {
     },
     onTouchStart(e) {
       if (stopped || crashed || !runtime) return;
-      const [x, y] = touchXY(e);
-      runtime.pushRecord(EV.MOVE, x, y);
-      runtime.pushRecord(EV.DOWN, x, y, 0);
-      pump();
+      const list = changedTouchesOf(e);
+      for (let i = 0; i < list.length; i++) {
+        const [x, y, id] = touchPoint(list[i]);
+        runtime.pushRecord(EV.DOWN, x, y, 0, id, 0, 1);
+      }
+      if (list.length > 0) pump();
     },
     onTouchMove(e) {
       if (stopped || crashed || !runtime) return;
-      const [x, y] = touchXY(e);
-      runtime.pushRecord(EV.MOVE, x, y);
-      pump();
+      const list = changedTouchesOf(e);
+      for (let i = 0; i < list.length; i++) {
+        const [x, y, id] = touchPoint(list[i]);
+        runtime.pushRecord(EV.MOVE, x, y, 0, id, 0, 1);
+      }
+      if (list.length > 0) pump();
     },
     onTouchEnd(e) {
       if (stopped || crashed || !runtime) return;
-      const [x, y] = touchXY(e);
-      runtime.pushRecord(EV.UP, x, y, 0);
-      pump();
+      const list = changedTouchesOf(e);
+      for (let i = 0; i < list.length; i++) {
+        const [x, y, id] = touchPoint(list[i]);
+        runtime.pushRecord(EV.UP, x, y, 0, id, 0, 1);
+      }
+      if (list.length > 0) pump();
     },
-    onTouchCancel() {
+    onTouchCancel(e) {
       if (stopped || crashed || !runtime) return;
-      runtime.pushRecord(REC.FOCUS, 0, 0, 0, 0);
+      const list = changedTouchesOf(e);
+      if (list.length > 0) {
+        for (let i = 0; i < list.length; i++) {
+          const [x, y, id] = touchPoint(list[i]);
+          runtime.pushRecord(EV.UP, x, y, 0, id, 0, 2);
+        }
+      } else {
+        runtime.pushRecord(EV.UP, 0, 0, 0, 0, 0, 2);
+      }
       pump();
     },
     onPointerDown(xCss, yCss, button = 0, mods = 0) {
@@ -538,10 +565,14 @@ export async function startZanMiniProgram(opts) {
       runtime.pushRecord(EV.UP, Math.round(xCss * dpr), Math.round(yCss * dpr), button, 0, mods);
       pump();
     },
-    onWheel(xCss, yCss, deltaY, mods = 0) {
+    onWheel(xCss, yCss, deltaY, mods = 0, deltaX = 0) {
       if (stopped || crashed || !runtime) return;
-      runtime.pushRecord(EV.WHEEL, Math.round(xCss * dpr), Math.round(yCss * dpr), 0, Math.round(deltaY), mods);
-      pump();
+      const x = Math.round(xCss * dpr), y = Math.round(yCss * dpr);
+      const dy = Math.round(deltaY * dpr);
+      const dx = Math.round(deltaX * dpr);
+      if (dy !== 0) runtime.pushRecord(EV.WHEEL, x, y, 0, dy, mods);
+      if (dx !== 0) runtime.pushRecord(EV.WHEEL, x, y, 1, dx, mods);
+      if (dy !== 0 || dx !== 0) pump();
     },
     onKeyDown(vk, mods = 0) {
       if (stopped || crashed || !runtime) return;

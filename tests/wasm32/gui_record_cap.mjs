@@ -1,14 +1,19 @@
-// Pure unit test for the wasm32 GUI host record stream (toolchain/wasm32/web), no wasm needed:
+// Pure unit test for the wasm32 GUI host record stream & renderers (toolchain/wasm32/web), no wasm needed:
 //  - the page caps a record's text payload so one record always fits the program's 64 KiB read
 //    buffer (an oversized paste used to stall the stream and busy-loop poll_oneoff);
 //  - the worker splits the no-SharedArrayBuffer seed into records and skips a record that can
 //    never fit instead of returning 0 forever;
 //  - a held Ctrl+V keydown is delivered before its keyup;
-//  - the refresh rate comes from a free-running rAF sampler, not from the program's own frame pace.
+//  - the refresh rate comes from a free-running rAF sampler, not from the program's own frame pace;
+//  - wheel DPR scaling, subpixel trackpad remainder accumulation, and horizontal wheel button=1;
+//  - nested SetClip/ResetClip intersection stack & DrawText block ellipsis in presentHtml;
+//  - nested SetClip/ResetClip stack & DrawImage(offscreenCanvas: null, ih !== h) in renderDrawBatchToCanvas2D;
+//  - touch vs mouse pointer routing, mobile soft-keyboard ime_open lifecycle, Space preventDefault, and Worker hash routing.
 //   node tests/wasm32/gui_record_cap.mjs   (registered as ctest case_wasm32_gui_record_cap)
 
-import { ZanGuiHost, capRecordPayload, MAX_RECORD_BYTES, RefreshSampler, medianRateCenti } from '../../toolchain/wasm32/web/zan-gui-page.js';
+import { ZanGuiHost, capRecordPayload, MAX_RECORD_BYTES, RefreshSampler, medianRateCenti, keyToVk } from '../../toolchain/wasm32/web/zan-gui-page.js';
 import { ZanGuiWorkerRuntime, splitRecords } from '../../toolchain/wasm32/web/zan-gui-worker.js';
+import { renderDrawBatchToCanvas2D } from '../../toolchain/wasm32/web/zan-gui-canvas2d.js';
 
 let failed = 0;
 const check = (cond, what) => { if (!cond) { failed++; console.log('FAIL ' + what); } else { console.log('ok   ' + what); } };
@@ -138,6 +143,249 @@ const st = new RefreshSampler(rt2);
 st.rateCenti = 6000; st.start(); rt2.step(200);
 check(!st.running && st.rateCenti === 6000 && rt2.pending() === 0, 'throttled tab: sampler gives up, rate kept');
 check(medianRateCenti([16.6, 16.7]) === 0, 'too few samples -> 0 (unknown)');
+
+// 8. Wheel DOM listener + Touch/IME/Space/Hash DOM wiring.
+{
+  const listeners = new Map();
+  const imeListeners = new Map();
+  let imeFocusCalls = 0;
+  let imeBlurCalls = 0;
+  const fakeIme = {
+    style: {},
+    inputMode: 'text',
+    value: '',
+    setAttribute: () => {},
+    addEventListener: (t, fn) => imeListeners.set(t, fn),
+    focus: () => { imeFocusCalls++; },
+    blur: () => { imeBlurCalls++; },
+  };
+  const prevWin = globalThis.window, prevDoc = globalThis.document, prevLoc = globalThis.location;
+  globalThis.location = { hash: '#/dashboard', pathname: '/app' };
+  globalThis.window = { devicePixelRatio: 2, addEventListener: (t, fn) => listeners.set('win:' + t, fn), matchMedia: null };
+  globalThis.document = {
+    hidden: false, pointerLockElement: null, hasFocus: () => true,
+    body: { appendChild: () => {} },
+    createElement: (tag) => (tag === 'textarea' ? fakeIme : { style: {}, setAttribute: () => {}, addEventListener: () => {} }),
+    addEventListener: () => {},
+  };
+  const pushed = [];
+  const wh = new ZanGuiHost({
+    canvas: {
+      style: {}, parentElement: globalThis.document.body, setPointerCapture: () => {},
+      getBoundingClientRect: () => ({ left: 10, top: 20, width: 400, height: 300 }),
+      addEventListener: (t, fn) => listeners.set(t, fn),
+    },
+    shared: false,
+    devicePixelRatio: 2,
+    pushSink: (kind, x, y, button, code, mods, flag, text) => pushed.push({ kind, x, y, button, code, mods, flag, text }),
+  });
+  wh.attachDom();
+
+  // 8a. Wheel DPR scaling, subpixel accumulation, horizontal button=1.
+  const onWheel = listeners.get('wheel');
+  const wheelRecs = () => pushed.filter((r) => r.kind === 13);
+  onWheel({ clientX: 60, clientY: 120, deltaX: 0, deltaY: 100, deltaMode: 0, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, preventDefault: () => {} });
+  let wr = wheelRecs();
+  check(wr.length === 1 && wr[0].x === 100 && wr[0].y === 200 && wr[0].button === 0 && wr[0].code === -240 && wr[0].mods === 0,
+    'vertical wheel scaled by dpr (code=-240, button=0, mods=0)');
+  pushed.length = 0;
+  for (let i = 0; i < 5; i++) {
+    onWheel({ clientX: 60, clientY: 120, deltaX: 0, deltaY: 0.25, deltaMode: 0, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, preventDefault: () => {} });
+  }
+  wr = wheelRecs();
+  const subSum = wr.reduce((acc, r) => acc + r.code, 0);
+  check(subSum === -3, 'subpixel trackpad wheel accumulates without loss (sum=' + subSum + ')');
+  pushed.length = 0;
+  onWheel({ clientX: 60, clientY: 120, deltaX: 50, deltaY: 0, deltaMode: 0, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, preventDefault: () => {} });
+  wr = wheelRecs();
+  check(wr.length === 1 && wr[0].button === 1 && wr[0].code === -120 && wr[0].mods === 0,
+    'horizontal wheel uses button=1 without fabricating ModShift');
+
+  // 8b. Touch vs Mouse pointer routing & soft keyboard ime_open lifecycle.
+  pushed.length = 0;
+  imeFocusCalls = 0; imeBlurCalls = 0;
+  listeners.get('pointerdown')({ pointerType: 'touch', pointerId: 7, button: 0, clientX: 30, clientY: 40, preventDefault: () => {} });
+  listeners.get('pointermove')({ pointerType: 'touch', pointerId: 7, button: 0, clientX: 35, clientY: 70 });
+  listeners.get('pointerup')({ pointerType: 'touch', pointerId: 7, button: 0, clientX: 35, clientY: 70 });
+  listeners.get('pointerleave')({ pointerType: 'touch', pointerId: 7, buttons: 0 });
+  check(imeFocusCalls === 0, 'touch tap on non-input does NOT focus hidden IME textarea');
+  check(pushed.length === 3
+    && pushed[0].kind === 2 && pushed[0].code === 7 && pushed[0].flag === 1
+    && pushed[1].kind === 1 && pushed[1].code === 7 && pushed[1].flag === 1
+    && pushed[2].kind === 3 && pushed[2].code === 7 && pushed[2].flag === 1,
+    'touch pointerdown/move/up carry flag=1 and pointerId without trailing pointerleave');
+
+  pushed.length = 0;
+  listeners.get('pointercancel')({ pointerType: 'touch', pointerId: 9, clientX: 20, clientY: 30 });
+  check(pushed.length === 1 && pushed[0].kind === 3 && pushed[0].code === 9 && pushed[0].flag === 2,
+    'touch pointercancel emits EV.UP with flag=2');
+
+  wh.handleOp({ op: 'ime_open', a: 1, b: 1 }); // SoftKeyboardType.Number = 1
+  check(wh.imeWanted === true && fakeIme.inputMode === 'numeric' && imeFocusCalls === 1,
+    'ime_open(1, Number) sets inputMode=numeric and focuses IME');
+  listeners.get('pointerup')({ pointerType: 'touch', pointerId: 7, button: 0, clientX: 35, clientY: 70 });
+  check(imeFocusCalls === 2, 'touch pointerup focuses IME inside user gesture when imeWanted');
+  wh.handleOp({ op: 'ime_open', a: 0, b: 0 });
+  check(wh.imeWanted === false && imeBlurCalls === 1, 'ime_open(0) blurs IME when last pointer was touch');
+
+  // Desktop mouse click focuses IME and ime_open(0) keeps IME focused for keyboard navigation.
+  listeners.get('pointerdown')({ pointerType: 'mouse', pointerId: 1, button: 0, clientX: 30, clientY: 40, preventDefault: () => {} });
+  check(imeFocusCalls === 3 && pushed[pushed.length - 1].flag === 0 && pushed[pushed.length - 1].code === 0,
+    'mouse pointerdown focuses IME immediately with flag=0');
+  wh.handleOp({ op: 'ime_open', a: 0, b: 0 });
+  check(imeBlurCalls === 1, 'ime_open(0) does NOT blur IME in desktop mouse mode');
+
+  // 8c. Space preventDefault when !imeWanted, allowed when imeWanted; Numpad keyToVk mapping.
+  let spacePrevented = 0;
+  imeListeners.get('keydown')({ code: 'Space', key: ' ', keyCode: 32, preventDefault: () => { spacePrevented++; } });
+  check(spacePrevented === 1, 'Space keydown calls preventDefault when !imeWanted');
+  wh.imeWanted = true;
+  imeListeners.get('keydown')({ code: 'Space', key: ' ', keyCode: 32, preventDefault: () => { spacePrevented++; } });
+  check(spacePrevented === 1, 'Space keydown allows text input when imeWanted');
+  check(keyToVk('NumpadAdd', 0) === 107 && keyToVk('NumpadSubtract', 0) === 109 && keyToVk('Equal', 0) === 187,
+    'keyToVk maps NumpadAdd/NumpadSubtract/Equal');
+
+  // 8d. Worker-mode initialHash seed & hashchange listener (when pushSink is null).
+  const workerListeners = new Map();
+  globalThis.window.addEventListener = (t, fn) => workerListeners.set(t, fn);
+  const whWorker = new ZanGuiHost({
+    canvas: {
+      width: 320, height: 200, style: {}, parentElement: globalThis.document.body, setPointerCapture: () => {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 320, height: 200 }),
+      addEventListener: () => {},
+    },
+    shared: false,
+    devicePixelRatio: 1,
+    requestAnimationFrame: () => {},
+    log: () => {},
+  });
+  whWorker.attachDom();
+  let postedMsg = null;
+  whWorker.start({ postMessage: (msg) => { postedMsg = msg; } }, new Uint8Array([0, 97, 115, 109]), { width: 320, height: 200 });
+  const seeded = splitRecords(new Uint8Array(postedMsg.seed));
+  const hashRec = seeded.find((r) => new DataView(r.buffer, r.byteOffset, r.byteLength).getInt32(0, true) === 1022);
+  const hashLen = hashRec ? new DataView(hashRec.buffer, hashRec.byteOffset, hashRec.byteLength).getInt32(28, true) : 0;
+  const hashStr = hashRec ? new TextDecoder().decode(hashRec.subarray(HEADER, HEADER + hashLen)) : '';
+  check(hashStr === '#/dashboard' && workerListeners.has('hashchange'),
+    'Worker start seeds initialHash (#/dashboard) and registers hashchange listener');
+
+  globalThis.window = prevWin; globalThis.document = prevDoc; globalThis.location = prevLoc;
+}
+
+// Helper to build a HostVectorBackend binary draw batch for renderer tests.
+function buildDrawBatch(buildFn) {
+  const bytes = [];
+  const u8 = (v) => bytes.push(v & 255);
+  const i32 = (v) => {
+    const b = new ArrayBuffer(4);
+    new DataView(b).setInt32(0, v | 0, true);
+    const u = new Uint8Array(b);
+    bytes.push(u[0], u[1], u[2], u[3]);
+  };
+  const str = (s) => {
+    const u = enc.encode(s);
+    i32(u.length);
+    for (let i = 0; i < u.length; i++) bytes.push(u[i]);
+  };
+  buildFn({ u8, i32, str, raw: (arr) => { for (let i = 0; i < arr.length; i++) bytes.push(arr[i]); } });
+  return new Uint8Array(bytes);
+}
+
+// 9. presentHtml: nested intersecting SetClip/ResetClip stack & DrawText block ellipsis CSS.
+{
+  const prevDoc = globalThis.document;
+  const makeEl = (tag) => ({
+    tag,
+    style: { cssText: '' },
+    children: [],
+    textContent: '',
+    setAttribute: () => {},
+    appendChild(ch) { this.children.push(ch); },
+    replaceChildren(frag) { this.children = [...frag.children]; },
+  });
+  const fakeRoot = makeEl('div');
+  globalThis.document = {
+    body: makeEl('body'),
+    createElement: (tag) => makeEl(tag),
+    createElementNS: (_ns, tag) => makeEl(tag),
+    createDocumentFragment: () => makeEl('#frag'),
+  };
+  const htmlHost = Object.create(ZanGuiHost.prototype);
+  htmlHost.domRoot = fakeRoot;
+  htmlHost.dpr = 1;
+  htmlHost.lastHtmlBuf = null;
+  htmlHost.textDecoder = new TextDecoder();
+  htmlHost.ensureHtmlRoot = () => fakeRoot;
+
+  const buf = buildDrawBatch(({ u8, i32, str }) => {
+    u8(1); i32(0xff102030);                                     // Clear
+    u8(2); i32(10); i32(20); i32(100); i32(80);                 // Outer clip [10,20,110,100]
+    u8(4); i32(15); i32(25); i32(30); i32(20); i32(0xff112233); // FillRect in outer clip
+    u8(2); i32(60); i32(50); i32(100); i32(100);                // Inner clip -> intersected to [60,50,110,100] (50x50)
+    u8(15); i32(65); i32(55); i32(40); i32(20); i32(0xffffffff); i32(14); i32(0); str('Ellipsis Text');
+    u8(3);                                                      // Pop inner -> restores outer [10,20,110,100]
+    u8(4); i32(20); i32(30); i32(25); i32(15); i32(0xff445566); // FillRect still clipped by outer!
+    u8(3);                                                      // Pop outer -> unclipped root
+    u8(4); i32(2); i32(4); i32(10); i32(10); i32(0xff778899);   // Unclipped FillRect
+  });
+  htmlHost.presentHtml({ width: 200, height: 150, scale: 100, buf });
+
+  check(fakeRoot.children.length === 4, 'presentHtml preserves sequential z-order across nested clips (4 top nodes)');
+  const [outer1, inner, outer2, unclipped] = fakeRoot.children;
+  check(outer1.style.cssText.includes('left:10.000px;top:20.000px;width:100.000px;height:80.000px;overflow:hidden;'),
+    'outer clip 1 bounds [10,20,100x80]');
+  check(inner.style.cssText.includes('left:60.000px;top:50.000px;width:50.000px;height:50.000px;overflow:hidden;'),
+    'nested inner clip intersected with outer clip to [60,50,50x50]');
+  const span = inner.children[0];
+  check(span && span.style.cssText.includes('display:block;')
+    && span.style.cssText.includes('width:40.000px;')
+    && span.style.cssText.includes('line-height:20.000px;')
+    && span.style.cssText.includes('text-overflow:ellipsis;')
+    && !span.style.cssText.includes('display:flex'),
+    'DrawText uses display:block + line-height + text-overflow:ellipsis');
+  check(outer2.style.cssText.includes('left:10.000px;top:20.000px;width:100.000px;height:80.000px;overflow:hidden;')
+    && outer2.children.length === 1
+    && outer2.children[0].style.cssText.includes('left:10.000px;top:10.000px;'),
+    'inner ResetClip restores outer clip bounds and offsets');
+  check(!unclipped.style.cssText.includes('overflow:hidden')
+    && unclipped.style.cssText.includes('left:2.000px;top:4.000px;'),
+    'outer ResetClip returns to unclipped root');
+
+  globalThis.document = prevDoc;
+}
+
+// 10. renderDrawBatchToCanvas2D: nested SetClip/ResetClip save/restore stack & DrawImage without offscreenCanvas.
+{
+  const ops = [];
+  let depth = 0;
+  const fakeCtx = {
+    save() { depth++; ops.push('save:' + depth); },
+    restore() { ops.push('restore:' + depth); depth--; },
+    setTransform() {},
+    beginPath() {},
+    rect(x, y, w, h) { ops.push(`rect:${x},${y},${w},${h}`); },
+    clip() { ops.push('clip:' + depth); },
+    fillRect(x, y, w, h) { ops.push(`fill:${x},${y},${w},${h}@${depth}`); },
+    createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+    putImageData(img, x, y) { ops.push(`putImg:${img.width}x${img.height}@${x},${y}`); },
+  };
+  const buf = buildDrawBatch(({ u8, i32, raw }) => {
+    u8(1); i32(0xff000000);
+    u8(2); i32(0); i32(0); i32(100); i32(100);   // Outer clip (depth 2)
+    u8(2); i32(10); i32(10); i32(50); i32(50);   // Inner clip (depth 3, must NOT restore depth 2!)
+    u8(4); i32(12); i32(12); i32(10); i32(10); i32(0xffffffff);
+    u8(3);                                       // Pop inner -> depth 2 still active
+    u8(4); i32(20); i32(20); i32(10); i32(10); i32(0xffffffff);
+    u8(16); i32(5); i32(6); i32(20); i32(30); i32(1); i32(1); raw([255, 0, 0, 255]); // iw=1, ih=1 !== w=20, h=30 with offscreenCanvas: null
+    u8(3);                                       // Pop outer -> depth 1
+  });
+  renderDrawBatchToCanvas2D(fakeCtx, buf, 200, 150, { offscreenCanvas: null });
+  check(depth === 0, 'Canvas2D ctx.save/restore balanced to 0 (depth=' + depth + ')');
+  check(ops.includes('fill:12,12,10,10@3') && ops.includes('fill:20,20,10,10@2'),
+    'Canvas2D nested clips preserve parent clip depth on inner SetClip and inner ResetClip');
+  check(ops.includes('putImg:1x1@5,6'),
+    'Canvas2D DrawImage with offscreenCanvas=null and ih!==h falls back cleanly without TypeError');
+}
 
 if (failed) { console.log(failed + ' failure(s)'); process.exit(1); }
 console.log('all passed');

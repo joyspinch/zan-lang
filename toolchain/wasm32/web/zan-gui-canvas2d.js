@@ -233,7 +233,7 @@ export function renderDrawBatchToCanvas2D(ctx, buf, widthPx, heightPx, opts = {}
     return s;
   };
 
-  let clipped = false;
+  let clipDepth = 0;
   let lineBatch = null;
   const flushLines = () => {
     if (!lineBatch) return;
@@ -265,19 +265,18 @@ export function renderDrawBatchToCanvas2D(ctx, buf, widthPx, heightPx, opts = {}
 
     if (cmd === 1) { // Clear
       const col = i32();
-      if (clipped) { ctx.restore(); clipped = false; }
+      while (clipDepth > 0) { ctx.restore(); clipDepth--; }
       ctx.fillStyle = rgba(col);
       ctx.fillRect(0, 0, widthPx, heightPx);
     } else if (cmd === 2) { // SetClip
       const x = i32(), y = i32(), w = i32(), h = i32();
-      if (clipped) ctx.restore();
       ctx.save();
       ctx.beginPath();
       ctx.rect(x, y, Math.max(0, w), Math.max(0, h));
       ctx.clip();
-      clipped = true;
+      clipDepth++;
     } else if (cmd === 3) { // ResetClip
-      if (clipped) { ctx.restore(); clipped = false; }
+      if (clipDepth > 0) { ctx.restore(); clipDepth--; }
     } else if (cmd === 4) { // FillRect
       const x = i32(), y = i32(), w = i32(), h = i32(), argb = i32();
       if (w <= 0 || h <= 0) continue;
@@ -387,7 +386,7 @@ export function renderDrawBatchToCanvas2D(ctx, buf, widthPx, heightPx, opts = {}
       if (iw > 0 && ih > 0 && pos + byteLen <= end && typeof ctx.createImageData === 'function') {
         const img = ctx.createImageData(iw, ih);
         img.data.set(bytes.subarray(pos, pos + byteLen));
-        if (opts.offscreenCanvas && iw !== w || ih !== h) {
+        if (opts.offscreenCanvas && (iw !== w || ih !== h)) {
           const oc = opts.offscreenCanvas;
           oc.width = iw; oc.height = ih;
           const octx = oc.getContext('2d');
@@ -422,6 +421,6 @@ export function renderDrawBatchToCanvas2D(ctx, buf, widthPx, heightPx, opts = {}
     }
   }
   if (lineBatch) flushLines();
-  if (clipped) ctx.restore();
+  while (clipDepth > 0) { ctx.restore(); clipDepth--; }
   ctx.restore();
 }
